@@ -50,6 +50,7 @@ typedef struct {
     uint32_t  hybrid_gtt_experts;                    /* experts permanently pinned in GTT ecache BO */
     uint32_t  hybrid_uptr_experts;                   /* overflow experts mapped zero-copy via USERPTR */
     uint32_t  hybrid_uptr_shards;                    /* number of USERPTR shard BOs attached to CS */
+    bool      layer_all_gtt[IK2_NUM_PHYS_LAYERS];    /* true iff all 128 experts of layer live in writable GTT */
 
     gfx_bo_t *gpu_bos;
     size_t    num_bos;

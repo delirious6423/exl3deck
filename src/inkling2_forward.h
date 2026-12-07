@@ -144,6 +144,8 @@ typedef struct {
     /* Load-time verified shared gate_proj.suh & up_proj.suh (contiguous FP16[2, 2304]) */
     uint64_t shared_gu_suh_va;
     bool     has_shared_gu_suh;
+    bool     lut3_gate_up;         /* opt-in --fast-moe-lut: K=3 gate/up repacked in-place to LUT3 */
+    bool     lut3_down;            /* opt-in --fast-moe-lut: K=3 down repacked in-place to LUT3 */
 
     uint32_t k_bits_gate_up;
     uint32_t k_bits_down;
@@ -312,6 +314,10 @@ typedef struct {
     gfx_kernel_t k_logits_topk_stats_m;
     gfx_kernel_t k_sconv4_bulk_copy_vec4;
     gfx_kernel_t k_dflash2_bidir_attn_gqa4_f16;
+    /* Opt-in --fast-moe-lut: In-place 3.0-bpw 2D-16pos Pair-LUT MoE kernels (+0 B RAM) */
+    gfx_kernel_t k_exl3_k3_repack_lut3_inplace;
+    gfx_kernel_t k_exl3_lut3_gemv_top8;
+    gfx_kernel_t k_exl3_lut3_gemm_grouped16_m;
 } ik2_kernels_t;
 
 typedef struct {

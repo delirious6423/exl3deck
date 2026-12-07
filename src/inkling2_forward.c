@@ -1678,13 +1678,16 @@ int ik2_emit_layer_moe_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
                                   rt->router_idx_va, IK2_HIDDEN_DIM, h128_pre, 0u, true);
         }
 
-        /* 2. Batched gate_proj + up_proj EXL3 GEMV concurrently */
-        emit_exl3_trellis_top8(ib, k_top8,
+        /* 2. Batched gate_proj + up_proj EXL3 (or opt-in LUT3) GEMV concurrently */
+        const gfx_kernel_t *k_gu = (lw->lut3_gate_up && use_xrot_f16 &&
+                                    k->k_exl3_lut3_gemv_top8.code_bo.bo_handle)
+                                       ? &k->k_exl3_lut3_gemv_top8 : k_top8;
+        emit_exl3_trellis_top8(ib, k_gu,
                                lw->gate_trellis_ptrs_va, rt->router_idx_va,
                                xrot_g_va, rt->ffn_gate_va,
                                IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
                                kb_gu, xrot_str, use_xrot_f16, false);
-        emit_exl3_trellis_top8(ib, k_top8,
+        emit_exl3_trellis_top8(ib, k_gu,
                                lw->up_trellis_ptrs_va, rt->router_idx_va,
                                xrot_u_va, rt->ffn_up_va,
                                IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
@@ -1726,7 +1729,10 @@ int ik2_emit_layer_moe_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
                                   rt->router_idx_va, IK2_EXPERT_INTER_DIM, 1u, IK2_EXPERT_INTER_DIM, true);
         }
         uint32_t kb_dn = use_down_f16 ? (lw->k_bits_down | 0x80000000u) : lw->k_bits_down;
-        emit_exl3_trellis_top8(ib, k_top8,
+        const gfx_kernel_t *k_dn = (lw->lut3_down && use_down_f16 &&
+                                    k->k_exl3_lut3_gemv_top8.code_bo.bo_handle)
+                                       ? &k->k_exl3_lut3_gemv_top8 : k_top8;
+        emit_exl3_trellis_top8(ib, k_dn,
                                lw->down_trellis_ptrs_va, rt->router_idx_va,
                                rt->ffn_inter_f32_va, rt->exp_out8_va,
                                IK2_EXPERT_INTER_DIM, IK2_HIDDEN_DIM,
@@ -4100,7 +4106,8 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
     bool use_grouped16_moe = (M > 16u && M <= 512u && rt->moe_group_meta_va != 0ull &&
                               k->k_moe_group_route_128_m.code_bo.bo_handle != NULL &&
                               k->k_exl3_trellis_gemm_grouped16_m.code_bo.bo_handle != NULL);
-    bool use_hybrid_pk16 = (use_grouped16_moe &&
+    bool any_lut3 = (lw->lut3_gate_up || lw->lut3_down);
+    bool use_hybrid_pk16 = (use_grouped16_moe && !any_lut3 &&
                             k->k_exl3_trellis_gemm_top8_pk16max.code_bo.bo_handle != NULL);
     uint32_t grp16_max = 0u, hyb_max_big = 0u;
     if (use_hybrid_pk16) {
@@ -4159,15 +4166,20 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                             IK2_HIDDEN_DIM / 128u, M * IK2_TOP_K, 1, 32, 1, 1, ud_hu, 11);
     }
 
-    /* Phase 2: EXL3 gate_proj + up_proj (4-wave block=128 grouped + hybrid 64-tok coop pk16!) */
+    /* Phase 2: EXL3 (or opt-in LUT3) gate_proj + up_proj (4-wave block=128 grouped + hybrid 64-tok coop pk16!) */
+    bool use_lut3_gu = (lw->lut3_gate_up && use_xrot_f16 &&
+                        k->k_exl3_lut3_gemm_grouped16_m.code_bo.bo_handle != NULL &&
+                        k->k_exl3_lut3_gemv_top8.code_bo.bo_handle != NULL);
     uint32_t kb_gu = use_xrot_f16 ? (lw->k_bits_gate_up | 0x80000000u) : lw->k_bits_gate_up;
     if (use_grouped16_moe || use_grouped_moe) {
-        const gfx_kernel_t *k_grp = use_grouped16_moe ? &k->k_exl3_trellis_gemm_grouped16_m
-                                                      : &k->k_exl3_trellis_gemm_grouped_m;
+        const gfx_kernel_t *k_grp = use_lut3_gu ? &k->k_exl3_lut3_gemm_grouped16_m
+                                                : (use_grouped16_moe ? &k->k_exl3_trellis_gemm_grouped16_m
+                                                                     : &k->k_exl3_trellis_gemm_grouped_m);
         uint32_t gy_grp = use_grouped16_moe ? grp16_max : (M * IK2_TOP_K);
         uint32_t n_tiles = IK2_EXPERT_INTER_DIM / 16u;
         uint32_t gx_grp  = (n_tiles + 3u) / 4u;
         uint32_t kb_grp  = use_shared_gu ? (kb_gu | 0x40000000u) : kb_gu;
+        uint32_t kb_gu_grp = (use_lut3_gu && !use_grouped16_moe) ? (kb_grp | 0x20000000u) : kb_grp;
         uint64_t xrot_up_va_eff = use_shared_gu
                                       ? (rt->x_rot_va + (uint64_t)M * (uint64_t)IK2_HIDDEN_DIM * sizeof(uint16_t))
                                       : rt->x_rot_up_va;
@@ -4176,7 +4188,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu),    (uint32_t)(rt->moe_group_meta_va >> 32),
             (uint32_t)(rt->x_rot_va & 0xFFFFFFFFu),             (uint32_t)(rt->x_rot_va >> 32),
             (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),          (uint32_t)(rt->ffn_gate_va >> 32),
-            IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp
+            IK2_HIDDEN_DIM / 16u, n_tiles, kb_gu_grp
         };
         pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_g, 11);
         if (use_hybrid_pk16) {
@@ -4196,7 +4208,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu),    (uint32_t)(rt->moe_group_meta_va >> 32),
             (uint32_t)(xrot_up_va_eff & 0xFFFFFFFFu),           (uint32_t)(xrot_up_va_eff >> 32),
             (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),            (uint32_t)(rt->ffn_up_va >> 32),
-            IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp
+            IK2_HIDDEN_DIM / 16u, n_tiles, kb_gu_grp
         };
         if (use_hybrid_pk16) {
             pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_u, 11);
@@ -4214,7 +4226,8 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             pm4_dispatch_kernel(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_u, 11);
         }
     } else {
-        bool is_v3 = (k_top8 == &k->k_exl3_trellis_gemv_top8_v3);
+        const gfx_kernel_t *k_gu = use_lut3_gu ? &k->k_exl3_lut3_gemv_top8 : k_top8;
+        bool is_v3 = (k_top8 == &k->k_exl3_trellis_gemv_top8_v3 || use_lut3_gu);
         uint64_t xrot_tok_stride = use_xrot_f16 ? (rot_stride / 2ull) : rot_stride;
         uint32_t kb_gu_eff = use_shared_gu ? (kb_gu | 0x40000000u) : kb_gu;
         uint32_t xrot_str  = use_shared_gu ? 0u : IK2_HIDDEN_DIM;
@@ -4222,7 +4235,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                                              : rt->x_rot_up_va;
         for (uint32_t m = 0; m < M; ++m) {
             uint64_t rm_idx = rt->router_idx_va + (uint64_t)m * IK2_TOP_K * sizeof(uint32_t);
-            emit_exl3_trellis_top8(ib, k_top8, lw->gate_trellis_ptrs_va, rm_idx,
+            emit_exl3_trellis_top8(ib, k_gu, lw->gate_trellis_ptrs_va, rm_idx,
                                    rt->x_rot_va + (uint64_t)m * xrot_tok_stride,
                                    rt->ffn_gate_va + (uint64_t)m * inter_stride,
                                    IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
@@ -4230,7 +4243,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         }
         for (uint32_t m = 0; m < M; ++m) {
             uint64_t rm_idx = rt->router_idx_va + (uint64_t)m * IK2_TOP_K * sizeof(uint32_t);
-            emit_exl3_trellis_top8(ib, k_top8, lw->up_trellis_ptrs_va, rm_idx,
+            emit_exl3_trellis_top8(ib, k_gu, lw->up_trellis_ptrs_va, rm_idx,
                                    xrot_u_base + (uint64_t)m * xrot_tok_stride,
                                    rt->ffn_up_va + (uint64_t)m * inter_stride,
                                    IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
@@ -4278,11 +4291,16 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         }
     }
 
-    /* Phase 4: EXL3 down_proj across all M tokens (4-wave block=128 grouped + hybrid 64-tok coop pk16!) */
+    /* Phase 4: EXL3 (or opt-in LUT3) down_proj across all M tokens (4-wave block=128 grouped + hybrid 64-tok coop pk16!) */
+    bool use_lut3_dn = (lw->lut3_down && use_down_f16 &&
+                        k->k_exl3_lut3_gemm_grouped16_m.code_bo.bo_handle != NULL &&
+                        k->k_exl3_lut3_gemv_top8.code_bo.bo_handle != NULL);
     uint32_t kb_dn = use_down_f16 ? (lw->k_bits_down | 0x80000000u) : lw->k_bits_down;
     if (use_grouped16_moe || use_grouped_moe) {
-        const gfx_kernel_t *k_grp = use_grouped16_moe ? &k->k_exl3_trellis_gemm_grouped16_m
-                                                      : &k->k_exl3_trellis_gemm_grouped_m;
+        const gfx_kernel_t *k_grp = use_lut3_dn ? &k->k_exl3_lut3_gemm_grouped16_m
+                                                : (use_grouped16_moe ? &k->k_exl3_trellis_gemm_grouped16_m
+                                                                     : &k->k_exl3_trellis_gemm_grouped_m);
+        uint32_t kb_dn_grp = (use_lut3_dn && !use_grouped16_moe) ? (kb_dn | 0x20000000u) : kb_dn;
         uint32_t gy_grp = use_grouped16_moe ? grp16_max : (M * IK2_TOP_K);
         uint32_t n_tiles = IK2_HIDDEN_DIM / 16u;
         uint32_t gx_grp  = (n_tiles + 3u) / 4u;
@@ -4291,7 +4309,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu),    (uint32_t)(rt->moe_group_meta_va >> 32),
             (uint32_t)(rt->ffn_inter_f32_va & 0xFFFFFFFFu),     (uint32_t)(rt->ffn_inter_f32_va >> 32),
             (uint32_t)(rt->exp_out8_va & 0xFFFFFFFFu),          (uint32_t)(rt->exp_out8_va >> 32),
-            IK2_EXPERT_INTER_DIM / 16u, n_tiles, kb_dn
+            IK2_EXPERT_INTER_DIM / 16u, n_tiles, kb_dn_grp
         };
         if (use_hybrid_pk16) {
             pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_d, 11);
@@ -4309,11 +4327,12 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             pm4_dispatch_kernel(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_d, 11);
         }
     } else {
-        bool is_v3 = (k_top8 == &k->k_exl3_trellis_gemv_top8_v3);
+        const gfx_kernel_t *k_dn = use_lut3_dn ? &k->k_exl3_lut3_gemv_top8 : k_top8;
+        bool is_v3 = (k_top8 == &k->k_exl3_trellis_gemv_top8_v3 || use_lut3_dn);
         uint64_t inter_in_stride = use_down_f16 ? (inter_stride / 2ull) : inter_stride;
         for (uint32_t m = 0; m < M; ++m) {
             uint64_t rm_idx = rt->router_idx_va + (uint64_t)m * IK2_TOP_K * sizeof(uint32_t);
-            emit_exl3_trellis_top8(ib, k_top8, lw->down_trellis_ptrs_va, rm_idx,
+            emit_exl3_trellis_top8(ib, k_dn, lw->down_trellis_ptrs_va, rm_idx,
                                    rt->ffn_inter_f32_va + (uint64_t)m * inter_in_stride,
                                    rt->exp_out8_va + (uint64_t)m * rot_stride,
                                    IK2_EXPERT_INTER_DIM, IK2_HIDDEN_DIM,

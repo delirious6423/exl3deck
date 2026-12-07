@@ -1178,6 +1178,13 @@ int ik2_checkpoint_init_hybrid_resident(ik2_checkpoint_t *ckpt, gfx_device_t *de
     ckpt->hybrid_resident     = true;
     ckpt->hybrid_gtt_experts  = gtt_count;
     ckpt->hybrid_uptr_experts = uptr_experts;
+    for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+        bool all_g = true;
+        for (uint32_t e = 0; e < IK2_NUM_EXPERTS; ++e) {
+            if (!ckpt->expert_src[pl][e].gate_trellis || !in_gtt[pl][e]) { all_g = false; break; }
+        }
+        ckpt->layer_all_gtt[pl] = all_g;
+    }
     ckpt->hybrid_uptr_shards  = uptr_shards;
     return 0;
 }

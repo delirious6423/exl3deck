@@ -155,6 +155,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "kv_cache_append_fp8", 32, 32, 13, 0, &k->k_kv_cache_append_fp8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "swiglu_softcap_f32", 32, 32, 9, 0, &k->k_swiglu_softcap_f32) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "logit_softcap_f32", 32, 32, 4, 0, &k->k_logit_softcap_f32) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_k3_repack_lut3_inplace", 32, 32, 4, 1280, &k->k_exl3_k3_repack_lut3_inplace) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_lut3_gemv_top8",         32, 40, 12, 256, &k->k_exl3_lut3_gemv_top8) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_lut3_gemm_grouped16_m",  52, 56, 11, 256, &k->k_exl3_lut3_gemm_grouped16_m) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_spec_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_top8_m", 56, 32, 13, 0, &k->k_exl3_trellis_gemm_top8_m) != 0) return -1;
@@ -294,11 +297,17 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_flash_attn_swa_gqa_3q_pk16.needs_tgid_y   = true;
     k->k_exl3_trellis_gemm_top8_pk16max.needs_tgid_y = true;
     k->k_flash_attn_swa_gqa_3q_pk16max.needs_tgid_y  = true;
+    k->k_exl3_k3_repack_lut3_inplace.needs_tgid_y    = true;
+    k->k_exl3_lut3_gemv_top8.needs_tgid_y            = true;
+    k->k_exl3_lut3_gemm_grouped16_m.needs_tgid_y     = true;
 
     return 0;
 }
 
 static void free_all_kernels(ik2_kernels_t *k) {
+    gfx_kernel_free(&k->k_exl3_lut3_gemm_grouped16_m);
+    gfx_kernel_free(&k->k_exl3_lut3_gemv_top8);
+    gfx_kernel_free(&k->k_exl3_k3_repack_lut3_inplace);
     gfx_kernel_free(&k->k_sconv4_bulk_copy_vec4);
     gfx_kernel_free(&k->k_logits_topk_stats_m);
     gfx_kernel_free(&k->k_d2_gemm_m);
@@ -1878,6 +1887,7 @@ int main(int argc, char **argv) {
     bool spec_adaptive = false;
     bool debug_df2 = false;
     bool test_spec_kernels = false;
+    bool fast_moe_lut = false;
     uint32_t ctx_len_override = 0u;
 
     for (int i = 1; i < argc; ++i) {
@@ -1921,6 +1931,8 @@ int main(int argc, char **argv) {
             draft_use_shortlist = (atoi(argv[++i]) != 0);
         } else if (strcmp(argv[i], "--test-spec-kernels") == 0) {
             test_spec_kernels = true;
+        } else if (strcmp(argv[i], "--fast-moe-lut") == 0 && i + 1 < argc) {
+            fast_moe_lut = (atoi(argv[++i]) != 0);
         }
     }
     if (use_userptr && !hybrid_resident_explicit) {
@@ -2667,6 +2679,9 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_d2_gemm_m.code_bo;
     resources[n_res++] = &kernels.k_logits_topk_stats_m.code_bo;
     resources[n_res++] = &kernels.k_sconv4_bulk_copy_vec4.code_bo;
+    resources[n_res++] = &kernels.k_exl3_k3_repack_lut3_inplace.code_bo;
+    resources[n_res++] = &kernels.k_exl3_lut3_gemv_top8.code_bo;
+    resources[n_res++] = &kernels.k_exl3_lut3_gemm_grouped16_m.code_bo;
 
     /* Task 8B + Phase 2A: Lossless Decoupled Draft LM Head (D2 2.5-bpw 32K shortlist = 23.59 MiB) + Cached MASK Emb */
     gfx_bo_t d2_bo = {0};
@@ -2724,6 +2739,78 @@ int main(int argc, char **argv) {
                 if (did_mask) rt.dflash_mask_cached = true;
             }
         }
+    }
+
+    /* Opt-in --fast-moe-lut 1: In-place GPU repack of K=3 MoE GTT layers into 3.0-bpw 2D-16pos LUT3 (+0 B RAM!) */
+    if (fast_moe_lut && ckpt.hybrid_resident &&
+        kernels.k_exl3_k3_repack_lut3_inplace.code_bo.bo_handle &&
+        kernels.k_exl3_lut3_gemv_top8.code_bo.bo_handle &&
+        kernels.k_exl3_lut3_gemm_grouped16_m.code_bo.bo_handle) {
+        const uint32_t n_tiles_gu = (IK2_HIDDEN_DIM / 16u) * (IK2_EXPERT_INTER_DIM / 16u);
+        const uint32_t n_tiles_dn = (IK2_EXPERT_INTER_DIM / 16u) * (IK2_HIDDEN_DIM / 16u);
+        uint32_t repacked_mats = 0u;
+        double rp_ms_total = 0.0;
+        for (int ph = 0; ph < 3; ++ph) {
+            if (!ecache.phase_bo[ph].bo_handle) continue;
+            pm4_ib_t rpib;
+            pm4_ib_init(&rpib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+            uint32_t ph_mats = 0u;
+            for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+                int lph = (pl < IK2_LOOP_START) ? 0 : ((pl <= IK2_LOOP_END) ? 1 : 2);
+                if (lph != ph || !ckpt.layer_all_gtt[pl]) continue;
+                ik2_layer_weights_t *lw = &rt.phys_layers[pl];
+                if (lw->k_bits_gate_up == 3u && lw->gate_trellis_ptrs_va && lw->up_trellis_ptrs_va) {
+                    uint32_t ud_g[4] = {
+                        (uint32_t)(lw->gate_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->gate_trellis_ptrs_va >> 32),
+                        n_tiles_gu, IK2_NUM_EXPERTS
+                    };
+                    pm4_dispatch_kernel(&rpib, &kernels.k_exl3_k3_repack_lut3_inplace,
+                                        n_tiles_gu, IK2_NUM_EXPERTS, 1, 32, 1, 1, ud_g, 4);
+                    uint32_t ud_u[4] = {
+                        (uint32_t)(lw->up_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->up_trellis_ptrs_va >> 32),
+                        n_tiles_gu, IK2_NUM_EXPERTS
+                    };
+                    pm4_dispatch_kernel(&rpib, &kernels.k_exl3_k3_repack_lut3_inplace,
+                                        n_tiles_gu, IK2_NUM_EXPERTS, 1, 32, 1, 1, ud_u, 4);
+                    ph_mats += 2u;
+                }
+                if (lw->k_bits_down == 3u && lw->down_trellis_ptrs_va) {
+                    uint32_t ud_d[4] = {
+                        (uint32_t)(lw->down_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->down_trellis_ptrs_va >> 32),
+                        n_tiles_dn, IK2_NUM_EXPERTS
+                    };
+                    pm4_dispatch_kernel(&rpib, &kernels.k_exl3_k3_repack_lut3_inplace,
+                                        n_tiles_dn, IK2_NUM_EXPERTS, 1, 32, 1, 1, ud_d, 4);
+                    ph_mats += 1u;
+                }
+            }
+            if (ph_mats == 0u) continue;
+            gfx_bo_t *rp_res[3] = {
+                &kernels.k_exl3_k3_repack_lut3_inplace.code_bo,
+                &ckpt.expert_ptrs_bo,
+                &ecache.phase_bo[ph]
+            };
+            double pms = 0.0;
+            if (gfx_submit_and_wait(&dev, &ib_bo, &rpib, rp_res, 3, &pms) == 0) {
+                rp_ms_total += pms;
+                repacked_mats += ph_mats;
+                for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+                    int lph = (pl < IK2_LOOP_START) ? 0 : ((pl <= IK2_LOOP_END) ? 1 : 2);
+                    if (lph != ph || !ckpt.layer_all_gtt[pl]) continue;
+                    ik2_layer_weights_t *lw = &rt.phys_layers[pl];
+                    if (lw->k_bits_gate_up == 3u && lw->gate_trellis_ptrs_va && lw->up_trellis_ptrs_va) {
+                        lw->lut3_gate_up = true;
+                    }
+                    if (lw->k_bits_down == 3u && lw->down_trellis_ptrs_va) {
+                        lw->lut3_down = true;
+                    }
+                }
+            } else {
+                fprintf(stderr, "[inkling2] WARNING: --fast-moe-lut phase %d repack failed; keeping exact EXL3.\n", ph);
+            }
+        }
+        printf("[inkling2] --fast-moe-lut: repacked %u K=3 layer-matrices (%u experts each) in-place (+0 B RAM) in %.1f ms\n",
+               repacked_mats, IK2_NUM_EXPERTS, rp_ms_total);
     }
 
     if (n_prompt <= 0) {
