@@ -22,23 +22,33 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Minimal mock of pm4_dispatch_kernel so we can verify ik2_build_decode_ib without libdrm */
+/* Minimal mock of pm4_dispatch_kernel so we can verify IB builders & Retained-IB patching without libdrm */
 void pm4_ib_init(pm4_ib_t *ib, uint32_t *backing, size_t cap_dwords) {
+    memset(ib, 0, sizeof(*ib));
     ib->dwords = backing;
-    ib->count = 0;
     ib->capacity = cap_dwords;
-    ib->overflow = false;
 }
 
 void pm4_dispatch_kernel(pm4_ib_t *ib, const gfx_kernel_t *k,
                          uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                          uint32_t block_x, uint32_t block_y, uint32_t block_z,
                          const uint32_t *user_data, uint32_t num_user_dwords) {
-    (void)k; (void)grid_x; (void)grid_y; (void)grid_z;
-    (void)block_x; (void)block_y; (void)block_z; (void)user_data;
-    size_t needed = 16u + (size_t)num_user_dwords;
+    size_t needed = 9u + (size_t)num_user_dwords;
     if (ib->count + needed <= ib->capacity) {
-        ib->count += needed;
+        ib->dwords[ib->count++] = (uint32_t)(uintptr_t)k;
+        ib->dwords[ib->count++] = block_x;
+        ib->dwords[ib->count++] = block_y;
+        ib->dwords[ib->count++] = block_z;
+        ib->dwords[ib->count++] = num_user_dwords;
+        ib->last_user_data_offset = (uint32_t)ib->count;
+        for (uint32_t i = 0; i < num_user_dwords; ++i) {
+            ib->dwords[ib->count++] = user_data ? user_data[i] : 0u;
+        }
+        ib->last_dispatch_offset = (uint32_t)ib->count;
+        ib->dwords[ib->count++] = grid_x;
+        ib->dwords[ib->count++] = grid_y;
+        ib->dwords[ib->count++] = grid_z;
+        ib->dwords[ib->count++] = 0xD15EA7C4u;
     } else {
         ib->overflow = true;
     }
@@ -59,12 +69,21 @@ void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
 }
 
 void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib) {
-    if (ib->count + 10u <= ib->capacity) ib->count += 10u;
-    else ib->overflow = true;
+    if (ib->count + 2u <= ib->capacity) {
+        ib->dwords[ib->count++] = 0xF1050001u;
+        ib->dwords[ib->count++] = 0x00000380u;
+    } else {
+        ib->overflow = true;
+    }
 }
 
 void pm4_cs_partial_flush_vmem(pm4_ib_t *ib) {
-    pm4_cs_partial_flush_and_acquire(ib);
+    if (ib->count + 2u <= ib->capacity) {
+        ib->dwords[ib->count++] = 0xF1050001u;
+        ib->dwords[ib->count++] = 0x00000300u;
+    } else {
+        ib->overflow = true;
+    }
 }
 void pm4_ib_attach_active_profiler(pm4_ib_t *ib) {
     (void)ib;
@@ -150,6 +169,129 @@ int main(int argc, char **argv) {
     assert(match_n == 3u && nd == 2u && draft[0] == 200u && draft[1] == 201u);
     ik2_ngram_free(&ng);
     printf("[e2e] N-Gram 5-gram/3-gram hash index PASS (exact priority + recency)\n");
+
+    /* 6. Bit-exact Retained-Tree-IB patch verification (M=8 linear + M=16 tree across rel_gy change) */
+    {
+        ik2_kernels_t tk;
+        memset(&tk, 0, sizeof(tk));
+        void *dummy_bo = (void *)0x1u;
+        tk.k_l2clip_kv_append_fp8_m.code_bo.bo_handle = dummy_bo;
+        tk.k_l2clip_rel_bias_proj_m.code_bo.bo_handle = dummy_bo;
+        tk.k_block_fp8_qkvg_4desc_4row_m.code_bo.bo_handle = dummy_bo;
+        tk.k_rmsnorm_bf16w_h128_f32_m.code_bo.bo_handle = dummy_bo;
+        tk.k_flash_attn_swa_gqa_rel_3q_tree.code_bo.bo_handle = dummy_bo;
+        tk.k_flash_attn_swa_gqa_rel_3q_prefill.code_bo.bo_handle = dummy_bo;
+        tk.k_flash_attn_swa_gqa_rel_3q_tree_splitk.code_bo.bo_handle = dummy_bo;
+        tk.k_flash_attn_rel_merge_splitk.code_bo.bo_handle = dummy_bo;
+        tk.k_logits_topk_stats_m.code_bo.bo_handle = dummy_bo;
+        tk.k_sconv4_static_tree_m.code_bo.bo_handle = dummy_bo;
+        tk.k_sconv4_dynamic_kv_tree_m.code_bo.bo_handle = dummy_bo;
+
+        uint8_t extra_a[IK2_NUM_VIRT_LAYERS * 64u];
+        uint8_t extra_b[IK2_NUM_VIRT_LAYERS * 64u];
+        uint8_t qkvg_a[IK2_NUM_VIRT_LAYERS * 128u];
+        uint8_t qkvg_b[IK2_NUM_VIRT_LAYERS * 128u];
+        ik2_runtime_t trt = rt;
+        trt.vocab_size = 201088u;
+        trt.max_seq = 4096u;
+        trt.greedy_argmax_only = true;
+        trt.logits_stats_va = 0x50000000ull;
+        trt.attn_rel_extra_va = 0x60000000ull;
+        trt.qkvg_desc_va = 0x61000000ull;
+        trt.attn_partial_out_va = 0x62000000ull;
+        trt.attn_partial_ml_va  = 0x63000000ull;
+        trt.x_rot_va = 0x64000000ull;
+        for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+            trt.phys_layers[pl].is_full_attn = ((pl % 6u) == 5u);
+            trt.phys_layers[pl].wr_fp8_va = 0x70000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].rel_logits_proj_va = 0x71000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].wq_fp8_va = 0x72000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].wk_fp8_va = 0x73000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].wv_fp8_va = 0x74000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].gate_attn_fp8_va = 0x75000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].k_sconv_w_va = 0x76000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].v_sconv_w_va = 0x77000000ull + pl * 0x1000ull;
+        }
+        for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            trt.virt_state[vl].kv_cap = ((vl % 6u) == 5u) ? 4096u : 1024u;
+        }
+
+        uint32_t *buf_a = (uint32_t *)calloc(262144u, sizeof(uint32_t));
+        uint32_t *buf_b = (uint32_t *)calloc(262144u, sizeof(uint32_t));
+        assert(buf_a && buf_b);
+
+        /* Case A: M=8 linear, build at seq_pos=27 (rel_gy=2, splitk=0) -> patch to seq_pos=50 (rel_gy=2, splitk=0) */
+        uint32_t toks0[16] = { 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25 };
+        uint32_t toks1[16] = { 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515 };
+        ik2_retained_tree_ib_t ret_a, ret_b;
+        memset(extra_a, 0, sizeof(extra_a)); memset(qkvg_a, 0, sizeof(qkvg_a));
+        trt.attn_rel_extra_cpu = extra_a; trt.qkvg_desc_cpu = qkvg_a;
+        assert(ik2_build_retained_tree_ib(&ret_a, buf_a, 262144u, &tk, &trt, toks0, 8u, 27u,
+                                          48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
+        ik2_patch_retained_tree_ib(&ret_a, &trt, toks1, 50u, NULL);
+
+        memset(extra_b, 0, sizeof(extra_b)); memset(qkvg_b, 0, sizeof(qkvg_b));
+        trt.attn_rel_extra_cpu = extra_b; trt.qkvg_desc_cpu = qkvg_b;
+        assert(ik2_build_retained_tree_ib(&ret_b, buf_b, 262144u, &tk, &trt, toks1, 8u, 50u,
+                                          48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
+        assert(ret_a.ib.count == ret_b.ib.count);
+        for (size_t i = 0; i < ret_a.ib.count; ++i) {
+            if (buf_a[i] != buf_b[i]) {
+                fprintf(stderr, "[e2e] M=8 Retained-Tree-IB MISMATCH at dw %zu: patched=0x%08x fresh=0x%08x\n",
+                        i, buf_a[i], buf_b[i]);
+                return 1;
+            }
+        }
+        assert(memcmp(extra_a, extra_b, sizeof(extra_a)) == 0);
+        assert(memcmp(qkvg_a, qkvg_b, sizeof(qkvg_a)) == 0);
+
+        /* Case B: M=16 tree, build at seq_pos=64 (splitk=1, S=8 all) -> patch to seq_pos=120 (rel_gy grows!) */
+        uint16_t dep0[16] = { 0,1,2,3,4,5,6,7,1,2,3,2,3,1,2,3 };
+        uint16_t dep1[16] = { 0,1,1,1,2,2,2,3,3,4,4,5,5,6,7,8 };
+        memset(extra_a, 0, sizeof(extra_a)); memset(qkvg_a, 0, sizeof(qkvg_a));
+        trt.attn_rel_extra_cpu = extra_a; trt.qkvg_desc_cpu = qkvg_a;
+        assert(ik2_build_retained_tree_ib(&ret_a, buf_a, 262144u, &tk, &trt, toks0, 16u, 64u,
+                                          48u, false, -1, 0x90000000ull, 0x90000020ull, 0x90000040ull,
+                                          dep0, 0x80000000ull, 65536u) == 0);
+        ik2_patch_retained_tree_ib(&ret_a, &trt, toks1, 120u, dep1);
+
+        memset(extra_b, 0, sizeof(extra_b)); memset(qkvg_b, 0, sizeof(qkvg_b));
+        trt.attn_rel_extra_cpu = extra_b; trt.qkvg_desc_cpu = qkvg_b;
+        assert(ik2_build_retained_tree_ib(&ret_b, buf_b, 262144u, &tk, &trt, toks1, 16u, 120u,
+                                          48u, false, -1, 0x90000000ull, 0x90000020ull, 0x90000040ull,
+                                          dep1, 0x80000000ull, 65536u) == 0);
+        assert(ret_a.ib.count == ret_b.ib.count);
+        for (size_t i = 0; i < ret_a.ib.count; ++i) {
+            if (buf_a[i] != buf_b[i]) {
+                fprintf(stderr, "[e2e] M=16 Tree Retained-IB MISMATCH at dw %zu: patched=0x%08x fresh=0x%08x\n",
+                        i, buf_a[i], buf_b[i]);
+                return 1;
+            }
+        }
+        assert(memcmp(extra_a, extra_b, sizeof(extra_a)) == 0);
+        assert(memcmp(qkvg_a, qkvg_b, sizeof(qkvg_a)) == 0);
+
+        /* Case C: M=8 linear @ >=4096 (splitk=2: S=8 SWA, S=16 Full) */
+        memset(extra_a, 0, sizeof(extra_a)); memset(qkvg_a, 0, sizeof(qkvg_a));
+        trt.attn_rel_extra_cpu = extra_a; trt.qkvg_desc_cpu = qkvg_a;
+        assert(ik2_build_retained_tree_ib(&ret_a, buf_a, 262144u, &tk, &trt, toks0, 8u, 4096u,
+                                          48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
+        ik2_patch_retained_tree_ib(&ret_a, &trt, toks1, 4120u, NULL);
+
+        memset(extra_b, 0, sizeof(extra_b)); memset(qkvg_b, 0, sizeof(qkvg_b));
+        trt.attn_rel_extra_cpu = extra_b; trt.qkvg_desc_cpu = qkvg_b;
+        assert(ik2_build_retained_tree_ib(&ret_b, buf_b, 262144u, &tk, &trt, toks1, 8u, 4120u,
+                                          48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
+        assert(ret_a.ib.count == ret_b.ib.count);
+        assert(memcmp(buf_a, buf_b, ret_a.ib.count * sizeof(uint32_t)) == 0);
+        assert(memcmp(extra_a, extra_b, sizeof(extra_a)) == 0);
+        assert(memcmp(qkvg_a, qkvg_b, sizeof(qkvg_a)) == 0);
+
+        free(buf_a);
+        free(buf_b);
+        printf("[e2e] Retained-Tree-IB dword-for-dword patch PASS (M=8 linear + M=16 tree, %zu dwords)\n",
+               ret_a.ib.count);
+    }
 
     ik2_checkpoint_free(&ckpt);
     bpe_free(&tok);

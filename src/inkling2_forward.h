@@ -311,6 +311,7 @@ typedef struct {
     /* v1.2b Stage 2: GPU Logits Top-K Stats & Vectorized Sconv4 Bulk Copy */
     gfx_kernel_t k_logits_topk_stats_m;
     gfx_kernel_t k_sconv4_bulk_copy_vec4;
+    gfx_kernel_t k_dflash2_bidir_attn_gqa4_f16;
 } ik2_kernels_t;
 
 typedef struct {
@@ -372,6 +373,8 @@ typedef struct {
     uint64_t            dflash_kv_va;           /* FP16/FP32[5, 2, cap+8, 1024] DFlash2 context+block KV cache */
     uint32_t            dflash_kv_cap;          /* 1024 FP16 (or 256 FP32) context slots (+ 8 block slots) */
     bool                dflash_kv_is_f16;       /* true when using compact FP16 context KV */
+    bool                dflash_mask_cached;     /* true when MASK_TOK embedding is precomputed in df_scratch */
+    bool                greedy_argmax_only;     /* true at T==0: skip logit_softcap + Pass 2 stats */
     uint64_t            ctrl_tmp_va;            /* FP32[M, 4608] controller scratch */
     uint64_t            aux_scratch_va;         /* FP32[M, 256] parallel message_gate z[M,64] / attn_res scores[M,16,8] */
     uint64_t            moe_group_meta_va;      /* M*8*64 B grouped-MoE route metadata */
@@ -464,7 +467,11 @@ int  ik2_emit_dflash2_block(pm4_ib_t *ib, const ik2_kernels_t *k,
 #define IK2_DF2_OFF_UP_F32   0xCA000ull
 #define IK2_DF2_OFF_INTER16  0x100000ull
 #define IK2_DF2_OFF_SEL_H    0x120000ull /* FP32[8, 256] = 8 KiB candidate_selector hidden_proj */
+#define IK2_DF2_OFF_MASK_EMB 0x124000ull /* FP32[2304] = 9 KiB precomputed MASK_TOK embedding */
+#define IK2_DF2_OFF_MASK_DSC 0x127000ull /* ik2_sconv_copy_desc_t[8] = 256 B mask broadcast descs */
 
+int  ik2_emit_dflash2_cache_mask_emb(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                     const ik2_runtime_t *rt, uint64_t df_scratch_va);
 int  ik2_emit_dflash2_embed_blk(pm4_ib_t *ib, const ik2_kernels_t *k,
                                 const ik2_runtime_t *rt, uint64_t df_scratch_va,
                                 uint32_t last_token_id, uint32_t block_size);
@@ -544,6 +551,7 @@ typedef struct {
     uint32_t kv_cap[IK2_NUM_VIRT_LAYERS];
     bool     used_fused_rel;
     bool     used_fused_kv;
+    bool     greedy_argmax_only;
 } ik2_retained_m1_ib_t;
 
 int  ik2_build_retained_m1_ib(ik2_retained_m1_ib_t *ret, uint32_t *ib_backing, size_t ib_cap_dw,
@@ -552,6 +560,50 @@ int  ik2_build_retained_m1_ib(ik2_retained_m1_ib_t *ret, uint32_t *ib_backing, s
                               bool compute_logits, bool use_shortlist);
 void ik2_patch_retained_m1_ib(ik2_retained_m1_ib_t *ret, const ik2_runtime_t *rt,
                               uint32_t token_id, uint32_t seq_pos);
+
+/* Retained-IB Replay with Slot Patching for M-batched Linear/Tree Verify (M <= 16) */
+typedef struct {
+    bool     valid;
+    uint32_t M;
+    uint32_t max_vlayers;
+    bool     use_shortlist;
+    bool     is_tree;
+    uint8_t  tree_splitk_mode; /* 0=off (<64), 1=S8 all (>=64,<4096), 2=S8 SWA / S16 Full (>=4096) */
+    bool     greedy_argmax_only;
+    int32_t  unembed_row;
+    uint32_t turbo_topk;
+    uint64_t tree_mask_va;
+    uint64_t tree_depth_va;
+    uint64_t tree_parent_va;
+    uint64_t sconv_save_base_va;
+    size_t   sconv_save_vl_bytes;
+    pm4_ib_t ib;
+    uint32_t off_embed_tok[16];
+    uint32_t off_q_l2_pos[IK2_NUM_VIRT_LAYERS][16];
+    uint8_t  q_l2_per_node[IK2_NUM_VIRT_LAYERS];
+    uint32_t off_rel_pos[IK2_NUM_VIRT_LAYERS][16];
+    uint8_t  rel_per_node[IK2_NUM_VIRT_LAYERS];
+    uint32_t off_rel_gy[IK2_NUM_VIRT_LAYERS];
+    uint32_t off_kv_pos[IK2_NUM_VIRT_LAYERS];
+    uint8_t  has_rel[IK2_NUM_VIRT_LAYERS];
+    uint8_t  is_full[IK2_NUM_VIRT_LAYERS];
+    uint8_t  used_qkvg[IK2_NUM_VIRT_LAYERS];
+    uint32_t kv_cap[IK2_NUM_VIRT_LAYERS];
+    uint64_t qkvg_k_dst[IK2_NUM_VIRT_LAYERS];
+    uint64_t qkvg_v_dst[IK2_NUM_VIRT_LAYERS];
+    bool     used_fused_kv;
+} ik2_retained_tree_ib_t;
+
+int  ik2_build_retained_tree_ib(ik2_retained_tree_ib_t *ret, uint32_t *ib_backing, size_t ib_cap_dw,
+                                const ik2_kernels_t *k, const ik2_runtime_t *rt,
+                                const uint32_t *token_ids, uint32_t M, uint32_t seq_pos,
+                                uint32_t max_vlayers, bool use_shortlist, int32_t unembed_row,
+                                uint64_t tree_mask_va, uint64_t tree_depth_va,
+                                uint64_t tree_parent_va, const uint16_t *tree_depth_cpu,
+                                uint64_t sconv_save_base_va, size_t sconv_save_vl_bytes);
+void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t *rt,
+                                const uint32_t *token_ids, uint32_t seq_pos,
+                                const uint16_t *tree_depth_cpu);
 
 #ifdef __cplusplus
 }

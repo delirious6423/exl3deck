@@ -1962,6 +1962,306 @@ dflash2_bidir_attn:
 .Ldf2a_exit:
     s_endpgm
 
+; ============================================================================
+; 12b. dflash2_bidir_attn_gqa4_f16
+;      GQA-4 shared-KV + cooperative 8-token LDS tiled + packed-FP16 v_dot2
+;      DFlash2 bidirectional attention (FP16 KV cache, FP32 O accumulation).
+;      - 1 WG per kv_head (8 WGs = 1 WG/CU), 8 waves/WG (1 wave per token m)
+;      - Each wave holds all 4 Q heads (kv_head*4 + 0..3) in packed FP16 VGPRs
+;      - All 8 waves cooperatively double-buffer Bc=8 KV tokens into 8 KiB LDS
+;        (32x less KV DRAM bandwidth vs 32x8 unshared WGs!)
+;      - Unpacks each FP16 V once and reuses across all 4 Q heads (FP32 accum)
+;
+;      User SGPRs (10, identical ABI to dflash2_bidir_attn):
+;        s[0:1] = q_ptr       (FP32[q_len, 32, 128])
+;        s[2:3] = k_ptr       (FP16[kv_len, 8, 128])
+;        s[4:5] = v_ptr       (FP16[kv_len, 8, 128])
+;        s[6:7] = o_ptr       (FP32 or FP16[q_len, 32, 128])
+;        s8     = q_len | (out_is_f16 << 31)
+;        s9     = kv_len | (kv_is_f16 << 31)
+;      System SGPRs: s10 = tgid_x (kv_head 0..7), s11 = tgid_y (m_tile 0..)
+;      Launch: vgprs=48, sgprs=48, user_sgprs=10, lds_bytes=8192,
+;              needs_tgid_y=true, grid=(8, (q_len+7)/8, 1), block=(256, 1, 1)
+; ============================================================================
+.macro DF2G4_WAVE32_SUM4 va, vb, vc, vd, t0, t1, t2, t3
+    .irp xm, 1, 2, 4, 8
+        v_add_f32_dpp \va, \va, \va row_xmask:\xm row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp \vb, \vb, \vb row_xmask:\xm row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp \vc, \vc, \vc row_xmask:\xm row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp \vd, \vd, \vd row_xmask:\xm row_mask:0xf bank_mask:0xf
+    .endr
+    v_permlanex16_b32 \t0, \va, 0, 0
+    v_permlanex16_b32 \t1, \vb, 0, 0
+    v_permlanex16_b32 \t2, \vc, 0, 0
+    v_permlanex16_b32 \t3, \vd, 0, 0
+    v_add_f32       \va, \va, \t0
+    v_add_f32       \vb, \vb, \t1
+    v_add_f32       \vc, \vc, \t2
+    v_add_f32       \vd, \vd, \t3
+.endm
+
+.macro DF2G4_UPDATE_HEAD dotv, ms, ls, o0, o1, o2, o3
+    v_max_f32       v44, \ms, \dotv             ; m_new
+    v_sub_f32       v45, \ms, v44
+    v_mul_f32       v45, s16, v45
+    v_exp_f32       v45, v45                    ; alpha
+    v_sub_f32       v46, \dotv, v44
+    v_mul_f32       v46, s16, v46
+    v_exp_f32       v46, v46                    ; p
+    v_fma_f32       v47, \ls, v45, v46          ; l_new
+    v_readfirstlane_b32 \ms, v44
+    v_readfirstlane_b32 \ls, v47
+    v_cmp_neq_f32   vcc_lo, 1.0, v45
+    s_cbranch_vccz  .Ldf2g4_nors_\@
+    v_mul_f32       \o0, \o0, v45
+    v_mul_f32       \o1, \o1, v45
+    v_mul_f32       \o2, \o2, v45
+    v_mul_f32       \o3, \o3, v45
+.Ldf2g4_nors_\@:
+    v_fma_f32       \o0, v46, v36, \o0
+    v_fma_f32       \o1, v46, v37, \o1
+    v_fma_f32       \o2, v46, v38, \o2
+    v_fma_f32       \o3, v46, v39, \o3
+.endm
+
+.globl dflash2_bidir_attn_gqa4_f16
+.p2align 8
+.type dflash2_bidir_attn_gqa4_f16,@function
+
+dflash2_bidir_attn_gqa4_f16:
+    s_and_b32       s9, s9, 0x7FFFFFFF          ; kv_len
+    s_cmp_eq_u32    s9, 0
+    s_cbranch_scc1  .Ldf2g4_exit
+    s_lshr_b32      s12, s8, 31                 ; out_is_f16
+    s_and_b32       s8, s8, 0x7FFFFFFF          ; q_len
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Ldf2g4_exit
+
+    v_and_b32       v1, 31, v0                  ; lane (0..31)
+    v_lshrrev_b32   v2, 5, v0                   ; wave_id (0..7)
+    v_readfirstlane_b32 s13, v2                 ; uniform wave_id (0..7)
+    v_lshlrev_b32   v2, 3, v1                   ; lane * 8 B (FP16 dwordx2 / LDS)
+    v_lshlrev_b32   v3, 4, v1                   ; lane * 16 B (FP32 dwordx4)
+
+    ; Guard tgid_y when q_len <= 8 (single tile)
+    s_cmp_le_u32    s8, 8
+    s_cselect_b32   s11, 0, s11
+    s_lshl_b32      s14, s11, 3
+    s_add_u32       s14, s14, s13               ; m = m_tile * 8 + wave_id
+    s_cmp_lt_u32    s14, s8
+    s_cselect_b32   s15, 1, 0                   ; active_wave = (m < q_len)
+
+    ; Load & pack 4 Q heads for (m, kv_head*4 + 0..3) into v[4:11] if active_wave
+    s_cmp_eq_u32    s15, 0
+    s_cbranch_scc1  .Ldf2g4_q_done
+
+    s_lshl_b32      s22, s14, 5                 ; m * 32
+    s_lshl_b32      s23, s10, 2                 ; kv_head * 4
+    s_add_u32       s22, s22, s23               ; flat_q0 = m * 32 + kv_head * 4
+    s_lshl_b32      s22, s22, 9                 ; flat_q0 * 512 B
+    s_add_u32       s22, s0, s22
+    s_addc_u32      s23, s1, 0
+    s_mov_b32       s16, 0x3DB504F3             ; 1/sqrt(128)
+
+    .irp h, 0, 1, 2, 3
+        global_load_dwordx4 v[28:31], v3, s[22:23] offset:(\h * 512)
+        s_waitcnt       vmcnt(0)
+        v_mul_f32       v28, s16, v28
+        v_mul_f32       v29, s16, v29
+        v_mul_f32       v30, s16, v30
+        v_mul_f32       v31, s16, v31
+        v_cvt_f16_f32   v28, v28
+        v_cvt_f16_f32   v29, v29
+        v_cvt_f16_f32   v30, v30
+        v_cvt_f16_f32   v31, v31
+        v_and_b32       v28, 0xFFFF, v28
+        v_lshl_or_b32   v[4 + \h * 2], v29, 16, v28
+        v_and_b32       v30, 0xFFFF, v30
+        v_lshl_or_b32   v[5 + \h * 2], v31, 16, v30
+    .endr
+
+.Ldf2g4_q_done:
+    ; Init softmax state & FP32 O accumulators for 4 heads
+    s_mov_b32       s16, 0x3FB8AA3B             ; log2(e)
+    s_mov_b32       s28, 0xF1000000             ; m0
+    s_mov_b32       s29, 0xF1000000             ; m1
+    s_mov_b32       s30, 0xF1000000             ; m2
+    s_mov_b32       s31, 0xF1000000             ; m3
+    s_mov_b32       s32, 0                      ; l0
+    s_mov_b32       s33, 0                      ; l1
+    s_mov_b32       s34, 0                      ; l2
+    s_mov_b32       s35, 0                      ; l3
+    .irp r, 12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27
+        v_mov_b32   v\r, 0
+    .endr
+
+    ; Advance K/V pointers to (kv_head * 256 B + wave_id * 2048 B)
+    ; Token stride = 8 * 128 * 2 = 2048 B; 8-token tile stride = 16384 B
+    s_lshl_b32      s36, s10, 8                 ; kv_head * 256
+    s_lshl_b32      s37, s13, 11                ; wave_id * 2048
+    s_add_u32       s36, s36, s37
+    s_add_u32       s2, s2, s36
+    s_addc_u32      s3, s3, 0
+    s_add_u32       s4, s4, s36
+    s_addc_u32      s5, s5, 0
+
+    s_lshl_b32      s27, s13, 9                 ; wave_id * 512 B (LDS slot)
+    s_mov_b32       s17, 0                      ; t_base = 0
+    s_mov_b32       s18, 0                      ; cur_lds_buf = 0 (toggles 0 / 4096)
+
+    ; Prologue: Load tile 0 (t = wave_id) -> LDS[0 + wave_id*512]
+    s_cmp_lt_u32    s13, s9
+    s_cbranch_scc0  .Ldf2g4_pro_skip
+    global_load_dwordx2 v[28:29], v2, s[2:3]
+    global_load_dwordx2 v[30:31], v2, s[4:5]
+    s_waitcnt       vmcnt(0)
+    v_add_nc_u32    v47, s27, v2
+    ds_write_b64    v47, v[28:29]
+    ds_write_b64    v47, v[30:31] offset:256
+    s_waitcnt       lgkmcnt(0)
+.Ldf2g4_pro_skip:
+    s_add_u32       s2, s2, 16384
+    s_addc_u32      s3, s3, 0
+    s_add_u32       s4, s4, 16384
+    s_addc_u32      s5, s5, 0
+    s_barrier
+
+    s_setprio       1
+
+.Ldf2g4_tile_loop:
+    ; Issue next tile prefetch into v[28:31] while computing cur_lds_buf!
+    s_add_u32       s26, s17, 8                 ; next_t_base = t_base + 8
+    s_cmp_lt_u32    s26, s9
+    s_cselect_b32   s24, 1, 0                   ; has_next
+    s_add_u32       s26, s26, s13               ; next_t = t_base + 8 + wave_id
+    s_cmp_lt_u32    s26, s9
+    s_cselect_b32   s25, 1, 0                   ; load_valid
+    s_cmp_eq_u32    s25, 0
+    s_cbranch_scc1  .Ldf2g4_no_pref
+    global_load_dwordx2 v[28:29], v2, s[2:3]
+    global_load_dwordx2 v[30:31], v2, s[4:5]
+.Ldf2g4_no_pref:
+
+    ; Compute n_tok = min(8, kv_len - t_base) tokens from LDS[cur_lds_buf] if active_wave
+    s_cmp_eq_u32    s15, 0
+    s_cbranch_scc1  .Ldf2g4_comp_done
+
+    s_sub_u32       s19, s9, s17
+    s_min_u32       s19, s19, 8
+    s_mov_b32       s20, 0
+    s_mov_b32       s21, s18                    ; lds_read_base = cur_lds_buf
+
+.Ldf2g4_tok_loop:
+    v_add_nc_u32    v47, s21, v2
+    ds_read_b64     v[32:33], v47
+    ds_read_b64     v[34:35], v47 offset:256
+    s_waitcnt       lgkmcnt(0)
+
+    ; 4 Q-head dots via packed FP16 v_dot2_f32_f16 (8 VALU total!)
+    v_dot2_f32_f16  v40, v4,  v32, 0
+    v_dot2_f32_f16  v40, v5,  v33, v40
+    v_dot2_f32_f16  v41, v6,  v32, 0
+    v_dot2_f32_f16  v41, v7,  v33, v41
+    v_dot2_f32_f16  v42, v8,  v32, 0
+    v_dot2_f32_f16  v42, v9,  v33, v42
+    v_dot2_f32_f16  v43, v10, v32, 0
+    v_dot2_f32_f16  v43, v11, v33, v43
+
+    ; Unpack shared FP16 V once -> FP32 v[36:39] (reused across all 4 Q heads!)
+    v_lshrrev_b32   v39, 16, v35
+    v_cvt_f32_f16   v38, v35
+    v_cvt_f32_f16   v39, v39
+    v_lshrrev_b32   v37, 16, v34
+    v_cvt_f32_f16   v36, v34
+    v_cvt_f32_f16   v37, v37
+
+    ; Zero-LDS interleaved 4-head Wave32 DPP reduction
+    DF2G4_WAVE32_SUM4 v40, v41, v42, v43, v44, v45, v46, v47
+
+    ; Online softmax + FP32 V accumulation for heads 0..3
+    DF2G4_UPDATE_HEAD v40, s28, s32, v12, v13, v14, v15
+    DF2G4_UPDATE_HEAD v41, s29, s33, v16, v17, v18, v19
+    DF2G4_UPDATE_HEAD v42, s30, s34, v20, v21, v22, v23
+    DF2G4_UPDATE_HEAD v43, s31, s35, v24, v25, v26, v27
+
+    s_add_u32       s21, s21, 512
+    s_add_u32       s20, s20, 1
+    s_cmp_lt_u32    s20, s19
+    s_cbranch_scc1  .Ldf2g4_tok_loop
+
+.Ldf2g4_comp_done:
+    s_cmp_eq_u32    s24, 0
+    s_cbranch_scc1  .Ldf2g4_fin
+
+    ; Commit prefetched next tile -> LDS[cur_lds_buf ^ 4096 + wave_id*512]
+    s_xor_b32       s18, s18, 4096
+    s_cmp_eq_u32    s25, 0
+    s_cbranch_scc1  .Ldf2g4_wr_skip
+    s_waitcnt       vmcnt(0)
+    s_add_u32       s26, s18, s27
+    v_add_nc_u32    v47, s26, v2
+    ds_write_b64    v47, v[28:29]
+    ds_write_b64    v47, v[30:31] offset:256
+    s_waitcnt       lgkmcnt(0)
+.Ldf2g4_wr_skip:
+    s_add_u32       s2, s2, 16384
+    s_addc_u32      s3, s3, 0
+    s_add_u32       s4, s4, 16384
+    s_addc_u32      s5, s5, 0
+    s_add_u32       s17, s17, 8
+    s_barrier
+    s_branch        .Ldf2g4_tile_loop
+
+.Ldf2g4_fin:
+    s_setprio       0
+    s_cmp_eq_u32    s15, 0
+    s_cbranch_scc1  .Ldf2g4_exit
+
+    ; Normalize O_h /= l_h and store 4 Q heads (FP16 or FP32)
+    s_lshl_b32      s36, s14, 5                 ; m * 32
+    s_lshl_b32      s37, s10, 2                 ; kv_head * 4
+    s_add_u32       s36, s36, s37               ; flat_q0
+
+    s_cmp_eq_u32    s12, 0
+    s_cbranch_scc0  .Ldf2g4_store_f16
+
+    s_lshl_b32      s36, s36, 9                 ; flat_q0 * 512 B
+    s_add_u32       s22, s6, s36
+    s_addc_u32      s23, s7, 0
+    .irp h, 0, 1, 2, 3
+        v_rcp_f32   v44, s[32 + \h]
+        v_mul_f32   v[12 + \h*4], v[12 + \h*4], v44
+        v_mul_f32   v[13 + \h*4], v[13 + \h*4], v44
+        v_mul_f32   v[14 + \h*4], v[14 + \h*4], v44
+        v_mul_f32   v[15 + \h*4], v[15 + \h*4], v44
+        global_store_dwordx4 v3, v[12 + \h*4 : 15 + \h*4], s[22:23] offset:(\h * 512)
+    .endr
+    s_endpgm
+
+.Ldf2g4_store_f16:
+    s_lshl_b32      s36, s36, 8                 ; flat_q0 * 256 B
+    s_add_u32       s22, s6, s36
+    s_addc_u32      s23, s7, 0
+    .irp h, 0, 1, 2, 3
+        v_rcp_f32       v44, s[32 + \h]
+        v_mul_f32       v40, v[12 + \h*4], v44
+        v_mul_f32       v41, v[13 + \h*4], v44
+        v_mul_f32       v42, v[14 + \h*4], v44
+        v_mul_f32       v43, v[15 + \h*4], v44
+        v_cvt_f16_f32   v40, v40
+        v_cvt_f16_f32   v41, v41
+        v_cvt_f16_f32   v42, v42
+        v_cvt_f16_f32   v43, v43
+        v_and_b32       v40, 0xFFFF, v40
+        v_lshl_or_b32   v40, v41, 16, v40
+        v_and_b32       v42, 0xFFFF, v42
+        v_lshl_or_b32   v41, v43, 16, v42
+        global_store_dwordx2 v2, v[40:41], s[22:23] offset:(\h * 256)
+    .endr
+
+.Ldf2g4_exit:
+    s_endpgm
+
 
 ; ============================================================================
 ; 13. flash_attn_swa_gqa_rel_tree
@@ -7141,6 +7441,9 @@ logits_topk_stats_m:
     s_cmp_eq_u32    s4, 0
     s_cbranch_scc1  .Llts_exit
 
+    ; Bit 31 of s6 = 1-pass argmax + finiteness-only mode (skips Pass 1.5 Top-K & Pass 2!)
+    s_lshr_b32      s23, s6, 31                 ; argmax_only flag
+    s_and_b32       s6, s6, 0x7FFFFFFF
     ; Clamp K (s6) to [1, 16] (0 => 16)
     s_cmp_eq_u32    s6, 0
     s_cselect_b32   s6, 16, s6
@@ -7161,10 +7464,11 @@ logits_topk_stats_m:
     v_lshlrev_b32   v3, 4, v0                   ; tid * 16 B (dwordx4 offset)
 
     ; ------------------------------------------------------------------
-    ; Pass 1: Parallel max + argmax over V -> local Top-1 (v4=val, v5=idx)
+    ; Pass 1: Parallel max + argmax + finiteness check over V -> local Top-1 (v4=val, v5=idx)
     ; ------------------------------------------------------------------
     v_mov_b32       v4, 0xFF800000              ; -inf
     v_mov_b32       v5, 0xFFFFFFFF              ; invalid idx
+    s_mov_b32       s22, 0                      ; non-finite lane mask (NaN or Inf)
     s_and_b32       s8, s4, -1024               ; v_main = V & ~1023
     s_mov_b32       s9, 0                       ; i_base = 0
     s_mov_b32       s10, s0
@@ -7178,6 +7482,9 @@ logits_topk_stats_m:
     v_lshlrev_b32   v7, 2, v0                   ; tid * 4
     v_add_nc_u32    v7, s9, v7                  ; i_base + tid * 4
     .irp c, 0,1,2,3
+        v_and_b32       v12, 0x7F800000, v[8+\c]
+        v_cmp_eq_u32    vcc_lo, 0x7F800000, v12
+        s_or_b32        s22, s22, vcc_lo
         v_cmp_gt_f32    vcc_lo, v[8+\c], v4
         v_cndmask_b32   v4, v4, v[8+\c], vcc_lo
         v_add_nc_u32    v12, \c, v7
@@ -7199,6 +7506,9 @@ logits_topk_stats_m:
     v_lshlrev_b32   v12, 2, v7
     global_load_dword v8, v12, s[0:1]
     s_waitcnt       vmcnt(0)
+    v_and_b32       v12, 0x7F800000, v8
+    v_cmp_eq_u32    vcc_lo, 0x7F800000, v12
+    s_or_b32        s22, s22, vcc_lo
     v_cmp_gt_f32    vcc_lo, v8, v4
     v_cndmask_b32   v4, v4, v8, vcc_lo
     v_cndmask_b32   v5, v5, v7, vcc_lo
@@ -7208,11 +7518,14 @@ logits_topk_stats_m:
     s_cbranch_scc1  .Llts_p1_tloop
 
 .Llts_p1_reduce:
-    ; Save every thread's local Top-1 (v4, v5) to LDS[128 + tid*8]
+    ; Save every thread's local Top-1 (v4, v5) to LDS[128 + tid*8] (skip when argmax_only)
+    s_cmp_lg_u32    s23, 0
+    s_cbranch_scc1  .Llts_p1_skip_lds
     v_lshlrev_b32   v12, 3, v0
     v_add_nc_u32    v12, 128, v12
     ds_write_b32    v12, v4
     ds_write_b32    v12, v5 offset:4
+.Llts_p1_skip_lds:
 
     ; Wave32 argmax reduction -> v13 (val), v14 (idx)
     v_mov_b32       v13, v4
@@ -7239,12 +7552,18 @@ logits_topk_stats_m:
     v_cndmask_b32   v13, v13, v15, vcc_lo
     v_cndmask_b32   v14, v14, v16, vcc_lo
 
-    ; Lane 0 of each wave writes wave max/argmax to LDS[wave * 8]
+    ; Lane 0 of each wave writes wave max/argmax to LDS[wave * 8] and non-finite flag to LDS[80 + wave * 4]
+    s_cmp_lg_u32    s22, 0
+    s_cselect_b32   s22, 1, 0
     v_cmp_eq_u32    vcc_lo, 0, v1
     s_and_saveexec_b32 s18, vcc_lo
     v_lshlrev_b32   v12, 3, v2
     ds_write_b32    v12, v13
     ds_write_b32    v12, v14 offset:4
+    v_lshlrev_b32   v12, 2, v2
+    v_add_nc_u32    v12, 80, v12
+    v_mov_b32       v15, s22
+    ds_write_b32    v12, v15
     s_or_b32        exec_lo, exec_lo, s18
     s_waitcnt       lgkmcnt(0)
     s_barrier
@@ -7252,27 +7571,37 @@ logits_topk_stats_m:
     ; ------------------------------------------------------------------
     ; Pass 1.5 (Wave 0 only):
     ;   1) Reduce 8 wave maxima -> LDS[64]=global_max, LDS[68]=global_argmax
-    ;   2) Run K parallel argmaxes over LDS[128..2175] (256 entries) to get
-    ;      guaranteed lower bound T_K -> LDS[72], and zero LDS[76]=overflow_cnt
+    ;   2) If argmax_only (s23 != 0): write header (sum_exp=NaN if any non-finite, else 1.0) & EXIT!
+    ;   3) Otherwise run K parallel argmaxes over LDS[128..2175] -> T_K
     ; ------------------------------------------------------------------
     v_readfirstlane_b32 s18, v2                 ; wave_id
     s_cmp_eq_u32    s18, 0
-    s_cbranch_scc0  .Llts_p15_done
+    s_cbranch_scc1  .Llts_w0_p15
+    s_cmp_lg_u32    s23, 0
+    s_cbranch_scc1  .Llts_exit
+    s_branch        .Llts_p15_done
 
-    ; Reduce 8 waves (lanes 0..7 load LDS[lane*8], lanes 8..31 use -inf)
+.Llts_w0_p15:
+    ; Reduce 8 waves (lanes 0..7 load LDS[lane*8] and LDS[80 + lane*4], lanes 8..31 use -inf / 0)
     v_mov_b32       v13, 0xFF800000
     v_mov_b32       v14, 0xFFFFFFFF
+    v_mov_b32       v17, 0
     v_cmp_gt_u32    vcc_lo, 8, v1
     s_and_saveexec_b32 s18, vcc_lo
     v_lshlrev_b32   v12, 3, v1
     ds_read_b32     v13, v12
     ds_read_b32     v14, v12 offset:4
+    v_lshlrev_b32   v12, 2, v1
+    v_add_nc_u32    v12, 80, v12
+    ds_read_b32     v17, v12
     s_waitcnt       lgkmcnt(0)
     s_or_b32        exec_lo, exec_lo, s18
     .irp swz, 0x041F, 0x081F, 0x101F
         ds_swizzle_b32  v15, v13 offset:\swz
         ds_swizzle_b32  v16, v14 offset:\swz
+        ds_swizzle_b32  v18, v17 offset:\swz
         s_waitcnt       lgkmcnt(0)
+        v_or_b32        v17, v17, v18
         v_cmp_gt_f32    vcc_lo, v15, v13
         v_cmp_eq_f32    s18, v15, v13
         v_cmp_lt_u32    s19, v16, v14
@@ -7281,6 +7610,24 @@ logits_topk_stats_m:
         v_cndmask_b32   v13, v13, v15, vcc_lo
         v_cndmask_b32   v14, v14, v16, vcc_lo
     .endr
+
+    ; Fast 1-pass exit for greedy T==0 verification (zero Pass 2 VMEM re-read!)
+    s_cmp_lg_u32    s23, 0
+    s_cbranch_scc0  .Llts_w0_full
+    v_cmp_eq_u32    vcc_lo, 0, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_cmp_ne_u32    vcc_lo, 0, v17
+    v_mov_b32       v8,  v14                    ; argmax_id
+    v_mov_b32       v9,  v13                    ; max_val (un-softcapped; monotonic argmax!)
+    v_mov_b32       v10, 0x3F800000             ; p1 = 1.0f
+    v_mov_b32       v15, 0x7FC00000             ; NaN
+    v_cndmask_b32   v11, 0x3F800000, v15, vcc_lo ; sum_exp = 1.0f (all finite) or NaN!
+    v_mov_b32       v12, 0
+    global_store_dwordx4 v12, v[8:11], s[2:3]
+    s_or_b32        exec_lo, exec_lo, s18
+    s_branch        .Llts_exit
+
+.Llts_w0_full:
     v_cmp_eq_u32    vcc_lo, 0, v1
     s_and_saveexec_b32 s18, vcc_lo
     v_mov_b32       v12, 64
