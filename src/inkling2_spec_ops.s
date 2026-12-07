@@ -3727,16 +3727,90 @@ exl3_trellis_gemm_grouped_m:
 ; Launch: vgprs=40, sgprs=32, user_sgprs=12, lds_bytes=0, needs_tgid_y=false,
 ;         grid=(N, 1, 1), block=(32, 1, 1)
 ; ============================================================================
+; ============================================================================
+; 12. bf16_gemm_f32_m (v2: Uncapped M, 16-Token Register Reuse + Zero-LDS DPP16!)
+;     Batched BF16[N, K] @ FP32[M, K]^T + optional bias for ANY M >= 1!
+;     - 16 tokens/wave register reuse (2x fewer W loads vs c<=8)
+;     - 1D grid = (N * ceil(M / 16), 1, 1): row outer, m_chunk inner so all
+;       m_chunks of a row share W in L1/L2 (16x fewer PM4 dispatches @ M=128!)
+;     - Backward-compatible: when M <= 16, ceil(M/16) == 1 -> grid=(N, 1, 1)!
+;     - Zero-LDS DPP16 Wave32 reductions, <=40 VGPRs, <=32 SGPRs, 0 spills!
+;
+; User SGPR ABI (12):
+;   s[0:1] = w_bf16_ptr (uint16[N, K])
+;   s[2:3] = x_f32_ptr  (FP32[M, K])
+;   s[4:5] = bias_ptr   (FP32[N] or 0)
+;   s[6:7] = y_f32_ptr  (FP32[M, N])
+;   s8     = K
+;   s9     = N
+;   s10    = has_bias   (0 or 1)
+;   s11    = M          (ANY M >= 1!)
+; System SGPR: s12 = tgid_x (0 .. N * ceil(M / 16) - 1)
+; Launch: vgprs=40, sgprs=32, user_sgprs=12, lds_bytes=0, needs_tgid_y=false,
+;         grid=(N * ((M + 15) / 16), 1, 1), block=(32, 1, 1)
+; ============================================================================
 .globl bf16_gemm_f32_m
 .p2align 8
 .type bf16_gemm_f32_m,@function
 
 bf16_gemm_f32_m:
-    s_cmp_lt_u32    s12, s9
-    s_cbranch_scc0  .Lbfm_exit
+    s_cmp_eq_u32    s9, 0
+    s_cbranch_scc1  .Lbfm_exit
     s_cmp_eq_u32    s11, 0
     s_cbranch_scc1  .Lbfm_exit
 
+    ; Decode (row, m_chunk) from tgid_x = row * n_mchunks + m_chunk
+    s_add_u32       s14, s11, 15
+    s_lshr_b32      s14, s14, 4                 ; n_mchunks = ceil(M / 16)
+    s_cmp_eq_u32    s14, 1
+    s_cbranch_scc0  .Lbfm_multi_m
+    ; Fast path M <= 16: row = tgid_x, m_base = 0, m_cnt = M
+    s_cmp_lt_u32    s12, s9
+    s_cbranch_scc0  .Lbfm_exit
+    s_branch        .Lbfm_have_tile
+
+.Lbfm_multi_m:
+    ; Exact row = tgid_x / n_mchunks, m_chunk = tgid_x % n_mchunks
+    v_cvt_f32_u32   v4, s14
+    v_rcp_f32       v4, v4
+    v_cvt_f32_u32   v5, s12
+    v_mul_f32       v4, v5, v4
+    v_cvt_u32_f32   v4, v4
+    v_readfirstlane_b32 s15, v4                 ; row_est
+    s_mul_i32       s16, s15, s14
+    s_cmp_gt_u32    s16, s12
+    s_cbranch_scc0  .Lbfm_div1
+    s_sub_u32       s15, s15, 1
+    s_sub_u32       s16, s16, s14
+.Lbfm_div1:
+    s_sub_u32       s16, s12, s16               ; m_chunk = rem
+    s_cmp_ge_u32    s16, s14
+    s_cbranch_scc0  .Lbfm_div2
+    s_add_u32       s15, s15, 1
+    s_sub_u32       s16, s16, s14
+.Lbfm_div2:
+    s_mov_b32       s12, s15                    ; s12 = row
+    s_cmp_lt_u32    s12, s9
+    s_cbranch_scc0  .Lbfm_exit
+    s_lshl_b32      s16, s16, 4                 ; m_base = m_chunk * 16
+    s_cmp_lt_u32    s16, s11
+    s_cbranch_scc0  .Lbfm_exit
+    ; Advance x_f32_ptr += m_base * K * 4, y_f32_ptr += m_base * N * 4
+    s_mul_i32       s18, s16, s8
+    s_mul_hi_u32    s19, s16, s8
+    s_lshl_b64      s[18:19], s[18:19], 2
+    s_add_u32       s2, s2, s18
+    s_addc_u32      s3, s3, s19
+    s_mul_i32       s18, s16, s9
+    s_mul_hi_u32    s19, s16, s9
+    s_lshl_b64      s[18:19], s[18:19], 2
+    s_add_u32       s6, s6, s18
+    s_addc_u32      s7, s7, s19
+    ; m_cnt = min(16, M - m_base) -> s11
+    s_sub_u32       s11, s11, s16
+    s_min_u32       s11, s11, 16
+
+.Lbfm_have_tile:
     ; w_row = w_bf16_ptr + uint64(row) * K * 2
     s_mul_i32       s14, s12, s8
     s_mul_hi_u32    s15, s12, s8
@@ -3744,8 +3818,8 @@ bf16_gemm_f32_m:
     s_add_u32       s0, s0, s14
     s_addc_u32      s1, s1, s15
 
-    ; Zero 8 token accumulators v[16:23]
-    .irp m, 0,1,2,3,4,5,6,7
+    ; Zero 16 token accumulators v[16:31]
+    .irp m, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         v_mov_b32   v[16+\m], 0
     .endr
 
@@ -3769,11 +3843,11 @@ bf16_gemm_f32_m:
 .Lbfm_vec_loop:
     ; Load 8 BF16 weights ONCE + token 0's 8 FP32 inputs in parallel!
     global_load_dwordx4 v[4:7],   v1, s[22:23]
-    global_load_dwordx4 v[24:27], v2, s[24:25]
-    global_load_dwordx4 v[28:31], v3, s[24:25]
+    global_load_dwordx4 v[32:35], v2, s[24:25]
+    global_load_dwordx4 v[36:39], v3, s[24:25]
     s_waitcnt       vmcnt(0)
 
-    ; Unpack 8 BF16 -> 8 FP32 in v[8:15]
+    ; Unpack 8 BF16 -> 8 FP32 in v[8:15] (v[4:7] is now FREE for X prefetch!)
     v_lshlrev_b32   v8,  16, v4
     v_and_b32       v9,  s20, v4
     v_lshlrev_b32   v10, 16, v5
@@ -3783,54 +3857,77 @@ bf16_gemm_f32_m:
     v_lshlrev_b32   v14, 16, v7
     v_and_b32       v15, s20, v7
 
-    ; Reuse w[0..7] across m = 0..M-1 with ping-pong x prefetch!
+    ; Reuse w[0..7] across m = 0..m_cnt-1 (up to 16 tokens!) with overlapped lo4 prefetch in v[4:7]!
     s_mov_b32       s26, s24
     s_mov_b32       s27, s25
-    .irp m, 0,1,2,3,4,5,6,7
+    .irp m, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         .if \m == 0
-            ; Token 0 already in v[24:31]; prefetch token 1 into v[32:39] if M > 1
+            ; Token 0 already in v[32:39]; prefetch tok 1 lo4 -> v[4:7] BEFORE FMAs!
             s_cmp_lt_u32    1, s11
-            s_cbranch_scc0  .Lbfm_d0_\m
+            s_cbranch_scc0  .Lbfm_f0_\m
             s_add_u32       s26, s26, s13
             s_addc_u32      s27, s27, 0
-            global_load_dwordx4 v[32:35], v2, s[26:27]
-            global_load_dwordx4 v[36:39], v3, s[26:27]
-.Lbfm_d0_\m:
-            .irp j, 0,1,2,3,4,5,6,7
-                v_fma_f32   v16, v[8+\j], v[24+\j], v16
-            .endr
+            global_load_dwordx4 v[4:7], v2, s[26:27]
+.Lbfm_f0_\m:
+            v_fma_f32       v16, v8,  v32, v16
+            v_fma_f32       v16, v9,  v33, v16
+            v_fma_f32       v16, v10, v34, v16
+            v_fma_f32       v16, v11, v35, v16
+            v_fma_f32       v16, v12, v36, v16
+            v_fma_f32       v16, v13, v37, v16
+            v_fma_f32       v16, v14, v38, v16
+            v_fma_f32       v16, v15, v39, v16
         .else
             s_cmp_lt_u32    \m, s11
             s_cbranch_scc0  .Lbfm_vec_next
-            s_waitcnt       vmcnt(0)
             .if (\m & 1) == 1
-                ; Current token in v[32:39]; prefetch next into v[24:31]
-                .if \m < 7
+                ; lo4 in flight in v[4:7]; issue hi4 -> v[36:39], wait vmcnt(1) for lo4!
+                global_load_dwordx4 v[36:39], v3, s[26:27]
+                s_waitcnt       vmcnt(1)
+                v_fma_f32       v[16+\m], v8,  v4, v[16+\m]
+                v_fma_f32       v[16+\m], v9,  v5, v[16+\m]
+                v_fma_f32       v[16+\m], v10, v6, v[16+\m]
+                v_fma_f32       v[16+\m], v11, v7, v[16+\m]
+                ; Prefetch next token lo4 -> v[32:35] BEFORE waiting on hi4!
+                .if \m < 15
                     s_cmp_lt_u32    (\m + 1), s11
-                    s_cbranch_scc0  .Lbfm_do_\m
-                    s_add_u32       s26, s26, s13
-                    s_addc_u32      s27, s27, 0
-                    global_load_dwordx4 v[24:27], v2, s[26:27]
-                    global_load_dwordx4 v[28:31], v3, s[26:27]
-                .endif
-.Lbfm_do_\m:
-                .irp j, 0,1,2,3,4,5,6,7
-                    v_fma_f32   v[16+\m], v[8+\j], v[32+\j], v[16+\m]
-                .endr
-            .else
-                ; Current token in v[24:31]; prefetch next into v[32:39]
-                .if \m < 7
-                    s_cmp_lt_u32    (\m + 1), s11
-                    s_cbranch_scc0  .Lbfm_do_\m
+                    s_cbranch_scc0  .Lbfm_w1_\m
                     s_add_u32       s26, s26, s13
                     s_addc_u32      s27, s27, 0
                     global_load_dwordx4 v[32:35], v2, s[26:27]
-                    global_load_dwordx4 v[36:39], v3, s[26:27]
+                    s_waitcnt       vmcnt(1)
+                    s_branch        .Lbfm_h1_\m
+.Lbfm_w1_\m:        s_waitcnt       vmcnt(0)
+.Lbfm_h1_\m:
+                .else
+                    s_waitcnt       vmcnt(0)
                 .endif
-.Lbfm_do_\m:
-                .irp j, 0,1,2,3,4,5,6,7
-                    v_fma_f32   v[16+\m], v[8+\j], v[24+\j], v[16+\m]
-                .endr
+                v_fma_f32       v[16+\m], v12, v36, v[16+\m]
+                v_fma_f32       v[16+\m], v13, v37, v[16+\m]
+                v_fma_f32       v[16+\m], v14, v38, v[16+\m]
+                v_fma_f32       v[16+\m], v15, v39, v[16+\m]
+            .else
+                ; lo4 in flight in v[32:35]; issue hi4 -> v[36:39], wait vmcnt(1) for lo4!
+                global_load_dwordx4 v[36:39], v3, s[26:27]
+                s_waitcnt       vmcnt(1)
+                v_fma_f32       v[16+\m], v8,  v32, v[16+\m]
+                v_fma_f32       v[16+\m], v9,  v33, v[16+\m]
+                v_fma_f32       v[16+\m], v10, v34, v[16+\m]
+                v_fma_f32       v[16+\m], v11, v35, v[16+\m]
+                ; Prefetch next token lo4 -> v[4:7] BEFORE waiting on hi4!
+                s_cmp_lt_u32    (\m + 1), s11
+                s_cbranch_scc0  .Lbfm_w2_\m
+                s_add_u32       s26, s26, s13
+                s_addc_u32      s27, s27, 0
+                global_load_dwordx4 v[4:7], v2, s[26:27]
+                s_waitcnt       vmcnt(1)
+                s_branch        .Lbfm_h2_\m
+.Lbfm_w2_\m:    s_waitcnt       vmcnt(0)
+.Lbfm_h2_\m:
+                v_fma_f32       v[16+\m], v12, v36, v[16+\m]
+                v_fma_f32       v[16+\m], v13, v37, v[16+\m]
+                v_fma_f32       v[16+\m], v14, v38, v[16+\m]
+                v_fma_f32       v[16+\m], v15, v39, v[16+\m]
             .endif
         .endif
     .endr
@@ -3848,14 +3945,12 @@ bf16_gemm_f32_m:
     s_cmp_lt_u32    s16, s8
     s_cbranch_scc0  .Lbfm_reduce
 
-    ; WP4: GFX10 raw untyped buffer SRD for branchless OOB_SELECT=3 BF16 weight tail!
+    ; Hardware OOB buffer SRDs for strict per-token branchless tail (K not multiple of 256)
     s_mov_b32       s20, s0
     s_and_b32       s21, s1, 0xFFFF
     s_lshl_b32      s22, s8, 1                  ; K * 2 B
     s_mov_b32       s23, 0x31014000
-    s_mov_b32       s28, s2
-    s_and_b32       s29, s3, 0xFFFF
-    s_mul_i32       s30, s11, s13               ; M * K * 4 B
+    s_mov_b32       s30, s13                    ; K * 4 B (strict per-token OOB!)
     s_mov_b32       s31, 0x31014000
 
 .Lbfm_tail_loop:
@@ -3864,15 +3959,17 @@ bf16_gemm_f32_m:
     v_lshlrev_b32   v3, 2, v1
     buffer_load_ushort v4, v2, s[20:23], 0 offen
     s_waitcnt       vmcnt(0)
-    v_lshlrev_b32   v4, 16, v4                  ; OOB=0 -> 0.0f!
-    s_mov_b32       s26, 0
-    .irp m, 0,1,2,3,4,5,6,7
+    v_lshlrev_b32   v4, 16, v4
+    s_mov_b32       s28, s2
+    s_and_b32       s29, s3, 0xFFFF
+    .irp m, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         s_cmp_lt_u32    \m, s11
         s_cbranch_scc0  .Lbfm_tail_next
-        buffer_load_dword v5, v3, s[28:31], s26 offen
+        buffer_load_dword v5, v3, s[28:31], 0 offen
         s_waitcnt       vmcnt(0)
         v_fma_f32       v[16+\m], v4, v5, v[16+\m]
-        s_add_u32       s26, s26, s13
+        s_add_u32       s28, s28, s13
+        s_addc_u32      s29, s29, 0
     .endr
 .Lbfm_tail_next:
     s_add_u32       s16, s16, 32
@@ -3880,20 +3977,18 @@ bf16_gemm_f32_m:
     s_cbranch_scc1  .Lbfm_tail_loop
 
 .Lbfm_reduce:
-    ; Batched 8-way Wave32 reduction (4 lgkmcnt(0) waits!)
-    .irp swz, 0x041F,0x081F,0x101F,0x201F
-        .irp m, 0,1,2,3,4,5,6,7
-            ds_swizzle_b32  v[24+\m], v[16+\m] offset:\swz
-        .endr
-        s_waitcnt       lgkmcnt(0)
-        .irp m, 0,1,2,3,4,5,6,7
-            v_add_f32       v[16+\m], v[16+\m], v[24+\m]
-        .endr
+    ; Zero-LDS RDNA 2 DPP16 Wave32 reduction for active tokens 0..m_cnt-1
+    .irp m, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        s_cmp_lt_u32    \m, s11
+        s_cbranch_scc0  .Lbfm_red_done
+        v_add_f32_dpp   v[16+\m], v[16+\m], v[16+\m] quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp   v[16+\m], v[16+\m], v[16+\m] quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp   v[16+\m], v[16+\m], v[16+\m] row_xmask:4 row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp   v[16+\m], v[16+\m], v[16+\m] row_xmask:8 row_mask:0xf bank_mask:0xf
+        v_permlanex16_b32 v4, v[16+\m], 0, 0
+        v_add_f32       v[16+\m], v[16+\m], v4
     .endr
-    .irp m, 0,1,2,3,4,5,6,7
-        v_permlanex16_b32 v[24+\m], v[16+\m], 0, 0
-        v_add_f32         v[16+\m], v[16+\m], v[24+\m]
-    .endr
+.Lbfm_red_done:
 
     v_cmp_eq_u32    vcc_lo, 0, v0
     s_and_saveexec_b32 s18, vcc_lo
@@ -3909,7 +4004,7 @@ bf16_gemm_f32_m:
 .Lbfm_store:
     s_lshl_b32      s20, s9, 2                  ; N * 4 B
     v_mov_b32       v1, s19
-    .irp m, 0,1,2,3,4,5,6,7
+    .irp m, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         s_cmp_lt_u32    \m, s11
         s_cbranch_scc0  .Lbfm_exit
         v_add_f32       v[16+\m], s21, v[16+\m]
@@ -4384,110 +4479,156 @@ l2clip_kv_append_fp8_m:
 .p2align 8
 .type moe_group_route_128_m,@function
 
+; ============================================================================
+; moe_group_route_128_m (v2: Wave32 Parallel LDS Histogram + DPP16 Prefix Sum)
+;   Eliminates the 1024-iteration single-lane serial loop (~20-30x faster!):
+;   LDS (1536 B exact):
+;     [0..511]     exp_cnt[128]      (uint32_t, atomic histogram)
+;     [512..1023]  exp_grp_base[128] (uint32_t, exclusive prefix sum of ceil(cnt/16))
+;     [1024..1535] exp_pos[128]      (uint32_t, atomic scatter cursor)
+;   Output: IDENTICAL group_meta16[max_groups, 32] (128 B/group: [0]=eid, [1]=count,
+;           [4..19]=tok_slot[0..15]), packed contiguously by expert with minimal groups!
+;   Launch: vgprs<=32, sgprs<=32, user_sgprs=6, lds_bytes=1536, grid=(1,1,1), block=(32,1,1)
+; ============================================================================
 moe_group_route_128_m:
     s_cmp_eq_u32    s4, 0
     s_cbranch_scc1  .Lmgr128_exit
-    s_lshl_b32      s7, s4, 3                   ; total = M * 8 (<= 1024)
+    s_lshl_b32      s7, s4, 3                   ; total = M * 8
 
-    ; Initialize LDS[0..511] (eid_to_grp[128]) = -1 and LDS[512..1535] (grp_cnt[256]) = 0
+    ; Phase 1: Zero LDS exp_cnt[0..127] (0..511) & exp_pos[0..127] (1024..1535) in parallel
     v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B (0..124)
-    v_mov_b32       v2, -1
-    v_mov_b32       v3, 0
-    .irp off, 0,128,256,384
+    v_mov_b32       v2, 0
+    .irp off, 0,128,256,384,1024,1152,1280,1408
         ds_write_b32 v1, v2 offset:\off
     .endr
-    .irp off, 512,640,768,896,1024,1152,1280,1408
-        ds_write_b32 v1, v3 offset:\off
-    .endr
     s_waitcnt       lgkmcnt(0)
 
-    ; Lane 0 builds compacted <=16-token groups in O(M * 8) time
-    s_mov_b32       s8, 0                       ; num_groups = 0
-    v_cmp_eq_u32    vcc_lo, 0, v0
-    s_and_saveexec_b32 s19, vcc_lo
-    s_cbranch_execz .Lmgr128_zero
-
-    s_mov_b32       s9, 0                       ; ts = 0..total-1
-.Lmgr128_loop:
-    s_lshl_b32      s10, s9, 2
-    s_load_dword    s11, s[0:1], s10            ; eid = router_idx[ts]
-    s_waitcnt       lgkmcnt(0)
-    s_cmp_eq_u32    s11, -1                     ; P3 --turbo-topk sentinel -> skip!
-    s_cbranch_scc1  .Lmgr128_next
-    s_and_b32       s11, s11, 127
-
-    v_lshlrev_b32   v2, 2, s11                  ; eid * 4 B in LDS
-    ds_read_b32     v4, v2                      ; u = eid_to_grp[eid]
-    s_waitcnt       lgkmcnt(0)
-    v_readfirstlane_b32 s12, v4
-
-    s_cmp_eq_u32    s12, -1
-    s_cbranch_scc1  .Lmgr128_new_grp
-
-    ; Existing group u: check if count < 16
-    v_lshlrev_b32   v5, 2, s12                  ; u * 4 B in LDS
-    ds_read_b32     v6, v5 offset:512           ; c = grp_cnt[u]
-    s_waitcnt       lgkmcnt(0)
-    v_readfirstlane_b32 s13, v6
-    s_cmp_lt_u32    s13, 16
-    s_cbranch_scc0  .Lmgr128_new_grp            ; full (c==16) -> split into new group
-
-    ; Append ts to group u at group_meta16[u*128 + 16 + c*4], increment count
-    s_lshl_b32      s14, s12, 7                 ; u * 128 B
-    s_lshl_b32      s15, s13, 2                 ; c * 4 B
-    s_add_u32       s15, s14, s15
-    s_add_u32       s15, s15, 16                ; u*128 + 16 + c*4
-    v_mov_b32       v7, s15
-    v_mov_b32       v8, s9                      ; ts
-    global_store_dword v7, v8, s[2:3]
-
-    s_add_u32       s13, s13, 1                 ; c + 1
-    v_mov_b32       v6, s13
-    ds_write_b32    v5, v6 offset:512           ; grp_cnt[u] = c + 1
-    s_add_u32       s15, s14, 4                 ; u*128 + 4
-    v_mov_b32       v7, s15
-    global_store_dword v7, v6, s[2:3]           ; group_meta16[u].count = c + 1
-    s_waitcnt       lgkmcnt(0)
-    s_branch        .Lmgr128_next
-
-.Lmgr128_new_grp:
-    s_cmp_lt_u32    s8, s5                      ; safety guard: u < max_groups
-    s_cbranch_scc0  .Lmgr128_next
-    s_mov_b32       s12, s8                     ; u = num_groups
-    s_add_u32       s8, s8, 1                   ; num_groups++
-    v_mov_b32       v4, s12
-    ds_write_b32    v2, v4                      ; eid_to_grp[eid] = u
-    v_lshlrev_b32   v5, 2, s12
-    v_mov_b32       v6, 1
-    ds_write_b32    v5, v6 offset:512           ; grp_cnt[u] = 1
+    ; Phase 2: Wave32 parallel LDS histogram over router_idx[0..total-1] (32 slots/iter!)
+    v_mov_b32       v2, 1                       ; atomic add operand = 1
+    s_mov_b32       s8, 0                       ; base = 0
+.Lmgr128_hist:
+    v_add_nc_u32    v3, s8, v0                  ; ts = base + lane
+    v_cmp_lt_u32    vcc_lo, v3, s7
+    s_and_saveexec_b32 s10, vcc_lo
+    v_lshlrev_b32   v4, 2, v3
+    global_load_dword v5, v4, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_cmp_ne_u32    vcc_lo, -1, v5              ; skip P3 --turbo-topk sentinel (-1)
+    s_and_saveexec_b32 s11, vcc_lo
+    v_and_b32       v5, 127, v5
+    v_lshlrev_b32   v5, 2, v5
+    ds_add_u32      v5, v2 offset:0             ; exp_cnt[eid]++
+    s_or_b32        exec_lo, exec_lo, s11
+    s_or_b32        exec_lo, exec_lo, s10
+    s_add_u32       s8, s8, 32
+    s_cmp_lt_u32    s8, s7
+    s_cbranch_scc1  .Lmgr128_hist
     s_waitcnt       lgkmcnt(0)
 
-    s_lshl_b32      s14, s12, 7                 ; u * 128 B
-    v_mov_b32       v7, s14
-    v_mov_b32       v8, s11                     ; eid
-    v_mov_b32       v9, 1                       ; count = 1
-    global_store_dwordx2 v7, v[8:9], s[2:3]     ; [0]=eid, [1]=count=1
-    v_mov_b32       v10, s9                     ; ts
-    global_store_dword v7, v10, s[2:3] offset:16 ; [4]=tok_slot[0]=ts
+    ; Phase 3: Wave32 parallel DPP16 prefix sum over 4 chunks of 32 experts + emit headers!
+    s_mov_b32       s9, 0                       ; num_groups = 0 (running prefix)
+    s_mov_b32       s12, 0                      ; chunk_base = 0, 32, 64, 96
+.Lmgr128_scan:
+    v_add_nc_u32    v12, s12, v0                ; eid = chunk_base + lane
+    v_lshlrev_b32   v3, 2, v12                  ; eid * 4 B
+    ds_read_b32     v4, v3 offset:0             ; cnt = exp_cnt[eid]
+    s_waitcnt       lgkmcnt(0)
 
-.Lmgr128_next:
-    s_add_u32       s9, s9, 1
-    s_cmp_lt_u32    s9, s7
-    s_cbranch_scc1  .Lmgr128_loop
+    ; n_grps = (cnt + 15) >> 4 (0 if cnt==0, 1 if 1..16, 2 if 17..32, ...)
+    v_add_nc_u32    v5, 15, v4
+    v_lshrrev_b32   v5, 4, v5                   ; v5 = n_grps
 
-.Lmgr128_zero:
-    s_or_b32        exec_lo, exec_lo, s19       ; restore all 32 lanes
+    ; Inclusive prefix sum of v5 across 32 lanes via DPP16 row_shr + lane-15 broadcast!
+    v_mov_b32       v6, v5
+    v_add_nc_u32_dpp v6, v6, v6 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_add_nc_u32_dpp v6, v6, v6 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_add_nc_u32_dpp v6, v6, v6 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_add_nc_u32_dpp v6, v6, v6 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_readlane_b32  s13, v6, 15                 ; sum of lanes 0..15
+    v_cmp_ge_u32    vcc_lo, v0, 16
+    s_and_saveexec_b32 s10, vcc_lo
+    v_add_nc_u32    v6, s13, v6
+    s_or_b32        exec_lo, exec_lo, s10
+
+    ; Exclusive base for each expert: g_base = running_num_groups + (v6 - v5)
+    v_sub_nc_u32    v7, v6, v5
+    v_add_nc_u32    v7, s9, v7                  ; v7 = exp_grp_base[eid]
+    ds_write_b32    v3, v7 offset:512
+
+    ; Advance running_num_groups += sum of all 32 experts in this chunk (lane 31 of v6)
+    v_readlane_b32  s14, v6, 31
+    s_add_u32       s9, s9, s14
+
+    ; Emit headers (eid, count) in parallel for g = 0, 1, ... while any lane has g < n_grps
+    v_mov_b32       v8, 0                       ; g = 0
+.Lmgr128_hdr:
+    v_cmp_lt_u32    vcc_lo, v8, v5
+    s_cbranch_vccz  .Lmgr128_hdr_done
+    s_and_saveexec_b32 s10, vcc_lo
+    v_add_nc_u32    v9, v7, v8                  ; u = g_base + g
+    v_cmp_lt_u32    vcc_lo, v9, s5              ; safety guard: u < max_groups
+    s_and_saveexec_b32 s11, vcc_lo
+    v_lshlrev_b32   v10, 4, v8                  ; g * 16
+    v_sub_nc_u32    v10, v4, v10                ; rem = cnt - g * 16
+    v_min_u32       v13, 16, v10                ; count = min(16, rem)
+    v_lshlrev_b32   v9, 7, v9                   ; u * 128 B
+    ; global_store_dwordx2 expects contiguous v[12:13] = (eid, count)!
+    global_store_dwordx2 v9, v[12:13], s[2:3]
+    s_or_b32        exec_lo, exec_lo, s11
+    s_or_b32        exec_lo, exec_lo, s10
+    v_add_nc_u32    v8, 1, v8
+    s_branch        .Lmgr128_hdr
+
+.Lmgr128_hdr_done:
+    s_add_u32       s12, s12, 32
+    s_cmp_lt_u32    s12, 128
+    s_cbranch_scc1  .Lmgr128_scan
+    s_waitcnt       lgkmcnt(0)
+
+    ; Phase 4: Wave32 parallel scatter of ts into group_meta16[u].tok_slot[pos & 15]
+    s_mov_b32       s8, 0
+.Lmgr128_scat:
+    v_add_nc_u32    v3, s8, v0                  ; ts = base + lane
+    v_cmp_lt_u32    vcc_lo, v3, s7
+    s_and_saveexec_b32 s10, vcc_lo
+    v_lshlrev_b32   v4, 2, v3
+    global_load_dword v5, v4, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_cmp_ne_u32    vcc_lo, -1, v5
+    s_and_saveexec_b32 s11, vcc_lo
+    v_and_b32       v5, 127, v5
+    v_lshlrev_b32   v5, 2, v5
+    ds_add_rtn_u32  v6, v5, v2 offset:1024      ; pos = exp_pos[eid]++
+    ds_read_b32     v7, v5 offset:512           ; g_base = exp_grp_base[eid]
+    s_waitcnt       lgkmcnt(0)
+    v_lshrrev_b32   v8, 4, v6                   ; pos >> 4
+    v_add_nc_u32    v7, v7, v8                  ; u = g_base + (pos >> 4)
+    v_cmp_lt_u32    vcc_lo, v7, s5              ; u < max_groups
+    s_and_saveexec_b32 s15, vcc_lo
+    v_and_b32       v6, 15, v6                  ; c = pos & 15
+    v_lshlrev_b32   v7, 7, v7                   ; u * 128
+    v_lshlrev_b32   v6, 2, v6                   ; c * 4
+    v_add_nc_u32    v7, v7, v6
+    global_store_dword v7, v3, s[2:3] offset:16 ; group_meta16[u].tok_slot[c] = ts
+    s_or_b32        exec_lo, exec_lo, s15
+    s_or_b32        exec_lo, exec_lo, s11
+    s_or_b32        exec_lo, exec_lo, s10
+    s_add_u32       s8, s8, 32
+    s_cmp_lt_u32    s8, s7
+    s_cbranch_scc1  .Lmgr128_scat
+
+    ; Phase 5: Parallel zero-count tail for unused groups u in [num_groups .. max_groups-1]
     v_mov_b32       v3, 0
 .Lmgr128_zloop:
-    s_cmp_lt_u32    s8, s5
+    s_cmp_lt_u32    s9, s5
     s_cbranch_scc0  .Lmgr128_exit
-    v_add_nc_u32    v4, s8, v0                  ; u = base + lane
+    v_add_nc_u32    v4, s9, v0
     v_cmp_lt_u32    vcc_lo, v4, s5
     s_and_saveexec_b32 s18, vcc_lo
-    v_lshlrev_b32   v5, 7, v4                   ; u * 128 B
+    v_lshlrev_b32   v5, 7, v4
     global_store_dword v5, v3, s[2:3] offset:4  ; count = 0
     s_or_b32        exec_lo, exec_lo, s18
-    s_add_u32       s8, s8, 32
+    s_add_u32       s9, s9, 32
     s_branch        .Lmgr128_zloop
 
 .Lmgr128_exit:

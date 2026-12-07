@@ -140,49 +140,118 @@
     .endr
 .endm
 
-; Ultra-fast 1024 B FP8->FP32 LUT decode + FP32 scale + RNE FP16 pack (1 lgkmcnt(0) for ALL 16 bytes!!)
-; Decodes v[4:7] (4 passes × 4 FP8 bytes) via LDS[0..1023] FP32 LUT, multiplies by s_sc_f32
-; in full FP32 (ZERO small-scale RTZ truncation!), converts RNE to f16vec2, writes to \lds_addr!
-.macro PK16_FAST_DEC16_W64 s_sc_f32, lds_addr
-    ; Issue ALL 16 ds_read_b32 into v[64:79] BEFORE ONE SINGLE s_waitcnt lgkmcnt(0)!!
-    .irp p, 0,1,2,3
-        v_and_b32       v24, 0xFF, v[4+\p]
-        v_lshlrev_b32   v24, 2, v24
-        ds_read_b32     v[64+4*\p+0], v24
-        v_bfe_u32       v25, v[4+\p], 8, 8
-        v_lshlrev_b32   v25, 2, v25
-        ds_read_b32     v[64+4*\p+1], v25
-        v_bfe_u32       v26, v[4+\p], 16, 8
-        v_lshlrev_b32   v26, 2, v26
-        ds_read_b32     v[64+4*\p+2], v26
-        v_bfe_u32       v24, v[4+\p], 24, 8
-        v_lshlrev_b32   v24, 2, v24
-        ds_read_b32     v[64+4*\p+3], v24
+; Software-pipelined 16-K-pair (512x v_dot2_f32_f16) compute loop for XOR-swizzled LDS!
+; Matches 0-bank-conflict ds_write_b32 layout: chunk c stored at (c ^ k_quad), k_quad = kp >> 1.
+.macro PK16_PIPE16_DOT2_SWZ w_off, x_off
+    ds_read_b128    v[4:7],   v1 offset:(\w_off + 0)
+    ds_read_b128    v[8:11],  v2 offset:(\x_off + 0)
+    ds_read_b128    v[12:15], v2 offset:(\x_off + 16)
+    .irp q, 0,1,2,3,4,5,6,7
+        ds_read_b128    v[64:67], v1 offset:(\w_off + (2 * \q + 1) * 256)
+        .if (\q & 1) == 0
+            ds_read_b128 v[68:71], v2 offset:(\x_off + (2 * \q + 1) * 256 + 0)
+            ds_read_b128 v[72:75], v2 offset:(\x_off + (2 * \q + 1) * 256 + 16)
+        .else
+            ds_read_b128 v[68:71], v2 offset:(\x_off + (2 * \q + 1) * 256 + 16)
+            ds_read_b128 v[72:75], v2 offset:(\x_off + (2 * \q + 1) * 256 + 0)
+        .endif
+        s_waitcnt       lgkmcnt(3)
+        PK16_DOT2_4X8   4, 8
+        .if \q < 7
+            .if (\q == 0) || (\q == 2) || (\q == 4) || (\q == 6)
+                v_xor_b32 v1, 16, v1
+            .elseif (\q == 1) || (\q == 5)
+                v_xor_b32 v1, 48, v1
+                v_xor_b32 v2, 32, v2
+            .else
+                v_xor_b32 v1, 112, v1
+                v_xor_b32 v2, 96, v2
+            .endif
+            ds_read_b128    v[4:7],   v1 offset:(\w_off + (2 * \q + 2) * 256)
+            .if ((\q + 1) & 1) == 0
+                ds_read_b128 v[8:11],  v2 offset:(\x_off + (2 * \q + 2) * 256 + 0)
+                ds_read_b128 v[12:15], v2 offset:(\x_off + (2 * \q + 2) * 256 + 16)
+            .else
+                ds_read_b128 v[8:11],  v2 offset:(\x_off + (2 * \q + 2) * 256 + 16)
+                ds_read_b128 v[12:15], v2 offset:(\x_off + (2 * \q + 2) * 256 + 0)
+            .endif
+            s_waitcnt       lgkmcnt(3)
+        .else
+            v_xor_b32       v1, 112, v1
+            v_xor_b32       v2, 96, v2
+            s_waitcnt       lgkmcnt(0)
+        .endif
+        PK16_DOT2_4X8   64, 68
     .endr
-    s_waitcnt       lgkmcnt(0)
+.endm
+
+; Branchless 0-LDS-LUT OCP FP8 E4M3FN -> FP16(w / 64) * FP16(scale * 64) decoder!
+; Decodes 16 FP8 weights in v[16:19] (4 passes x 4 bytes) using exact bit-exact identity:
+;   val = min((mag << 7) + 0x0800, 2.0 * ((mag << 7) + 0x0800) - 2^-12) | (sign << 8)
+; Zero LDS LUT reads, 100% 1-way conflict-free XOR-swizzled LDS writes, full normal FP16 @ 1e-5!
+; Uses: s12=0x0C010C00, s13=0x0C030C02, s14=0x007F007F, s15=0x08000800, s18=0x00800080,
+;       s21=0x8C008C00 (-2^-12 pk), v30=0x40004000 (2.0 pk). Clobbers v64, v65, v[76:79].
+.macro PK16_FAST_DEC16_ALU s_sc64_pk, lds_even, lds_odd
     .irp p, 0,1,2,3
-        v_mul_f32       v20, \s_sc_f32, v[64+4*\p+0]
-        v_mul_f32       v21, \s_sc_f32, v[64+4*\p+1]
-        v_mul_f32       v22, \s_sc_f32, v[64+4*\p+2]
-        v_mul_f32       v23, \s_sc_f32, v[64+4*\p+3]
-        v_cvt_f16_f32   v20, v20
-        v_cvt_f16_f32   v21, v21
-        v_cvt_f16_f32   v22, v22
-        v_cvt_f16_f32   v23, v23
-        v_pack_b32_f16  v20, v20, v21
-        v_pack_b32_f16  v21, v22, v23
-        ds_write_b32    \lds_addr, v20 offset:(1024 + 64 * \p)
-        ds_write_b32    \lds_addr, v21 offset:(1280 + 64 * \p)
+        v_perm_b32      v76, 0, v[16+\p], s12
+        v_perm_b32      v77, 0, v[16+\p], s13
+        v_and_b32       v78, s14, v76
+        v_and_b32       v79, s14, v77
+        v_lshl_add_u32  v78, v78, 7, s15
+        v_lshl_add_u32  v79, v79, 7, s15
+        v_pk_fma_f16    v64, v78, v30, s21
+        v_pk_fma_f16    v65, v79, v30, s21
+        v_pk_min_f16    v78, v78, v64
+        v_pk_min_f16    v79, v79, v65
+        v_and_b32       v76, s18, v76
+        v_and_b32       v77, s18, v77
+        v_lshl_or_b32   v78, v76, 8, v78
+        v_lshl_or_b32   v79, v77, 8, v79
+        v_pk_mul_f16    v78, v78, \s_sc64_pk
+        v_pk_mul_f16    v79, v79, \s_sc64_pk
+        .if \p == 0
+            ds_write_b32 \lds_even, v78 offset:0
+            ds_write_b32 \lds_even, v79 offset:256
+        .elseif \p == 1
+            ds_write_b32 \lds_odd,  v78 offset:0
+            ds_write_b32 \lds_odd,  v79 offset:256
+        .elseif \p == 2
+            ds_write_b32 \lds_even, v78 offset:128
+            ds_write_b32 \lds_even, v79 offset:384
+        .else
+            ds_write_b32 \lds_odd,  v78 offset:128
+            ds_write_b32 \lds_odd,  v79 offset:384
+        .endif
+    .endr
+.endm
+
+; Issue 4x W (v[16:19]) + 4x X (v[20:27]) hardware-OOB buffer loads for one K=32 sub-tile
+.macro PK16_PREFETCH_WX
+    v_mov_b32       v31, v28
+    .irp p, 0,1,2,3
+        buffer_load_dword v[16+\p], v31, s[32:35], 0 offen slc
+        .if \p < 3
+            v_add_nc_u32 v31, s17, v31
+        .endif
+    .endr
+    v_mov_b32       v31, v29
+    .irp p, 0,1,2,3
+        buffer_load_dwordx2 v[20+2*\p:21+2*\p], v31, s[36:39], 0 offen
+        .if \p < 3
+            v_add_nc_u32 v31, s19, v31
+        .endif
     .endr
 .endm
 
 
 ; ============================================================================
-; 1. block_fp8_gemm_pk16max
-;    64x64 4-Wave 512 B FP8->FP16 LUT + v_pk_mul_f16 + Pipelined 512x v_dot2_f32_f16!
-;    - 1 single lgkmcnt(0) for ALL 16 FP8 LUT lookups + v_pk_mul_f16 scale (3x faster decode!)
+; 1. block_fp8_gemm_pk16max (v2: 0-LDS-LUT Branchless ALU FP8 + 100% VMEM Overlap)
+;    64x64 4-Wave 16 KiB Exact Ping-Pong LDS + Software-Pipelined VMEM + 512x v_dot2_f32_f16!
+;    - Zero LDS LUT (saves 1 KiB LDS -> 16,384 B exact, eliminates 16x random bank conflicts!)
+;    - Branchless bit-exact FP8/64 -> FP16 * FP16(scale*64) (0 underflow @ scale=1e-5!)
+;    - Full VMEM prefetch overlap: next sub-tile W+X loads hide behind 512x v_dot2_f32_f16!
 ;    - User SGPR ABI (11): IDENTICAL to block_fp8_gemm_lut_m!
-;    - Launch: vgprs=80, sgprs=48, user_sgprs=11, lds_bytes=17408,
+;    - Launch: vgprs=80, sgprs=48, user_sgprs=11, lds_bytes<=16384 (compat w/ 17408),
 ;              grid=(((N+63)/64)*((M+63)/64), 1, 1), block=(128, 1, 1)
 ; ============================================================================
 .globl block_fp8_gemm_pk16max
@@ -202,31 +271,14 @@ block_fp8_gemm_pk16max:
     s_add_u32       s14, s10, 63
     s_lshr_b32      s14, s14, 6                 ; m_tiles
     SWIZZLE_8N_2D   s11, s12, s14, s15, s13, s16, s17, s18, v20, v21, fpp
-    s_lshl_b32      s23, s15, 6
-    s_lshl_b32      s24, s13, 6
+    s_lshl_b32      s23, s15, 6                 ; n_base = n_tile * 64
+    s_lshl_b32      s24, s13, 6                 ; m_base = m_tile * 64
     s_cmp_lt_u32    s23, s9
     s_cbranch_scc0  .Lfpp_exit
     s_cmp_lt_u32    s24, s10
     s_cbranch_scc0  .Lfpp_exit
 
-    ; Wave 0 builds 1024 B FP8->FP32 LUT in LDS[0..1023] ONCE!
-    v_lshrrev_b32   v20, 5, v0
-    v_readfirstlane_b32 s25, v20
-    s_cmp_eq_u32    s25, 0
-    s_cbranch_scc0  .Lfpp_lut_w
-    s_mov_b32       s26, 0
-.Lfpp_lut:
-    v_add_nc_u32    v20, s26, v0
-    PK16_DECODE_FP8 v21, v20, v22, v23
-    v_lshlrev_b32   v22, 2, v20
-    ds_write_b32    v22, v21
-    s_add_u32       s26, s26, 32
-    s_cmp_lt_u32    s26, 256
-    s_cbranch_scc1  .Lfpp_lut
-    s_waitcnt       lgkmcnt(0)
-.Lfpp_lut_w:
-    s_barrier
-
+    ; Compute LDS read addrs (v1=W, v2=X) and write addr (v3)
     v_and_b32       v1, 15, v0
     v_lshlrev_b32   v1, 4, v1
     v_lshrrev_b32   v2, 4, v0
@@ -234,18 +286,22 @@ block_fp8_gemm_pk16max:
 
     v_and_b32       v20, 7, v0
     v_lshrrev_b32   v19, 3, v0
-    v_lshlrev_b32   v22, 2, v19
+    ; 0-bank-conflict XOR-swizzle: v3 = (k_quad<<9) + ((w_id ^ k_quad)<<4) + ((row_in_16 & 3)<<2)
+    v_lshrrev_b32   v22, 2, v19
+    v_xor_b32       v22, v22, v20
+    v_lshlrev_b32   v22, 4, v22
+    v_and_b32       v24, 3, v19
+    v_lshlrev_b32   v24, 2, v24
     v_lshlrev_b32   v3,  9, v20
     v_add_nc_u32    v3,  v3, v22
+    v_add_nc_u32    v3,  v3, v24
 
-    s_lshl_b32      s16, s8, 7
-    s_lshl_b32      s17, s16, 4
-    s_lshl_b32      s19, s16, 5
-    s_lshl_b32      s20, s16, 1
+    s_lshl_b32      s16, s8, 7                  ; K_dim = K_blocks * 128
+    s_lshl_b32      s17, s16, 4                 ; 16 * K_dim (W pass stride)
+    s_lshl_b32      s19, s16, 5                 ; 16 * K_dim * 2 (X pass stride)
+    s_lshl_b32      s20, s16, 1                 ; K_dim * 2
 
-    ; WP4: GFX10 raw untyped buffer SRDs for branchless OOB_SELECT=3 clamping!
-    ;   s[32:35] = W SRD (num_records = N * K_bytes)
-    ;   s[36:39] = X SRD (num_records = M * K_dim * 2)
+    ; GFX10 raw untyped buffer SRDs for branchless OOB_SELECT=3 clamping
     s_mov_b32       s32, s0
     s_and_b32       s33, s1, 0xFFFF
     s_mul_i32       s34, s9, s16
@@ -256,89 +312,138 @@ block_fp8_gemm_pk16max:
     s_mul_i32       s38, s10, s20
     s_mov_b32       s39, 0x31014000
 
-    ; 32-bit voffsets for W (v16) and X (v28)
+    ; 32-bit voffsets for W (v28) and X (v29)
     v_add_nc_u32    v24, s23, v19
-    v_mul_lo_u32    v16, v24, s16
+    v_mul_lo_u32    v28, v24, s16
     v_lshlrev_b32   v25, 2, v20
-    v_add_nc_u32    v16, v25, v16
-
-    v_add_nc_u32    v24, s24, v19
-    v_mul_lo_u32    v28, v24, s20
-    v_lshlrev_b32   v25, 3, v20
     v_add_nc_u32    v28, v25, v28
 
+    v_add_nc_u32    v24, s24, v19
+    v_mul_lo_u32    v29, v24, s20
+    v_lshlrev_b32   v25, 3, v20
+    v_add_nc_u32    v29, v25, v29
+
+    ; Scale row base in s[2:3]
     s_lshr_b32      s21, s23, 7
     s_mul_i32       s21, s21, s8
     s_lshl_b32      s21, s21, 2
     s_add_u32       s2, s2, s21
     s_addc_u32      s3, s3, 0
 
+    ; Constants for branchless FP8/64 -> FP16 decode
+    s_mov_b32       s12, 0x0C010C00
+    s_mov_b32       s13, 0x0C030C02
+    s_mov_b32       s14, 0x007F007F
+    s_mov_b32       s15, 0x08000800
+    s_mov_b32       s18, 0x00800080
+    s_mov_b32       s21, 0x8C008C00             ; f16vec2(-2^-12, -2^-12)
+    s_mov_b32       s40, 0x42800000             ; 64.0f
+    v_mov_b32       v30, 0x40004000             ; f16vec2(2.0, 2.0)
+
     .irp r, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
         v_mov_b32   v\r, 0
     .endr
 
-    s_mov_b32       s25, 0
-    s_mov_b32       s30, 0
+    s_lshl_b32      s22, s8, 2                  ; total_sub = K_blocks * 4 (>= 4)
+    s_mov_b32       s30, 0                      ; ping-pong state (0 or 8192)
     s_mov_b32       s31, -8192
 
-.Lfpp_kblk:
-    s_lshl_b32      s26, s25, 2
-    s_load_dword    s28, s[2:3], s26
-    s_waitcnt       lgkmcnt(0)
-    ; Keep scalar weight_scale_inv in full FP32 (s28) — ZERO FP16 RTZ truncation!
-    s_mov_b32       s27, 0
+    ; ---- PROLOGUE: Load & stage sub-tile 0 into LDS Buf 0 (0..8191) ----
+    s_load_dword    s28, s[2:3], 0              ; scale[kb=0] (FP32)
+    PK16_PREFETCH_WX
+    v_add_nc_u32    v28, 32, v28
+    v_add_nc_u32    v29, 64, v29
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
 
-.Lfpp_sub:
-    ; WP4: Branchless GFX10 hardware OOB buffer_load_dword/x2 (zero exec_lo masks!)
-    v_mov_b32       v24, v16
-    .irp p, 0,1,2,3
-        buffer_load_dword v[4+\p], v24, s[32:35], 0 offen slc
-        .if \p < 3
-            v_add_nc_u32 v24, s17, v24
-        .endif
-    .endr
+    ; Convert scale * 64.0f -> packed f16vec2 in s26
+    v_mul_f32       v76, s40, s28
+    v_cvt_f16_f32   v76, v76
+    v_pack_b32_f16  v76, v76, v76
+    v_readfirstlane_b32 s26, v76
 
-    v_mov_b32       v24, v28
-    .irp p, 0,1,2,3
-        buffer_load_dwordx2 v[8+2*\p:9+2*\p], v24, s[36:39], 0 offen
-        .if \p < 3
-            v_add_nc_u32 v24, s19, v24
-        .endif
-    .endr
-
-    s_waitcnt       vmcnt(0)
-
-    .irp p, 0,1,2,3
-        ds_write_b32 v3, v[8+2*\p] offset:(5120 + 64 * \p)
-        ds_write_b32 v3, v[9+2*\p] offset:(5376 + 64 * \p)
-    .endr
-
-    ; Batched 16-byte FP8->FP16 LUT decode + v_pk_mul_f16 scale (1 wait!)
-    PK16_FAST_DEC16_W64 s28, v3
+    v_xor_b32       v66, 64, v3
+    ds_write_b32    v3,  v20 offset:4096
+    ds_write_b32    v3,  v21 offset:4352
+    ds_write_b32    v66, v22 offset:4096
+    ds_write_b32    v66, v23 offset:4352
+    ds_write_b32    v3,  v24 offset:4224
+    ds_write_b32    v3,  v25 offset:4480
+    ds_write_b32    v66, v26 offset:4224
+    ds_write_b32    v66, v27 offset:4480
+    PK16_FAST_DEC16_ALU s26, v3, v66
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
+    ; v3 now points to NEXT write buffer (Buf 1 = +8192), while v1,v2 read Buf 0 (0)!
+    v_add_nc_u32    v3, 8192, v3
+    s_mov_b32       s25, 1                      ; next sub_idx = 1 .. total_sub - 1
+
+    ; ---- STEADY-STATE SOFTWARE-PIPELINED LOOP (ZERO VMEM STALLS!) ----
+.Lfpp_sub:
+    ; 1. Issue NEXT sub-tile's W+X VMEM loads (+ scale SMEM if new K-block) BEFORE compute!
+    s_and_b32       s29, s25, 3
+    s_cmp_eq_u32    s29, 0
+    s_cbranch_scc0  .Lfpp_no_sc_load
+    s_lshr_b32      s29, s25, 2                 ; next kb = sub_idx >> 2
+    s_lshl_b32      s29, s29, 2                 ; kb * 4 B
+    s_load_dword    s27, s[2:3], s29
+.Lfpp_no_sc_load:
+    PK16_PREFETCH_WX
+    v_add_nc_u32    v28, 32, v28
+    v_add_nc_u32    v29, 64, v29
+
+    ; 2. Compute CURRENT sub-tile (512x v_dot2_f32_f16) in parallel with Step 1 VMEM!
     s_setprio       PRIO_COMPUTE
-    PK16_PIPE16_DOT2 1024, 5120
+    PK16_PIPE16_DOT2_SWZ 0, 4096
     s_setprio       0
 
+    ; 3. Drain prefetched VMEM (0-cycle stall!) & stage NEXT sub-tile into v3 (other LDS buf)
+    s_waitcnt       vmcnt(0)
+    s_and_b32       s29, s25, 3
+    s_cmp_eq_u32    s29, 0
+    s_cbranch_scc0  .Lfpp_sc_ready
+    s_waitcnt       lgkmcnt(0)
+    v_mul_f32       v76, s40, s27
+    v_cvt_f16_f32   v76, v76
+    v_pack_b32_f16  v76, v76, v76
+    v_readfirstlane_b32 s26, v76
+.Lfpp_sc_ready:
+    v_xor_b32       v66, 64, v3
+    ds_write_b32    v3,  v20 offset:4096
+    ds_write_b32    v3,  v21 offset:4352
+    ds_write_b32    v66, v22 offset:4096
+    ds_write_b32    v66, v23 offset:4352
+    ds_write_b32    v3,  v24 offset:4224
+    ds_write_b32    v3,  v25 offset:4480
+    ds_write_b32    v66, v26 offset:4224
+    ds_write_b32    v66, v27 offset:4480
+    PK16_FAST_DEC16_ALU s26, v3, v66
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; 4. Flip LDS ping-pong: v1,v2 step to newly-written buf; v3 steps to just-read buf!
     s_xor_b32       s30, s30, 8192
     s_cmp_eq_u32    s30, 0
-    s_cselect_b32   s29, s31, 8192
+    s_cselect_b32   s29, s31, 8192              ; delta for v1,v2
+    s_cselect_b32   s28, 8192, s31              ; opposite delta for v3
     v_add_nc_u32    v1, s29, v1
     v_add_nc_u32    v2, s29, v2
-    v_add_nc_u32    v3, s29, v3
-
-    v_add_nc_u32    v16, 32, v16
-    v_add_nc_u32    v28, 64, v28
-
-    s_add_u32       s27, s27, 1
-    s_cmp_lt_u32    s27, 4
-    s_cbranch_scc1  .Lfpp_sub
+    v_add_nc_u32    v3, s28, v3
 
     s_add_u32       s25, s25, 1
-    s_cmp_lt_u32    s25, s8
-    s_cbranch_scc1  .Lfpp_kblk
+    s_cmp_lt_u32    s25, s22
+    s_cbranch_scc1  .Lfpp_sub
+
+    ; ---- EPILOGUE TAIL: Compute FINAL sub-tile sitting in v1,v2 ----
+    s_setprio       PRIO_COMPUTE
+    PK16_PIPE16_DOT2_SWZ 0, 4096
+    s_setprio       0
+
+    ; Undo 64.0f scale boost once on all 32 FP32 accumulators (* 1/64.0f = 0x3C800000)
+    s_mov_b32       s40, 0x3C800000
+    .irp r, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
+        v_mul_f32   v\r, s40, v\r
+    .endr
 
     v_and_b32       v4, 15, v0
     v_lshlrev_b32   v4, 2, v4

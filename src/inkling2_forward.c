@@ -394,24 +394,17 @@ static void emit_bf16_gemm_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
                                 uint32_t K, uint32_t N, uint32_t has_bias, uint32_t M, bool barrier) {
     if (M == 0u) return;
     if (M >= 2u && k->k_bf16_gemm_f32_m.code_bo.bo_handle) {
-        uint32_t done = 0u;
-        while (done < M) {
-            uint32_t c = M - done;
-            if (c > 8u) c = 8u;
-            uint64_t xc = x_va + (uint64_t)done * (uint64_t)K * sizeof(float);
-            uint64_t yc = y_va + (uint64_t)done * (uint64_t)N * sizeof(float);
-            uint32_t ud[12] = {
-                (uint32_t)(w_va & 0xFFFFFFFFu),    (uint32_t)(w_va >> 32),
-                (uint32_t)(xc & 0xFFFFFFFFu),      (uint32_t)(xc >> 32),
-                (uint32_t)(bias_va & 0xFFFFFFFFu), (uint32_t)(bias_va >> 32),
-                (uint32_t)(yc & 0xFFFFFFFFu),      (uint32_t)(yc >> 32),
-                K, N, has_bias, c
-            };
-            bool last = (done + c == M) && barrier;
-            if (last) pm4_dispatch_kernel(ib, &k->k_bf16_gemm_f32_m, N, 1, 1, 32, 1, 1, ud, 12);
-            else      pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemm_f32_m, N, 1, 1, 32, 1, 1, ud, 12);
-            done += c;
-        }
+        /* Uncapped M bf16_gemm_f32_m: 16-token register reuse, 1 single dispatch for any M! */
+        uint32_t n_mchunks = (M + 15u) / 16u;
+        uint32_t ud[12] = {
+            (uint32_t)(w_va & 0xFFFFFFFFu),    (uint32_t)(w_va >> 32),
+            (uint32_t)(x_va & 0xFFFFFFFFu),    (uint32_t)(x_va >> 32),
+            (uint32_t)(bias_va & 0xFFFFFFFFu), (uint32_t)(bias_va >> 32),
+            (uint32_t)(y_va & 0xFFFFFFFFu),    (uint32_t)(y_va >> 32),
+            K, N, has_bias, M
+        };
+        if (barrier) pm4_dispatch_kernel(ib, &k->k_bf16_gemm_f32_m, N * n_mchunks, 1, 1, 32, 1, 1, ud, 12);
+        else         pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemm_f32_m, N * n_mchunks, 1, 1, 32, 1, 1, ud, 12);
         return;
     }
     for (uint32_t m = 0; m < M; ++m) {
