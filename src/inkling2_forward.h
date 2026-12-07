@@ -203,6 +203,7 @@ typedef struct {
     gfx_kernel_t k_block_fp8_gemv_shortlist;
     gfx_kernel_t k_block_fp8_gemv_shortlist_lut;
     gfx_kernel_t k_block_fp8_gemm_4row_m;
+    gfx_kernel_t k_block_fp8_shortlist_4row_m;
     gfx_kernel_t k_exl3_trellis_gemv_indirect;
     gfx_kernel_t k_exl3_hadamard128_scale_indirect;
     gfx_kernel_t k_flash_attn_swa_gqa_splitk;

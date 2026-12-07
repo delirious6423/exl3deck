@@ -111,6 +111,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_shortlist", 32, 32, 12, 0, &k->k_block_fp8_gemv_shortlist) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_shortlist_lut", 32, 48, 12, 1024, &k->k_block_fp8_gemv_shortlist_lut) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemm_4row_m", 64, 48, 11, 1024, &k->k_block_fp8_gemm_4row_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "block_fp8_shortlist_4row_m", 64, 64, 13, 1024, &k->k_block_fp8_shortlist_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_4desc_4row_m", 64, 48, 7, 1024, &k->k_block_fp8_qkvg_4desc_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "fp8_to_d2_requant",           20, 32, 12,    0, &k->k_fp8_to_d2_requant) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "d2_gemm_m",                   64, 48, 11, 2048, &k->k_d2_gemm_m) != 0) return -1;
@@ -446,6 +447,7 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_nvfp4_gemm_m);
     gfx_kernel_free(&k->k_nvfp4_gemv_4row);
     gfx_kernel_free(&k->k_nvfp4_gemv);
+    gfx_kernel_free(&k->k_block_fp8_shortlist_4row_m);
     gfx_kernel_free(&k->k_block_fp8_gemm_4row_m);
     gfx_kernel_free(&k->k_block_fp8_gemv_shortlist_lut);
     gfx_kernel_free(&k->k_block_fp8_gemv_shortlist);
@@ -2238,6 +2240,130 @@ static int run_test_spec_kernels(gfx_device_t *dev, const ik2_kernels_t *kernels
         gfx_bo_free(&rw_bo); gfx_bo_free(&ri_bo); gfx_bo_free(&rl_bo);
     }
 
+    /* 5. Test block_fp8_shortlist_4row_m: exact FP64 check (4 distinct 128-row scale blocks, M=7)
+     *    + real-scale 32768x2304 M=7 A/B speed benchmark vs block_fp8_shortlist_lut_tiled! */
+    if (rc == 0 && kernels->k_block_fp8_shortlist_4row_m.code_bo.bo_handle) {
+        const uint32_t V_chk = 512u, K_chk = 256u, Kb_chk = K_chk / 128u, N_chk = 64u, M_chk = 7u;
+        gfx_bo_t bw_bo = {0}, bs_bo = {0}, bx_bo = {0}, by_bo = {0}, br_bo = {0};
+        if (gfx_bo_alloc(dev, (size_t)V_chk * K_chk, false, &bw_bo) == 0 &&
+            gfx_bo_alloc(dev, (size_t)(V_chk / 128u) * Kb_chk * 4u, false, &bs_bo) == 0 &&
+            gfx_bo_alloc(dev, (size_t)M_chk * K_chk * 2u, false, &bx_bo) == 0 &&
+            gfx_bo_alloc(dev, (size_t)M_chk * N_chk * 4u, false, &by_bo) == 0 &&
+            gfx_bo_alloc(dev, (size_t)N_chk * 4u, false, &br_bo) == 0) {
+            uint8_t  *bw = (uint8_t  *)bw_bo.cpu_ptr;
+            float    *bs = (float    *)bs_bo.cpu_ptr;
+            uint16_t *bx = (uint16_t *)bx_bo.cpu_ptr;
+            uint32_t *br = (uint32_t *)br_bo.cpu_ptr;
+            /* Use full OCP FP8 E4M3FN byte range excluding NaN (0x7F/0xFF) */
+            for (uint32_t i = 0u; i < V_chk * K_chk; ++i) {
+                uint8_t b = (uint8_t)(splitmix64_keyed(rng, 9000000ull + i) & 0xFFu);
+                if ((b & 0x7Fu) == 0x7Fu) b ^= 0x01u;
+                bw[i] = b;
+            }
+            for (uint32_t i = 0u; i < (V_chk / 128u) * Kb_chk; ++i) {
+                bs[i] = 0.02f + 0.08f * splitmix64_u01(rng, 9500000ull + i);
+            }
+            for (uint32_t i = 0u; i < M_chk * K_chk; ++i) {
+                bx[i] = df2_f32_to_f16((splitmix64_u01(rng, 9700000ull + i) - 0.5f) * 1.5f);
+            }
+            /* Deliberately interleave rows from ALL 4 scale blocks inside every 4-row wave! */
+            for (uint32_t n = 0u; n < N_chk; ++n) {
+                uint32_t blk = (n & 3u);
+                uint32_t off = (uint32_t)(splitmix64_keyed(rng, 9800000ull + n) % 128u);
+                br[n] = blk * 128u + off;
+            }
+            uint32_t ud_sl[13] = {
+                (uint32_t)(bw_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(bw_bo.gpu_va >> 32),
+                (uint32_t)(bs_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(bs_bo.gpu_va >> 32),
+                (uint32_t)(bx_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(bx_bo.gpu_va >> 32),
+                (uint32_t)(by_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(by_bo.gpu_va >> 32),
+                (uint32_t)(br_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(br_bo.gpu_va >> 32),
+                Kb_chk, N_chk, M_chk
+            };
+            gfx_bo_t *res_sl[6] = { &bw_bo, &bs_bo, &bx_bo, &by_bo, &br_bo,
+                                    (gfx_bo_t *)&kernels->k_block_fp8_shortlist_4row_m.code_bo };
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+            pm4_dispatch_kernel(&ib, &kernels->k_block_fp8_shortlist_4row_m,
+                                (N_chk + 15u) / 16u, 1u, 1u, 128u, 1u, 1u, ud_sl, 13);
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, res_sl, 6, &ms) != 0) {
+                rc = -EIO;
+            } else {
+                const float *by = (const float *)by_bo.cpu_ptr;
+                double max_sl_err = 0.0;
+                for (uint32_t m = 0u; m < M_chk; ++m) {
+                    for (uint32_t n = 0u; n < N_chk; ++n) {
+                        uint32_t row = br[n];
+                        double ref = 0.0;
+                        for (uint32_t kb = 0u; kb < Kb_chk; ++kb) {
+                            double sc = (double)bs[(row >> 7) * Kb_chk + kb];
+                            double blk_sum = 0.0;
+                            for (uint32_t j = 0u; j < 128u; ++j) {
+                                uint32_t k = kb * 128u + j;
+                                uint8_t b = bw[row * K_chk + k];
+                                uint32_t sgn = (b >> 7) & 1u, e = (b >> 3) & 0xFu, mant = b & 7u;
+                                double fv = (e == 0u) ? ldexp((double)mant, -9) : ldexp(1.0 + (double)mant * 0.125, (int)e - 7);
+                                if (sgn) fv = -fv;
+                                blk_sum += fv * (double)df2_f16_to_f32(bx[m * K_chk + k]);
+                            }
+                            ref += blk_sum * sc;
+                        }
+                        double err = fabs((double)by[m * N_chk + n] - ref);
+                        if (err > max_sl_err) max_sl_err = err;
+                    }
+                }
+                /* Real-scale 32768x2304 M=7 A/B timing: lut_tiled vs 4row_m */
+                double ms_tiled = 0.0, ms_4row = 0.0;
+                const uint32_t N_b = 32768u, K_b = 2304u, Kb_b = K_b / 128u, M_b = 7u;
+                gfx_bo_t tw_bo = {0}, ts_bo = {0}, tx_bo = {0}, ty_bo = {0}, tr_bo = {0};
+                if (gfx_bo_alloc(dev, (size_t)N_b * K_b, false, &tw_bo) == 0 &&
+                    gfx_bo_alloc(dev, (size_t)(N_b / 128u) * Kb_b * 4u, false, &ts_bo) == 0 &&
+                    gfx_bo_alloc(dev, (size_t)M_b * K_b * 2u, false, &tx_bo) == 0 &&
+                    gfx_bo_alloc(dev, (size_t)M_b * N_b * 4u, false, &ty_bo) == 0 &&
+                    gfx_bo_alloc(dev, (size_t)N_b * 4u, false, &tr_bo) == 0) {
+                    uint32_t *trp = (uint32_t *)tr_bo.cpu_ptr;
+                    for (uint32_t i = 0u; i < N_b; ++i) trp[i] = (i * 2654435761u) & (N_b - 1u);
+                    uint32_t ud_b[13] = {
+                        (uint32_t)(tw_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(tw_bo.gpu_va >> 32),
+                        (uint32_t)(ts_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(ts_bo.gpu_va >> 32),
+                        (uint32_t)(tx_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(tx_bo.gpu_va >> 32),
+                        (uint32_t)(ty_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(ty_bo.gpu_va >> 32),
+                        (uint32_t)(tr_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(tr_bo.gpu_va >> 32),
+                        Kb_b, N_b, M_b
+                    };
+                    gfx_bo_t *rb_t[6] = { &tw_bo, &ts_bo, &tx_bo, &ty_bo, &tr_bo,
+                                          (gfx_bo_t *)&kernels->k_block_fp8_shortlist_lut_tiled.code_bo };
+                    gfx_bo_t *rb_4[6] = { &tw_bo, &ts_bo, &tx_bo, &ty_bo, &tr_bo,
+                                          (gfx_bo_t *)&kernels->k_block_fp8_shortlist_4row_m.code_bo };
+                    for (int it = 0; it < 6; ++it) {
+                        double dt = 0.0;
+                        pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+                        pm4_dispatch_kernel(&ib, &kernels->k_block_fp8_shortlist_lut_tiled,
+                                            (N_b + 3u) / 4u, 1u, 1u, 128u, 1u, 1u, ud_b, 13);
+                        if (gfx_submit_and_wait(dev, &ib_bo, &ib, rb_t, 6, &dt) == 0 && it > 0) ms_tiled += dt;
+                    }
+                    for (int it = 0; it < 6; ++it) {
+                        double dt = 0.0;
+                        pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+                        pm4_dispatch_kernel(&ib, &kernels->k_block_fp8_shortlist_4row_m,
+                                            (N_b + 15u) / 16u, 1u, 1u, 128u, 1u, 1u, ud_b, 13);
+                        if (gfx_submit_and_wait(dev, &ib_bo, &ib, rb_4, 6, &dt) == 0 && it > 0) ms_4row += dt;
+                    }
+                    ms_tiled *= 0.2;
+                    ms_4row  *= 0.2;
+                }
+                gfx_bo_free(&tr_bo); gfx_bo_free(&ty_bo); gfx_bo_free(&tx_bo); gfx_bo_free(&ts_bo); gfx_bo_free(&tw_bo);
+                double bw_gb = (ms_4row > 0.0) ? ((double)N_b * (double)K_b / (ms_4row * 1e6)) : 0.0;
+                double spd   = (ms_4row > 0.0) ? (ms_tiled / ms_4row) : 0.0;
+                printf("[test-spec-kernels] block_fp8_shortlist_4row_m (M=7, 4-blk): max_abs=%.6f | 32Kx2304: lut_tiled=%.2fms -> 4row_m=%.2fms (%.2fx, %.1f GB/s) (%s)\n",
+                       max_sl_err, ms_tiled, ms_4row, spd, bw_gb, (max_sl_err < 2e-2) ? "PASS" : "FAIL");
+                if (max_sl_err >= 2e-2) rc = 1;
+            }
+        } else {
+            rc = -ENOMEM;
+        }
+        gfx_bo_free(&br_bo); gfx_bo_free(&by_bo); gfx_bo_free(&bx_bo); gfx_bo_free(&bs_bo); gfx_bo_free(&bw_bo);
+    }
+
 done:
     gfx_bo_free(&st_bo);
     gfx_bo_free(&log_bo);
@@ -2366,6 +2492,28 @@ int main(int argc, char **argv) {
             fast_moe_lut = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--fast-dense-nvfp4") == 0 && i + 1 < argc) {
             fast_dense_nvfp4 = (atoi(argv[++i]) != 0);
+        } else if (strcmp(argv[i], "--fast") == 0) {
+            /* Opt-in high-quality fast preset (2K NIAH 724384 exact verified; overridable by later flags!) */
+            fast_moe_lut = 1;
+            fast_dense_nvfp4 = true;
+            prefill_passes = 2u;
+            spec_decode = true;
+            spec_adaptive = true;
+            cfg.use_dflash2 = true;
+            printf("[inkling2] Preset --fast: --fast-moe-lut 1 --fast-dense-nvfp4 1 --prefill-passes 2 --spec-decode 1 --spec-adaptive 1\n");
+        } else if (strcmp(argv[i], "--turbo") == 0) {
+            /* Opt-in max-speed preset (2K NIAH 724384 exact verified; keeps full 201K vocab; overridable by later flags!) */
+            fast_moe_lut = 2;
+            fast_dense_nvfp4 = true;
+            prefill_passes = 2u;
+            loop_passes = 2u;
+            loop_passes_explicit = true;
+            expert_top_p = 0.85f;
+            spec_decode = true;
+            spec_adaptive = true;
+            cfg.use_dflash2 = true;
+            spec_eps = 0.25f;
+            printf("[inkling2] Preset --turbo: --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 2 --loop-passes 2 --expert-top-p 0.85 --spec-decode 1 --spec-adaptive 1 --spec-eps 0.25\n");
         }
     }
     if (use_userptr && !hybrid_resident_explicit) {
@@ -3019,6 +3167,7 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_block_fp8_gemv_shortlist.code_bo;
     resources[n_res++] = &kernels.k_block_fp8_gemv_shortlist_lut.code_bo;
     resources[n_res++] = &kernels.k_block_fp8_gemm_4row_m.code_bo;
+    resources[n_res++] = &kernels.k_block_fp8_shortlist_4row_m.code_bo;
     resources[n_res++] = &kernels.k_nvfp4_gemv.code_bo;
     resources[n_res++] = &kernels.k_nvfp4_gemv_4row.code_bo;
     resources[n_res++] = &kernels.k_nvfp4_gemm_m.code_bo;
@@ -3780,11 +3929,15 @@ int main(int argc, char **argv) {
     const bool df_sl = df_sl_avail;
     const uint32_t df_vocab = df_sl ? rt.shortlist_size : ((eff_vocab > 200056u) ? 200056u : eff_vocab);
 
-    /* Task 9 + Phase 2A/2B: Online E(M)/T(M) policy state (arms: 0=M4, 1=M8, 2=M16 tree, 3=M32 tree+chain) */
-    float    pol_ema_acc[4] = { 1.8f, 3.8f, 4.8f, 6.8f };
-    float    pol_ema_ms[4]  = { 145.0f, 200.0f, 320.0f, 490.0f };
-    uint32_t pol_n[4]       = { 0u, 0u, 0u, 0u };
-    uint32_t pol_cur_arm    = 1u;
+    /* Wave 3 Confidence-Guided Online E(M)/T(M) Policy:
+     *   Verify buckets: 0=M4, 1=M8, 2=M16 (Retained+SplitK), 3=M24 (tree64+Retained).
+     *   Auto-rescales all unvisited buckets proportionally on Cycle 1! */
+    float    pol_v_ms[4]   = { 140.0f, 195.0f, 295.0f, 415.0f };
+    uint32_t pol_v_n[4]    = { 0u, 0u, 0u, 0u };
+    bool     pol_v_scaled  = false;
+    float    pol_df2_ms    = 7.5f;
+    float    pol_cal_ratio = 0.85f;
+    float    pol_df_rate   = 0.020f;
 
     /* Deferred Commit state: merged into next cycle's DFlash2 Draft IB (3 -> 2 submits/cycle!) */
     struct {
@@ -3816,8 +3969,9 @@ int main(int argc, char **argv) {
             uint32_t max_k = 0u;
             uint32_t ng_bucket = 0u;
             bool ng_had = false;
-            double cyc_draft_ms = 0.0, cyc_commit_ms = 0.0;
+            double cyc_draft_ms = 0.0, cyc_draft1_ms = 0.0, cyc_commit_ms = 0.0;
             uint32_t chosen_arm = 1u;
+            float    chosen_e_hat = 1.0f;
             uint8_t  *tm_cpu_base   = (uint8_t *)scratch_bo.cpu_ptr + off_tree_meta;
             uint32_t *bslots_gpu_cb = (uint32_t *)(tm_cpu_base + 416u);
             uint64_t  tm_va_base    = sb + off_tree_meta;
@@ -3839,18 +3993,18 @@ int main(int argc, char **argv) {
                     /* Dynamic confidence cap: avoid M=32 misfires on short/cold matches */
                     uint32_t conf_cap = (match_len < 6u) ? 7u : ((match_len < 10u) ? 15u : max_ng_k);
                     if (n_ng > conf_cap) n_ng = conf_cap;
-                    /* Affine verify cost T(M) = T0 + c*M fitted from online arm EMAs (M=4, 8, 16) */
-                    float c_slope = (pol_ema_ms[2] - pol_ema_ms[0]) / 12.0f;
-                    if (c_slope < 3.0f) c_slope = 3.0f;
-                    float t0_base = pol_ema_ms[1] - 8.0f * c_slope;
-                    if (t0_base < 30.0f) t0_base = 30.0f;
+                    /* Affine verify cost T(M) = T0 + c*M fitted from Cycle-1-calibrated arm EMAs (M=4, 8, 16) */
+                    float c_slope = (pol_v_ms[2] - pol_v_ms[0]) / 12.0f;
+                    if (c_slope < 2.0f) c_slope = 2.0f;
+                    float t0_base = pol_v_ms[1] - 8.0f * c_slope;
+                    if (t0_base < 20.0f) t0_base = 20.0f;
                     uint32_t ng_m   = n_ng + 1u;
                     float    v_ms_e = t0_base + c_slope * (float)ng_m;
                     if (v_ms_e < 1.0f) v_ms_e = 1.0f;
                     float exp_ng_acc = ik2_ngram_expected_acc(&ngram, ng_bucket);
                     if (exp_ng_acc > (float)n_ng) exp_ng_acc = (float)n_ng;
                     float ng_exp_rate = (1.0f + exp_ng_acc) / v_ms_e;
-                    float df_exp_rate = (1.0f + pol_ema_acc[pol_cur_arm]) / pol_ema_ms[pol_cur_arm];
+                    float df_exp_rate = pol_df_rate;
                     if (ng_exp_rate > 1.05f * df_exp_rate) {
                         used_ngram = true;
                         ng_hits++;
@@ -4004,6 +4158,7 @@ int main(int argc, char **argv) {
                 spec_draft_ms += dms;
                 decode_ms += dms;
                 cyc_draft_ms = dms;
+                cyc_draft1_ms = dms;
                 spec_cycles++;
                 df2_calls++;
 
@@ -4034,33 +4189,139 @@ int main(int argc, char **argv) {
                     }
                 }
 
+                uint32_t rem_gen_k = (max_tokens > gen_count) ? (max_tokens - gen_count) : 0u;
+                uint32_t rem_ctx_k = (cfg.max_ctx > seq_pos + 1u) ? (cfg.max_ctx - seq_pos - 1u) : 0u;
+                uint32_t max_tot_depth = (rem_gen_k < rem_ctx_k) ? rem_gen_k : rem_ctx_k;
+
+                const float *sel_h_cpu = df_ckpt.has_selector
+                    ? (const float *)((const uint8_t *)scratch_bo.cpu_ptr + off_df_scratch + IK2_DF2_OFF_SEL_H)
+                    : NULL;
+
                 bool do_tree = false;
                 bool do_chain2 = false;
+                bool have_prebuilt_tree16 = false;
+                bool have_precomp_chain = false;
                 uint32_t tree_target_m = 16u;
+                uint32_t p1_m_override = 0u;
                 uint32_t chain_k = max_k;
+                uint32_t pre_chain_tok[8];
+                float    pre_chain_p[8];
+                ik2_spec_tree_t cand_tree16;
+
                 if (spec_adaptive) {
-                    /* Online E(M)/T(M) 4-arm selector: 0=M4, 1=M8, 2=M16 tree, 3=M32 tree+chain2 */
-                    uint32_t n_arms = (M_alloc >= 32u && max_k >= 4u && spec_chain) ? 4u
-                                      : ((M_alloc >= 16u && max_k >= 1u) ? 3u : 2u);
-                    uint32_t best_arm = pol_cur_arm < n_arms ? pol_cur_arm : (n_arms - 1u);
-                    float cur_rate = (1.0f + pol_ema_acc[best_arm]) / pol_ema_ms[best_arm];
-                    for (uint32_t a = 0u; a < n_arms; ++a) {
-                        float rate_a = (1.0f + pol_ema_acc[a]) / pol_ema_ms[a];
-                        if (rate_a > 1.03f * cur_rate) {
-                            cur_rate = rate_a;
+                    /* Exact per-cycle confidence-guided arm selection BEFORE launching Verify!
+                     * Evaluates: 0=M4 linear, 1=M8 linear, 2=M16 wide tree,
+                     *            3=M16 narrow chain2 (Retained+SplitK!), 4=M24 tree+chain2. */
+                    uint32_t max_d = (max_k < 7u) ? max_k : 7u;
+                    uint32_t prev_t = cur_tok;
+                    float e_hat_m4 = 0.0f, e_hat_m8 = 0.0f, p_cum = 1.0f;
+                    for (uint32_t m = 0u; m < max_d; ++m) {
+                        const float *dlog = logits_cpu + (size_t)(m + 1u) * (size_t)df_vocab;
+                        const ik2_logits_stats_t *mst = df_stats ? (df_stats + (m + 1u)) : NULL;
+                        uint32_t dt = 0u;
+                        float dq = 0.5f;
+                        if (df_ckpt.has_selector && sel_h_cpu) {
+                            uint32_t t16[16];
+                            float s16[16], lp16[16];
+                            df2_selector_top16(&df_ckpt, dlog, df_scan_vocab, ckpt.shortlist_ids_cpu,
+                                               ckpt.shortlist_size, df_sl,
+                                               sel_h_cpu + (size_t)m * 256u, prev_t, mst,
+                                               t16, s16, lp16);
+                            dt = t16[0];
+                            dq = expf(lp16[0]);
+                        } else if (mst) {
+                            uint32_t ds = mst->argmax_id;
+                            dt = (df_sl && ckpt.shortlist_ids_cpu && ds < ckpt.shortlist_size)
+                                     ? ckpt.shortlist_ids_cpu[ds] : ds;
+                            dq = mst->p1;
+                        } else {
+                            uint32_t ds = ik2_sample_token(dlog, df_scan_vocab, 0.0f, 1.0f, &rng);
+                            dt = (df_sl && ckpt.shortlist_ids_cpu && ds < ckpt.shortlist_size)
+                                     ? ckpt.shortlist_ids_cpu[ds] : ds;
+                            dq = compute_row_top1_prob(dlog, df_scan_vocab);
+                        }
+                        pre_chain_tok[m] = dt;
+                        pre_chain_p[m]   = dq;
+                        prev_t           = dt;
+                        p_cum *= dq;
+                        if (m < 3u) e_hat_m4 += p_cum;
+                        e_hat_m8 += p_cum;
+                    }
+                    have_precomp_chain = true;
+                    float p_leaf7 = (max_d >= 5u) ? p_cum : 0.0f;
+
+                    float e_hat_t16 = e_hat_m8;
+                    if (M_alloc >= 16u && max_d >= 1u) {
+                        build_spec_tree(logits_cpu, df_vocab, ckpt.shortlist_ids_cpu,
+                                        ckpt.shortlist_size, df_sl,
+                                        &df_ckpt, sel_h_cpu, df_stats, cur_tok, max_d, 16u, &cand_tree16);
+                        e_hat_t16 = 0.0f;
+                        for (uint32_t i = 1u; i < cand_tree16.n_nodes; ++i) {
+                            e_hat_t16 += expf(cand_tree16.node_score[i]);
+                        }
+                        have_prebuilt_tree16 = true;
+                    }
+
+                    /* Geometric expected gain of Pass-2 DFlash2 extension when Pass-1 leaf prob >= 0.22 */
+                    float e_ext = 0.0f;
+                    bool can_chain_now = (spec_chain && can_1ib_df2 && max_tot_depth > 7u && p_leaf7 >= 0.22f);
+                    if (can_chain_now) {
+                        float r_step = powf(p_leaf7, 1.0f / (float)max_d);
+                        if (r_step > 0.96f) r_step = 0.96f;
+                        uint32_t ext_d = max_tot_depth - max_d;
+                        if (ext_d > 6u) ext_d = 6u;
+                        float rp = p_leaf7;
+                        for (uint32_t j = 0u; j < ext_d; ++j) {
+                            rp *= r_step;
+                            e_ext += rp;
+                        }
+                    }
+
+                    float cand_e[5]    = { e_hat_m4, e_hat_m8, e_hat_t16, 0.0f, 0.0f };
+                    float cand_rate[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+                    cand_rate[0] = (1.0f + pol_cal_ratio * e_hat_m4) / (pol_df2_ms + pol_v_ms[0]);
+                    cand_rate[1] = (max_d >= 4u)
+                                       ? ((1.0f + pol_cal_ratio * e_hat_m8) / (pol_df2_ms + pol_v_ms[1]))
+                                       : 0.0f;
+                    if (have_prebuilt_tree16 && cand_tree16.n_nodes > 8u) {
+                        cand_rate[2] = (1.0f + pol_cal_ratio * e_hat_t16) / (pol_df2_ms + pol_v_ms[2]);
+                    }
+                    if (can_chain_now && M_alloc >= 16u) {
+                        float e_c16 = e_hat_m8 + 0.35f * (e_hat_t16 - e_hat_m8) + e_ext;
+                        cand_e[3]    = e_c16;
+                        cand_rate[3] = (1.0f + pol_cal_ratio * e_c16) / (2.0f * pol_df2_ms + pol_v_ms[2]);
+                    }
+                    if (can_chain_now && M_alloc >= 24u &&
+                        kernels.k_flash_attn_swa_gqa_rel_3q_tree64.code_bo.bo_handle != NULL) {
+                        float e_c24 = e_hat_t16 + e_ext;
+                        cand_e[4]    = e_c24;
+                        cand_rate[4] = (1.0f + pol_cal_ratio * e_c24) / (2.0f * pol_df2_ms + pol_v_ms[3]);
+                    }
+
+                    uint32_t best_arm = (cand_rate[1] >= cand_rate[0]) ? 1u : 0u;
+                    float best_r = cand_rate[best_arm];
+                    /* Small 1.02x hysteresis favors leaner M unless wider/chained clearly wins */
+                    for (uint32_t a = 2u; a < 5u; ++a) {
+                        if (cand_rate[a] > 1.02f * best_r) {
+                            best_r   = cand_rate[a];
                             best_arm = a;
                         }
                     }
-                    pol_cur_arm = best_arm;
-                    chosen_arm = best_arm;
-                    if ((df2_calls % 32u) == 0u && n_arms > 1u) {
-                        chosen_arm = (best_arm + 1u) % n_arms;
-                    }
-                    if (chosen_arm == 3u) {
+                    chosen_arm   = best_arm;
+                    chosen_e_hat = cand_e[best_arm];
+
+                    if (chosen_arm == 4u) {
                         do_tree = true;
                         do_chain2 = true;
-                        tree_target_m = (M_alloc >= 32u) ? 32u : M_alloc;
+                        tree_target_m = 24u;
+                        p1_m_override = 16u;
                         hist_m32++;
+                    } else if (chosen_arm == 3u) {
+                        do_tree = true;
+                        do_chain2 = true;
+                        tree_target_m = 16u;
+                        p1_m_override = 10u; /* 10 Pass-1 + 6 Pass-2 = M=16 (Retained-Tree-IB + Split-K!) */
+                        hist_m16++;
                     } else if (chosen_arm == 2u) {
                         do_tree = true;
                         tree_target_m = 16u;
@@ -4076,24 +4337,23 @@ int main(int argc, char **argv) {
                     do_tree = true;
                     tree_target_m = (spec_m >= 16u && spec_m <= tree_max_m) ? spec_m : 16u;
                     if (tree_target_m > 64u) tree_target_m = 64u;
-                    do_chain2 = (spec_chain && tree_target_m >= 20u);
+                    do_chain2 = (spec_chain && tree_target_m >= 16u);
                 }
 
-                uint32_t rem_gen_k = (max_tokens > gen_count) ? (max_tokens - gen_count) : 0u;
-                uint32_t rem_ctx_k = (cfg.max_ctx > seq_pos + 1u) ? (cfg.max_ctx - seq_pos - 1u) : 0u;
-                uint32_t max_tot_depth = (rem_gen_k < rem_ctx_k) ? rem_gen_k : rem_ctx_k;
-
-                const float *sel_h_cpu = df_ckpt.has_selector
-                    ? (const float *)((const uint8_t *)scratch_bo.cpu_ptr + off_df_scratch + IK2_DF2_OFF_SEL_H)
-                    : NULL;
                 if (do_tree) {
-                    /* Reserve up to 8-12 slots for Pass-2 chained extension & hybrid n-gram grafting */
-                    uint32_t p1_m = do_chain2 ? ((tree_target_m > 10u) ? (tree_target_m - 8u) : tree_target_m)
-                                              : tree_target_m;
+                    /* Reserve 6-8 slots for Pass-2 chained extension & hybrid n-gram grafting */
+                    uint32_t p1_m = p1_m_override ? p1_m_override
+                                    : (do_chain2 ? ((tree_target_m > 16u) ? (tree_target_m - 8u)
+                                                                          : ((tree_target_m > 10u) ? 10u : tree_target_m))
+                                                 : tree_target_m);
                     if (p1_m > 32u) p1_m = 32u;
-                    build_spec_tree(logits_cpu, df_vocab, ckpt.shortlist_ids_cpu,
-                                    ckpt.shortlist_size, df_sl,
-                                    &df_ckpt, sel_h_cpu, df_stats, cur_tok, max_k, p1_m, &tree);
+                    if (have_prebuilt_tree16 && p1_m == 16u) {
+                        tree = cand_tree16;
+                    } else {
+                        build_spec_tree(logits_cpu, df_vocab, ckpt.shortlist_ids_cpu,
+                                        ckpt.shortlist_size, df_sl,
+                                        &df_ckpt, sel_h_cpu, df_stats, cur_tok, max_k, p1_m, &tree);
+                    }
                     tree.is_linear = false;
 
                     /* 2-Step Chained DFlash2: extend deepest high-confidence leaf to depth 12-13! */
@@ -4163,24 +4423,29 @@ int main(int argc, char **argv) {
                     tree.is_linear     = true;
                     uint32_t prev_tok = cur_tok;
                     for (uint32_t m = 0; m < chain_k; ++m) {
-                        const float *dlog = logits_cpu + (size_t)(m + 1u) * (size_t)df_vocab;
-                        const ik2_logits_stats_t *mst = df_stats ? (df_stats + (m + 1u)) : NULL;
                         uint32_t dt = 0u;
                         float dq = 1.0f;
-                        if (df_ckpt.has_selector && sel_h_cpu) {
-                            uint32_t t16[16];
-                            float s16[16], lp16[16];
-                            df2_selector_top16(&df_ckpt, dlog, df_scan_vocab, ckpt.shortlist_ids_cpu,
-                                               ckpt.shortlist_size, df_sl,
-                                               sel_h_cpu + (size_t)m * 256u, prev_tok, mst,
-                                               t16, s16, lp16);
-                            dt = t16[0];
-                            dq = expf(lp16[0]);
+                        if (have_precomp_chain && m < 7u) {
+                            dt = pre_chain_tok[m];
+                            dq = pre_chain_p[m];
                         } else {
-                            uint32_t ds = mst ? mst->argmax_id
-                                              : ik2_sample_token(dlog, df_scan_vocab, 0.0f, 1.0f, &rng);
-                            dt = (df_sl && ckpt.shortlist_ids_cpu && ds < ckpt.shortlist_size)
-                                     ? ckpt.shortlist_ids_cpu[ds] : ds;
+                            const float *dlog = logits_cpu + (size_t)(m + 1u) * (size_t)df_vocab;
+                            const ik2_logits_stats_t *mst = df_stats ? (df_stats + (m + 1u)) : NULL;
+                            if (df_ckpt.has_selector && sel_h_cpu) {
+                                uint32_t t16[16];
+                                float s16[16], lp16[16];
+                                df2_selector_top16(&df_ckpt, dlog, df_scan_vocab, ckpt.shortlist_ids_cpu,
+                                                   ckpt.shortlist_size, df_sl,
+                                                   sel_h_cpu + (size_t)m * 256u, prev_tok, mst,
+                                                   t16, s16, lp16);
+                                dt = t16[0];
+                                dq = expf(lp16[0]);
+                            } else {
+                                uint32_t ds = mst ? mst->argmax_id
+                                                  : ik2_sample_token(dlog, df_scan_vocab, 0.0f, 1.0f, &rng);
+                                dt = (df_sl && ckpt.shortlist_ids_cpu && ds < ckpt.shortlist_size)
+                                         ? ckpt.shortlist_ids_cpu[ds] : ds;
+                            }
                         }
                         prev_tok = dt;
                         uint32_t idx = tree.n_nodes++;
@@ -4365,15 +4630,34 @@ int main(int argc, char **argv) {
                     /* Counterfactual n-gram update runs even when DFlash2 won the draft. */
                     if (ng_had) ik2_ngram_update_cf(&ngram, ng_bucket, cyc_acc);
                     ik2_ngram_commit_cf(&ngram, used_ngram ? 1 : 0, cyc_acc);
-                    if (!used_ngram && chosen_arm < 4u) {
-                        pol_n[chosen_arm]++;
+                    /* Update calibrated online T_verify(M) buckets (with Cycle-1 global rescaling!) */
+                    uint32_t vb = (M_t <= 5u) ? 0u : ((M_t <= 10u) ? 1u : ((M_t <= 18u) ? 2u : 3u));
+                    if (!pol_v_scaled && vms > 1.0) {
+                        float sc = (float)vms / pol_v_ms[vb];
+                        if (sc < 0.25f) sc = 0.25f;
+                        if (sc > 2.50f) sc = 2.50f;
+                        for (uint32_t b = 0u; b < 4u; ++b) pol_v_ms[b] *= sc;
+                        pol_v_scaled = true;
+                    }
+                    pol_v_n[vb]++;
+                    if (pol_v_n[vb] == 1u) pol_v_ms[vb] = (float)vms;
+                    else                   pol_v_ms[vb] = 0.70f * pol_v_ms[vb] + 0.30f * (float)vms;
+
+                    if (!used_ngram && chosen_arm < 5u) {
+                        if (cyc_draft1_ms > 0.5) {
+                            pol_df2_ms = (df2_calls <= 1u) ? (float)cyc_draft1_ms
+                                                           : (0.75f * pol_df2_ms + 0.25f * (float)cyc_draft1_ms);
+                        }
+                        float obs_ratio = ((float)cyc_acc + 0.25f) / (chosen_e_hat + 0.25f);
+                        if (obs_ratio < 0.40f) obs_ratio = 0.40f;
+                        if (obs_ratio > 1.25f) obs_ratio = 1.25f;
+                        pol_cal_ratio = 0.75f * pol_cal_ratio + 0.25f * obs_ratio;
+
                         float cyc_tot_ms = (float)(cyc_draft_ms + vms + cyc_commit_ms);
-                        if (pol_n[chosen_arm] == 1u) {
-                            pol_ema_acc[chosen_arm] = 0.50f * pol_ema_acc[chosen_arm] + 0.50f * (float)cyc_acc;
-                            pol_ema_ms[chosen_arm]  = cyc_tot_ms;
-                        } else {
-                            pol_ema_acc[chosen_arm] = 0.70f * pol_ema_acc[chosen_arm] + 0.30f * (float)cyc_acc;
-                            pol_ema_ms[chosen_arm]  = 0.70f * pol_ema_ms[chosen_arm]  + 0.30f * cyc_tot_ms;
+                        if (cyc_tot_ms > 1.0f) {
+                            float cyc_rate = (1.0f + (float)cyc_acc) / cyc_tot_ms;
+                            pol_df_rate = (df2_calls <= 1u) ? cyc_rate
+                                                            : (0.75f * pol_df_rate + 0.25f * cyc_rate);
                         }
                     }
                 }
