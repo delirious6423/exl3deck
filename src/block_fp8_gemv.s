@@ -629,13 +629,12 @@ block_fp8_gemv_shortlist:
 .type block_fp8_gemv_lut,@function
 
 block_fp8_gemv_lut:
-    s_lshl_b32      s11, s10, 2             ; base_row = tgid_x * 4
-    s_cmp_lt_u32    s11, s9
-    s_cbranch_scc0  .Lfp8_lut_exit
     s_cmp_eq_u32    s8, 0
     s_cbranch_scc1  .Lfp8_lut_exit
+    s_cmp_eq_u32    s9, 0
+    s_cbranch_scc1  .Lfp8_lut_exit
 
-    ; Build 256-entry OCP FP8 E4M3FN -> FP16 LUT in 1 KB LDS (32 lanes x 8 entries)
+    ; Build 256-entry OCP FP8 E4M3FN -> FP16 LUT in 1 KB LDS (128 threads x 2 iters!)
     s_mov_b32       s12, 0
 .Lfp8_lut_init:
     v_add_nc_u32    v20, s12, v0            ; code in 0..255
@@ -643,10 +642,23 @@ block_fp8_gemv_lut:
     v_cvt_f16_f32   v21, v21                ; low 16 bits = exact FP16 value
     v_lshlrev_b32   v22, 2, v20             ; code * 4 B
     ds_write_b32    v22, v21
-    s_add_u32       s12, s12, 32
+    s_add_u32       s12, s12, 128
     s_cmp_lt_u32    s12, 256
     s_cbranch_scc1  .Lfp8_lut_init
     s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; Extract wave_id (s11 = v0 >> 5) and lane_id (v0 = v0 & 31)
+    v_lshrrev_b32   v20, 5, v0
+    v_readfirstlane_b32 s11, v20
+    v_and_b32       v0, 31, v0
+
+    ; base_row = tgid_x * 16 + wave_id * 4 (4 waves/WG = 100% occupancy on gfx1033!)
+    s_lshl_b32      s12, s10, 4
+    s_lshl_b32      s11, s11, 2
+    s_add_u32       s11, s12, s11
+    s_cmp_lt_u32    s11, s9
+    s_cbranch_scc0  .Lfp8_lut_exit
 
     ; Build 4-SGPR GFX10 raw buffer SRD for W in s[12:15] (OOB_SELECT=3, RESOURCE_LEVEL=1, FMT=0x14)
     ; num_records = N_dim * K_dim (clamps any partial tail row >= N_dim to 0 branchlessly!)
@@ -787,13 +799,12 @@ block_fp8_gemv_lut:
 .type block_fp8_gemv_shortlist_lut,@function
 
 block_fp8_gemv_shortlist_lut:
-    s_lshl_b32      s13, s12, 2             ; base_m = tgid_x * 4
-    s_cmp_lt_u32    s13, s11
-    s_cbranch_scc0  .Lsllut_exit
     s_cmp_eq_u32    s10, 0
     s_cbranch_scc1  .Lsllut_exit
+    s_cmp_eq_u32    s11, 0
+    s_cbranch_scc1  .Lsllut_exit
 
-    ; Build 256-entry FP8->FP16 LUT in 1 KB LDS
+    ; Build 256-entry FP8->FP16 LUT in 1 KB LDS (128 threads x 2 iters = 100% occupancy!)
     s_mov_b32       s14, 0
 .Lsllut_init:
     v_add_nc_u32    v20, s14, v0
@@ -801,10 +812,23 @@ block_fp8_gemv_shortlist_lut:
     v_cvt_f16_f32   v21, v21
     v_lshlrev_b32   v22, 2, v20
     ds_write_b32    v22, v21
-    s_add_u32       s14, s14, 32
+    s_add_u32       s14, s14, 128
     s_cmp_lt_u32    s14, 256
     s_cbranch_scc1  .Lsllut_init
     s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; Extract wave_id (s13 = v0 >> 5) and lane_id (v0 = v0 & 31)
+    v_lshrrev_b32   v20, 5, v0
+    v_readfirstlane_b32 s13, v20
+    v_and_b32       v0, 31, v0
+
+    ; base_m = tgid_x * 16 + wave_id * 4
+    s_lshl_b32      s14, s12, 4
+    s_lshl_b32      s13, s13, 2
+    s_add_u32       s13, s14, s13
+    s_cmp_lt_u32    s13, s11
+    s_cbranch_scc0  .Lsllut_exit
 
     ; Load 4 shortlist row indices into s[28:31]
     s_lshl_b32      s14, s13, 2             ; base_m * 4 B

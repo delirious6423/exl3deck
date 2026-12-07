@@ -102,6 +102,33 @@ static int alloc_tensor_bo(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
     return 0;
 }
 
+/* Allocate an exact-sized dense BO (avoids 256 MiB slab over-allocation & temp malloc peak) */
+static int alloc_exact_dense_bo(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
+                                size_t req_bytes, uint8_t **cpu_out, uint64_t *gpu_va_out) {
+    size_t sz = align_up(req_bytes, 4096u);
+    if (ckpt->allocated_bytes >= ckpt->budget_bytes ||
+        sz > ckpt->budget_bytes - ckpt->allocated_bytes) {
+        return -ENOMEM;
+    }
+    if (ckpt->num_bos == ckpt->cap_bos) {
+        size_t new_cap = ckpt->cap_bos ? ckpt->cap_bos * 2u : 64u;
+        gfx_bo_t *grown = (gfx_bo_t *)realloc(ckpt->gpu_bos, new_cap * sizeof(gfx_bo_t));
+        if (!grown) return -ENOMEM;
+        ckpt->gpu_bos = grown;
+        ckpt->cap_bos = new_cap;
+    }
+    gfx_bo_t *bo = &ckpt->gpu_bos[ckpt->num_bos];
+    int r = gfx_bo_alloc(dev, sz, false, bo);
+    if (r != 0) return r;
+    ckpt->allocated_bytes += bo->size;
+    ckpt->num_bos++;
+    ckpt->cur_slab_used = bo->size; /* sealed exact BO; next alloc_tensor_bo opens fresh slab */
+    ckpt->used_bytes += req_bytes;
+    *cpu_out = (uint8_t *)bo->cpu_ptr;
+    *gpu_va_out = bo->gpu_va;
+    return 0;
+}
+
 static int cmp_str_ptr(const void *a, const void *b) {
     const char *sa = *(const char *const *)a;
     const char *sb = *(const char *const *)b;
@@ -398,6 +425,94 @@ int ik2_checkpoint_load_ex(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
         if ((r = bind_optional_tensor(ckpt, dev, "model.llm.middle_cycle_cross_pass_kv_queries", 0, &rt_out->cross_pass_kv_q_va, NULL)) != 0) goto fail;
     }
 
+    /* 3c. Load optional 32K vocab shortlist (dflash2/df2-vocab-32k.u32) */
+    if (!mock_cpu_mode && dev != NULL) {
+        char sl_path[512];
+        snprintf(sl_path, sizeof(sl_path), "%s/dflash2/df2-vocab-32k.u32", model_dir);
+        FILE *sf = fopen(sl_path, "rb");
+        if (sf) {
+            fseek(sf, 0, SEEK_END);
+            long ssz = ftell(sf);
+            fseek(sf, 0, SEEK_SET);
+            if (ssz > 0 && (ssz % 4) == 0) {
+                if (gfx_bo_alloc(dev, (size_t)ssz, false, &ckpt->shortlist_bo) == 0) {
+                    if (fread(ckpt->shortlist_bo.cpu_ptr, 1, (size_t)ssz, sf) == (size_t)ssz) {
+                        ckpt->shortlist_ids_cpu = (uint32_t *)ckpt->shortlist_bo.cpu_ptr;
+                        ckpt->shortlist_size = (uint32_t)(ssz / 4);
+                        rt_out->shortlist_ids_va = ckpt->shortlist_bo.gpu_va;
+                        rt_out->shortlist_size = ckpt->shortlist_size;
+                    } else {
+                        gfx_bo_free(&ckpt->shortlist_bo);
+                    }
+                }
+            }
+            fclose(sf);
+        }
+    }
+
+    /* 3d. Verify bit-identical shared gate_proj.suh & up_proj.suh across all 128 experts per layer
+     *     and upload contiguous FP16[2, 2304] pairs into one 216 KiB exact dense BO (before dense_bo_count). */
+    if (!mock_cpu_mode && dev != NULL) {
+        const size_t suh_bytes  = (size_t)IK2_HIDDEN_DIM * sizeof(uint16_t); /* 4608 B */
+        const size_t pair_bytes = 2u * suh_bytes;                            /* 9216 B */
+        const uint8_t *g_ptrs[IK2_NUM_PHYS_LAYERS];
+        const uint8_t *u_ptrs[IK2_NUM_PHYS_LAYERS];
+        uint32_t n_shared_layers = 0u;
+        memset(g_ptrs, 0, sizeof(g_ptrs));
+        memset(u_ptrs, 0, sizeof(u_ptrs));
+        for (uint32_t l = 0; l < IK2_NUM_PHYS_LAYERS; ++l) {
+            char name[192];
+            const st_file_t *sh0 = NULL;
+            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.0.gate_proj.suh", l);
+            const st_tensor_t *gt0 = ik2_checkpoint_find(ckpt, name, &sh0);
+            if (!gt0 || !sh0 || st_tensor_nbytes(gt0) != suh_bytes) continue;
+            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.0.up_proj.suh", l);
+            const st_tensor_t *ut0 = st_find(sh0, name);
+            if (!ut0 || st_tensor_nbytes(ut0) != suh_bytes) continue;
+            const uint8_t *g0 = st_tensor_data(sh0, gt0);
+            const uint8_t *u0 = st_tensor_data(sh0, ut0);
+            if (!g0 || !u0) continue;
+
+            bool all_same = true;
+            for (uint32_t e = 1u; e < IK2_NUM_EXPERTS; ++e) {
+                snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.gate_proj.suh", l, e);
+                const st_tensor_t *gte = st_find(sh0, name);
+                snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.up_proj.suh", l, e);
+                const st_tensor_t *ute = st_find(sh0, name);
+                if (!gte || !ute || st_tensor_nbytes(gte) != suh_bytes || st_tensor_nbytes(ute) != suh_bytes) {
+                    all_same = false;
+                    break;
+                }
+                const uint8_t *ge = st_tensor_data(sh0, gte);
+                const uint8_t *ue = st_tensor_data(sh0, ute);
+                if (!ge || !ue || memcmp(ge, g0, suh_bytes) != 0 || memcmp(ue, u0, suh_bytes) != 0) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if (all_same) {
+                g_ptrs[l] = g0;
+                u_ptrs[l] = u0;
+                n_shared_layers++;
+            }
+        }
+        if (n_shared_layers > 0u) {
+            uint8_t *bo_cpu = NULL;
+            uint64_t bo_va  = 0;
+            if (alloc_exact_dense_bo(ckpt, dev, (size_t)n_shared_layers * pair_bytes, &bo_cpu, &bo_va) == 0) {
+                size_t off = 0;
+                for (uint32_t l = 0; l < IK2_NUM_PHYS_LAYERS; ++l) {
+                    if (!g_ptrs[l] || !u_ptrs[l]) continue;
+                    memcpy(bo_cpu + off,             g_ptrs[l], suh_bytes);
+                    memcpy(bo_cpu + off + suh_bytes, u_ptrs[l], suh_bytes);
+                    rt_out->phys_layers[l].shared_gu_suh_va  = bo_va + (uint64_t)off;
+                    rt_out->phys_layers[l].has_shared_gu_suh = true;
+                    off += pair_bytes;
+                }
+            }
+        }
+    }
+
     ckpt->dense_bo_count = ckpt->num_bos;
 
     /* 4. Index all 24 x 128 EXL3 experts from mmap'd shards for fast on-demand top-8 staging.
@@ -501,30 +616,7 @@ int ik2_checkpoint_load_ex(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
         }
     }
 
-    /* 6. Load optional 32K vocab shortlist (dflash2/df2-vocab-32k.u32) */
-    if (!mock_cpu_mode && dev != NULL) {
-        char sl_path[512];
-        snprintf(sl_path, sizeof(sl_path), "%s/dflash2/df2-vocab-32k.u32", model_dir);
-        FILE *sf = fopen(sl_path, "rb");
-        if (sf) {
-            fseek(sf, 0, SEEK_END);
-            long ssz = ftell(sf);
-            fseek(sf, 0, SEEK_SET);
-            if (ssz > 0 && (ssz % 4) == 0) {
-                if (gfx_bo_alloc(dev, (size_t)ssz, false, &ckpt->shortlist_bo) == 0) {
-                    if (fread(ckpt->shortlist_bo.cpu_ptr, 1, (size_t)ssz, sf) == (size_t)ssz) {
-                        ckpt->shortlist_ids_cpu = (uint32_t *)ckpt->shortlist_bo.cpu_ptr;
-                        ckpt->shortlist_size = (uint32_t)(ssz / 4);
-                        rt_out->shortlist_ids_va = ckpt->shortlist_bo.gpu_va;
-                        rt_out->shortlist_size = ckpt->shortlist_size;
-                    } else {
-                        gfx_bo_free(&ckpt->shortlist_bo);
-                    }
-                }
-            }
-            fclose(sf);
-        }
-    }
+    /* (32K shortlist & contiguous pre-gather already loaded in Step 3c before dense_bo_count) */
 
     rt_out->has_real_weights = (rt_out->embed_trellis_va != 0 &&
                                 rt_out->lm_head_fp8_va != 0 &&

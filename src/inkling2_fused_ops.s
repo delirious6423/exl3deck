@@ -102,6 +102,82 @@
 .endm
 
 
+; Batched 4-way 128-point orthonormal WHT on (va, vb, vc, vd): 4 lgkmcnt(0) stalls instead of 16!
+.macro FUSED_WHT128_B4 va, vb, vc, vd, t0, t1, t2, t3, t_a, s_p0, s_p1, s_inv
+    .irp stg, 0,1,2,3
+        .if \stg == 0
+            ds_swizzle_b32  \t0, \va offset:0x041F
+            ds_swizzle_b32  \t1, \vb offset:0x041F
+            ds_swizzle_b32  \t2, \vc offset:0x041F
+            ds_swizzle_b32  \t3, \vd offset:0x041F
+        .elseif \stg == 1
+            ds_swizzle_b32  \t0, \va offset:0x081F
+            ds_swizzle_b32  \t1, \vb offset:0x081F
+            ds_swizzle_b32  \t2, \vc offset:0x081F
+            ds_swizzle_b32  \t3, \vd offset:0x081F
+        .elseif \stg == 2
+            ds_swizzle_b32  \t0, \va offset:0x101F
+            ds_swizzle_b32  \t1, \vb offset:0x101F
+            ds_swizzle_b32  \t2, \vc offset:0x101F
+            ds_swizzle_b32  \t3, \vd offset:0x101F
+        .else
+            ds_swizzle_b32  \t0, \va offset:0x201F
+            ds_swizzle_b32  \t1, \vb offset:0x201F
+            ds_swizzle_b32  \t2, \vc offset:0x201F
+            ds_swizzle_b32  \t3, \vd offset:0x201F
+        .endif
+        v_lshlrev_b32   \t_a, (31 - \stg), v0
+        v_and_b32       \t_a, 0x80000000, \t_a
+        s_waitcnt       lgkmcnt(0)
+        v_xor_b32       \va, \va, \t_a
+        v_xor_b32       \vb, \vb, \t_a
+        v_xor_b32       \vc, \vc, \t_a
+        v_xor_b32       \vd, \vd, \t_a
+        v_add_f32       \va, \va, \t0
+        v_add_f32       \vb, \vb, \t1
+        v_add_f32       \vc, \vc, \t2
+        v_add_f32       \vd, \vd, \t3
+    .endr
+
+    v_lshlrev_b32   \t_a, 27, v0
+    v_and_b32       \t_a, 0x80000000, \t_a
+    v_permlanex16_b32 \t0, \va, \s_p0, \s_p1
+    v_permlanex16_b32 \t1, \vb, \s_p0, \s_p1
+    v_permlanex16_b32 \t2, \vc, \s_p0, \s_p1
+    v_permlanex16_b32 \t3, \vd, \s_p0, \s_p1
+    v_xor_b32       \va, \va, \t_a
+    v_xor_b32       \vb, \vb, \t_a
+    v_xor_b32       \vc, \vc, \t_a
+    v_xor_b32       \vd, \vd, \t_a
+    v_add_f32       \va, \va, \t0
+    v_add_f32       \vb, \vb, \t1
+    v_add_f32       \vc, \vc, \t2
+    v_add_f32       \vd, \vd, \t3
+
+    v_add_f32       \t0, \va, \vb
+    v_sub_f32       \t1, \va, \vb
+    v_mov_b32       \va, \t0
+    v_mov_b32       \vb, \t1
+    v_add_f32       \t0, \vc, \vd
+    v_sub_f32       \t1, \vc, \vd
+    v_mov_b32       \vc, \t0
+    v_mov_b32       \vd, \t1
+
+    v_add_f32       \t0, \va, \vc
+    v_sub_f32       \t1, \va, \vc
+    v_mov_b32       \va, \t0
+    v_mov_b32       \vc, \t1
+    v_add_f32       \t0, \vb, \vd
+    v_sub_f32       \t1, \vb, \vd
+    v_mov_b32       \vb, \t0
+    v_mov_b32       \vd, \t1
+
+    v_mul_f32       \va, \s_inv, \va
+    v_mul_f32       \vb, \s_inv, \vb
+    v_mul_f32       \vc, \s_inv, \vc
+    v_mul_f32       \vd, \s_inv, \vd
+.endm
+
 ; ============================================================================
 ; 1. block_fp8_qkvg_fused_m
 ;    Fused Multi-Output (4-descriptor: Q+K+V+Gate) 128x128 Block-FP8 GEMV/GEMM!
@@ -419,8 +495,8 @@ exl3_h128_svh_swiglu_suh_m:
     s_mov_b32       s34, 0xFEDCBA98
     s_mov_b32       s35, 0x3DB504F3             ; 1 / sqrt(128)
 
-    ; 1) g = H128(gate_pre) * gate_svh
-    FUSED_WHT128    v4, v5, v6, v7, v20, v21, v22, s33, s34, s35
+    ; 1) g = H128(gate_pre) * gate_svh (batched 4-way WHT128: 4 lgkmcnt stalls vs 16!)
+    FUSED_WHT128_B4 v4, v5, v6, v7, v20, v21, v22, v23, v24, s33, s34, s35
     v_cvt_f32_f16   v12, v12
     v_cvt_f32_f16   v13, v13
     v_cvt_f32_f16   v14, v14
@@ -441,7 +517,7 @@ exl3_h128_svh_swiglu_suh_m:
     global_load_ushort v19, v2, s[30:31] offset:192
 
     ; 2) u = H128(up_pre) * up_svh
-    FUSED_WHT128    v8, v9, v10, v11, v20, v21, v22, s33, s34, s35
+    FUSED_WHT128_B4 v8, v9, v10, v11, v20, v21, v22, v23, v24, s33, s34, s35
     s_waitcnt       vmcnt(0)
     v_cvt_f32_f16   v12, v12
     v_cvt_f32_f16   v13, v13
@@ -490,7 +566,7 @@ exl3_h128_svh_swiglu_suh_m:
 
 .Lfsw_h128_out:
     ; 4) out = H128(inter * down_suh)
-    FUSED_WHT128    v4, v5, v6, v7, v20, v21, v22, s33, s34, s35
+    FUSED_WHT128_B4 v4, v5, v6, v7, v20, v21, v22, v23, v24, s33, s34, s35
     s_bitcmp1_b32   s15, 1
     s_cbranch_scc1  .Lfsw_store_f16
     global_store_dword v1, v4, s[10:11] offset:0
@@ -515,19 +591,22 @@ exl3_h128_svh_swiglu_suh_m:
 
 ; ============================================================================
 ; 3. rmsnorm_bf16w_h128_f32_m
-;    Fused RMSNorm(BF16w, eps=1e-6) + Optional H128(y * suh_f16) in 1 dispatch!
+;    Fused RMSNorm(BF16w, eps=1e-6) + Optional Single/Dual H128(y * suh_f16) in 1 dispatch!
 ;      - Writes y_norm (FP32 if !(flags&1), FP16 if flags&1) when y_norm_ptr != 0
-;      - Writes y_rot_f32 = H128(y_norm * suh_f16) when y_rot_ptr != 0
+;      - flags & 2: dual norm output — write FP32 to y_norm_ptr AND FP16 to y_rot_ptr (no H128)
+;      - flags & 4: write H128 y_rot output as packed FP16[M, D] (instead of FP32[M, D])
+;      - flags & 8: dual shared-suh H128 — suh_f16_ptr points to contiguous [gate_suh, up_suh]
+;                   (FP16[2, D]); y_rot_ptr receives [y_rot_gate (M, D), y_rot_up (M, D)]
+;                   (FP16 if flags&4, FP32 otherwise). flags=12 = fused mlp_norm + dual H128 FP16!
 ;
 ;    User SGPRs (12):
 ;      s[0:1] = x_ptr         (FP32[M, D])
 ;      s[2:3] = w_bf16_ptr    (BF16[D])
-;      s[4:5] = suh_f16_ptr   (FP16[D], ignored if y_rot_ptr == 0)
+;      s[4:5] = suh_f16_ptr   (FP16[D], or FP16[2, D] when flags&8; ignored if y_rot_ptr == 0 or flags&2)
 ;      s[6:7] = y_norm_ptr    (FP32[M, D] or FP16[M, D], may be 0)
-;      s[8:9] = y_rot_f32_ptr (FP32[M, D], may be 0)
+;      s[8:9] = y_rot_ptr     (FP32/FP16[M, D], or [2, M, D] when flags&8; may be 0)
 ;      s10    = D             (multiple of 128, e.g. 2304)
-;      s11    = (M << 16) | flags  (flags & 1: write y_norm_ptr as FP16;
-;                                   flags & 2: dual output — write FP32 to y_norm_ptr AND FP16 to y_rot_f32_ptr, no H128!)
+;      s11    = (M << 16) | flags
 ;    System SGPR: s12 = tgid_x (token m, 0..M-1)
 ;    Launch: vgprs=28, sgprs=32, user_sgprs=12, lds_bytes=0,
 ;            grid=(M, 1, 1), block=(32, 1, 1)
@@ -543,37 +622,52 @@ rmsnorm_bf16w_h128_f32_m:
     s_and_b32       s14, s11, 0xF               ; flags
 
     ; Token m byte offset: m * D * 4 B (FP32) and m * D * 2 B (FP16)
-    s_mul_i32       s15, s12, s10
-    s_lshl_b32      s16, s15, 2                 ; m * D * 4 B
-    s_add_u32       s0, s0, s16
+    s_mul_i32       s19, s12, s10
+    s_lshl_b32      s27, s19, 2                 ; m * D * 4 B
+    s_add_u32       s0, s0, s27
     s_addc_u32      s1, s1, 0
 
-    s_or_b32        s17, s6, s7                 ; has_y_norm?
-    s_cmp_eq_u32    s17, 0
+    s_or_b32        s15, s6, s7                 ; has_y_norm?
+    s_cmp_eq_u32    s15, 0
     s_cbranch_scc1  .Lrmh_no_yn
     s_bitcmp1_b32   s14, 0
     s_cbranch_scc1  .Lrmh_yn_f16
-    s_add_u32       s6, s6, s16
+    s_add_u32       s6, s6, s27
     s_addc_u32      s7, s7, 0
     s_branch        .Lrmh_no_yn
 .Lrmh_yn_f16:
-    s_lshl_b32      s18, s15, 1                 ; m * D * 2 B
-    s_add_u32       s6, s6, s18
+    s_lshl_b32      s27, s19, 1                 ; m * D * 2 B
+    s_add_u32       s6, s6, s27
     s_addc_u32      s7, s7, 0
 .Lrmh_no_yn:
 
-    s_or_b32        s19, s8, s9                 ; has_y_rot (or dual_f16 if flags&2)?
-    s_cmp_eq_u32    s19, 0
+    ; Second suh pointer (s[16:17] = suh_ptr + D * 2) for flags & 8
+    s_lshl_b32      s27, s10, 1
+    s_add_u32       s16, s4, s27
+    s_addc_u32      s17, s5, 0
+
+    s_or_b32        s18, s8, s9                 ; has_y_rot (or dual_f16 if flags&2)?
+    s_cmp_eq_u32    s18, 0
     s_cbranch_scc1  .Lrmh_no_yr
-    s_bitcmp1_b32   s14, 1
-    s_cbranch_scc1  .Lrmh_yr_f16
-    s_add_u32       s8, s8, s16
+    s_and_b32       s27, s14, 6                 ; (flags & 2) || (flags & 4) -> FP16 y_rot
+    s_cmp_eq_u32    s27, 0
+    s_cbranch_scc0  .Lrmh_yr_f16
+    s_lshl_b32      s27, s19, 2                 ; m * D * 4 B (FP32)
+    s_add_u32       s8, s8, s27
     s_addc_u32      s9, s9, 0
+    s_mul_i32       s27, s13, s10               ; M * D
+    s_lshl_b32      s27, s27, 2                 ; M * D * 4 B
+    s_add_u32       s28, s8, s27                ; y_rot_up_ptr (FP32)
+    s_addc_u32      s29, s9, 0
     s_branch        .Lrmh_no_yr
 .Lrmh_yr_f16:
-    s_lshl_b32      s18, s15, 1                 ; m * D * 2 B (FP16 dual output)
-    s_add_u32       s8, s8, s18
+    s_lshl_b32      s27, s19, 1                 ; m * D * 2 B (FP16)
+    s_add_u32       s8, s8, s27
     s_addc_u32      s9, s9, 0
+    s_mul_i32       s27, s13, s10               ; M * D
+    s_lshl_b32      s27, s27, 1                 ; M * D * 2 B
+    s_add_u32       s28, s8, s27                ; y_rot_up_ptr (FP16)
+    s_addc_u32      s29, s9, 0
 .Lrmh_no_yr:
 
     ; Pass 1: vectorized dwordx4 sum(x^2) across D (multiple of 128)
@@ -608,7 +702,7 @@ rmsnorm_bf16w_h128_f32_m:
     s_mov_b32       s24, 0xFEDCBA98
     s_mov_b32       s25, 0x3DB504F3             ; 1/sqrt(128)
 
-    ; Pass 2: per 128-elem block, compute y_norm, optionally store y_norm, optionally H128(y_norm*suh) & store!
+    ; Pass 2: per 128-elem block, compute y_norm, optionally store y_norm, optionally single/dual H128!
     s_mov_b32       s20, 0                      ; off_f32
     s_mov_b32       s26, 0                      ; off_16 (w_bf16 / suh_f16 / y_f16)
 .Lrmh_p2:
@@ -622,7 +716,7 @@ rmsnorm_bf16w_h128_f32_m:
     global_load_ushort v9,  v11, s[2:3] offset:64
     global_load_ushort v12, v11, s[2:3] offset:128
     global_load_ushort v13, v11, s[2:3] offset:192
-    s_cmp_eq_u32    s19, 0
+    s_cmp_eq_u32    s18, 0
     s_cbranch_scc1  .Lrmh_no_suh_ld
     s_bitcmp1_b32   s14, 1                      ; dual_f16 mode skips suh load!
     s_cbranch_scc1  .Lrmh_no_suh_ld
@@ -647,7 +741,7 @@ rmsnorm_bf16w_h128_f32_m:
     v_mul_f32       v7, v7, v13
 
     ; Store y_norm if y_norm_ptr != 0
-    s_cmp_eq_u32    s17, 0
+    s_cmp_eq_u32    s15, 0
     s_cbranch_scc1  .Lrmh_st_rot
     s_bitcmp1_b32   s14, 0
     s_cbranch_scc1  .Lrmh_st_f16
@@ -667,9 +761,9 @@ rmsnorm_bf16w_h128_f32_m:
     global_store_short v11, v21, s[6:7] offset:192
 
 .Lrmh_st_rot:
-    s_cmp_eq_u32    s19, 0
+    s_cmp_eq_u32    s18, 0
     s_cbranch_scc1  .Lrmh_p2_next
-    s_bitcmp1_b32   s14, 1                      ; dual_f16 mode: write FP16 to s[8:9]
+    s_bitcmp1_b32   s14, 1                      ; dual_f16 mode: write FP16 y_norm to s[8:9]
     s_cbranch_scc0  .Lrmh_do_h128
     v_cvt_f16_f32   v18, v4
     v_cvt_f16_f32   v19, v5
@@ -680,7 +774,21 @@ rmsnorm_bf16w_h128_f32_m:
     global_store_short v11, v20, s[8:9] offset:128
     global_store_short v11, v21, s[8:9] offset:192
     s_branch        .Lrmh_p2_next
+
 .Lrmh_do_h128:
+    ; If flags & 8 (dual shared-suh): save y_norm -> v[22:25] and prefetch up_suh -> v8,v9,v12,v13!
+    s_bitcmp1_b32   s14, 3
+    s_cbranch_scc0  .Lrmh_h128_g
+    v_mov_b32       v22, v4
+    v_mov_b32       v23, v5
+    v_mov_b32       v24, v6
+    v_mov_b32       v25, v7
+    global_load_ushort v8,  v11, s[16:17] offset:0
+    global_load_ushort v9,  v11, s[16:17] offset:64
+    global_load_ushort v12, v11, s[16:17] offset:128
+    global_load_ushort v13, v11, s[16:17] offset:192
+
+.Lrmh_h128_g:
     v_cvt_f32_f16   v14, v14
     v_cvt_f32_f16   v15, v15
     v_cvt_f32_f16   v16, v16
@@ -689,11 +797,53 @@ rmsnorm_bf16w_h128_f32_m:
     v_mul_f32       v5, v5, v15
     v_mul_f32       v6, v6, v16
     v_mul_f32       v7, v7, v17
-    FUSED_WHT128    v4, v5, v6, v7, v18, v19, v20, s23, s24, s25
+    FUSED_WHT128_B4 v4, v5, v6, v7, v18, v19, v20, v21, v26, s23, s24, s25
+    s_bitcmp1_b32   s14, 2                      ; flags & 4 -> FP16 y_rot store
+    s_cbranch_scc1  .Lrmh_g_st_f16
     global_store_dword v10, v4, s[8:9] offset:0
     global_store_dword v10, v5, s[8:9] offset:128
     global_store_dword v10, v6, s[8:9] offset:256
     global_store_dword v10, v7, s[8:9] offset:384
+    s_branch        .Lrmh_check_u
+.Lrmh_g_st_f16:
+    v_cvt_f16_f32   v18, v4
+    v_cvt_f16_f32   v19, v5
+    v_cvt_f16_f32   v20, v6
+    v_cvt_f16_f32   v21, v7
+    global_store_short v11, v18, s[8:9] offset:0
+    global_store_short v11, v19, s[8:9] offset:64
+    global_store_short v11, v20, s[8:9] offset:128
+    global_store_short v11, v21, s[8:9] offset:192
+
+.Lrmh_check_u:
+    s_bitcmp1_b32   s14, 3
+    s_cbranch_scc0  .Lrmh_p2_next
+    s_waitcnt       vmcnt(0)                    ; up_suh loads overlapped with gate WHT128!
+    v_cvt_f32_f16   v8,  v8
+    v_cvt_f32_f16   v9,  v9
+    v_cvt_f32_f16   v12, v12
+    v_cvt_f32_f16   v13, v13
+    v_mul_f32       v22, v22, v8
+    v_mul_f32       v23, v23, v9
+    v_mul_f32       v24, v24, v12
+    v_mul_f32       v25, v25, v13
+    FUSED_WHT128_B4 v22, v23, v24, v25, v18, v19, v20, v21, v26, s23, s24, s25
+    s_bitcmp1_b32   s14, 2
+    s_cbranch_scc1  .Lrmh_u_st_f16
+    global_store_dword v10, v22, s[28:29] offset:0
+    global_store_dword v10, v23, s[28:29] offset:128
+    global_store_dword v10, v24, s[28:29] offset:256
+    global_store_dword v10, v25, s[28:29] offset:384
+    s_branch        .Lrmh_p2_next
+.Lrmh_u_st_f16:
+    v_cvt_f16_f32   v18, v22
+    v_cvt_f16_f32   v19, v23
+    v_cvt_f16_f32   v20, v24
+    v_cvt_f16_f32   v21, v25
+    global_store_short v11, v18, s[28:29] offset:0
+    global_store_short v11, v19, s[28:29] offset:64
+    global_store_short v11, v20, s[28:29] offset:128
+    global_store_short v11, v21, s[28:29] offset:192
 
 .Lrmh_p2_next:
     s_add_u32       s20, s20, 512

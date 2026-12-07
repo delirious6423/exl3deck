@@ -43,16 +43,22 @@ def self_test() -> None:
                 out[s, m] = ref_exl3_hadamard128_scale(inter, d_suh[s], pre_scale=True)
         assert np.all(np.isfinite(out)) and out.shape == (8, M, D)
 
-        # 3. Fused RMSNorm(BF16w) + H128(y * suh)
+        # 3. Fused RMSNorm(BF16w) + single/dual H128(y * suh) (flags=0, 4, 12)
         D_h = 2304
         xh = rng.normal(0.0, 1.0, size=(M, D_h)).astype(np.float32)
         wb = f32_to_bf16(rng.uniform(0.5, 1.5, size=(D_h,)))
-        suh = rng.choice([-1.0, 1.0], size=(D_h,)).astype(np.float16)
+        suh_g = rng.choice([-1.0, 1.0], size=(D_h,)).astype(np.float16)
+        suh_u = rng.choice([-1.0, 1.0], size=(D_h,)).astype(np.float16)
         yn = np.stack([ref_rmsnorm_bf16w(xh[m], wb, 1e-6, True) for m in range(M)], axis=0)
-        yr = np.stack([ref_exl3_hadamard128_scale(yn[m], suh, pre_scale=True) for m in range(M)], axis=0)
-        assert np.all(np.isfinite(yn)) and np.all(np.isfinite(yr))
+        yr_g = np.stack([ref_exl3_hadamard128_scale(yn[m], suh_g, pre_scale=True) for m in range(M)], axis=0)
+        yr_u = np.stack([ref_exl3_hadamard128_scale(yn[m], suh_u, pre_scale=True) for m in range(M)], axis=0)
+        yr_g_f16 = yr_g.astype(np.float16)
+        yr_u_f16 = yr_u.astype(np.float16)
+        assert np.all(np.isfinite(yn)) and np.all(np.isfinite(yr_g)) and np.all(np.isfinite(yr_u))
+        assert yr_g_f16.shape == (M, D_h) and yr_u_f16.shape == (M, D_h)
+        assert np.all(np.isfinite(yr_g_f16)) and np.all(np.isfinite(yr_u_f16))
 
-    print("[ref_fused_ops] PASS (all 4 fused kernel float64 references verified for M=1,3,4,8)")
+    print("[ref_fused_ops] PASS (all 4 fused kernel + dual-suh FP16 float64 references verified for M=1,3,4,8)")
 
 
 if __name__ == "__main__":

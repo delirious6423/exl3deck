@@ -604,7 +604,8 @@ nvfp4_gemm_m:
     s_cmp_eq_u32    s11, 0
     s_cbranch_scc1  .Lnvm_exit
 
-    ; Build 256-entry pair-of-FP4 -> f16vec2 LUT in 1 KB LDS (128 threads x 2 iters!)
+    ; Build 256-entry pair-of-FP4 -> f16vec2 LUT in LDS[0..1023] AND
+    ; 256-entry FP8-scale -> f16vec2(sc, sc) LUT in LDS[1024..2047] (128 threads x 2 iters!)
     s_mov_b32       s14, 0
 .Lnvm_lut_init:
     v_add_nc_u32    v24, s14, v0
@@ -615,6 +616,9 @@ nvfp4_gemm_m:
     v_cvt_pkrtz_f16_f32 v26, v26, v27
     v_lshlrev_b32   v25, 2, v24
     ds_write_b32    v25, v26
+    NVFP4_DECODE_FP8_FAST v26, v24, v28, v29
+    v_cvt_pkrtz_f16_f32 v26, v26, v26
+    ds_write_b32    v25, v26 offset:1024
     s_add_u32       s14, s14, 128
     s_cmp_lt_u32    s14, 256
     s_cbranch_scc1  .Lnvm_lut_init
@@ -730,16 +734,16 @@ nvfp4_gemm_m:
     NVFP4M_DECODE_ROW v26, v12, v13, v14, v15
     NVFP4M_DECODE_ROW v27, v16, v17, v18, v19
 
-    ; Now wait for sc0..sc3 and decode to packed f16vec2(sc, sc) in v[20:23] while LDS reads finish!
+    ; Now wait for sc0..sc3 and look up f16vec2(sc, sc) from LDS[1024..2047] in parallel with weight LDS reads!
     s_waitcnt       vmcnt(0)
-    NVFP4_DECODE_FP8_FAST v25, v20, v0, v24
-    v_cvt_pkrtz_f16_f32   v20, v25, v25
-    NVFP4_DECODE_FP8_FAST v25, v21, v0, v24
-    v_cvt_pkrtz_f16_f32   v21, v25, v25
-    NVFP4_DECODE_FP8_FAST v25, v22, v0, v24
-    v_cvt_pkrtz_f16_f32   v22, v25, v25
-    NVFP4_DECODE_FP8_FAST v25, v23, v0, v24
-    v_cvt_pkrtz_f16_f32   v23, v25, v25
+    v_lshlrev_b32   v20, 2, v20
+    ds_read_b32     v20, v20 offset:1024
+    v_lshlrev_b32   v21, 2, v21
+    ds_read_b32     v21, v21 offset:1024
+    v_lshlrev_b32   v22, 2, v22
+    ds_read_b32     v22, v22 offset:1024
+    v_lshlrev_b32   v23, 2, v23
+    ds_read_b32     v23, v23 offset:1024
 
     ; Single-add pointer stepping if another chunk follows
     s_add_u32       s34, s34, 16
@@ -1083,7 +1087,7 @@ nvfp4_gate_up_swiglu_f16_m:
     s_cmp_eq_u32    s40, 0
     s_cbranch_scc1  .Lnvs_exit
 
-    ; Build 256-entry pair-of-FP4 -> f16vec2 LUT in 1 KB LDS (128 threads x 2 iters!)
+    ; Build 256-entry pair-of-FP4 LUT in LDS[0..1023] + FP8-scale LUT in LDS[1024..2047] (128 threads x 2 iters!)
     s_mov_b32       s42, 0
 .Lnvs_lut_init:
     v_add_nc_u32    v24, s42, v0
@@ -1094,6 +1098,9 @@ nvfp4_gate_up_swiglu_f16_m:
     v_cvt_pkrtz_f16_f32 v26, v26, v27
     v_lshlrev_b32   v25, 2, v24
     ds_write_b32    v25, v26
+    NVFP4_DECODE_FP8_FAST v26, v24, v28, v29
+    v_cvt_pkrtz_f16_f32 v26, v26, v26
+    ds_write_b32    v25, v26 offset:1024
     s_add_u32       s42, s42, 128
     s_cmp_lt_u32    s42, 256
     s_cbranch_scc1  .Lnvs_lut_init
@@ -1216,14 +1223,14 @@ nvfp4_gate_up_swiglu_f16_m:
     NVFP4M_DECODE_ROW v27, v16, v17, v18, v19
 
     s_waitcnt       vmcnt(0)
-    NVFP4_DECODE_FP8_FAST v25, v20, v0, v24
-    v_cvt_pkrtz_f16_f32   v20, v25, v25
-    NVFP4_DECODE_FP8_FAST v25, v21, v0, v24
-    v_cvt_pkrtz_f16_f32   v21, v25, v25
-    NVFP4_DECODE_FP8_FAST v25, v22, v0, v24
-    v_cvt_pkrtz_f16_f32   v22, v25, v25
-    NVFP4_DECODE_FP8_FAST v25, v23, v0, v24
-    v_cvt_pkrtz_f16_f32   v23, v25, v25
+    v_lshlrev_b32   v20, 2, v20
+    ds_read_b32     v20, v20 offset:1024
+    v_lshlrev_b32   v21, 2, v21
+    ds_read_b32     v21, v21 offset:1024
+    v_lshlrev_b32   v22, 2, v22
+    ds_read_b32     v22, v22 offset:1024
+    v_lshlrev_b32   v23, 2, v23
+    ds_read_b32     v23, v23 offset:1024
 
     ; Advance shared weight/scale offsets if another chunk follows
     s_add_u32       s45, s45, 16

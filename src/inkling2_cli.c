@@ -118,8 +118,8 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     snprintf(p, sizeof(p), "%s/nvfp4_gemv.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemv", 32, 32, 11, 0, &k->k_nvfp4_gemv) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemv_4row", 40, 40, 11, 1024, &k->k_nvfp4_gemv_4row) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "nvfp4_gemm_m", 64, 48, 12, 1024, &k->k_nvfp4_gemm_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "nvfp4_gate_up_swiglu_f16_m", 64, 48, 16, 1024, &k->k_nvfp4_gate_up_swiglu_f16_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "nvfp4_gemm_m", 64, 48, 12, 2048, &k->k_nvfp4_gemm_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "nvfp4_gate_up_swiglu_f16_m", 64, 48, 16, 2048, &k->k_nvfp4_gate_up_swiglu_f16_m) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_loop_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "moe_router_top8", 32, 32, 6, 1024, &k->k_moe_router_top8) != 0) return -1;
@@ -151,7 +151,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "residual_add_f32", 32, 32, 8, 0, &k->k_residual_add_f32) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_weighted_accum_f32", 32, 32, 9, 0, &k->k_moe_weighted_accum_f32) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_weighted_reduce8_f32", 32, 32, 8, 0, &k->k_moe_weighted_reduce8_f32) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "exl3_h128_svh_reduce8_m", 32, 32, 12, 0, &k->k_exl3_h128_svh_reduce8_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_h128_svh_reduce8_m", 32, 32, 12, 4096, &k->k_exl3_h128_svh_reduce8_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "kv_cache_append_fp8", 32, 32, 13, 0, &k->k_kv_cache_append_fp8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "swiglu_softcap_f32", 32, 32, 9, 0, &k->k_swiglu_softcap_f32) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "logit_softcap_f32", 32, 32, 4, 0, &k->k_logit_softcap_f32) != 0) return -1;

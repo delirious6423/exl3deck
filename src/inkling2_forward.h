@@ -141,6 +141,10 @@ typedef struct {
     uint64_t down_suh_ptrs_va;
     uint64_t down_svh_ptrs_va;
 
+    /* Load-time verified shared gate_proj.suh & up_proj.suh (contiguous FP16[2, 2304]) */
+    uint64_t shared_gu_suh_va;
+    bool     has_shared_gu_suh;
+
     uint32_t k_bits_gate_up;
     uint32_t k_bits_down;
     uint32_t sink_logit_bits;      /* FP32 learned attention sink logit */
