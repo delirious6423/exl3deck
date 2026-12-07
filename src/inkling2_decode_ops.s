@@ -3028,10 +3028,6 @@ exl3_trellis_gemv_top8_v2:
 .macro EXL3_STEP8_K2_F16 tdw, xlo, xhi
     ds_bpermute_b32     v10, v3, \tdw
     ds_bpermute_b32     v11, v4, \tdw
-    v_pack_b32_f16      v22, \xlo, \xlo op_sel:[0,0]
-    v_pack_b32_f16      v23, \xlo, \xlo op_sel:[1,1]
-    v_pack_b32_f16      v25, \xhi, \xhi op_sel:[0,0]
-    v_pack_b32_f16      v31, \xhi, \xhi op_sel:[1,1]
     s_waitcnt           lgkmcnt(0)
     s_setprio           PRIO_COMPUTE
     v_alignbit_b32      v1,  v11, v10, v2
@@ -3060,10 +3056,10 @@ exl3_trellis_gemv_top8_v2:
     v_xor_b32           v36, s22, v36
     v_xor_b32           v37, s22, v37
     v_xor_b32           v38, s22, v38
-    v_dot2_f32_f16      v17, v15, v31, v17
-    v_dot2_f32_f16      v16, v37, v31, v16
-    v_dot2_f32_f16      v17, v36, v25, v17
-    v_dot2_f32_f16      v16, v38, v25, v16
+    v_dot2_f32_f16      v17, v15, \xhi, v17 op_sel:[0,1,0] op_sel_hi:[1,1,0]
+    v_dot2_f32_f16      v16, v37, \xhi, v16 op_sel:[0,1,0] op_sel_hi:[1,1,0]
+    v_dot2_f32_f16      v17, v36, \xhi, v17 op_sel:[0,0,0] op_sel_hi:[1,0,0]
+    v_dot2_f32_f16      v16, v38, \xhi, v16 op_sel:[0,0,0] op_sel_hi:[1,0,0]
 
     v_bfe_u32           v13, v1, 4, 16
     v_bfe_u32           v29, v1, 6, 16
@@ -3089,20 +3085,16 @@ exl3_trellis_gemv_top8_v2:
     v_xor_b32           v36, s22, v36
     v_xor_b32           v37, s22, v37
     v_xor_b32           v38, s22, v38
-    v_dot2_f32_f16      v17, v15, v23, v17
-    v_dot2_f32_f16      v16, v37, v23, v16
-    v_dot2_f32_f16      v17, v36, v22, v17
-    v_dot2_f32_f16      v16, v38, v22, v16
+    v_dot2_f32_f16      v17, v15, \xlo, v17 op_sel:[0,1,0] op_sel_hi:[1,1,0]
+    v_dot2_f32_f16      v16, v37, \xlo, v16 op_sel:[0,1,0] op_sel_hi:[1,1,0]
+    v_dot2_f32_f16      v17, v36, \xlo, v17 op_sel:[0,0,0] op_sel_hi:[1,0,0]
+    v_dot2_f32_f16      v16, v38, \xlo, v16 op_sel:[0,0,0] op_sel_hi:[1,0,0]
     s_setprio           0
 .endm
 
 .macro EXL3_STEP8_K3_F16 tdw, xlo, xhi
     ds_bpermute_b32     v10, v3, \tdw
     ds_bpermute_b32     v11, v4, \tdw
-    v_pack_b32_f16      v22, \xlo, \xlo op_sel:[0,0]
-    v_pack_b32_f16      v23, \xlo, \xlo op_sel:[1,1]
-    v_pack_b32_f16      v25, \xhi, \xhi op_sel:[0,0]
-    v_pack_b32_f16      v31, \xhi, \xhi op_sel:[1,1]
     s_waitcnt           lgkmcnt(0)
     s_setprio           PRIO_COMPUTE
     v_alignbit_b32      v1,  v11, v10, v2
@@ -3133,10 +3125,10 @@ exl3_trellis_gemv_top8_v2:
     v_xor_b32           v36, s22, v36
     v_xor_b32           v37, s22, v37
     v_xor_b32           v38, s22, v38
-    v_dot2_f32_f16      v17, v15, v31, v17
-    v_dot2_f32_f16      v16, v37, v31, v16
-    v_dot2_f32_f16      v17, v36, v25, v17
-    v_dot2_f32_f16      v16, v38, v25, v16
+    v_dot2_f32_f16      v17, v15, \xhi, v17 op_sel:[0,1,0] op_sel_hi:[1,1,0]
+    v_dot2_f32_f16      v16, v37, \xhi, v16 op_sel:[0,1,0] op_sel_hi:[1,1,0]
+    v_dot2_f32_f16      v17, v36, \xhi, v17 op_sel:[0,0,0] op_sel_hi:[1,0,0]
+    v_dot2_f32_f16      v16, v38, \xhi, v16 op_sel:[0,0,0] op_sel_hi:[1,0,0]
 
     v_bfe_u32           v13, v1, 6, 16
     v_bfe_u32           v29, v1, 9, 16
@@ -3162,10 +3154,10 @@ exl3_trellis_gemv_top8_v2:
     v_xor_b32           v36, s22, v36
     v_xor_b32           v37, s22, v37
     v_xor_b32           v38, s22, v38
-    v_dot2_f32_f16      v17, v15, v23, v17
-    v_dot2_f32_f16      v16, v37, v23, v16
-    v_dot2_f32_f16      v17, v36, v22, v17
-    v_dot2_f32_f16      v16, v38, v22, v16
+    v_dot2_f32_f16      v17, v15, \xlo, v17 op_sel:[0,1,0] op_sel_hi:[1,1,0]
+    v_dot2_f32_f16      v16, v37, \xlo, v16 op_sel:[0,1,0] op_sel_hi:[1,1,0]
+    v_dot2_f32_f16      v17, v36, \xlo, v17 op_sel:[0,0,0] op_sel_hi:[1,0,0]
+    v_dot2_f32_f16      v16, v38, \xlo, v16 op_sel:[0,0,0] op_sel_hi:[1,0,0]
     s_setprio           0
 .endm
 
