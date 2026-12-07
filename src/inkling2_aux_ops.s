@@ -2932,8 +2932,16 @@ flash_attn_swa_gqa_rel_splitk:
 flash_attn_rel_merge_splitk:
     s_cmp_lt_u32    s11, 24
     s_cbranch_scc0  .Lfam_exit
-    s_lshr_b32      s24, s10, 31                ; out_is_f16 (bit 31 of S_splits)
-    s_and_b32       s10, s10, 0x7FFFFFFF        ; S_splits
+    s_lshr_b32      s24, s10, 31                ; out_is_f16 (bit 31 of s10)
+    s_bfe_u32       s25, s10, (15 << 16) | 16   ; M_batch (bits [30:16]; 0 or 1 => M=1)
+    s_and_b32       s10, s10, 0xFFFF            ; S_splits (bits [15:0])
+    s_cmp_gt_u32    s25, 1
+    s_cbranch_scc0  .Lfam_m0
+    s_cmp_lt_u32    s12, s25                    ; s12 = tgid_y (auto-enabled when grid_y > 1)
+    s_cbranch_scc0  .Lfam_exit
+    s_mul_i32       s14, s12, 24
+    s_add_u32       s11, s11, s14               ; flat_q = m * 24 + q_head
+.Lfam_m0:
 
     ; Load dynamic sink logit sink[q_head] -> s12 (m_acc), s13 = 1.0 (l_acc)
     s_lshl_b32      s14, s11, 2                 ; q_head * 4 B
@@ -5857,164 +5865,30 @@ sconv4_static_res_m:
 
 
 ; ============================================================================
-; 32. flash_attn_swa_gqa_rel_3q_tree_splitk
-;     P1 32K Split-K GQA-3 Tree-Attention (Phase 1: Prefix KV [start_pos .. base_seq)):
-;       Uses 2-token KV unroll + s_load_dwordx4 + packed FP16 v_dot2_f32_f16 V-accum!
-;       Writes partial_out[m, q_head, split_id, 128] & partial_ml[m, q_head, split_id, 2].
-;
-;     User SGPRs (16):
-;       s[0:1]   = Q_ptr           (FP32[M, 24, 128])
-;       s[2:3]   = K_cache_ptr     (FP8[8, max_seq, 128])
-;       s[4:5]   = V_cache_ptr     (FP8[8, max_seq, 128])
-;       s[6:7]   = KV_sc_ptr       (FP32[8, max_seq, 2])
-;       s[8:9]   = rel_bias_ptr    (FP32[M, 24, 1024], may be 0)
-;       s[10:11] = partial_out_ptr (FP32[M, 24, S_splits, 128])
-;       s[12:13] = partial_ml_ptr  (FP32[M, 24, S_splits, 2])
-;       s[14:15] = extra_ptr       (44 B in 64 B slot: same 40 B tree struct + u32 S_splits at +40!)
-;     System SGPRs: s16 = tgid_x (kv_head 0..7), s17 = tgid_y (split_id 0..S_splits-1),
-;                   s18 = tgid_z (tree node m 0..M-1)
-;     Launch: vgprs=40, sgprs=72, user_sgprs=16, lds_bytes=1024, needs_tgid_y=true,
-;             grid=(8, S_splits, M), block=(32, 1, 1)  (note: grid_z > 1 auto-enables tgid_z!)
+; Cooperative 8-Wave Bc=8 LDS-Tiled KV Decode & Attention Macro (lds_bytes=5632)
+;   LDS layout:
+;     [0 .. 1023]    : 256-entry FP8->FP16 LUT (32-bit zero-extended slots, matches FAR3Q_COMPUTE)
+;     [1024 .. 3071] : K_tile[8][128] packed f16vec2 x2 (256 B/tok, 8 B/lane, conflict-free)
+;     [3072 .. 5119] : V_tile[8][128] packed f16vec2 x2 (256 B/tok, 8 B/lane, conflict-free)
+;     [5120 .. 5183] : scales[8] = (k_sc, v_sc) FP32 pairs (64 B)
+;   All 8 waves cooperate on KV load/decode + barriers; active waves compute 4 pairs (b=0,2,4,6)
+;   using conflict-free ds_read_b64 + v_perm_b32 + v_dot2_f32_f16 + overlapped rel_bias!
 ; ============================================================================
-.globl flash_attn_swa_gqa_rel_3q_tree_splitk
-.p2align 8
-.type flash_attn_swa_gqa_rel_3q_tree_splitk,@function
-
-flash_attn_swa_gqa_rel_3q_tree_splitk:
-    ; Load extra: s[20:21]=sink_ptr, s22=seq_len, s23=window, s24=max_seq, s25=M,
-    ;             s[60:61]=tree_mask_ptr, s[62:63]=tree_depth_ptr, s64=S_splits (+40)
-    s_load_dwordx4  s[20:23], s[14:15], 0
-    s_load_dwordx2  s[24:25], s[14:15], 16
-    s_load_dwordx4  s[60:63], s[14:15], 24
-    s_load_dword    s64,      s[14:15], 40
-    s_waitcnt       lgkmcnt(0)
-    s_and_b32       s25, s25, 0x7FFFFFFF        ; M
-    s_cmp_le_u32    s25, 1
-    s_cselect_b32   s26, 0, s18                 ; m
-    s_cmp_lt_u32    s26, s25
-    s_cbranch_scc0  .Lftsk_exit
-    s_cmp_lt_u32    s16, 8
-    s_cbranch_scc0  .Lftsk_exit
-    s_cmp_lt_u32    s17, s64
-    s_cbranch_scc0  .Lftsk_exit
-
-    FAR3Q_BUILD_FP16_LUT tsk
-
-    ; flat_q0 = m * 24 + kv_head * 3
-    s_mul_i32       s28, s26, 24
-    s_mul_i32       s38, s16, 3
-    s_add_u32       s28, s28, s38
-    s_lshl_b32      s29, s28, 9
-    s_add_u32       s38, s0, s29
-    s_addc_u32      s39, s1, 0
-    FAR3Q_LOAD_PACK_Q3 38, 39
-
-    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B
-
-    s_mov_b32       s30, 0xF1000000
-    s_mov_b32       s31, 0
-    s_mov_b32       s32, 0xF1000000
-    s_mov_b32       s33, 0
-    s_mov_b32       s34, 0xF1000000
-    s_mov_b32       s35, 0
-
-    ; Load depth[m] (s65)
-    s_or_b32        s38, s62, s63
-    s_cmp_eq_u32    s38, 0
-    s_cbranch_scc0  .Lftsk_ld_d
-    s_mov_b32       s65, s26
-    s_branch        .Lftsk_d_ok
-.Lftsk_ld_d:
-    s_lshl_b32      s38, s26, 1
-    s_and_b32       s39, s38, 0xFFFFFFFC
-    s_load_dword    s65, s[62:63], s39
-    s_waitcnt       lgkmcnt(0)
-    s_and_b32       s38, s26, 1
-    s_lshl_b32      s38, s38, 4
-    s_lshr_b32      s65, s65, s38
-    s_and_b32       s65, s65, 0xFFFF
-.Lftsk_d_ok:
-
-    s_cmp_ge_u32    s22, s25
-    s_cbranch_scc0  .Lftsk_store
-    s_sub_u32       s66, s22, s25               ; base_seq
-    s_add_u32       s67, s66, s65               ; pos_m = base_seq + depth[m]
-
-    ; start_pos (s68) = (window > 0 && pos_m + 1 > window) ? (pos_m + 1 - window) : 0
-    s_mov_b32       s68, 0
-    s_cmp_gt_u32    s23, 0
-    s_cbranch_scc0  .Lftsk_full
-    s_add_u32       s38, s67, 1
-    s_cmp_gt_u32    s38, s23
-    s_cbranch_scc0  .Lftsk_full
-    s_sub_u32       s68, s38, s23
-.Lftsk_full:
-
-    ; 64-bit KV cache base for kv_head = s16
-    s_mul_i32       s38, s16, s24
-    s_mul_hi_u32    s39, s16, s24
-    s_lshl_b64      s[40:41], s[38:39], 7
-    s_add_u32       s2, s2, s40
-    s_addc_u32      s3, s3, s41
-    s_add_u32       s4, s4, s40
-    s_addc_u32      s5, s5, s41
-    s_lshl_b64      s[40:41], s[38:39], 3
-    s_add_u32       s6, s6, s40
-    s_addc_u32      s7, s7, s41
-
-    s_or_b32        s42, s8, s9
-    s_lshl_b32      s40, s28, 12
-    s_add_u32       s8,  s8, s40
-    s_addc_u32      s9,  s9, 0
-    s_add_u32       s56, s8, 4096
-    s_addc_u32      s57, s9, 0
-    s_add_u32       s58, s56, 4096
-    s_addc_u32      s59, s57, 0
-    s_mov_b32       s41, 0x3FB8AA3B
-
-    ; Prefix Phase 1: [s68 .. s66) split across s64 splits -> [s37 .. s36)
-    s_cmp_lt_u32    s68, s66
-    s_cbranch_scc0  .Lftsk_tree
-    s_sub_u32       s69, s66, s68               ; total_len
-    s_add_u32       s70, s69, s64
-    s_sub_u32       s70, s70, 1
-    AUX_DIV_U32     s71, s70, s64, s38, v35, v36, ftsk_chunk
-    s_mul_i32       s38, s17, s71
-    s_add_u32       s37, s68, s38               ; t_begin
-    s_add_u32       s36, s37, s71               ; t_end (exclusive)
-    s_min_u32       s36, s36, s66
-    s_cmp_lt_u32    s37, s36
-    s_cbranch_scc0  .Lftsk_tree
-
-    ; Disable rel_bias for prefix if pos_m - (t_end - 1) >= 1024
-    s_sub_u32       s38, s67, s36
-    s_add_u32       s38, s38, 1
-    s_cmp_ge_u32    s38, 1024
-    s_cselect_b32   s42, 0, s42
-    AUX_MOD_U32     s43, s37, s24, s38, v35, v36, ftsk_slot
-
-    ; Fast 2-token KV unroll when no rel_bias
-    s_cmp_eq_u32    s42, 0
-    s_cbranch_scc0  .Lftsk_1t
-    s_add_u32       s38, s37, 1
-    s_cmp_lt_u32    s38, s36
-    s_cbranch_scc0  .Lftsk_1t
-    s_add_u32       s38, s43, 1
-    s_cmp_lt_u32    s38, s24
-    s_cbranch_scc0  .Lftsk_1t
-
-    s_setprio       1
-.Lftsk_2t_loop:
-    s_lshl_b32      s38, s43, 7
-    v_add_nc_u32    v38, s38, v1
-    global_load_dword v2, v38, s[2:3]
-    global_load_dword v4, v38, s[2:3] offset:128
-    global_load_dword v3, v38, s[4:5]
-    global_load_dword v5, v38, s[4:5] offset:128
-    s_lshl_b32      s39, s43, 3
-    s_load_dwordx4  s[44:47], s[6:7], s39
+.macro FAR3Q_COOP8_TILE s_wid, s_active, s_tblk, s_slot_blk, s_pos_m, s_b, s_perm_lo, s_perm_hi, lbl
+    ; 1. Cooperative Bc=8 load: wave w loads KV token (t_blk + w) at slot (t_slot_blk + w) % max_seq
+    s_add_u32       s38, \s_slot_blk, \s_wid
+    s_sub_u32       s39, s38, s24
+    s_cmp_ge_u32    s38, s24
+    s_cselect_b32   s38, s39, s38               ; slot_w in [0, max_seq)
+    s_lshl_b32      s39, s38, 7                 ; slot_w * 128 B
+    v_add_nc_u32    v38, s39, v1
+    global_load_dword v2, v38, s[2:3]           ; K[w]
+    global_load_dword v3, v38, s[4:5]           ; V[w]
+    s_lshl_b32      s39, s38, 3                 ; slot_w * 8 B
+    s_load_dwordx2  s[44:45], s[6:7], s39       ; (k_sc[w], v_sc[w])
     s_waitcnt       vmcnt(0) lgkmcnt(0)
 
+    ; Decode 4 K FP8 bytes -> v[24:27] and 4 V FP8 bytes -> v[28:31] via LDS[0..1023]
     v_and_b32       v24, 0xFF, v2
     v_lshlrev_b32   v24, 2, v24
     ds_read_b32     v24, v24
@@ -6027,45 +5901,6 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     v_lshrrev_b32   v27, 22, v2
     v_and_b32       v27, 0x3FC, v27
     ds_read_b32     v27, v27
-
-    v_and_b32       v28, 0xFF, v4
-    v_lshlrev_b32   v28, 2, v28
-    ds_read_b32     v28, v28
-    v_lshrrev_b32   v29, 6, v4
-    v_and_b32       v29, 0x3FC, v29
-    ds_read_b32     v29, v29
-    v_lshrrev_b32   v30, 14, v4
-    v_and_b32       v30, 0x3FC, v30
-    ds_read_b32     v30, v30
-    v_lshrrev_b32   v31, 22, v4
-    v_and_b32       v31, 0x3FC, v31
-    ds_read_b32     v31, v31
-
-    s_waitcnt       lgkmcnt(4)
-    v_lshl_or_b32   v24, v25, 16, v24
-    v_lshl_or_b32   v25, v27, 16, v26
-    v_dot2_f32_f16  v32, v6,  v24, 0
-    v_dot2_f32_f16  v32, v7,  v25, v32
-    v_dot2_f32_f16  v33, v8,  v24, 0
-    v_dot2_f32_f16  v33, v9,  v25, v33
-    v_dot2_f32_f16  v34, v10, v24, 0
-    v_dot2_f32_f16  v34, v11, v25, v34
-    v_mul_f32       v32, s44, v32
-    v_mul_f32       v33, s44, v33
-    v_mul_f32       v34, s44, v34
-
-    s_waitcnt       lgkmcnt(0)
-    v_lshl_or_b32   v28, v29, 16, v28
-    v_lshl_or_b32   v29, v31, 16, v30
-    v_dot2_f32_f16  v35, v6,  v28, 0
-    v_dot2_f32_f16  v35, v7,  v29, v35
-    v_dot2_f32_f16  v36, v8,  v28, 0
-    v_dot2_f32_f16  v36, v9,  v29, v36
-    v_dot2_f32_f16  v37, v10, v28, 0
-    v_dot2_f32_f16  v37, v11, v29, v37
-    v_mul_f32       v35, s46, v35
-    v_mul_f32       v36, s46, v36
-    v_mul_f32       v37, s46, v37
 
     v_and_b32       v28, 0xFF, v3
     v_lshlrev_b32   v28, 2, v28
@@ -6080,96 +5915,372 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     v_and_b32       v31, 0x3FC, v31
     ds_read_b32     v31, v31
 
-    v_and_b32       v24, 0xFF, v5
-    v_lshlrev_b32   v24, 2, v24
-    ds_read_b32     v24, v24
-    v_lshrrev_b32   v25, 6, v5
-    v_and_b32       v25, 0x3FC, v25
-    ds_read_b32     v25, v25
-    v_lshrrev_b32   v26, 14, v5
-    v_and_b32       v26, 0x3FC, v26
-    ds_read_b32     v26, v26
-    v_lshrrev_b32   v27, 22, v5
-    v_and_b32       v27, 0x3FC, v27
-    ds_read_b32     v27, v27
-
-    AUX_WAVE32_SUM3 v32, v33, v34, v38, v39, v2
-    AUX_WAVE32_SUM3 v35, v36, v37, v38, v39, v2
+    s_waitcnt       lgkmcnt(4)
+    v_lshl_or_b32   v24, v25, 16, v24
+    v_lshl_or_b32   v25, v27, 16, v26
+    s_lshl_b32      s38, \s_wid, 8              ; w * 256 B
+    v_lshlrev_b32   v38, 3, v0                  ; lane * 8 B
+    v_add_nc_u32    v38, s38, v38               ; w * 256 + lane * 8
+    ds_write_b64    v38, v[24:25] offset:1024
 
     s_waitcnt       lgkmcnt(0)
-    v_lshl_or_b32   v28, v24, 16, v28
-    v_lshl_or_b32   v29, v25, 16, v29
-    v_lshl_or_b32   v30, v26, 16, v30
-    v_lshl_or_b32   v31, v27, 16, v31
+    v_lshl_or_b32   v28, v29, 16, v28
+    v_lshl_or_b32   v29, v31, 16, v30
+    ds_write_b64    v38, v[28:29] offset:3072
 
-    FAR3Q_SOFTMAX_HEAD_2T v32, v35, s30, s31, v12, v13, v14, v15, tsk0
-    FAR3Q_SOFTMAX_HEAD_2T v33, v36, s32, s33, v16, v17, v18, v19, tsk1
-    FAR3Q_SOFTMAX_HEAD_2T v34, v37, s34, s35, v20, v21, v22, v23, tsk2
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s38, vcc_lo
+    s_lshl_b32      s39, \s_wid, 3              ; w * 8 B
+    v_mov_b32       v38, s39
+    v_mov_b32       v24, s44
+    v_mov_b32       v25, s45
+    ds_write_b64    v38, v[24:25] offset:5120
+    s_mov_b32       exec_lo, s38
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
 
-    s_add_u32       s43, s43, 2
-    s_cmp_ge_u32    s43, s24
-    s_cselect_b32   s43, 0, s43
-    s_add_u32       s37, s37, 2
-    s_add_u32       s38, s37, 1
-    s_cmp_lt_u32    s38, s36
-    s_cbranch_scc0  .Lftsk_2t_done
-    s_add_u32       s38, s43, 1
-    s_cmp_lt_u32    s38, s24
-    s_cbranch_scc1  .Lftsk_2t_loop
+    ; 2. Active waves consume all 4 pairs (b = 0, 2, 4, 6) from conflict-free LDS
+    s_cmp_eq_u32    \s_active, 0
+    s_cbranch_scc1  .Lcoop8_end_\lbl
 
-.Lftsk_2t_done:
-    s_cmp_lt_u32    s37, s36
-    s_cbranch_scc0  .Lftsk_tree
+    s_mov_b32       \s_b, 0
+.Lcoop8_pair_\lbl:
+    ; Broadcast (k_sc0, v_sc0, k_sc1, v_sc1) from LDS[5120 + b*8]
+    s_lshl_b32      s38, \s_b, 3
+    v_mov_b32       v38, s38
+    ds_read_b128    v[24:27], v38 offset:5120
 
-.Lftsk_1t:
+    ; Load K[b] -> v[2:3] and K[b+1] -> v[4:5] (conflict-free ds_read_b64)
+    s_lshl_b32      s38, \s_b, 8                ; b * 256 B
+    v_lshlrev_b32   v38, 3, v0                  ; lane * 8 B
+    v_add_nc_u32    v38, s38, v38               ; b * 256 + lane * 8
+    ds_read_b64     v[2:3], v38 offset:1024
+    ds_read_b64     v[4:5], v38 offset:1280
+
+    ; Overlapped rel_bias loads (when s42 != 0)
+    s_cmp_eq_u32    s42, 0
+    s_cbranch_scc1  .Lcoop8_norb_ld_\lbl
+    s_add_u32       s39, \s_tblk, \s_b          ; t0 = t_blk + b
+    s_sub_u32       s54, \s_pos_m, s39          ; dist0 = pos_m - t0 (>= 1)
+    s_cmp_lt_u32    s54, 1024
+    s_cbranch_scc0  .Lcoop8_rb_hi_\lbl
+    s_sub_u32       s54, s54, 1                 ; dist1 = dist0 - 1
+    s_lshl_b32      s54, s54, 2                 ; dist1 * 4 B
+    s_add_u32       s55, s54, 4                 ; dist0 * 4 B
+    s_load_dword    s48, s[8:9],   s54          ; rb0[dist1]
+    s_load_dword    s49, s[8:9],   s55          ; rb0[dist0]
+    s_load_dword    s50, s[56:57], s54          ; rb1[dist1]
+    s_load_dword    s51, s[56:57], s55          ; rb1[dist0]
+    s_load_dword    s52, s[58:59], s54          ; rb2[dist1]
+    s_load_dword    s53, s[58:59], s55          ; rb2[dist0]
+    s_branch        .Lcoop8_norb_ld_\lbl
+.Lcoop8_rb_hi_\lbl:
+    s_mov_b32       s48, 0
+    s_mov_b32       s49, 0
+    s_mov_b32       s50, 0
+    s_mov_b32       s51, 0
+    s_mov_b32       s52, 0
+    s_mov_b32       s53, 0
+    s_cmp_eq_u32    s54, 1024                   ; rare boundary: dist0==1024, dist1==1023
+    s_cbranch_scc0  .Lcoop8_norb_ld_\lbl
+    s_mov_b32       s54, 4092                   ; 1023 * 4 B
+    s_load_dword    s48, s[8:9],   s54
+    s_load_dword    s50, s[56:57], s54
+    s_load_dword    s52, s[58:59], s54
+.Lcoop8_norb_ld_\lbl:
+    s_waitcnt       lgkmcnt(0)
+    v_readfirstlane_b32 s44, v24
+    v_readfirstlane_b32 s45, v25
+    v_readfirstlane_b32 s46, v26
+    v_readfirstlane_b32 s47, v27
+
+    ; Q·K[b] and Q·K[b+1] via packed FP16 v_dot2_f32_f16
+    v_dot2_f32_f16  v32, v6,  v2, 0
+    v_dot2_f32_f16  v32, v7,  v3, v32
+    v_dot2_f32_f16  v33, v8,  v2, 0
+    v_dot2_f32_f16  v33, v9,  v3, v33
+    v_dot2_f32_f16  v34, v10, v2, 0
+    v_dot2_f32_f16  v34, v11, v3, v34
+    v_mul_f32       v32, s44, v32
+    v_mul_f32       v33, s44, v33
+    v_mul_f32       v34, s44, v34
+
+    v_dot2_f32_f16  v35, v6,  v4, 0
+    v_dot2_f32_f16  v35, v7,  v5, v35
+    v_dot2_f32_f16  v36, v8,  v4, 0
+    v_dot2_f32_f16  v36, v9,  v5, v36
+    v_dot2_f32_f16  v37, v10, v4, 0
+    v_dot2_f32_f16  v37, v11, v5, v37
+    v_mul_f32       v35, s46, v35
+    v_mul_f32       v36, s46, v36
+    v_mul_f32       v37, s46, v37
+
+    ; Issue V[b] & V[b+1] LDS reads BEFORE 6-head DPP reduction (100% latency hidden!)
+    ds_read_b64     v[2:3], v38 offset:3072
+    ds_read_b64     v[4:5], v38 offset:3328
+
+    AUX_WAVE32_SUM3 v32, v33, v34, v24, v25, v26
+    AUX_WAVE32_SUM3 v35, v36, v37, v24, v25, v26
+    s_cmp_eq_u32    s42, 0
+    s_cbranch_scc1  .Lcoop8_norb_add_\lbl
+    v_add_f32       v32, s49, v32
+    v_add_f32       v33, s51, v33
+    v_add_f32       v34, s53, v34
+    v_add_f32       v35, s48, v35
+    v_add_f32       v36, s50, v36
+    v_add_f32       v37, s52, v37
+.Lcoop8_norb_add_\lbl:
+    s_waitcnt       lgkmcnt(0)
+    ; Transpose V[b] (v[2:3]) & V[b+1] (v[4:5]) into 4 f16vec2 pairs (V0[k], V1[k]) in v[28:31]
+    v_perm_b32      v28, v4, v2, \s_perm_lo
+    v_perm_b32      v29, v4, v2, \s_perm_hi
+    v_perm_b32      v30, v5, v3, \s_perm_lo
+    v_perm_b32      v31, v5, v3, \s_perm_hi
+
+    FAR3Q_SOFTMAX_HEAD_2T v32, v35, s30, s31, v12, v13, v14, v15, \lbl\()_h0
+    FAR3Q_SOFTMAX_HEAD_2T v33, v36, s32, s33, v16, v17, v18, v19, \lbl\()_h1
+    FAR3Q_SOFTMAX_HEAD_2T v34, v37, s34, s35, v20, v21, v22, v23, \lbl\()_h2
+
+    s_add_u32       \s_b, \s_b, 2
+    s_cmp_lt_u32    \s_b, 8
+    s_cbranch_scc1  .Lcoop8_pair_\lbl
+
+.Lcoop8_end_\lbl:
+    s_barrier
+.endm
+
+
+; ============================================================================
+; 32. flash_attn_swa_gqa_rel_3q_tree_splitk
+;     Shared-Prefix 8-Wave Bc=8 Cooperative LDS Split-K GQA-3 Tree-Attention!
+;     Handles BOTH SWA (window=1024) AND Full-Attn (window=0) for M=1..16:
+;       - 8 waves/WG = 8 tree nodes (m0..m0+7) sharing ONE cooperative Bc=8 decoded
+;         packed-FP16 KV tile in LDS -> 4-8x less prefix KV DRAM bandwidth!
+;       - Split 0 also finishes each node's tiny SWA left fringe (< M tokens) and
+;         Phase 2 intra-tree ancestors/self (tree_mask + tree_depth + rel_bias).
+;       - Writes partial_out[m, q_head, split_id, 128] & partial_ml[m, q_head, split_id, 2]
+;         for batched flash_attn_rel_merge_splitk (grid=(24, M, 1))!
+;     Launch: vgprs=40, sgprs=80, user_sgprs=16, lds_bytes=5632, needs_tgid_y=true,
+;             grid=(8, S_splits, (M + 7) / 8), block=(256, 1, 1)
+; ============================================================================
+.globl flash_attn_swa_gqa_rel_3q_tree_splitk
+.p2align 8
+.type flash_attn_swa_gqa_rel_3q_tree_splitk,@function
+
+flash_attn_swa_gqa_rel_3q_tree_splitk:
+    ; Load extra: s[20:21]=sink_ptr, s22=seq_len, s23=window, s24=max_seq, s25=M,
+    ;             s[60:61]=tree_mask_ptr, s[62:63]=tree_depth_ptr, s64=S_splits (+40)
+    s_load_dwordx4  s[20:23], s[14:15], 0
+    s_load_dwordx2  s[24:25], s[14:15], 16
+    s_load_dwordx4  s[60:63], s[14:15], 24
+    s_load_dword    s64,      s[14:15], 40
+    s_waitcnt       lgkmcnt(0)
+    s_and_b32       s25, s25, 0x7FFFFFFF        ; M
+    s_cmp_lt_u32    s16, 8
+    s_cbranch_scc0  .Lftsk_exit
+    s_cmp_lt_u32    s17, s64
+    s_cbranch_scc0  .Lftsk_exit
+
+    ; 256 threads build 1 KB FP8->FP16 LUT in LDS[0..1023] in 1 single iteration!
+    v_mov_b32       v35, v0
+    AUX_DECODE_FP8  v36, v35, v37, v28
+    v_cvt_f16_f32   v36, v36
+    v_and_b32       v36, 0xFFFF, v36
+    v_lshlrev_b32   v37, 2, v35
+    ds_write_b32    v37, v36
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; Split thread id -> wave_id (s69 in 0..7) & lane (v0 in 0..31)
+    v_lshrrev_b32   v35, 5, v0
+    v_readfirstlane_b32 s69, v35                ; wave_id (0..7)
+    v_and_b32       v0, 31, v0                  ; lane (0..31)
+    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B
+
+    ; m_blk = (M <= 8) ? 0 : tgid_z (grid_z > 1 auto-enables s18!)
+    s_cmp_le_u32    s25, 8
+    s_cselect_b32   s38, 0, s18
+    s_lshl_b32      s38, s38, 3
+    s_add_u32       s26, s38, s69               ; m = m_blk * 8 + wave_id
+    s_cmp_lt_u32    s26, s25
+    s_cselect_b32   s70, 1, 0                   ; active = (m < M) ? 1 : 0
+
+    ; Initialize online-softmax state
+    s_mov_b32       s30, 0xF1000000
+    s_mov_b32       s31, 0
+    s_mov_b32       s32, 0xF1000000
+    s_mov_b32       s33, 0
+    s_mov_b32       s34, 0xF1000000
+    s_mov_b32       s35, 0
+    s_mov_b32       s41, 0x3FB8AA3B             ; log2(e)
+    s_mov_b32       s76, 0x05040100             ; v_perm_b32 lo
+    s_mov_b32       s77, 0x07060302             ; v_perm_b32 hi
+
+    ; 64-bit KV cache base for kv_head = s16 (all waves need this for cooperative loads!)
+    s_mul_i32       s38, s16, s24
+    s_mul_hi_u32    s39, s16, s24
+    s_lshl_b64      s[40:41], s[38:39], 7
+    s_add_u32       s2, s2, s40
+    s_addc_u32      s3, s3, s41
+    s_add_u32       s4, s4, s40
+    s_addc_u32      s5, s5, s41
+    s_lshl_b64      s[40:41], s[38:39], 3
+    s_add_u32       s6, s6, s40
+    s_addc_u32      s7, s7, s41
+    s_mov_b32       s41, 0x3FB8AA3B             ; restore log2(e)
+
+    ; Active waves load Q[m], depth[m], and rel_bias bases
+    s_mov_b32       s42, 0
+    s_mov_b32       s65, 0
+    s_mov_b32       s67, 0
+    s_mov_b32       s68, 0
+    s_cmp_eq_u32    s70, 0
+    s_cbranch_scc1  .Lftsk_q_done
+
+    s_mul_i32       s28, s26, 24
+    s_mul_i32       s38, s16, 3
+    s_add_u32       s28, s28, s38               ; flat_q0 = m * 24 + kv_head * 3
+    s_lshl_b32      s29, s28, 9
+    s_add_u32       s38, s0, s29
+    s_addc_u32      s39, s1, 0
+    FAR3Q_LOAD_PACK_Q3 38, 39
+
+    s_or_b32        s42, s8, s9
+    s_lshl_b32      s40, s28, 12
+    s_add_u32       s8,  s8, s40
+    s_addc_u32      s9,  s9, 0
+    s_add_u32       s56, s8, 4096
+    s_addc_u32      s57, s9, 0
+    s_add_u32       s58, s56, 4096
+    s_addc_u32      s59, s57, 0
+
+    ; Load depth[m] -> s65
+    s_or_b32        s38, s62, s63
+    s_cmp_eq_u32    s38, 0
+    s_cbranch_scc0  .Lftsk_ld_d
+    s_mov_b32       s65, s26
+    s_branch        .Lftsk_q_done
+.Lftsk_ld_d:
+    s_lshl_b32      s38, s26, 1
+    s_and_b32       s39, s38, 0xFFFFFFFC
+    s_load_dword    s65, s[62:63], s39
+    s_waitcnt       lgkmcnt(0)
+    s_and_b32       s38, s26, 1
+    s_lshl_b32      s38, s38, 4
+    s_lshr_b32      s65, s65, s38
+    s_and_b32       s65, s65, 0xFFFF
+
+.Lftsk_q_done:
+    s_cmp_ge_u32    s22, s25
+    s_cbranch_scc0  .Lftsk_store_chk
+    s_sub_u32       s66, s22, s25               ; base_seq (WG-uniform)
+    s_add_u32       s67, s66, s65               ; pos_m = base_seq + depth[m]
+
+    ; Per-wave exact start_pos_m (s68)
+    s_mov_b32       s68, 0
+    s_cmp_gt_u32    s23, 0
+    s_cbranch_scc0  .Lftsk_wg_start
+    s_add_u32       s38, s67, 1
+    s_cmp_gt_u32    s38, s23
+    s_cbranch_scc0  .Lftsk_wg_start
+    s_sub_u32       s68, s38, s23
+
+.Lftsk_wg_start:
+    ; WG-uniform common prefix start: wg_start (s71) = min(base_seq, max(0, base_seq + M - window))
+    ; Guaranteed >= start_pos_m for ALL tree nodes (depth[m] <= M - 1)!
+    s_mov_b32       s71, 0
+    s_cmp_gt_u32    s23, 0
+    s_cbranch_scc0  .Lftsk_split_calc
+    s_add_u32       s38, s66, s25               ; base_seq + M = seq_len
+    s_cmp_gt_u32    s38, s23
+    s_cbranch_scc0  .Lftsk_split_calc
+    s_sub_u32       s71, s38, s23
+    s_min_u32       s71, s71, s66
+
+.Lftsk_split_calc:
+    ; Partition WG-uniform common prefix [wg_start .. base_seq) across S_splits -> [s78 .. s79)
+    s_mov_b32       s78, s71
+    s_mov_b32       s79, s71
+    s_cmp_lt_u32    s71, s66
+    s_cbranch_scc0  .Lftsk_post_coop
+    s_sub_u32       s38, s66, s71               ; common_len
+    s_add_u32       s39, s38, s64
+    s_sub_u32       s39, s39, 1
+    AUX_DIV_U32     s40, s39, s64, s73, v35, v36, ftsk_chunk
+    s_mul_i32       s38, s17, s40
+    s_add_u32       s78, s71, s38               ; split_begin (WG-uniform)
+    s_add_u32       s79, s78, s40               ; split_end (WG-uniform, exclusive)
+    s_min_u32       s79, s79, s66
+    s_cmp_lt_u32    s78, s79
+    s_cbranch_scc0  .Lftsk_post_coop
+
+    ; Cooperative Bc=8 LDS tile loop over [s78 .. s79) while t_blk + 8 <= split_end (and max_seq >= 8)
+    s_mov_b32       s73, s78                    ; t_blk
+    s_cmp_ge_u32    s24, 8
+    s_cbranch_scc0  .Lftsk_post_coop
+    s_add_u32       s38, s73, 8
+    s_cmp_le_u32    s38, s79
+    s_cbranch_scc0  .Lftsk_post_coop
+
+    AUX_MOD_U32     s74, s73, s24, s38, v35, v36, ftsk_cslot
     s_setprio       1
-    FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s67, tsk_p0
-    s_add_u32       s43, s43, 1
-    s_cmp_ge_u32    s43, s24
-    s_cselect_b32   s43, 0, s43
-    s_add_u32       s37, s37, 1
-    s_cmp_lt_u32    s37, s36
-    s_cbranch_scc0  .Lftsk_tail_A
+.Lftsk_coop_loop:
+    FAR3Q_COOP8_TILE s69, s70, s73, s74, s67, s75, s76, s77, tsk8
+    s_add_u32       s73, s73, 8
+    s_add_u32       s74, s74, 8
+    s_sub_u32       s38, s74, s24
+    s_cmp_ge_u32    s74, s24
+    s_cselect_b32   s74, s38, s74
+    s_add_u32       s38, s73, 8
+    s_cmp_le_u32    s38, s79
+    s_cbranch_scc1  .Lftsk_coop_loop
 
-.Lftsk_1t_loop:
-    FAR3Q_PREFETCH  v4, v5, 50, 51, s52, s53, s54, s67, tsk_pb
-    s_waitcnt       vmcnt(2) lgkmcnt(0)
-    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_a
+.Lftsk_post_coop:
+    ; No more WG barriers below! Inactive waves (m >= M) exit immediately.
+    s_cmp_eq_u32    s70, 0
+    s_cbranch_scc1  .Lftsk_exit
 
-    s_add_u32       s43, s43, 1
-    s_cmp_ge_u32    s43, s24
-    s_cselect_b32   s43, 0, s43
-    s_add_u32       s37, s37, 1
-    s_cmp_lt_u32    s37, s36
-    s_cbranch_scc0  .Lftsk_tail_B
-
-    FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s67, tsk_pa
-    s_waitcnt       vmcnt(2) lgkmcnt(0)
-    FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, tsk_b
-
-    s_add_u32       s43, s43, 1
-    s_cmp_ge_u32    s43, s24
-    s_cselect_b32   s43, 0, s43
-    s_add_u32       s37, s37, 1
-    s_cmp_lt_u32    s37, s36
-    s_cbranch_scc1  .Lftsk_1t_loop
-
-.Lftsk_tail_A:
+    ; 1. Finish remaining < 8 tail tokens [s73 .. s79) of this split (if any)
+    s_cmp_lt_u32    s78, s79
+    s_cbranch_scc0  .Lftsk_left_fringe
+    s_cmp_lt_u32    s73, s79
+    s_cbranch_scc0  .Lftsk_left_fringe
+    s_mov_b32       s37, s73
+    s_mov_b32       s36, s79
+    AUX_MOD_U32     s43, s37, s24, s38, v35, v36, ftsk_tslot
+.Lftsk_tail_loop:
+    FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s67, tsk_t1
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_ta
-    s_branch        .Lftsk_tree
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_tc
+    s_add_u32       s43, s43, 1
+    s_cmp_ge_u32    s43, s24
+    s_cselect_b32   s43, 0, s43
+    s_add_u32       s37, s37, 1
+    s_cmp_lt_u32    s37, s36
+    s_cbranch_scc1  .Lftsk_tail_loop
 
-.Lftsk_tail_B:
+    ; 2. Split 0 only: finish tiny per-node SWA left fringe [start_pos_m .. wg_start) (<= M-1 tokens!)
+.Lftsk_left_fringe:
+    s_cmp_eq_u32    s17, 0
+    s_cbranch_scc0  .Lftsk_store
+    s_cmp_lt_u32    s68, s71
+    s_cbranch_scc0  .Lftsk_tree
+    s_mov_b32       s37, s68
+    s_mov_b32       s36, s71
+    AUX_MOD_U32     s43, s37, s24, s38, v35, v36, ftsk_lfslot
+.Lftsk_lf_loop:
+    FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s67, tsk_lf1
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, tsk_tb
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_lfc
+    s_add_u32       s43, s43, 1
+    s_cmp_ge_u32    s43, s24
+    s_cselect_b32   s43, 0, s43
+    s_add_u32       s37, s37, 1
+    s_cmp_lt_u32    s37, s36
+    s_cbranch_scc1  .Lftsk_lf_loop
 
 ; Phase 2 (split 0 only): intra-batch / draft-tree ancestors / self.
-; Exactly mirrors flash_attn_swa_gqa_rel_3q_tree's tree phase (tree_mask + rel_bias)
-; but accumulates into this split's online-softmax partials for merge_splitk.
 .Lftsk_tree:
-    s_cmp_eq_u32    s17, 0
-    s_cbranch_scc1  .Lftsk_store
-
     ; tree_mask[m] -> s49 (default: all ancestors + self = (1 << (m + 1)) - 1)
     s_or_b32        s38, s60, s61
     s_cmp_eq_u32    s38, 0
@@ -6189,36 +6300,36 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_and_b32       s49, s49, 0xFFFF
 .Lftsk_mask_ok:
     AUX_MOD_U32     s68, s66, s24, s38, v35, v36, ftsk_bm
-    s_mov_b32       s69, 0
+    s_mov_b32       s75, 0                      ; j = 0..M-1
 .Lftsk_tree_loop:
-    s_lshr_b32      s38, s49, s69
+    s_lshr_b32      s38, s49, s75
     s_and_b32       s38, s38, 1
     s_cmp_eq_u32    s38, 0
     s_cbranch_scc1  .Lftsk_tree_next
 
-    ; depth[j] -> s70
+    ; depth[j] -> s73
     s_or_b32        s38, s62, s63
     s_cmp_eq_u32    s38, 0
     s_cbranch_scc0  .Lftsk_ld_dj
-    s_mov_b32       s70, s69
+    s_mov_b32       s73, s75
     s_branch        .Lftsk_dj_ok
 .Lftsk_ld_dj:
-    s_lshl_b32      s38, s69, 1
+    s_lshl_b32      s38, s75, 1
     s_and_b32       s39, s38, 0xFFFFFFFC
-    s_load_dword    s70, s[62:63], s39
+    s_load_dword    s73, s[62:63], s39
     s_waitcnt       lgkmcnt(0)
-    s_and_b32       s38, s69, 1
+    s_and_b32       s38, s75, 1
     s_lshl_b32      s38, s38, 4
-    s_lshr_b32      s70, s70, s38
-    s_and_b32       s70, s70, 0xFFFF
+    s_lshr_b32      s73, s73, s38
+    s_and_b32       s73, s73, 0xFFFF
 .Lftsk_dj_ok:
-    s_sub_u32       s40, s65, s70               ; dist = depth[m] - depth[j]
+    s_sub_u32       s40, s65, s73               ; dist = depth[m] - depth[j]
     s_cmp_gt_u32    s23, 0
     s_cbranch_scc0  .Lftsk_tw_ok
     s_cmp_lt_u32    s40, s23
     s_cbranch_scc0  .Lftsk_tree_next
 .Lftsk_tw_ok:
-    s_add_u32       s37, s68, s69
+    s_add_u32       s37, s68, s75
     s_sub_u32       s38, s37, s24
     s_cmp_ge_u32    s37, s24
     s_cselect_b32   s37, s38, s37
@@ -6232,8 +6343,7 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_mov_b32       s46, 0
     s_mov_b32       s47, 0
     s_mov_b32       s48, 0
-    s_or_b32        s38, s8, s9                 ; rel_bias present (ignore prefix-distance disable)
-    s_cmp_eq_u32    s38, 0
+    s_cmp_eq_u32    s42, 0
     s_cbranch_scc1  .Lftsk_tree_nb
     s_cmp_lt_u32    s40, 1024
     s_cbranch_scc0  .Lftsk_tree_nb
@@ -6245,9 +6355,14 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
     FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_2
 .Lftsk_tree_next:
-    s_add_u32       s69, s69, 1
-    s_cmp_lt_u32    s69, s25
+    s_add_u32       s75, s75, 1
+    s_cmp_lt_u32    s75, s25
     s_cbranch_scc1  .Lftsk_tree_loop
+    s_branch        .Lftsk_store
+
+.Lftsk_store_chk:
+    s_cmp_eq_u32    s70, 0
+    s_cbranch_scc1  .Lftsk_exit
 
 .Lftsk_store:
     s_setprio       0
@@ -6295,13 +6410,15 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
 
 ; ============================================================================
 ; 33. flash_attn_swa_gqa_rel_3q_prefill
-;     P2 4-Wave/WG Query-Tiled GQA-3 Causal Rel-Attn Prefill Kernel (M = 1..128):
-;       4 waves/WG (128 threads) = 4 query tokens (m0..m0+3) x 3 Q heads = 12 Q rows
-;       sharing ONE 1 KB LDS FP8->FP16 LUT (built in 2 iters by 128 threads!) AND
-;       sharing prefix KV cachelines in L1/L2, with 2-token KV unroll + v_dot2_f32_f16!
-;       IDENTICAL 16 User SGPRs to flash_attn_swa_gqa_rel (supports bit-31 FP16 out!).
-;       Launch: vgprs=40, sgprs=64, user_sgprs=16, lds_bytes=1024, needs_tgid_y=true,
-;               grid=(8, (M + 3) / 4, 1), block=(128, 1, 1)
+;     FlashAttn-2 8-Wave/WG Cooperative Bc=8 LDS-Tiled GQA-3 Causal Rel-Attn Prefill!
+;       - 8 waves/WG (256 threads) = 8 query tokens (m0..m0+7) x 3 Q heads = 24 Q rows
+;         cooperatively load & decode Bc=8 KV tokens ONCE into packed-FP16 LDS (8x fewer
+;         global loads + 8x fewer random LUT reads) and execute conflict-free ds_read_b64
+;         + v_perm_b32 + v_dot2_f32_f16 across the common interior [t_coop_begin..t_max0]!
+;       - Tiny left/right causal+SWA fringes (<= 7 + <= 14 tokens) handled cleanly per wave.
+;       - IDENTICAL 16 User SGPRs to flash_attn_swa_gqa_rel (supports bit-31 FP16 out!).
+;       Launch: vgprs=40, sgprs=72, user_sgprs=16, lds_bytes=5632, needs_tgid_y=true,
+;               grid=(8, (M + 7) / 8, 1), block=(256, 1, 1)
 ; ============================================================================
 .globl flash_attn_swa_gqa_rel_3q_prefill
 .p2align 8
@@ -6314,14 +6431,8 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_lshr_b32      s27, s25, 31                ; out_is_f16
     s_and_b32       s25, s25, 0x7FFFFFFF        ; M
 
-    ; 128 threads build shared 1 KB FP8->FP16 LDS LUT in ONLY 2 iterations!
+    ; 256 threads build shared 1 KB FP8->FP16 LUT in LDS[0..1023] in 1 single iteration!
     v_mov_b32       v35, v0
-    AUX_DECODE_FP8  v36, v35, v37, v28
-    v_cvt_f16_f32   v36, v36
-    v_and_b32       v36, 0xFFFF, v36
-    v_lshlrev_b32   v37, 2, v35
-    ds_write_b32    v37, v36
-    v_add_nc_u32    v35, 128, v0
     AUX_DECODE_FP8  v36, v35, v37, v28
     v_cvt_f16_f32   v36, v36
     v_and_b32       v36, 0xFFFF, v36
@@ -6330,14 +6441,39 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
-    ; Wave-local lane (v0 = 0..31) & wave_id (0..3) -> m = tgid_y * 4 + wave_id
+    ; Wave-local lane (v0 = 0..31) & wave_id (s60 = 0..7) -> m = tgid_y * 8 + wave_id
     v_lshrrev_b32   v35, 5, v0
-    v_readfirstlane_b32 s38, v35                ; wave_id (0..3)
+    v_readfirstlane_b32 s60, v35                ; wave_id (0..7)
     v_and_b32       v0, 31, v0                  ; lane (0..31)
-    s_lshl_b32      s26, s17, 2
-    s_add_u32       s26, s26, s38               ; m = tgid_y * 4 + wave_id
+    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B
+
+    s_lshl_b32      s38, s17, 3                 ; m0 = tgid_y * 8
+    s_add_u32       s26, s38, s60               ; m = m0 + wave_id
     s_cmp_lt_u32    s26, s25
-    s_cbranch_scc0  .Lfpf_exit
+    s_cselect_b32   s61, 1, 0                   ; active = (m < M) ? 1 : 0
+
+    s_mov_b32       s68, 0x05040100             ; v_perm_b32 lo
+    s_mov_b32       s69, 0x07060302             ; v_perm_b32 hi
+
+    ; 64-bit KV cache base for kv_head = s16 (all 8 waves need this for cooperative loads!)
+    s_mul_i32       s38, s16, s24
+    s_mul_hi_u32    s39, s16, s24
+    s_lshl_b64      s[40:41], s[38:39], 7
+    s_add_u32       s2, s2, s40
+    s_addc_u32      s3, s3, s41
+    s_add_u32       s4, s4, s40
+    s_addc_u32      s5, s5, s41
+    s_lshl_b64      s[40:41], s[38:39], 3
+    s_add_u32       s6, s6, s40
+    s_addc_u32      s7, s7, s41
+    s_mov_b32       s41, 0x3FB8AA3B             ; log2(e)
+
+    ; Active waves load sinks, Q[m], rel_bias bases, and per-wave [start_pos_m .. t_max_m]
+    s_mov_b32       s42, 0
+    s_mov_b32       s36, 0
+    s_mov_b32       s66, 0
+    s_cmp_eq_u32    s61, 0
+    s_cbranch_scc1  .Lfpf_q_done
 
     ; flat_q0 = m * 24 + kv_head * 3
     s_mul_i32       s28, s26, 24
@@ -6360,33 +6496,6 @@ flash_attn_swa_gqa_rel_3q_prefill:
     FAR3Q_LOAD_PACK_Q3 38, 39
     s_waitcnt       lgkmcnt(0)
 
-    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B
-
-    s_add_u32       s36, s22, s26
-    s_cmp_lt_u32    s36, s25
-    s_cbranch_scc1  .Lfpf_fin
-    s_sub_u32       s36, s36, s25               ; t_max (inclusive)
-
-    s_mov_b32       s37, 0                      ; start_pos
-    s_cmp_gt_u32    s23, 0
-    s_cbranch_scc0  .Lfpf_full
-    s_add_u32       s38, s36, 1
-    s_cmp_gt_u32    s38, s23
-    s_cbranch_scc0  .Lfpf_full
-    s_sub_u32       s37, s38, s23
-.Lfpf_full:
-
-    s_mul_i32       s38, s16, s24
-    s_mul_hi_u32    s39, s16, s24
-    s_lshl_b64      s[40:41], s[38:39], 7
-    s_add_u32       s2, s2, s40
-    s_addc_u32      s3, s3, s41
-    s_add_u32       s4, s4, s40
-    s_addc_u32      s5, s5, s41
-    s_lshl_b64      s[40:41], s[38:39], 3
-    s_add_u32       s6, s6, s40
-    s_addc_u32      s7, s7, s41
-
     s_or_b32        s42, s8, s9
     s_lshl_b32      s40, s28, 12
     s_add_u32       s8,  s8, s40
@@ -6396,9 +6505,115 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_add_u32       s58, s56, 4096
     s_addc_u32      s59, s57, 0
 
-    s_mov_b32       s41, 0x3FB8AA3B
-    AUX_MOD_U32     s43, s37, s24, s38, v35, v36, fpf_start
+    ; Per-wave t_max_m (s36) = seq_len - M + m, start_pos_m (s66)
+    s_add_u32       s36, s22, s26
+    s_cmp_lt_u32    s36, s25
+    s_cbranch_scc1  .Lfpf_q_done
+    s_sub_u32       s36, s36, s25               ; t_max_m (inclusive)
+    s_cmp_gt_u32    s23, 0
+    s_cbranch_scc0  .Lfpf_q_done
+    s_add_u32       s38, s36, 1
+    s_cmp_gt_u32    s38, s23
+    s_cbranch_scc0  .Lfpf_q_done
+    s_sub_u32       s66, s38, s23               ; start_pos_m
 
+.Lfpf_q_done:
+    ; Compute WG-uniform common interior [t_coop_begin (s62) .. t_coop_end (s63))
+    ;   m0 = tgid_y * 8; m_hi = min(m0 + 7, M - 1)
+    ;   t_max0 = seq_len - M + m0; t_max_hi = seq_len - M + m_hi
+    ;   t_coop_begin = (window > 0 && t_max_hi + 1 > window) ? (t_max_hi + 1 - window) : 0
+    ;   t_coop_end   = t_max0 + 1  (every active wave in WG attends to 100% of [s62 .. s63)!)
+    s_cmp_lt_u32    s22, s25
+    s_cbranch_scc1  .Lfpf_post_coop_empty
+    s_sub_u32       s38, s22, s25               ; base_seq = seq_len - M
+    s_lshl_b32      s39, s17, 3                 ; m0 = tgid_y * 8
+    s_add_u32       s63, s38, s39               ; t_max0
+    s_add_u32       s63, s63, 1                 ; t_coop_end = t_max0 + 1 (exclusive)
+    s_add_u32       s40, s39, 7                 ; m0 + 7
+    s_sub_u32       s62, s25, 1                 ; M - 1
+    s_min_u32       s40, s40, s62               ; m_hi = min(m0 + 7, M - 1)
+    s_add_u32       s40, s38, s40               ; t_max_hi
+    s_mov_b32       s62, 0                      ; t_coop_begin = 0
+    s_cmp_gt_u32    s23, 0
+    s_cbranch_scc0  .Lfpf_coop_chk
+    s_add_u32       s40, s40, 1                 ; t_max_hi + 1
+    s_cmp_gt_u32    s40, s23
+    s_cbranch_scc0  .Lfpf_coop_chk
+    s_sub_u32       s62, s40, s23               ; t_coop_begin = t_max_hi + 1 - window
+
+.Lfpf_coop_chk:
+    s_mov_b32       s64, s62                    ; t_blk = t_coop_begin
+    s_cmp_ge_u32    s24, 8
+    s_cbranch_scc0  .Lfpf_post_coop
+    s_add_u32       s38, s64, 8
+    s_cmp_le_u32    s38, s63
+    s_cbranch_scc0  .Lfpf_post_coop
+
+    AUX_MOD_U32     s65, s64, s24, s38, v35, v36, fpf_cslot
+    s_setprio       1
+.Lfpf_coop_loop:
+    FAR3Q_COOP8_TILE s60, s61, s64, s65, s36, s67, s68, s69, pf8
+    s_add_u32       s64, s64, 8
+    s_add_u32       s65, s65, 8
+    s_sub_u32       s38, s65, s24
+    s_cmp_ge_u32    s65, s24
+    s_cselect_b32   s65, s38, s65
+    s_add_u32       s38, s64, 8
+    s_cmp_le_u32    s38, s63
+    s_cbranch_scc1  .Lfpf_coop_loop
+
+.Lfpf_post_coop:
+    ; No more WG barriers below! Inactive waves (m >= M) exit immediately.
+    s_cmp_eq_u32    s61, 0
+    s_cbranch_scc1  .Lfpf_exit
+    s_add_u32       s38, s22, s26
+    s_cmp_lt_u32    s38, s25
+    s_cbranch_scc1  .Lfpf_fin
+
+    ; Check if any cooperative tiles ran (s64 > s62)
+    s_cmp_gt_u32    s64, s62
+    s_cbranch_scc0  .Lfpf_full_scalar
+
+    ; 1. Left SWA fringe: [start_pos_m (s66) .. t_coop_begin (s62)) (<= 7 tokens)
+    s_cmp_lt_u32    s66, s62
+    s_cbranch_scc0  .Lfpf_right_fringe
+    s_mov_b32       s37, s66
+    AUX_MOD_U32     s43, s37, s24, s38, v35, v36, fpf_lf
+.Lfpf_lf_loop:
+    FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s36, pf_lf1
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, pf_lfc
+    s_add_u32       s43, s43, 1
+    s_cmp_ge_u32    s43, s24
+    s_cselect_b32   s43, 0, s43
+    s_add_u32       s37, s37, 1
+    s_cmp_lt_u32    s37, s62
+    s_cbranch_scc1  .Lfpf_lf_loop
+
+    ; 2. Right fringe (tail + causal diagonal): [s64 .. t_max_m (s36)] (<= 14 tokens)
+.Lfpf_right_fringe:
+    s_cmp_le_u32    s64, s36
+    s_cbranch_scc0  .Lfpf_fin
+    s_mov_b32       s37, s64
+    AUX_MOD_U32     s43, s37, s24, s38, v35, v36, fpf_rf
+.Lfpf_rf_loop:
+    FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s36, pf_rf1
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, pf_rfc
+    s_add_u32       s43, s43, 1
+    s_cmp_ge_u32    s43, s24
+    s_cselect_b32   s43, 0, s43
+    s_add_u32       s37, s37, 1
+    s_cmp_le_u32    s37, s36
+    s_cbranch_scc1  .Lfpf_rf_loop
+    s_branch        .Lfpf_fin
+
+.Lfpf_full_scalar:
+    ; Small seq (< 8 common tokens): scalar ping-pong over [start_pos_m (s66) .. t_max_m (s36)]
+    s_mov_b32       s37, s66
+    s_cmp_le_u32    s37, s36
+    s_cbranch_scc0  .Lfpf_fin
+    AUX_MOD_U32     s43, s37, s24, s38, v35, v36, fpf_start
     s_setprio       1
     FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s36, pf_p0
     s_add_u32       s43, s43, 1
@@ -6407,38 +6622,37 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_add_u32       s37, s37, 1
     s_cmp_le_u32    s37, s36
     s_cbranch_scc0  .Lfpf_tail_A
-
 .Lfpf_loop:
     FAR3Q_PREFETCH  v4, v5, 50, 51, s52, s53, s54, s36, pf_pb
     s_waitcnt       vmcnt(2) lgkmcnt(0)
     FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, pf_a
-
     s_add_u32       s43, s43, 1
     s_cmp_ge_u32    s43, s24
     s_cselect_b32   s43, 0, s43
     s_add_u32       s37, s37, 1
     s_cmp_le_u32    s37, s36
     s_cbranch_scc0  .Lfpf_tail_B
-
     FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s36, pf_pa
     s_waitcnt       vmcnt(2) lgkmcnt(0)
     FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, pf_b
-
     s_add_u32       s43, s43, 1
     s_cmp_ge_u32    s43, s24
     s_cselect_b32   s43, 0, s43
     s_add_u32       s37, s37, 1
     s_cmp_le_u32    s37, s36
     s_cbranch_scc1  .Lfpf_loop
-
 .Lfpf_tail_A:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
     FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, pf_ta
     s_branch        .Lfpf_fin
-
 .Lfpf_tail_B:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
     FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, pf_tb
+    s_branch        .Lfpf_fin
+
+.Lfpf_post_coop_empty:
+    s_cmp_eq_u32    s61, 0
+    s_cbranch_scc1  .Lfpf_exit
 
 .Lfpf_fin:
     s_setprio       0

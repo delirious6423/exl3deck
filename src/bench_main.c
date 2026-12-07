@@ -1946,6 +1946,265 @@ static int run_prefill_unit(gfx_device_t *dev, const char *pk16_elf, const char 
 }
 
 
+
+
+
+static float decode_fp8_e4m3_cpu(uint8_t b) {
+    uint32_t s = (b >> 7) & 1u;
+    uint32_t e = (b >> 3) & 0xFu;
+    uint32_t m = b & 7u;
+    float v = (e == 0u) ? ((float)m * (1.0f / 512.0f)) : ((1.0f + (float)m / 8.0f) * ldexpf(1.0f, (int)e - 7));
+    return s ? -v : v;
+}
+
+static float fp16_to_f32_cpu(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t bits;
+    if (e == 0u) {
+        if (m == 0u) bits = s;
+        else {
+            float v = ldexpf((float)m, -24);
+            return s ? -v : v;
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+
+static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
+    gfx_kernel_t k_prefill, k_tsk, k_merge;
+    if (gfx_kernel_load_elf(dev, aux_elf, "flash_attn_swa_gqa_rel_3q_prefill",     40, 72, 16, 5632, &k_prefill) != 0 ||
+        gfx_kernel_load_elf(dev, aux_elf, "flash_attn_swa_gqa_rel_3q_tree_splitk", 40, 80, 16, 5632, &k_tsk) != 0 ||
+        gfx_kernel_load_elf(dev, aux_elf, "flash_attn_rel_merge_splitk",           24, 32, 11,    0, &k_merge) != 0) {
+        return 1;
+    }
+    k_prefill.needs_tgid_y = true;
+    k_tsk.needs_tgid_y     = true;
+
+    const uint32_t H = 24u, KVH = 8u, D = 128u, MAX_M = 16u, MAX_SEQ = 256u, S_SPLITS = 8u;
+    gfx_bo_t q_bo, k_bo, v_bo, sc_bo, rb_bo, sink_bo, gate_bo, out_bo, pout_bo, pml_bo, mask_bo, depth_bo, ex_bo, ib_bo;
+    if (gfx_bo_alloc(dev, (size_t)MAX_M * H * D * 4u, false, &q_bo) != 0 ||
+        gfx_bo_alloc(dev, (size_t)KVH * MAX_SEQ * D, false, &k_bo) != 0 ||
+        gfx_bo_alloc(dev, (size_t)KVH * MAX_SEQ * D, false, &v_bo) != 0 ||
+        gfx_bo_alloc(dev, (size_t)KVH * MAX_SEQ * 8u, false, &sc_bo) != 0 ||
+        gfx_bo_alloc(dev, (size_t)MAX_M * H * 1024u * 4u, false, &rb_bo) != 0 ||
+        gfx_bo_alloc(dev, (size_t)MAX_M * H * 4u, false, &sink_bo) != 0 ||
+        gfx_bo_alloc(dev, (size_t)MAX_M * H * D * 4u, false, &gate_bo) != 0 ||
+        gfx_bo_alloc(dev, (size_t)MAX_M * H * D * 2u, false, &out_bo) != 0 ||
+        gfx_bo_alloc(dev, (size_t)MAX_M * H * S_SPLITS * D * 4u, false, &pout_bo) != 0 ||
+        gfx_bo_alloc(dev, (size_t)MAX_M * H * S_SPLITS * 8u, false, &pml_bo) != 0 ||
+        gfx_bo_alloc(dev, 64u, false, &mask_bo) != 0 ||
+        gfx_bo_alloc(dev, 64u, false, &depth_bo) != 0 ||
+        gfx_bo_alloc(dev, 256u, false, &ex_bo) != 0 ||
+        gfx_bo_alloc(dev, 4096u, false, &ib_bo) != 0) {
+        return 1;
+    }
+
+    /* Deterministic pseudo-random inputs */
+    uint32_t rng = 0x12345678u;
+    #define NEXT_F() ((float)((int32_t)((rng = rng * 1664525u + 1013904223u) >> 16) - 32768) / 32768.0f)
+    float *q_cpu    = (float *)q_bo.cpu_ptr;
+    uint8_t *k_cpu  = (uint8_t *)k_bo.cpu_ptr;
+    uint8_t *v_cpu  = (uint8_t *)v_bo.cpu_ptr;
+    float *sc_cpu   = (float *)sc_bo.cpu_ptr;
+    float *rb_cpu   = (float *)rb_bo.cpu_ptr;
+    float *sink_cpu = (float *)sink_bo.cpu_ptr;
+    float *gate_cpu = (float *)gate_bo.cpu_ptr;
+    for (size_t i = 0; i < (size_t)MAX_M * H * D; ++i) {
+        q_cpu[i]    = NEXT_F() * 1.5f;
+        gate_cpu[i] = NEXT_F() * 2.0f;
+    }
+    for (size_t i = 0; i < (size_t)KVH * MAX_SEQ * D; ++i) {
+        uint8_t bk = (uint8_t)((rng = rng * 1664525u + 1013904223u) >> 24);
+        uint8_t bv = (uint8_t)((rng = rng * 1664525u + 1013904223u) >> 24);
+        if ((bk & 0x7Fu) == 0x7Fu) bk &= 0xFEu; /* avoid NaN */
+        if ((bv & 0x7Fu) == 0x7Fu) bv &= 0xFEu;
+        k_cpu[i] = bk;
+        v_cpu[i] = bv;
+    }
+    for (size_t i = 0; i < (size_t)KVH * MAX_SEQ * 2u; ++i) {
+        /* Realistic FP8 KV scales: max_abs / 448.0 (~0.001..0.005 for |K|,|V| <= 2.2) */
+        sc_cpu[i] = 0.001f + fabsf(NEXT_F()) * 0.004f;
+    }
+    for (size_t i = 0; i < (size_t)MAX_M * H * 1024u; ++i) {
+        rb_cpu[i] = NEXT_F() * 0.5f;
+    }
+    for (size_t i = 0; i < (size_t)MAX_M * H; ++i) {
+        sink_cpu[i] = NEXT_F() * 1.5f;
+    }
+    #undef NEXT_F
+
+    /* Branching 13-node tree: root(0), branch A(1->2->3->4), branch B(5->6->7->8), branch C(9->10->11->12) */
+    uint16_t masks[16]  = { 0x0001, 0x0003, 0x0007, 0x000F, 0x001F, 0x0021, 0x0061, 0x00E1, 0x01E1, 0x0201, 0x0601, 0x0E01, 0x1E01, 0, 0, 0 };
+    uint16_t depths[16] = { 0, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 0, 0, 0 };
+    memcpy(mask_bo.cpu_ptr, masks, sizeof(masks));
+    memcpy(depth_bo.cpu_ptr, depths, sizeof(depths));
+
+    struct { const char *name; int is_tree; uint32_t M, seq_len, window, kv_cap; } cases[4] = {
+        { "prefill_swa_wrap_M13",    0, 13u, 150u, 64u,  64u },
+        { "prefill_full_M16",        0, 16u, 150u,  0u, 256u },
+        { "tree_splitk_swa_wrap_M13",1, 13u, 150u, 64u,  64u },
+        { "tree_splitk_full_M13",    1, 13u, 150u,  0u, 256u },
+    };
+
+    int rc = 0;
+    for (int ci = 0; ci < 4; ++ci) {
+        uint32_t M = cases[ci].M, seq_len = cases[ci].seq_len, win = cases[ci].window, cap = cases[ci].kv_cap;
+        uint32_t *ex = (uint32_t *)ex_bo.cpu_ptr;
+        memset(ex, 0, 64u);
+        ex[0] = (uint32_t)(sink_bo.gpu_va & 0xFFFFFFFFu);
+        ex[1] = (uint32_t)(sink_bo.gpu_va >> 32);
+        ex[2] = seq_len;
+        ex[3] = win;
+        ex[4] = cap;
+        ex[5] = M | 0x80000000u; /* FP16 output */
+        if (cases[ci].is_tree) {
+            ex[6]  = (uint32_t)(mask_bo.gpu_va & 0xFFFFFFFFu);
+            ex[7]  = (uint32_t)(mask_bo.gpu_va >> 32);
+            ex[8]  = (uint32_t)(depth_bo.gpu_va & 0xFFFFFFFFu);
+            ex[9]  = (uint32_t)(depth_bo.gpu_va >> 32);
+            ex[10] = S_SPLITS;
+        }
+        memset(out_bo.cpu_ptr, 0, out_bo.size);
+
+        pm4_ib_t ib;
+        pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+        double ms = 0.0;
+        if (!cases[ci].is_tree) {
+            uint32_t ud[16] = {
+                (uint32_t)(q_bo.gpu_va & 0xFFFFFFFFu),    (uint32_t)(q_bo.gpu_va >> 32),
+                (uint32_t)(k_bo.gpu_va & 0xFFFFFFFFu),    (uint32_t)(k_bo.gpu_va >> 32),
+                (uint32_t)(v_bo.gpu_va & 0xFFFFFFFFu),    (uint32_t)(v_bo.gpu_va >> 32),
+                (uint32_t)(sc_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(sc_bo.gpu_va >> 32),
+                (uint32_t)(rb_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(rb_bo.gpu_va >> 32),
+                (uint32_t)(gate_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(gate_bo.gpu_va >> 32),
+                (uint32_t)(out_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(out_bo.gpu_va >> 32),
+                (uint32_t)(ex_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(ex_bo.gpu_va >> 32)
+            };
+            pm4_dispatch_kernel(&ib, &k_prefill, KVH, (M + 7u) / 8u, 1, 256, 1, 1, ud, 16);
+            gfx_bo_t *res[] = { &k_prefill.code_bo, &q_bo, &k_bo, &v_bo, &sc_bo, &rb_bo, &sink_bo, &gate_bo, &out_bo, &ex_bo };
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, res, 10, &ms) != 0) { rc = 1; break; }
+        } else {
+            uint32_t ud[16] = {
+                (uint32_t)(q_bo.gpu_va & 0xFFFFFFFFu),    (uint32_t)(q_bo.gpu_va >> 32),
+                (uint32_t)(k_bo.gpu_va & 0xFFFFFFFFu),    (uint32_t)(k_bo.gpu_va >> 32),
+                (uint32_t)(v_bo.gpu_va & 0xFFFFFFFFu),    (uint32_t)(v_bo.gpu_va >> 32),
+                (uint32_t)(sc_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(sc_bo.gpu_va >> 32),
+                (uint32_t)(rb_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(rb_bo.gpu_va >> 32),
+                (uint32_t)(pout_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(pout_bo.gpu_va >> 32),
+                (uint32_t)(pml_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(pml_bo.gpu_va >> 32),
+                (uint32_t)(ex_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(ex_bo.gpu_va >> 32)
+            };
+            pm4_dispatch_kernel(&ib, &k_tsk, KVH, S_SPLITS, (M + 7u) / 8u, 256, 1, 1, ud, 16);
+            uint32_t ud_mg[11] = {
+                (uint32_t)(pout_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(pout_bo.gpu_va >> 32),
+                (uint32_t)(pml_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(pml_bo.gpu_va >> 32),
+                (uint32_t)(sink_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(sink_bo.gpu_va >> 32),
+                (uint32_t)(gate_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(gate_bo.gpu_va >> 32),
+                (uint32_t)(out_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(out_bo.gpu_va >> 32),
+                S_SPLITS | (M << 16) | 0x80000000u
+            };
+            pm4_dispatch_kernel(&ib, &k_merge, H, M, 1, 32, 1, 1, ud_mg, 11);
+            gfx_bo_t *res[] = { &k_tsk.code_bo, &k_merge.code_bo, &q_bo, &k_bo, &v_bo, &sc_bo, &rb_bo, &sink_bo, &gate_bo, &out_bo, &pout_bo, &pml_bo, &mask_bo, &depth_bo, &ex_bo };
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, res, 15, &ms) != 0) { rc = 1; break; }
+        }
+
+        /* Exact FP64 CPU reference */
+        const uint16_t *out16 = (const uint16_t *)out_bo.cpu_ptr;
+        double max_err = 0.0, sum_sq = 0.0, ref_sq = 0.0;
+        size_t n_tot = (size_t)M * H * D;
+        uint32_t base_seq = seq_len - M;
+        const double inv_sqrt_d = 1.0 / sqrt((double)D);
+        for (uint32_t m = 0; m < M; ++m) {
+            uint32_t dm = cases[ci].is_tree ? depths[m] : m;
+            uint32_t pos_m = base_seq + dm;
+            uint32_t start_pos = (win > 0u && pos_m + 1u > win) ? (pos_m + 1u - win) : 0u;
+            for (uint32_t h = 0; h < H; ++h) {
+                uint32_t kvh = h / 3u;
+                uint32_t flat_q = m * H + h;
+                const float *qh = q_cpu + (size_t)flat_q * D;
+                const float *rbh = rb_cpu + (size_t)flat_q * 1024u;
+                double m_max = (double)sink_cpu[flat_q];
+                double scores[512];
+                uint32_t slots[512];
+                uint32_t n_tok = 0;
+                /* Prefix [start_pos .. base_seq) */
+                for (uint32_t t = start_pos; t < base_seq; ++t) {
+                    uint32_t sl = t % cap;
+                    double dot = 0.0;
+                    const uint8_t *kt = k_cpu + ((size_t)kvh * cap + sl) * D;
+                    for (uint32_t d = 0; d < D; ++d) dot += (double)qh[d] * inv_sqrt_d * (double)decode_fp8_e4m3_cpu(kt[d]);
+                    dot *= (double)sc_cpu[((size_t)kvh * cap + sl) * 2u];
+                    uint32_t dist = pos_m - t;
+                    if (dist < 1024u) dot += (double)rbh[dist];
+                    if (dot > m_max) m_max = dot;
+                    scores[n_tok] = dot;
+                    slots[n_tok++] = sl;
+                }
+                /* Intra-batch / tree [0 .. M) */
+                uint32_t msk = cases[ci].is_tree ? masks[m] : ((2u << m) - 1u);
+                for (uint32_t j = 0; j < M; ++j) {
+                    if (!((msk >> j) & 1u)) continue;
+                    uint32_t dj = cases[ci].is_tree ? depths[j] : j;
+                    uint32_t dist = dm - dj;
+                    if (win > 0u && dist >= win) continue;
+                    uint32_t sl = (base_seq + j) % cap;
+                    double dot = 0.0;
+                    const uint8_t *kt = k_cpu + ((size_t)kvh * cap + sl) * D;
+                    for (uint32_t d = 0; d < D; ++d) dot += (double)qh[d] * inv_sqrt_d * (double)decode_fp8_e4m3_cpu(kt[d]);
+                    dot *= (double)sc_cpu[((size_t)kvh * cap + sl) * 2u];
+                    if (dist < 1024u) dot += (double)rbh[dist];
+                    if (dot > m_max) m_max = dot;
+                    scores[n_tok] = dot;
+                    slots[n_tok++] = sl;
+                }
+                double l_sum = exp((double)sink_cpu[flat_q] - m_max);
+                double acc[128] = {0};
+                for (uint32_t ti = 0; ti < n_tok; ++ti) {
+                    double p = exp(scores[ti] - m_max);
+                    l_sum += p;
+                    uint32_t sl = slots[ti];
+                    double vsc = (double)sc_cpu[((size_t)kvh * cap + sl) * 2u + 1u];
+                    const uint8_t *vt = v_cpu + ((size_t)kvh * cap + sl) * D;
+                    for (uint32_t d = 0; d < D; ++d) acc[d] += p * (double)decode_fp8_e4m3_cpu(vt[d]) * vsc;
+                }
+                const float *gh = gate_cpu + (size_t)flat_q * D;
+                const uint16_t *oh = out16 + (size_t)flat_q * D;
+                for (uint32_t d = 0; d < D; ++d) {
+                    double sig = 1.0 / (1.0 + exp(-(double)gh[d]));
+                    double ref = (acc[d] / l_sum) * sig;
+                    double got = (double)fp16_to_f32_cpu(oh[d]);
+                    double err = fabs(got - ref);
+                    if (err > max_err) max_err = err;
+                    sum_sq += err * err;
+                    ref_sq += ref * ref;
+                }
+            }
+        }
+        double rmse = sqrt(sum_sq / (double)n_tot);
+        double rel_rms = (ref_sq > 0.0) ? sqrt(sum_sq / ref_sq) : 0.0;
+        int pass = (max_err < 2e-3 && rel_rms < 1e-3);
+        if (!pass) rc = 1;
+        printf("[attn_rel] %-26s | %.3f ms | max_abs=%.6g rmse=%.6g rel_rms=%.6g [%s]\n",
+               cases[ci].name, ms, max_err, rmse, rel_rms, pass ? "PASS" : "FAIL");
+    }
+
+    gfx_bo_free(&ib_bo); gfx_bo_free(&ex_bo); gfx_bo_free(&depth_bo); gfx_bo_free(&mask_bo);
+    gfx_bo_free(&pml_bo); gfx_bo_free(&pout_bo); gfx_bo_free(&out_bo); gfx_bo_free(&gate_bo);
+    gfx_bo_free(&sink_bo); gfx_bo_free(&rb_bo); gfx_bo_free(&sc_bo); gfx_bo_free(&v_bo);
+    gfx_bo_free(&k_bo); gfx_bo_free(&q_bo);
+    gfx_kernel_free(&k_merge); gfx_kernel_free(&k_tsk); gfx_kernel_free(&k_prefill);
+    return rc;
+}
+
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage:\n"
@@ -1992,6 +2251,8 @@ int main(int argc, char **argv) {
         rc = run_trellis_c2_test(&dev, argv[2], argv[3]);
     } else if (strcmp(argv[1], "prefill_unit") == 0 && argc >= 4) {
         rc = run_prefill_unit(&dev, argv[2], argv[3]);
+    } else if (strcmp(argv[1], "attn_rel") == 0) {
+        rc = run_attn_rel_test(&dev, argv[2]);
     } else {
         fprintf(stderr, "Unknown mode: %s\n", argv[1]);
     }

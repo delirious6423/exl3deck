@@ -3519,12 +3519,12 @@ int ik2_emit_tree_pre_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         (uint32_t)(rt->attn_out_f16_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_out_f16_va >> 32),
         (uint32_t)(ex_va & 0xFFFFFFFFu),               (uint32_t)(ex_va >> 32)
     };
-    bool use_tree_splitk = (lw->is_full_attn && M <= 16u && (seq_pos + M) >= 2048u &&
+    bool use_tree_splitk = (M <= 16u && seq_pos >= 64u &&
                             k->k_flash_attn_swa_gqa_rel_3q_tree_splitk.code_bo.bo_handle != NULL &&
                             k->k_flash_attn_rel_merge_splitk.code_bo.bo_handle != NULL &&
                             rt->attn_partial_out_va != 0ull && rt->attn_partial_ml_va != 0ull);
     if (use_tree_splitk) {
-        const uint32_t S_splits = 16u;
+        const uint32_t S_splits = (lw->is_full_attn && (seq_pos + M) >= 4096u) ? 16u : 8u;
         uint32_t *ex_u32 = (uint32_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vlayer * 64u);
         ex_u32[10] = S_splits; /* offset +40 in 64 B slot */
         uint32_t ud_tsk[16] = {
@@ -3537,28 +3537,22 @@ int ik2_emit_tree_pre_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
             (uint32_t)(ex_va & 0xFFFFFFFFu),                   (uint32_t)(ex_va >> 32)
         };
-        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk, IK2_KV_HEADS, S_splits, M, 32, 1, 1, ud_tsk, 16);
-        for (uint32_t m = 0u; m < M; ++m) {
-            uint64_t po_m = rt->attn_partial_out_va + (uint64_t)m * IK2_Q_HEADS * S_splits * 128ull * sizeof(float);
-            uint64_t pm_m = rt->attn_partial_ml_va  + (uint64_t)m * IK2_Q_HEADS * S_splits * 2ull * sizeof(float);
-            uint64_t sk_m = rt->sink_logits_va      + (uint64_t)m * IK2_Q_HEADS * sizeof(float);
-            uint64_t gt_m = rt->attn_gate_va        + (uint64_t)m * 3072ull * sizeof(float);
-            uint64_t ao_m = rt->attn_out_f16_va     + (uint64_t)m * 3072ull * sizeof(uint16_t);
-            uint32_t ud_mg[11] = {
-                (uint32_t)(po_m & 0xFFFFFFFFu), (uint32_t)(po_m >> 32),
-                (uint32_t)(pm_m & 0xFFFFFFFFu), (uint32_t)(pm_m >> 32),
-                (uint32_t)(sk_m & 0xFFFFFFFFu), (uint32_t)(sk_m >> 32),
-                (uint32_t)(gt_m & 0xFFFFFFFFu), (uint32_t)(gt_m >> 32),
-                (uint32_t)(ao_m & 0xFFFFFFFFu), (uint32_t)(ao_m >> 32),
-                S_splits | 0x80000000u
-            };
-            if (m + 1u < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_flash_attn_rel_merge_splitk, IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_mg, 11);
-            else            pm4_dispatch_kernel(ib, &k->k_flash_attn_rel_merge_splitk, IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_mg, 11);
-        }
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk,
+                            IK2_KV_HEADS, S_splits, (M + 7u) / 8u, 256, 1, 1, ud_tsk, 16);
+        /* Single batched merge across all M tree nodes (1 dispatch instead of M!) */
+        uint32_t ud_mg[11] = {
+            (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+            (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+            (uint32_t)(rt->sink_logits_va & 0xFFFFFFFFu),      (uint32_t)(rt->sink_logits_va >> 32),
+            (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu),        (uint32_t)(rt->attn_gate_va >> 32),
+            (uint32_t)(rt->attn_out_f16_va & 0xFFFFFFFFu),     (uint32_t)(rt->attn_out_f16_va >> 32),
+            S_splits | (M << 16) | 0x80000000u
+        };
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_rel_merge_splitk, IK2_Q_HEADS, M, 1, 32, 1, 1, ud_mg, 11);
     } else if (is_tree_attn && k->k_flash_attn_swa_gqa_rel_3q_tree.code_bo.bo_handle) {
         pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_tree, IK2_KV_HEADS, M, 1, 32, 1, 1, ud_ar, 16);
     } else if (!is_tree_attn && M >= 4u && k->k_flash_attn_swa_gqa_rel_3q_prefill.code_bo.bo_handle) {
-        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_prefill, IK2_KV_HEADS, (M + 3u) / 4u, 1, 128, 1, 1, ud_ar, 16);
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_prefill, IK2_KV_HEADS, (M + 7u) / 8u, 1, 256, 1, 1, ud_ar, 16);
     } else if (!is_tree_attn && k->k_flash_attn_swa_gqa_rel_3q.code_bo.bo_handle) {
         pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q, IK2_KV_HEADS, M, 1, 32, 1, 1, ud_ar, 16);
     } else {
