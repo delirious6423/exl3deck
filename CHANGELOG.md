@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to `exl3deck` are documented in this file.
+
+## [2026-12-08] — Prefix Cache, Suffix Automaton Co-Drafter & `gfx1033` Kernel Upgrades (`a3b9e70`)
+
+### New Features
+- **Block-Merkle 48-Virtual-Layer Prefix Cache (`--prefix-cache <dir>`):**
+  - Persists and restores the full coupled state of Inkling-2-Mini's 48 virtual visits (40 SWA KV layers + 8 Full-Attention KV layers + `48×4` 3-tap FP32 short-conv ring histories + optional DFlash2 5-layer rolling KV cache).
+  - Keyed by chained 128-bit Merkle digests over 64-token blocks plus a model/config fingerprint, with atomic `tmp+rename` writes, 64-bit payload integrity checks, and partial longest-prefix block hits (`O(N)` single-pass lookup).
+- **Online Suffix Automaton (SAM) Co-Drafter & Workspace Seeding (`--ngram-seed <file>`):**
+  - Replaces the fixed-window n-gram hash table with a mathematically complete `O(1)`-amortized Ukkonen/Blumer Suffix Automaton over 32-bit token IDs (`< 10 MiB` host RAM, `+0 B` GPU GTT).
+  - Supports arbitrary-length Maximal Exact Match (`2..65,535` tokens) with zero collision cap, branch-entropy occurrence tracking for multi-branch tree grafting, and corpus/file pre-seeding with sentinel boundary isolation.
+- **Retained-Tree-IB & Isolated `M=1` <-> `M=32` Dispatch:**
+  - Patches retained PM4 Indirect Buffers in place across linear (`M=8`) and tree (`M=16`, 86,049 dwords) speculative verification steps, alongside Split-K attention and Chunked-QKVG paths.
+
+### Performance Upgrades
+- **Zero-Bank-Conflict XOR-Swizzled `gfx1033` GEMM Kernels (`inkling2_pk16_max.s`, `inkling2_roof_ops.s`, `inkling2_ultra_ops.s`):**
+  - Reworked `block_fp8_gemm_*`, `block_fp8_shortlist_*`, and `exl3_trellis_gemm_top8_*` with XOR-swizzled `W_tile` / `X_tile` LDS layouts and software-pipelined 8/16 K-pair `v_dot2_f32_f16` compute loops (**0 LDS bank conflicts** verified across all audited modules).
+- **Dense QKVG & Auxiliary Kernel Optimizations (`block_fp8_gemv.s`, `nvfp4_gemv.s`, `inkling2_aux_ops.s`):**
+  - Tuned 4-descriptor fused QKVG (`block_fp8_qkvg_4desc_4row_m`, `nvfp4_qkvg_4desc_4row_m`), `flash_attn_swa_gqa_rel_3q_tree_splitk`, and `logits_topk_stats_m` (1-pass greedy argmax + NaN/Inf detection).
+- **High-Throughput C11 BPE Tokenizer (`bpe_tokenizer.{c,h}`):**
+  - Contiguous string & pre-decoded raw-byte arenas (eliminates 400K+ heap `malloc`/`free` calls; `O(1)` `memcpy` token decode).
+  - 256-entry special-token first-byte filter, precomputed `byte_tok_id[256]` lookup table, `O(L log L)` intrusive doubly-linked list + binary min-heap BPE merger (replacing `O(L^2)` `memmove`), and a 4,096-slot direct-mapped pre-token word memoization cache (`>92%` hit rate on code/prose).
+- **Faster CPU Sampling (`inkling2_engine.c`):**
+  - Inline iterative quicksort + insertion sort (zero indirect comparator calls) with NaN-safe exact full-vocab fallback for nucleus (`top-p`) sampling.
+
+### Verified Benchmarks (Steam Deck OLED — `gfx1033`, 12 GiB GTT, `Inkling-2-Mini-EXL3`)
+
+| Workload / Mode | Measured Result | Notes |
+| :--- | :--- | :--- |
+| **LPDDR5 `slc` Bandwidth (`pm4_bench bw`)** | **82.19 GB/s** | 256 MB × 16 iters |
+| **Peak Compute (`pm4_bench peak`)** | **2.809 TFLOPS** `pk_fma_f16` | **2.503 TFLOPS** `dot2_f32_f16` / **1.018 TFLOPS** `fma_f32` |
+| **Block-FP8 Shortlist (`block_fp8_shortlist_4row_m`, `M=7`)** | **1.55 ms (48.6 GB/s)** | **2.19×** speedup over `lut_tiled` (3.40 ms) |
+| **Baseline `M=1` Lossless Decode** | **14.91 tok/s** | 14 tok prompt, 64 gen (`logits_sane=YES`) |
+| **Lossless Speculative Decode (`--spec-decode 1 --spec-adaptive 1`)** | **13.55 tok/s** *(prose)* / **21.91 tok/s** *(code-RAG)* | 100% exact `M=1` parity; **4.92 tok/cycle** (63.8% accept) on code-RAG with `--ngram-seed` |
+| **Prefix Cache Warm Hit (`--prefix-cache`, 113 tok code-RAG)** | **111.6 ms prefill (17.1× faster)** | Cold: 1,906.3 ms -> Warm: 111.6 ms (112/113 tokens restored in **25.14 ms**, 99.1% prefill skipped, bit-exact output & spec telemetry) |
+| **`--fast` Preset (opt-in)** | **32.23 tok/s** | In-place LUT3 MoE + NVFP4 dense (`+0 B` RAM) |
+| **`--turbo` Preset (opt-in)** | **25.92 tok/s** | In-place LUT2/3 MoE + NVFP4 dense + `top-p 0.85` + `spec-eps 0.25` |
+
+### Verification & Quality Gates
+- **Clean Build:** 0 warnings / 0 errors across all 4 C binaries and 16 `gfx1033` assembly modules.
+- **`make verify-kernels`:** ALL HARD GATES PASSED — 132/132 CLI kernels (142 ELF symbols), 0 scratch spills, 0 forbidden ops, max decode VGPR 64/64, max roof VGPR 126/128, 0 LDS bank conflicts.
+- **`make test-cpu` & `make test-gpu` & `--test-spec-kernels`:** All unit, reference, E2E runtime (including Suffix Automaton, Block-Merkle Prefix Cache, Retained-Tree-IB, Split-K/Chunked-QKVG), and live GPU self-tests passed.
+
+**Full Diff:** `205c40c...a3b9e70` (18 files changed, +3,016 / -780)
