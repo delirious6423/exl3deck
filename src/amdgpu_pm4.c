@@ -590,14 +590,17 @@ void pm4_ib_attach_profiler(pm4_ib_t *ib, pm4_profiler_t *prof) {
 struct pm4_prof_kstat {
     const char *name;
     uint32_t    count;
-    uint64_t    ticks;
+    uint64_t    disp_ticks;
+    uint64_t    flush_ticks;
 };
 
 static int pm4_prof_kstat_cmp(const void *a, const void *b) {
     const struct pm4_prof_kstat *ka = (const struct pm4_prof_kstat *)a;
     const struct pm4_prof_kstat *kb = (const struct pm4_prof_kstat *)b;
-    if (ka->ticks < kb->ticks) return 1;
-    if (ka->ticks > kb->ticks) return -1;
+    uint64_t ta = ka->disp_ticks + ka->flush_ticks;
+    uint64_t tb = kb->disp_ticks + kb->flush_ticks;
+    if (ta < tb) return 1;
+    if (ta > tb) return -1;
     return 0;
 }
 
@@ -610,6 +613,7 @@ void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label) {
     uint32_t n_dispatches = 0, n_barriers = 0;
     struct pm4_prof_kstat kstats[PM4_PROF_MAX_KERNELS];
     uint32_t n_kstats = 0;
+    int32_t last_kstat_idx = -1;
     const char *last_tag = "unknown";
 
     const bool dump = getenv("PM4_PROF_DUMP") != NULL;
@@ -628,8 +632,6 @@ void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label) {
             n_dispatches++;
             cp_gap_ticks += dt;
             last_tag = (prof->ev_tags[i] && prof->ev_tags[i][0]) ? prof->ev_tags[i] : "unknown";
-            /* COPY_DATA timestamps retire after the dispatch completes, so the
-             * delta since the previous event is this kernel's GPU time. */
             uint32_t j = 0;
             for (; j < n_kstats; ++j) {
                 if (kstats[j].name == last_tag) break;
@@ -640,10 +642,16 @@ void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label) {
             }
             if (j < PM4_PROF_MAX_KERNELS) {
                 kstats[j].count++;
-                kstats[j].ticks += dt;
+                kstats[j].disp_ticks += dt;
+                last_kstat_idx = (int32_t)j;
+            } else {
+                last_kstat_idx = -1;
             }
         } else if (ev == PM4_PROF_EV_FLUSH_END) {
             busy_ticks += dt;
+            if (last_kstat_idx >= 0 && (uint32_t)last_kstat_idx < n_kstats) {
+                kstats[last_kstat_idx].flush_ticks += dt;
+            }
         } else if (ev == PM4_PROF_EV_BARRIER_END) {
             n_barriers++;
             barrier_ticks += dt;
@@ -673,13 +681,16 @@ void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label) {
     if (n_kstats > 1u) {
         qsort(kstats, n_kstats, sizeof(kstats[0]), pm4_prof_kstat_cmp);
         uint32_t n_show = n_kstats < 32u ? n_kstats : 32u;
-        fprintf(stderr, "  Per-kernel GPU time (prev-event->dispatch timestamp, top %u of %u):\n",
+        fprintf(stderr, "  Per-kernel GPU time (dispatch+flush, top %u of %u):\n",
                 n_show, n_kstats);
         for (uint32_t i = 0; i < n_show; ++i) {
-            double ms = (double)kstats[i].ticks / ticks_per_ms;
-            fprintf(stderr, "    %-42s %7.3f ms  %5.1f%%  (%u disp, avg %6.2f us)\n",
+            double d_ms = (double)kstats[i].disp_ticks / ticks_per_ms;
+            double f_ms = (double)kstats[i].flush_ticks / ticks_per_ms;
+            double ms   = d_ms + f_ms;
+            fprintf(stderr, "    %-42s %7.3f ms  %5.1f%%  (disp=%6.3f flush=%6.3f | %u disp, avg %6.2f us)\n",
                     kstats[i].name, ms,
                     (total_ms > 0.0) ? (100.0 * ms / total_ms) : 0.0,
+                    d_ms, f_ms,
                     kstats[i].count,
                     kstats[i].count ? (ms * 1e3 / (double)kstats[i].count) : 0.0);
         }

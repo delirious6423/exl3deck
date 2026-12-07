@@ -888,17 +888,19 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
 
         uint64_t ex_va = rt->attn_rel_extra_va + (uint64_t)vlayer * 64ull;
         uint64_t rb_va = (lw->wr_fp8_va && lw->rel_logits_proj_va) ? rt->rel_bias_buf_va : 0ull;
-        bool use_rel_splitk = (lw->is_full_attn && logical_seq_len >= 1536u &&
-                               k->k_flash_attn_swa_gqa_rel_splitk.code_bo.bo_handle != NULL &&
+        bool use_rel_splitk = (k->k_flash_attn_swa_gqa_rel_3q_splitk.code_bo.bo_handle != NULL &&
                                k->k_flash_attn_rel_merge_splitk.code_bo.bo_handle != NULL &&
                                rt->attn_partial_out_va != 0ull && rt->attn_partial_ml_va != 0ull);
         if (use_rel_splitk) {
             const uint32_t S_splits = 16u;
             uint32_t *ex_sk = (uint32_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vlayer * 64u);
             ex_sk[0] = logical_seq_len;
-            ex_sk[1] = 0u; /* window = 0 (Full-Attn) */
+            ex_sk[1] = lw->is_full_attn ? 0u : IK2_SWA_WINDOW;
             ex_sk[2] = kv_cap;
             ex_sk[3] = S_splits;
+            if (rec) {
+                rec->is_full[vlayer] |= 2u; /* bit 1 = splitK extra layout (ex_sk[0] = seq_len) */
+            }
             uint32_t ud_sk[16] = {
                 (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),            (uint32_t)(rt->q_buf_va >> 32),
                 (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->k_cache_va >> 32),
@@ -1238,13 +1240,15 @@ int ik2_emit_pre_moe_subbench(pm4_ib_t *ib, const ik2_kernels_t *k,
             uint32_t logical_seq_len = (lw->is_full_attn && seq_len > kv_cap) ? kv_cap : seq_len;
             uint64_t ex_va = rt->attn_rel_extra_va + (uint64_t)vl * 64ull;
             uint64_t rb_va = (lw->wr_fp8_va && lw->rel_logits_proj_va) ? rt->rel_bias_buf_va : 0ull;
-            if (lw->is_full_attn && logical_seq_len >= 1536u &&
-                k->k_flash_attn_swa_gqa_rel_splitk.code_bo.bo_handle &&
+            if (k->k_flash_attn_swa_gqa_rel_3q_splitk.code_bo.bo_handle &&
                 k->k_flash_attn_rel_merge_splitk.code_bo.bo_handle &&
                 rt->attn_partial_out_va && rt->attn_partial_ml_va) {
                 const uint32_t S_splits = 16u;
                 uint32_t *ex_sk = (uint32_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vl * 64u);
-                ex_sk[0] = logical_seq_len; ex_sk[1] = 0u; ex_sk[2] = kv_cap; ex_sk[3] = S_splits;
+                ex_sk[0] = logical_seq_len;
+                ex_sk[1] = lw->is_full_attn ? 0u : IK2_SWA_WINDOW;
+                ex_sk[2] = kv_cap;
+                ex_sk[3] = S_splits;
                 uint32_t ud_sk[16] = {
                     (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),            (uint32_t)(rt->q_buf_va >> 32),
                     (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->k_cache_va >> 32),
@@ -4147,12 +4151,14 @@ void ik2_patch_retained_m1_ib(ik2_retained_m1_ib_t *ret, const ik2_runtime_t *rt
             pm4_ib_patch_u32(&ret->ib, ret->off_rel_gy[vl], rel_gy);
         }
         uint32_t kv_cap = ret->kv_cap[vl];
-        uint32_t kv_pos = ret->used_fused_kv ? seq_pos : (ret->is_full[vl] ? seq_pos : (seq_pos % kv_cap));
+        bool is_full = (ret->is_full[vl] & 1u) != 0u;
+        bool used_sk = (ret->is_full[vl] & 2u) != 0u;
+        uint32_t kv_pos = ret->used_fused_kv ? seq_pos : (is_full ? seq_pos : (seq_pos % kv_cap));
         pm4_ib_patch_u32(&ret->ib, ret->off_kv_pos[vl], kv_pos);
 
         uint32_t logical_seq_len = seq_len;
-        if (ret->is_full[vl] && logical_seq_len > kv_cap) logical_seq_len = kv_cap;
-        if (ret->is_full[vl] && ret->use_splitk_hi) {
+        if (is_full && logical_seq_len > kv_cap) logical_seq_len = kv_cap;
+        if (used_sk || (is_full && ret->use_splitk_hi)) {
             uint32_t *ex_sk = (uint32_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vl * 64u);
             ex_sk[0] = logical_seq_len;
         } else {

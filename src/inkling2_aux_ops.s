@@ -4919,15 +4919,157 @@ flash_attn_swa_gqa_rel_3q_splitk:
     v_dot2_f32_f16  \o3, v24, v31, \o3
 .endm
 
-    s_cmp_eq_u32    s42, 0
-    s_cbranch_scc0  .Lfask3_1t_entry
     s_add_u32       s38, s37, 1
     s_cmp_lt_u32    s38, s36
     s_cbranch_scc0  .Lfask3_1t_entry
     s_add_u32       s38, s43, 1
     s_cmp_lt_u32    s38, s24
     s_cbranch_scc0  .Lfask3_1t_entry
+    s_cmp_eq_u32    s42, 0
+    s_cbranch_scc1  .Lfask3_2t_norb_entry
+    ; rel_bias active: if dist0 = t_max - t_begin < 1024, ALL tokens in [t_begin..t_end) have dist < 1024!
+    s_sub_u32       s38, s60, s37
+    s_cmp_lt_u32    s38, 1024
+    s_cbranch_scc0  .Lfask3_1t_entry
 
+    s_setprio       1
+.Lfask3_2t_rb_loop:
+    ; Load 2 tokens of K, V + (k_sc0,v_sc0,k_sc1,v_sc1) + 6x rel_bias[dist1/dist0] (all hidden in VMEM!)
+    s_lshl_b32      s38, s43, 7                 ; t_slot * 128 B
+    v_add_nc_u32    v38, s38, v1
+    global_load_dword v2, v38, s[2:3]           ; K0
+    global_load_dword v4, v38, s[2:3] offset:128 ; K1
+    global_load_dword v3, v38, s[4:5]           ; V0
+    global_load_dword v5, v38, s[4:5] offset:128 ; V1
+    s_lshl_b32      s39, s43, 3                 ; t_slot * 8 B
+    s_load_dwordx4  s[44:47], s[6:7], s39       ; (k_sc0, v_sc0, k_sc1, v_sc1)
+    s_sub_u32       s54, s60, s37               ; dist0 = t_max - t (>= 1, < 1024)
+    s_sub_u32       s54, s54, 1                 ; dist1 = dist0 - 1 (>= 0)
+    s_lshl_b32      s54, s54, 2                 ; dist1 * 4 B
+    s_add_u32       s55, s54, 4                 ; dist0 * 4 B
+    s_load_dword    s48, s[8:9],   s54          ; rb0[dist1] (tok 1)
+    s_load_dword    s49, s[8:9],   s55          ; rb0[dist0] (tok 0)
+    s_load_dword    s50, s[56:57], s54          ; rb1[dist1] (tok 1)
+    s_load_dword    s51, s[56:57], s55          ; rb1[dist0] (tok 0)
+    s_load_dword    s52, s[58:59], s54          ; rb2[dist1] (tok 1)
+    s_load_dword    s53, s[58:59], s55          ; rb2[dist0] (tok 0)
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+
+    ; Decode K0 -> v[24:27], K1 -> v[28:31] via 1 KB FP16 LDS LUT
+    v_and_b32       v24, 0xFF, v2
+    v_lshlrev_b32   v24, 2, v24
+    ds_read_b32     v24, v24
+    v_lshrrev_b32   v25, 6, v2
+    v_and_b32       v25, 0x3FC, v25
+    ds_read_b32     v25, v25
+    v_lshrrev_b32   v26, 14, v2
+    v_and_b32       v26, 0x3FC, v26
+    ds_read_b32     v26, v26
+    v_lshrrev_b32   v27, 22, v2
+    v_and_b32       v27, 0x3FC, v27
+    ds_read_b32     v27, v27
+
+    v_and_b32       v28, 0xFF, v4
+    v_lshlrev_b32   v28, 2, v28
+    ds_read_b32     v28, v28
+    v_lshrrev_b32   v29, 6, v4
+    v_and_b32       v29, 0x3FC, v29
+    ds_read_b32     v29, v29
+    v_lshrrev_b32   v30, 14, v4
+    v_and_b32       v30, 0x3FC, v30
+    ds_read_b32     v30, v30
+    v_lshrrev_b32   v31, 22, v4
+    v_and_b32       v31, 0x3FC, v31
+    ds_read_b32     v31, v31
+
+    ; Q·K0 dot while K1 LDS reads finish
+    s_waitcnt       lgkmcnt(4)
+    v_lshl_or_b32   v24, v25, 16, v24
+    v_lshl_or_b32   v25, v27, 16, v26
+    v_dot2_f32_f16  v32, v6,  v24, 0
+    v_dot2_f32_f16  v32, v7,  v25, v32
+    v_dot2_f32_f16  v33, v8,  v24, 0
+    v_dot2_f32_f16  v33, v9,  v25, v33
+    v_dot2_f32_f16  v34, v10, v24, 0
+    v_dot2_f32_f16  v34, v11, v25, v34
+    v_mul_f32       v32, s44, v32
+    v_mul_f32       v33, s44, v33
+    v_mul_f32       v34, s44, v34
+
+    ; Q·K1 dot
+    s_waitcnt       lgkmcnt(0)
+    v_lshl_or_b32   v28, v29, 16, v28
+    v_lshl_or_b32   v29, v31, 16, v30
+    v_dot2_f32_f16  v35, v6,  v28, 0
+    v_dot2_f32_f16  v35, v7,  v29, v35
+    v_dot2_f32_f16  v36, v8,  v28, 0
+    v_dot2_f32_f16  v36, v9,  v29, v36
+    v_dot2_f32_f16  v37, v10, v28, 0
+    v_dot2_f32_f16  v37, v11, v29, v37
+    v_mul_f32       v35, s46, v35
+    v_mul_f32       v36, s46, v36
+    v_mul_f32       v37, s46, v37
+
+    ; Issue ALL 8 V0/V1 LDS reads BEFORE the 6-head zero-LDS DPP reduction
+    v_and_b32       v28, 0xFF, v3
+    v_lshlrev_b32   v28, 2, v28
+    ds_read_b32     v28, v28
+    v_lshrrev_b32   v29, 6, v3
+    v_and_b32       v29, 0x3FC, v29
+    ds_read_b32     v29, v29
+    v_lshrrev_b32   v30, 14, v3
+    v_and_b32       v30, 0x3FC, v30
+    ds_read_b32     v30, v30
+    v_lshrrev_b32   v31, 22, v3
+    v_and_b32       v31, 0x3FC, v31
+    ds_read_b32     v31, v31
+
+    v_and_b32       v24, 0xFF, v5
+    v_lshlrev_b32   v24, 2, v24
+    ds_read_b32     v24, v24
+    v_lshrrev_b32   v25, 6, v5
+    v_and_b32       v25, 0x3FC, v25
+    ds_read_b32     v25, v25
+    v_lshrrev_b32   v26, 14, v5
+    v_and_b32       v26, 0x3FC, v26
+    ds_read_b32     v26, v26
+    v_lshrrev_b32   v27, 22, v5
+    v_and_b32       v27, 0x3FC, v27
+    ds_read_b32     v27, v27
+
+    AUX_WAVE32_SUM3 v32, v33, v34, v38, v39, v2
+    AUX_WAVE32_SUM3 v35, v36, v37, v38, v39, v2
+    v_add_f32       v32, s49, v32
+    v_add_f32       v33, s51, v33
+    v_add_f32       v34, s53, v34
+    v_add_f32       v35, s48, v35
+    v_add_f32       v36, s50, v36
+    v_add_f32       v37, s52, v37
+
+    ; Pack (V0[k], V1[k]) into 4 f16vec2 in v[28:31]
+    s_waitcnt       lgkmcnt(0)
+    v_lshl_or_b32   v28, v24, 16, v28
+    v_lshl_or_b32   v29, v25, 16, v29
+    v_lshl_or_b32   v30, v26, 16, v30
+    v_lshl_or_b32   v31, v27, 16, v31
+
+    FAR3Q_SOFTMAX_HEAD_2T v32, v35, s30, s31, v12, v13, v14, v15, rbh0
+    FAR3Q_SOFTMAX_HEAD_2T v33, v36, s32, s33, v16, v17, v18, v19, rbh1
+    FAR3Q_SOFTMAX_HEAD_2T v34, v37, s34, s35, v20, v21, v22, v23, rbh2
+
+    s_add_u32       s43, s43, 2
+    s_cmp_ge_u32    s43, s24
+    s_cselect_b32   s43, 0, s43
+    s_add_u32       s37, s37, 2
+    s_add_u32       s38, s37, 1
+    s_cmp_lt_u32    s38, s36
+    s_cbranch_scc0  .Lfask3_2t_done
+    s_add_u32       s38, s43, 1
+    s_cmp_lt_u32    s38, s24
+    s_cbranch_scc1  .Lfask3_2t_rb_loop
+    s_branch        .Lfask3_2t_done
+
+.Lfask3_2t_norb_entry:
     s_setprio       1
 .Lfask3_2t_loop:
     ; Load 2 tokens of K, V + 1x s_load_dwordx4 for BOTH tokens' (k_sc, v_sc)!
