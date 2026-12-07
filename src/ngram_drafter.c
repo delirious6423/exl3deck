@@ -97,6 +97,7 @@ void ik2_ngram_reset(ik2_ngram_index_t *idx) {
     memset(idx->head3,  0xFF, (size_t)IK2_NGRAM_TABLE_SIZE * sizeof(int32_t));
     idx->len = 0u;
     idx->cur_q = -1;
+    idx->cur_q_next = -1;
     for (uint32_t b = 0u; b < IK2_NGRAM_CF_BUCKETS; ++b) {
         idx->cf_ema_acc[b] = 0.0f;
         idx->cf_samples[b] = 0u;
@@ -210,10 +211,18 @@ uint32_t ik2_ngram_lookup_cf(ik2_ngram_index_t *idx, uint32_t cur_tok,
     uint32_t ml = 0u;
     int32_t bpos = -1;
     uint32_t n = ngram_lookup_impl(idx, cur_tok, max_draft, out_draft, &ml, &bpos);
-    if (idx) idx->cur_q = (n > 0u && bpos >= 0) ? (bpos + (int32_t)n) : -1;
+    /* Read-only w.r.t. cur_q: the continuation cursor is committed post-verify
+     * (see ik2_ngram_commit_cf) so a rejected draft cannot poison it. */
+    if (idx) idx->cur_q_next = bpos;
     if (match_len_out) *match_len_out = ml;
     if (bucket_out)    *bucket_out    = ik2_ngram_bucket(ml);
     return n;
+}
+
+void ik2_ngram_commit_cf(ik2_ngram_index_t *idx, int used_ngram, uint32_t n_acc) {
+    if (!idx) return;
+    idx->cur_q = (used_ngram && idx->cur_q_next >= 0)
+                     ? (idx->cur_q_next + (int32_t)n_acc) : -1;
 }
 
 uint32_t ik2_ngram_lookup(const ik2_ngram_index_t *idx, uint32_t cur_tok,

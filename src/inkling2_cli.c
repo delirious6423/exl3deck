@@ -838,6 +838,10 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                                 double *wall_ms_out) {
     double t0 = wall_ms();
     pm4_ib_t ib;
+    /* Tree/verify paths rewrite the shared attn_rel_extra + QKVG descriptor
+     * slices, so a previously built M=1 Retained IB can no longer be replayed
+     * by patching positions only. */
+    g_retained_m1.valid = false;
     if (max_vlayers == 0u || max_vlayers > IK2_NUM_VIRT_LAYERS) max_vlayers = IK2_NUM_VIRT_LAYERS;
 
     /* Hybrid GTT + USERPTR Resident Mode:
@@ -974,6 +978,7 @@ static void run_stage_breakdown(gfx_device_t *dev, gfx_bo_t *ib_bo,
                                 uint32_t token_id, uint32_t seq_pos,
                                 uint32_t max_vlayers, bool use_shortlist) {
     pm4_ib_t ib;
+    g_retained_m1.valid = false;   /* shared attn_rel_extra / QKVG slices are rewritten below */
     double ms_embed = 0.0, ms_pre = 0.0, ms_moe = 0.0, ms_stage_cpu = 0.0, ms_unembed = 0.0;
     size_t n_dense = ckpt->using_userptr
                          ? append_layer_range_userptr_bos(ckpt, base_resources, n_base_res, 0, 0)
@@ -1357,48 +1362,30 @@ static uint32_t sample_verified_tree_swor(const float *logits, uint32_t eff_voca
         }
     }
 
-    /* Recursive without-replacement verification over drafted children of cur_node */
-    for (uint32_t c = cur_node + 1u; c < M_t; ++c) {
-        if (tree->parent[c] != (int8_t)cur_node) continue;
-        uint32_t tok_c = tree->node_tok[c];
-        int32_t slot_c = -1;
-        if (use_shortlist && shortlist_ids) {
-            for (uint32_t v = 0u; v < shortlist_sz && v < eff_vocab; ++v) {
-                if (shortlist_ids[v] == tok_c) { slot_c = (int32_t)v; break; }
-            }
-        } else if (tok_c < eff_vocab) {
-            slot_c = (int32_t)tok_c;
-        }
-        float p_t = (slot_c >= 0) ? probs[slot_c] : 0.0f;
-        float q_c = (tree->child_q[c] > 1e-6f) ? tree->child_q[c] : 1.0f;
-        float alpha = (p_t >= q_c) ? 1.0f : (p_t / q_c);
-        float u = splitmix64_u01(seed, step_pos * 31ull + (uint64_t)c);
-        if (u < alpha) {
-            *match_child_out = (int)c;
-            free(probs);
-            return tok_c;
-        }
-        /* Reject child c: subtract accepted mass from residual distribution */
-        if (slot_c >= 0) {
-            probs[slot_c] = (p_t > q_c) ? (p_t - q_c) : 0.0f;
-        }
-    }
-
-    /* Sample bonus/correction token from renormalized residual distribution */
-    double rsum = 0.0;
-    for (uint32_t v = 0u; v < eff_vocab; ++v) rsum += (double)probs[v];
+    /* Exact distribution-preserving verification: draw x ~ p_T (already
+     * temperature-scaled and top-p truncated above). If x is a drafted child
+     * of cur_node, accept it and continue down that branch; otherwise emit x
+     * and stop. The emitted prefix is then exactly autoregressive-p_T, for any
+     * chain or tree, with no proposal-q bias (a deterministic chain child is
+     * a point mass q(c)=1, so alpha = p_T(c) and the residual zeroes c). */
+    uint64_t rk = (uint64_t)step_pos * 31ull + (uint64_t)cur_node * 7ull + 1ull;
+    double target = (double)splitmix64_u01(seed, rk);
     uint32_t picked_slot = 0u;
-    if (rsum > 1e-12) {
-        double target = (double)splitmix64_u01(seed, step_pos * 31ull + 30ull) * rsum;
-        double acc = 0.0;
-        for (uint32_t v = 0u; v < eff_vocab; ++v) {
-            acc += (double)probs[v];
-            if (acc >= target) { picked_slot = v; break; }
+    double acc = 0.0;
+    for (uint32_t v = 0u; v < eff_vocab; ++v) {
+        acc += (double)probs[v];
+        if (acc > target) { picked_slot = v; break; }
+    }
+    uint32_t x_tok = (use_shortlist && shortlist_ids && picked_slot < shortlist_sz)
+                         ? shortlist_ids[picked_slot] : picked_slot;
+    free(probs);
+    for (uint32_t c = cur_node + 1u; c < M_t; ++c) {
+        if (tree->parent[c] == (int8_t)cur_node && tree->node_tok[c] == x_tok) {
+            *match_child_out = (int)c;
+            break;
         }
     }
-    free(probs);
-    return (use_shortlist && shortlist_ids && picked_slot < shortlist_sz)
-               ? shortlist_ids[picked_slot] : picked_slot;
+    return x_tok;
 }
 
 static float compute_row_top1_prob(const float *row, uint32_t n) {
@@ -1977,7 +1964,7 @@ int main(int argc, char **argv) {
     }
     size_t off_ctrl_tmp    = scratch_off; scratch_off += align256(M_alloc * 4608u * sizeof(float));
     size_t off_aux_scratch = scratch_off; scratch_off += align256(M_alloc * 1024u);
-    size_t off_moe_gmeta   = scratch_off; scratch_off += align256((size_t)M_alloc * IK2_TOP_K * 64u);
+    size_t off_moe_gmeta   = scratch_off; scratch_off += align256(((size_t)M_alloc * IK2_TOP_K * 64u) > (256u * 128u) ? ((size_t)M_alloc * IK2_TOP_K * 64u) : (256u * 128u));
     size_t off_rtr_cnt     = scratch_off; scratch_off += 256u;
     size_t off_sconv_all   = scratch_off;
     size_t sconv_vl_bytes  = align256(3u * IK2_HIDDEN_DIM * sizeof(float)) * 2u +
@@ -2095,6 +2082,8 @@ int main(int argc, char **argv) {
                 ik2_checkpoint_free(&ckpt);
                 if (has_tok) bpe_free(&tok);
                 free_all_kernels(&kernels);
+                pm4_profiler_free(&g_pm4_prof);
+                gfx_bo_free(&g_retained_ib_bo);
                 gfx_device_close(&dev);
                 return 1;
             }
@@ -2117,6 +2106,8 @@ int main(int argc, char **argv) {
             ik2_checkpoint_free(&ckpt);
             if (has_tok) bpe_free(&tok);
             free_all_kernels(&kernels);
+            pm4_profiler_free(&g_pm4_prof);
+            gfx_bo_free(&g_retained_ib_bo);
             gfx_device_close(&dev);
             return 1;
         }
@@ -2787,6 +2778,12 @@ int main(int argc, char **argv) {
     uint32_t cur_tok = (use_shortlist && ckpt.shortlist_ids_cpu && sampled < ckpt.shortlist_size)
                            ? ckpt.shortlist_ids_cpu[sampled] : sampled;
 
+    /* Task 9: Online E(M)/T(M) policy state, reset per run (arms: 0=M4, 1=M8, 2=M16 tree) */
+    float    pol_ema_acc[3] = { 1.8f, 3.8f, 4.6f };
+    float    pol_ema_ms[3]  = { 155.0f, 215.0f, 360.0f };
+    uint32_t pol_n[3]       = { 0u, 0u, 0u };
+    uint32_t pol_cur_arm    = 1u;
+
     while (gen_count < max_tokens && seq_pos < cfg.max_ctx) {
         if (has_tok) {
             if (cur_tok == tok.eos_id) break;
@@ -2805,11 +2802,8 @@ int main(int argc, char **argv) {
             bool used_ngram = false;
             uint32_t max_k = 0u;
             uint32_t ng_bucket = 0u;
-            /* Task 9: Online E(M)/T(M) policy state (arms: 0=M4, 1=M8, 2=M16 tree; 3% hysteresis, probe/32) */
-            static float    pol_ema_acc[3] = { 1.8f, 3.8f, 4.6f };
-            static float    pol_ema_ms[3]  = { 155.0f, 215.0f, 360.0f };
-            static uint32_t pol_n[3]       = { 0u, 0u, 0u };
-            static uint32_t pol_cur_arm    = 1u;
+            bool ng_had = false;
+            double cyc_draft_ms = 0.0, cyc_commit_ms = 0.0;
             uint32_t chosen_arm = 1u;
 
             /* Priority 1 (Task 9): 12-gram/3-gram + cur_q + 3-bucket counterfactual gate (no blind override!) */
@@ -2822,9 +2816,15 @@ int main(int argc, char **argv) {
                 uint32_t match_len = 0u;
                 double t_ng0 = wall_ms();
                 uint32_t n_ng = (max_ng_k > 0u) ? ik2_ngram_lookup_cf(&ngram, cur_tok, max_ng_k, ng_draft, &match_len, &ng_bucket) : 0u;
+                ng_had = (n_ng > 0u);
                 double t_ng = wall_ms() - t_ng0;
                 ng_lookup_ms += t_ng;
-                float ng_exp_rate = (1.0f + ik2_ngram_expected_acc(&ngram, ng_bucket)) / 215.0f;
+                /* M-dependent verify-time estimate (per-token cost from the active arm) */
+                uint32_t ng_m   = max_ng_k + 1u;
+                uint32_t arm_m  = (pol_cur_arm == 0u) ? 4u : ((pol_cur_arm == 1u) ? 8u : 16u);
+                float    v_ms_e = pol_ema_ms[pol_cur_arm] * (float)ng_m / (float)arm_m;
+                if (v_ms_e < 1.0f) v_ms_e = 1.0f;
+                float ng_exp_rate = (1.0f + ik2_ngram_expected_acc(&ngram, ng_bucket)) / v_ms_e;
                 float df_exp_rate = (1.0f + pol_ema_acc[pol_cur_arm]) / pol_ema_ms[pol_cur_arm];
                 if (n_ng > 0u && (match_len >= 8u || ng_exp_rate > 1.03f * df_exp_rate)) {
                     used_ngram = true;
@@ -2870,6 +2870,7 @@ int main(int argc, char **argv) {
                 if (r != 0) { fprintf(stderr, "\n[spec] DFlash2 block step failed: %d\n", r); break; }
                 spec_draft_ms += dms;
                 decode_ms += dms;
+                cyc_draft_ms = dms;
                 spec_cycles++;
                 df2_calls++;
 
@@ -3113,6 +3114,7 @@ int main(int argc, char **argv) {
                         if (r != 0) { fprintf(stderr, "\n[spec] Branch commit submit failed: %d\n", r); break; }
                         spec_commit_ms += cms;
                         decode_ms += cms;
+                        cyc_commit_ms = cms;
                     }
                 }
 
@@ -3123,13 +3125,15 @@ int main(int argc, char **argv) {
                 }
                 if (spec_adaptive) {
                     uint32_t cyc_acc = (n_acc > 1u) ? (n_acc - 1u) : 0u;
-                    if (used_ngram) {
-                        ik2_ngram_update_cf(&ngram, ng_bucket, cyc_acc);
-                    } else if (chosen_arm < 3u) {
+                    /* Counterfactual n-gram update runs even when DFlash2 won the draft. */
+                    if (ng_had) ik2_ngram_update_cf(&ngram, ng_bucket, cyc_acc);
+                    ik2_ngram_commit_cf(&ngram, used_ngram ? 1 : 0, cyc_acc);
+                    if (!used_ngram && chosen_arm < 3u) {
                         pol_n[chosen_arm]++;
                         if (pol_n[chosen_arm] > 2u) { /* skip first 2 cold samples */
                             pol_ema_acc[chosen_arm] = 0.75f * pol_ema_acc[chosen_arm] + 0.25f * (float)cyc_acc;
-                            pol_ema_ms[chosen_arm]  = 0.75f * pol_ema_ms[chosen_arm]  + 0.25f * (float)vms;
+                            pol_ema_ms[chosen_arm]  = 0.75f * pol_ema_ms[chosen_arm]  +
+                                                      0.25f * (float)(cyc_draft_ms + vms + cyc_commit_ms);
                         }
                     }
                     for (uint32_t i = 0; i < n_acc; ++i) {

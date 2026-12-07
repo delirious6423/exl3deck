@@ -2641,7 +2641,7 @@ int ik2_emit_dflash2_unembed_blk(pm4_ib_t *ib, const ik2_kernels_t *k,
         pm4_dispatch_kernel(ib, k_cap, (out_n * m_cnt + 31u) / 32u, 1, 1, 32, 1, 1, ud_cap, 4);
     }
     if (rt->logits_stats_va) {
-        uint64_t stats_dst_va = rt->logits_stats_va + (has_sel ? sizeof(ik2_logits_stats_t) : 0ull);
+        uint64_t stats_dst_va = rt->logits_stats_va + (uint64_t)m_start * sizeof(ik2_logits_stats_t);
         emit_logits_topk_stats_m(ib, k, log_dst_va, stats_dst_va, out_n, m_cnt, 16u);
     }
     return ib->overflow ? -ENOSPC : 0;

@@ -5796,8 +5796,6 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_cmp_ge_u32    s22, s25
     s_cbranch_scc0  .Lftsk_store
     s_sub_u32       s66, s22, s25               ; base_seq
-    s_cmp_eq_u32    s66, 0
-    s_cbranch_scc1  .Lftsk_store
     s_add_u32       s67, s66, s65               ; pos_m = base_seq + depth[m]
 
     ; start_pos (s68) = (window > 0 && pos_m + 1 > window) ? (pos_m + 1 - window) : 0
@@ -5809,20 +5807,6 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_cbranch_scc0  .Lftsk_full
     s_sub_u32       s68, s38, s23
 .Lftsk_full:
-    s_cmp_lt_u32    s68, s66
-    s_cbranch_scc0  .Lftsk_store
-
-    ; Split [s68 .. s66) across s64 splits -> [s37 .. s36)
-    s_sub_u32       s69, s66, s68               ; total_len
-    s_add_u32       s70, s69, s64
-    s_sub_u32       s70, s70, 1
-    AUX_DIV_U32     s71, s70, s64, s38, v35, v36, ftsk_chunk
-    s_mul_i32       s38, s17, s71
-    s_add_u32       s37, s68, s38               ; t_begin
-    s_add_u32       s36, s37, s71               ; t_end (exclusive)
-    s_min_u32       s36, s36, s66
-    s_cmp_lt_u32    s37, s36
-    s_cbranch_scc0  .Lftsk_store
 
     ; 64-bit KV cache base for kv_head = s16
     s_mul_i32       s38, s16, s24
@@ -5844,13 +5828,27 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_addc_u32      s57, s9, 0
     s_add_u32       s58, s56, 4096
     s_addc_u32      s59, s57, 0
+    s_mov_b32       s41, 0x3FB8AA3B
 
-    ; Disable rel_bias if pos_m - (t_end - 1) >= 1024
+    ; Prefix Phase 1: [s68 .. s66) split across s64 splits -> [s37 .. s36)
+    s_cmp_lt_u32    s68, s66
+    s_cbranch_scc0  .Lftsk_tree
+    s_sub_u32       s69, s66, s68               ; total_len
+    s_add_u32       s70, s69, s64
+    s_sub_u32       s70, s70, 1
+    AUX_DIV_U32     s71, s70, s64, s38, v35, v36, ftsk_chunk
+    s_mul_i32       s38, s17, s71
+    s_add_u32       s37, s68, s38               ; t_begin
+    s_add_u32       s36, s37, s71               ; t_end (exclusive)
+    s_min_u32       s36, s36, s66
+    s_cmp_lt_u32    s37, s36
+    s_cbranch_scc0  .Lftsk_tree
+
+    ; Disable rel_bias for prefix if pos_m - (t_end - 1) >= 1024
     s_sub_u32       s38, s67, s36
     s_add_u32       s38, s38, 1
     s_cmp_ge_u32    s38, 1024
     s_cselect_b32   s42, 0, s42
-    s_mov_b32       s41, 0x3FB8AA3B
     AUX_MOD_U32     s43, s37, s24, s38, v35, v36, ftsk_slot
 
     ; Fast 2-token KV unroll when no rel_bias
@@ -5979,7 +5977,7 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
 
 .Lftsk_2t_done:
     s_cmp_lt_u32    s37, s36
-    s_cbranch_scc0  .Lftsk_store
+    s_cbranch_scc0  .Lftsk_tree
 
 .Lftsk_1t:
     s_setprio       1
@@ -6017,11 +6015,97 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
 .Lftsk_tail_A:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
     FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_ta
-    s_branch        .Lftsk_store
+    s_branch        .Lftsk_tree
 
 .Lftsk_tail_B:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
     FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, tsk_tb
+
+; Phase 2 (split 0 only): intra-batch / draft-tree ancestors / self.
+; Exactly mirrors flash_attn_swa_gqa_rel_3q_tree's tree phase (tree_mask + rel_bias)
+; but accumulates into this split's online-softmax partials for merge_splitk.
+.Lftsk_tree:
+    s_cmp_eq_u32    s17, 0
+    s_cbranch_scc1  .Lftsk_store
+
+    ; tree_mask[m] -> s49 (default: all ancestors + self = (1 << (m + 1)) - 1)
+    s_or_b32        s38, s60, s61
+    s_cmp_eq_u32    s38, 0
+    s_cbranch_scc0  .Lftsk_ld_mask
+    s_mov_b32       s49, 2
+    s_lshl_b32      s49, s49, s26
+    s_sub_u32       s49, s49, 1
+    s_branch        .Lftsk_mask_ok
+.Lftsk_ld_mask:
+    s_lshl_b32      s38, s26, 1
+    s_and_b32       s39, s38, 0xFFFFFFFC
+    s_load_dword    s49, s[60:61], s39
+    s_waitcnt       lgkmcnt(0)
+    s_and_b32       s38, s26, 1
+    s_lshl_b32      s38, s38, 4
+    s_lshr_b32      s49, s49, s38
+    s_and_b32       s49, s49, 0xFFFF
+.Lftsk_mask_ok:
+    AUX_MOD_U32     s68, s66, s24, s38, v35, v36, ftsk_bm
+    s_mov_b32       s69, 0
+.Lftsk_tree_loop:
+    s_lshr_b32      s38, s49, s69
+    s_and_b32       s38, s38, 1
+    s_cmp_eq_u32    s38, 0
+    s_cbranch_scc1  .Lftsk_tree_next
+
+    ; depth[j] -> s70
+    s_or_b32        s38, s62, s63
+    s_cmp_eq_u32    s38, 0
+    s_cbranch_scc0  .Lftsk_ld_dj
+    s_mov_b32       s70, s69
+    s_branch        .Lftsk_dj_ok
+.Lftsk_ld_dj:
+    s_lshl_b32      s38, s69, 1
+    s_and_b32       s39, s38, 0xFFFFFFFC
+    s_load_dword    s70, s[62:63], s39
+    s_waitcnt       lgkmcnt(0)
+    s_and_b32       s38, s69, 1
+    s_lshl_b32      s38, s38, 4
+    s_lshr_b32      s70, s70, s38
+    s_and_b32       s70, s70, 0xFFFF
+.Lftsk_dj_ok:
+    s_sub_u32       s40, s65, s70               ; dist = depth[m] - depth[j]
+    s_cmp_gt_u32    s23, 0
+    s_cbranch_scc0  .Lftsk_tw_ok
+    s_cmp_lt_u32    s40, s23
+    s_cbranch_scc0  .Lftsk_tree_next
+.Lftsk_tw_ok:
+    s_add_u32       s37, s68, s69
+    s_sub_u32       s38, s37, s24
+    s_cmp_ge_u32    s37, s24
+    s_cselect_b32   s37, s38, s37
+    s_lshl_b32      s38, s37, 7
+    v_add_nc_u32    v35, s38, v1
+    global_load_dword v2, v35, s[2:3]
+    global_load_dword v3, v35, s[4:5]
+    s_lshl_b32      s39, s37, 3
+    s_load_dwordx2  s[44:45], s[6:7], s39
+
+    s_mov_b32       s46, 0
+    s_mov_b32       s47, 0
+    s_mov_b32       s48, 0
+    s_or_b32        s38, s8, s9                 ; rel_bias present (ignore prefix-distance disable)
+    s_cmp_eq_u32    s38, 0
+    s_cbranch_scc1  .Lftsk_tree_nb
+    s_cmp_lt_u32    s40, 1024
+    s_cbranch_scc0  .Lftsk_tree_nb
+    s_lshl_b32      s40, s40, 2
+    s_load_dword    s46, s[8:9],   s40
+    s_load_dword    s47, s[56:57], s40
+    s_load_dword    s48, s[58:59], s40
+.Lftsk_tree_nb:
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_2
+.Lftsk_tree_next:
+    s_add_u32       s69, s69, 1
+    s_cmp_lt_u32    s69, s25
+    s_cbranch_scc1  .Lftsk_tree_loop
 
 .Lftsk_store:
     s_setprio       0
@@ -6370,8 +6454,8 @@ moe_router_fused_bf16_top8:
     v_cmp_eq_u32    vcc_lo, 0, v0
     s_and_saveexec_b32 s33, vcc_lo
     v_lshlrev_b32   v6, 2, s32                  ; row_idx * 4 B
-    global_store_dword v6, v4, s[6:7] glc
-    global_store_dword v6, v5, s[6:7] offset:4 glc
+    global_store_dword v6, v4, s[6:7] glc dlc
+    global_store_dword v6, v5, s[6:7] offset:4 glc dlc
     s_or_b32        exec_lo, exec_lo, s33
 
     ; Phase 2: Ensure both logit stores are visible in GL2 before atomic handoff!
@@ -6505,6 +6589,7 @@ moe_router_fused_bf16_top8:
     global_store_dwordx4 v5, v[20:23], s[10:11] offset:16
 
 .Lrfb_exit:
+    s_waitcnt_vscnt null, 0
     s_endpgm
 
 

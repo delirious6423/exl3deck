@@ -31,6 +31,7 @@ typedef struct {
     int32_t  *prev3;   /* [IK2_NGRAM_MAX_HIST] */
     uint32_t  len;
     int32_t   cur_q;   /* continuation cursor into tokens[] (-1 if inactive) */
+    int32_t   cur_q_next; /* pending cursor from the last lookup, committed post-verify */
     /* 3-bucket counterfactual EMA expected accepted tokens (<8, 8..23, >=24) */
     float     cf_ema_acc[IK2_NGRAM_CF_BUCKETS];
     uint32_t  cf_samples[IK2_NGRAM_CF_BUCKETS];
@@ -53,6 +54,7 @@ float    ik2_ngram_expected_acc(const ik2_ngram_index_t *idx, uint32_t bucket);
 uint32_t ik2_ngram_lookup_cf(ik2_ngram_index_t *idx, uint32_t cur_tok,
                              uint32_t max_draft, uint32_t *out_draft,
                              uint32_t *match_len_out, uint32_t *bucket_out);
+void     ik2_ngram_commit_cf(ik2_ngram_index_t *idx, int used_ngram, uint32_t n_acc);
 uint32_t ik2_ngram_lookup(const ik2_ngram_index_t *idx, uint32_t cur_tok,
                           uint32_t max_draft, uint32_t *out_draft,
                           uint32_t *match_n_out);
