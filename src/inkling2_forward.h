@@ -1,0 +1,462 @@
+/*
+ * inkling2_forward.h — 48-Visit PM4 Forward-Pass Graph Builder (Real EXL3 + Decode Ops)
+ */
+
+#ifndef INKLING2_FORWARD_H
+#define INKLING2_FORWARD_H
+
+#include "amdgpu_pm4.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define IK2_NUM_PHYS_LAYERS  24
+#define IK2_LOOP_START       6
+#define IK2_LOOP_END         17
+#define IK2_LOOP_PASSES      3
+#define IK2_NUM_VIRT_LAYERS  48
+#define IK2_HIDDEN_DIM       2304
+#define IK2_EXPERT_INTER_DIM 1152
+#define IK2_NUM_EXPERTS      128
+#define IK2_TOP_K            8
+#define IK2_Q_HEADS          24
+#define IK2_KV_HEADS         8
+#define IK2_SWA_WINDOW       1024
+#define IK2_DFLASH2_LAYERS   5
+#define IK2_DFLASH2_INTER    6912
+#define IK2_SPEC_MAX_M       128
+
+typedef struct {
+    uint64_t w_va;
+    uint64_t s_va;
+    uint32_t scale2_bits;
+} ik2_nvfp4_lin_t;
+
+typedef struct {
+    uint64_t        in_norm_va;
+    uint64_t        post_norm_va;
+    uint64_t        q_norm_va;     /* BF16[128] QK-norm */
+    uint64_t        k_norm_va;     /* BF16[128] QK-norm */
+    uint64_t        attn_conv_base_va;  /* BF16[2, 2, 2304] */
+    uint64_t        attn_conv_proj_va;  /* BF16[576, 2304] */
+    uint64_t        mlp_conv_base_va;   /* BF16[2, 2, 2304] */
+    uint64_t        mlp_conv_proj_va;   /* BF16[576, 2304] */
+    ik2_nvfp4_lin_t q_proj;
+    ik2_nvfp4_lin_t k_proj;
+    ik2_nvfp4_lin_t v_proj;
+    ik2_nvfp4_lin_t o_proj;
+    ik2_nvfp4_lin_t gate_proj;
+    ik2_nvfp4_lin_t up_proj;
+    ik2_nvfp4_lin_t down_proj;
+} ik2_dflash2_layer_t;
+
+typedef struct {
+    ik2_nvfp4_lin_t     fc;
+    uint64_t            hidden_norm_va;
+    uint64_t            final_norm_va;
+    ik2_dflash2_layer_t layers[IK2_DFLASH2_LAYERS];
+    bool                loaded;
+} ik2_dflash2_weights_t;
+
+typedef struct {
+    uint64_t gate_trellis_va;
+    uint64_t gate_suh_va;
+    uint64_t gate_svh_va;
+    uint64_t up_trellis_va;
+    uint64_t up_suh_va;
+    uint64_t up_svh_va;
+    uint64_t down_trellis_va;
+    uint64_t down_suh_va;
+    uint64_t down_svh_va;
+} ik2_expert_weights_t;
+
+typedef struct {
+    /* Legacy synthetic/single-expert fields (kept for test_e2e_runtime compatibility) */
+    uint64_t exl3_experts_va;      /* K=2/K=3 mcg trellis expert weights */
+    uint64_t shared_suh_va;        /* Shared input Hadamard scales */
+    uint64_t shared_svh_va;        /* Shared output Hadamard scales (Rev 3) */
+    uint64_t dense_qkv_fp8_va;     /* 128x128 Block-FP8 QKV projection (legacy) */
+    uint64_t dense_qkv_scale_va;
+
+    /* Real grant-ai/Inkling-2-Mini-EXL3 dense attention Block-FP8 projections */
+    uint64_t wq_fp8_va;            /* [3072, 2304] F8_E4M3 */
+    uint64_t wq_scale_va;          /* [24, 18] F32 */
+    uint64_t wk_fp8_va;            /* [1024, 2304] F8_E4M3 */
+    uint64_t wk_scale_va;          /* [8, 18] F32 */
+    uint64_t wv_fp8_va;            /* [1024, 2304] F8_E4M3 */
+    uint64_t wv_scale_va;          /* [8, 18] F32 */
+    uint64_t wr_fp8_va;            /* [384, 2304] F8_E4M3 (wr_du relative pos query) */
+    uint64_t wr_scale_va;          /* [3, 18] F32 */
+    uint64_t gate_attn_fp8_va;     /* [3072, 2304] F8_E4M3 */
+    uint64_t gate_attn_scale_va;   /* [24, 18] F32 */
+    uint64_t dense_o_fp8_va;       /* [2304, 3072] F8_E4M3 (wo_ud) */
+    uint64_t dense_o_scale_va;     /* [18, 24] F32 */
+
+    /* Attention modifiers (BF16) */
+    uint64_t rel_logits_proj_va;   /* BF16[16, 1024] */
+    uint64_t attn_sink_proj_va;    /* BF16[24, 2304] */
+    uint64_t q_l2_clip_scale_va;   /* BF16[24, 128] */
+    uint64_t rel_l2_clip_scale_va; /* BF16[24, 16] */
+
+    /* 4-tap Short-Convolutions (BF16) */
+    uint64_t attn_sconv_w_va;      /* BF16[2304, 1, 4] */
+    uint64_t mlp_sconv_w_va;       /* BF16[2304, 1, 4] */
+    uint64_t k_sconv_w_va;         /* Local: BF16[1024, 1, 4]; Global static_w: BF16[4, 1024] */
+    uint64_t v_sconv_w_va;         /* Local: BF16[1024, 1, 4]; Global static_w: BF16[4, 1024] */
+    uint64_t k_sconv_proj_va;      /* Global only: BF16[32, 2304] */
+    uint64_t v_sconv_proj_va;      /* Global only: BF16[32, 2304] */
+
+    /* Cross-pass Rank-64 Controllers (core layers L=6..17, BF16): [0]=attn, [1]=k, [2]=v, [3]=mlp */
+    uint64_t ctrl_down_va[4];      /* BF16[64, 4608] */
+    uint64_t ctrl_forget_va[4];    /* BF16[2304, 64] */
+    uint64_t ctrl_gain_va[4];      /* BF16[2304, 64] */
+
+    /* BF16 RMSNorm weights */
+    uint64_t attn_norm_va;         /* Local layers: attn_norm.weight BF16[2304] */
+    uint64_t q_input_norm_va;      /* Global layers: q_input_norm.weight BF16[2304] */
+    uint64_t k_input_norm_va;      /* Global layers: k_input_norm.weight BF16[2304] */
+    uint64_t v_input_norm_va;      /* Global layers: v_input_norm.weight BF16[2304] */
+    uint64_t mlp_norm_va;          /* All layers: mlp_norm.weight BF16[2304] */
+
+    /* Router + short-conv */
+    uint64_t router_w_va;          /* BF16[128, 2304] mlp.gate.weight */
+    uint64_t router_bias_va;       /* F32[128] mlp.gate.bias */
+    uint64_t conv4_w_va;           /* 4-tap dynamic KV short-conv weights */
+
+    /* All 128 real EXL3 routed experts */
+    ik2_expert_weights_t experts[IK2_NUM_EXPERTS];
+
+    /* GPU-resident uint64_t[128] VA pointer tables for zero-sync indirect MoE dispatch */
+    uint64_t gate_trellis_ptrs_va;
+    uint64_t gate_suh_ptrs_va;
+    uint64_t gate_svh_ptrs_va;
+    uint64_t up_trellis_ptrs_va;
+    uint64_t up_suh_ptrs_va;
+    uint64_t up_svh_ptrs_va;
+    uint64_t down_trellis_ptrs_va;
+    uint64_t down_suh_ptrs_va;
+    uint64_t down_svh_ptrs_va;
+
+    uint32_t k_bits_gate_up;
+    uint32_t k_bits_down;
+    uint32_t sink_logit_bits;      /* FP32 learned attention sink logit */
+    bool     is_full_attn;
+} ik2_layer_weights_t;
+
+typedef struct {
+    uint64_t k_cache_va;           /* FP8 E4M3FN K cache [8, kv_cap, 128] */
+    uint64_t v_cache_va;           /* FP8 E4M3FN V cache [8, kv_cap, 128] */
+    uint64_t kv_scale_va;          /* FP32[8, kv_cap, 2] per-token K/V scales */
+    uint64_t conv4_state_va;       /* Legacy 3-tap history buffer */
+    uint64_t attn_sconv_state_va;  /* FP32[3, 2304] 4-tap ring state */
+    uint64_t mlp_sconv_state_va;   /* FP32[3, 2304] 4-tap ring state */
+    uint64_t k_sconv_state_va;     /* FP32[3, 1024] 4-tap ring state */
+    uint64_t v_sconv_state_va;     /* FP32[3, 1024] 4-tap ring state */
+    uint32_t kv_cap;               /* 1024 for SWA layers, max_ctx for Full layers */
+} ik2_virt_state_t;
+
+typedef struct {
+    /* Core kernels */
+    gfx_kernel_t k_exl3_mcg_gemv;
+    gfx_kernel_t k_block_fp8_gemv;
+    gfx_kernel_t k_nvfp4_gemv;
+    gfx_kernel_t k_moe_router_top8;
+    gfx_kernel_t k_short_conv4_kv;
+    gfx_kernel_t k_cross_pass_gate_r64;
+    gfx_kernel_t k_flash_attn_swa_gqa;
+    gfx_kernel_t k_swiglu_mul;
+
+    /* Real-checkpoint decode ops from inkling2_decode_ops.elf */
+    gfx_kernel_t k_exl3_k4_embed_lookup;
+    gfx_kernel_t k_exl3_hadamard128_scale_f32;
+    gfx_kernel_t k_exl3_trellis_gemv;
+    gfx_kernel_t k_bf16_gemv_f32;
+    gfx_kernel_t k_rmsnorm_bf16w_to_f16;
+    gfx_kernel_t k_cast_f32_to_f16;
+    gfx_kernel_t k_residual_add_f32;
+    gfx_kernel_t k_moe_weighted_accum_f32;
+    gfx_kernel_t k_kv_cache_append_fp8;
+    gfx_kernel_t k_swiglu_softcap_f32;
+    gfx_kernel_t k_logit_softcap_f32;
+    /* High-bandwidth & indirect kernels (Phase 2 + Round 2 + Round 3 + Round 4) */
+    gfx_kernel_t k_block_fp8_gemv_4row;
+    gfx_kernel_t k_block_fp8_gemv_lut;
+    gfx_kernel_t k_block_fp8_gemv_shortlist;
+    gfx_kernel_t k_block_fp8_gemv_shortlist_lut;
+    gfx_kernel_t k_exl3_trellis_gemv_indirect;
+    gfx_kernel_t k_exl3_hadamard128_scale_indirect;
+    gfx_kernel_t k_flash_attn_swa_gqa_splitk;
+    gfx_kernel_t k_exl3_trellis_gemv_top8;
+    gfx_kernel_t k_exl3_trellis_gemv_top8_pk;
+    gfx_kernel_t k_exl3_trellis_gemv_top8_v2;
+    gfx_kernel_t k_exl3_trellis_gemv_top8_v3;
+    gfx_kernel_t k_exl3_hadamard128_scale_top8;
+    gfx_kernel_t k_moe_weighted_reduce8_f32;
+    gfx_kernel_t k_flash_attn_swa_gqa_3q;
+    gfx_kernel_t k_flash_attn_swa_gqa_3q_splitk;
+    gfx_kernel_t k_flash_attn_merge_splitk;
+
+    /* Phase 6/7 M-batched register-reused speculative verification + 4-row NVFP4 kernels */
+    gfx_kernel_t k_nvfp4_gemv_4row;
+    gfx_kernel_t k_exl3_trellis_gemm_top8_m;
+    gfx_kernel_t k_block_fp8_gemm_lut_m;
+    gfx_kernel_t k_block_fp8_shortlist_lut_m;
+    gfx_kernel_t k_flash_attn_swa_gqa_splitk_m;
+    gfx_kernel_t k_flash_attn_swa_gqa_3q_splitk_m;
+    gfx_kernel_t k_flash_attn_merge_splitk_m;
+    gfx_kernel_t k_rmsnorm_bf16w_m;
+    gfx_kernel_t k_exl3_hadamard128_scale_top8_m;
+    gfx_kernel_t k_moe_weighted_reduce8_m;
+
+    /* Phase 8 LDS-tiled M=16/32 compute-roof kernels */
+    gfx_kernel_t k_exl3_trellis_gemm_top8_tiled;
+    gfx_kernel_t k_block_fp8_gemm_lut_tiled;
+    gfx_kernel_t k_block_fp8_shortlist_lut_tiled;
+    gfx_kernel_t k_flash_attn_swa_gqa_3q_tiled_m;
+
+    /* Phase 9 Coalesced 2D Register Outer-Product M=32/64 compute-roof kernels */
+    gfx_kernel_t k_exl3_trellis_gemm_top8_roof;
+    gfx_kernel_t k_block_fp8_gemm_roof;
+    gfx_kernel_t k_block_fp8_shortlist_roof;
+    gfx_kernel_t k_flash_attn_swa_gqa_3q_roof;
+
+    /* Phase 10 Ultra 4-Wave Pipelined M=64/128 compute-roof kernels */
+    gfx_kernel_t k_exl3_trellis_gemm_top8_ultra;
+    gfx_kernel_t k_block_fp8_gemm_ultra;
+    gfx_kernel_t k_block_fp8_shortlist_ultra;
+    gfx_kernel_t k_flash_attn_swa_gqa_3q_ultra;
+
+    /* Phase 11 Hybrid PK16 / 2-K-Tile Unrolled M=64/128 compute-roof kernels */
+    gfx_kernel_t k_exl3_trellis_gemm_top8_pk16;
+    gfx_kernel_t k_block_fp8_gemm_pk16;
+    gfx_kernel_t k_block_fp8_shortlist_pk16;
+    gfx_kernel_t k_flash_attn_swa_gqa_3q_pk16;
+
+    /* Phase 13 Zero-Loss B_c=4 Ping-Pong Attention + Specialized EXL3/FP8 M=64/128 kernels */
+    gfx_kernel_t k_exl3_trellis_gemm_top8_pk16max;
+    gfx_kernel_t k_block_fp8_gemm_pk16max;
+    gfx_kernel_t k_block_fp8_shortlist_pk16max;
+    gfx_kernel_t k_flash_attn_swa_gqa_3q_pk16max;
+
+    /* Stage 1 Inkling-2-Mini Auxiliary & DFlash2 Kernels (inkling2_aux_ops.elf, 12 kernels) */
+    gfx_kernel_t k_l2_clip_logscale_m;
+    gfx_kernel_t k_sconv4_static_m;
+    gfx_kernel_t k_sconv4_dynamic_kv_m;
+    gfx_kernel_t k_attn_res_mix_m;
+    gfx_kernel_t k_message_gate_r64_m;
+    gfx_kernel_t k_swiglu_softcap_mul;
+    gfx_kernel_t k_aux_logit_softcap_f32;
+    gfx_kernel_t k_moe_router_top8_sigmoid_bias;
+    gfx_kernel_t k_rel_bias_proj_m;
+    gfx_kernel_t k_flash_attn_swa_gqa_rel;
+    gfx_kernel_t k_qwen3_qknorm_rope_m;
+    gfx_kernel_t k_dflash2_bidir_attn;
+
+    /* Stage 2 Dynamic Tree-Verification Kernels (inkling2_aux_ops.elf, 4 new kernels) */
+    gfx_kernel_t k_flash_attn_swa_gqa_rel_tree;
+    gfx_kernel_t k_sconv4_static_tree_m;
+    gfx_kernel_t k_sconv4_dynamic_kv_tree_m;
+    gfx_kernel_t k_kv_compact_branch_fp8;
+
+    /* Stage 4 Lossless Fused Kernels (inkling2_fused_ops.elf, 3 new kernels -> 84 total) */
+    gfx_kernel_t k_block_fp8_qkvg_fused_m;
+    gfx_kernel_t k_exl3_h128_svh_swiglu_suh_m;
+    gfx_kernel_t k_rmsnorm_bf16w_h128_f32_m;
+
+    /* Stage 5 12-GiB-GTT Pre-MoE & 1-IB DFlash2 & Parallel Aux Accelerators (92 ELF kernels total) */
+    gfx_kernel_t k_flash_attn_swa_gqa_rel_splitk;
+    gfx_kernel_t k_flash_attn_rel_merge_splitk;
+    gfx_kernel_t k_block_fp8_qkvg_fused_4row_m;
+    gfx_kernel_t k_df2_conv2_m;
+    gfx_kernel_t k_message_gate_r64_down_m;
+    gfx_kernel_t k_message_gate_r64_up_m;
+    gfx_kernel_t k_attn_res_mix_scores_m;
+    gfx_kernel_t k_attn_res_mix_apply_m;
+} ik2_kernels_t;
+
+typedef struct {
+    ik2_layer_weights_t phys_layers[IK2_NUM_PHYS_LAYERS];
+    ik2_virt_state_t    virt_state[IK2_NUM_VIRT_LAYERS];
+
+    /* Embedding & final unembed weights */
+    uint64_t            embed_trellis_va; /* I16[12564, 144, 64] */
+    uint64_t            embed_suh_va;     /* F16[201024] */
+    uint64_t            embed_svh_va;     /* F16[2304] */
+    uint64_t            embed_norm_va;    /* BF16[2304] (optional) */
+    uint64_t            final_norm_va;    /* BF16[2304] model.llm.norm.weight */
+    uint64_t            lm_head_fp8_va;   /* F8_E4M3[201024, 2304] */
+    uint64_t            lm_head_scale_va; /* F32[1571, 18] */
+    uint64_t            shortlist_ids_va; /* Optional uint32[32768] df2-vocab-32k.u32 */
+    uint32_t            shortlist_size;   /* 32768 when shortlist enabled, else 0 */
+
+    /* Global Block Attention Residuals (F32 queries) */
+    uint64_t            attn_res_attn_q_va[23]; /* [2304] or [3, 2304] for 4,10,16,22 */
+    uint64_t            attn_res_mlp_q_va[24];  /* [2304] */
+    uint64_t            attn_res_output_q_va;   /* [2304] */
+    uint64_t            cross_pass_q_va;        /* F32[24, 2304] */
+    uint64_t            cross_pass_kv_q_va;     /* F32[24, 2304] */
+
+    /* Auxiliary scratch & state buffers (Stage 1 coherent output + DFlash2 taps) */
+    uint64_t            rel_q_buf_va;           /* FP32[M, 384] wr_du output */
+    uint64_t            rel_bias_buf_va;        /* FP32[M, 24, 1024] rel_q @ rel_logits_proj */
+    uint64_t            sink_logits_va;         /* FP32[M, 24] dynamic per-head sink logits */
+    uint64_t            attn_res_blocks_va;     /* FP32[16, M, 2304] completed block residuals */
+    uint64_t            attn_res_mix_out_va;    /* FP32[3, M, 2304] attn_res_mix output (q/k/v) */
+    uint64_t            pre_loop_blocks_va;     /* FP32[4, M, 2304] saved pre-loop block_states + partial */
+    uint64_t            prev_pass_blocks_va;    /* FP32[4, M, 2304] saved prev-pass block_states + partial */
+    uint64_t            dyn_sconv_w_va;         /* FP32[M, 32] global dynamic k/v_sconv weights */
+    uint64_t            attn_rel_extra_va;      /* 48 * 64 B extra_ptr structs for flash_attn_swa_gqa_rel */
+    void               *attn_rel_extra_cpu;     /* CPU pointer to attn_rel_extra_va */
+    uint64_t            qkvg_desc_va;           /* 48 * 128 B 4-entry descriptors for block_fp8_qkvg_fused_m */
+    void               *qkvg_desc_cpu;          /* CPU pointer to qkvg_desc_va */
+    uint64_t            dflash_taps_va;         /* FP32[4, M, 2304] tapped hidden states [5,23,41,48] */
+    uint64_t            dflash_kv_va;           /* FP32[5, 2, 264, 1024] DFlash2 context+block KV cache */
+    uint32_t            dflash_kv_cap;          /* 256 context slots (+ 8 block slots = 264) */
+    uint64_t            ctrl_tmp_va;            /* FP32[M, 4608] controller scratch */
+    uint64_t            aux_scratch_va;         /* FP32[M, 256] parallel message_gate z[M,64] / attn_res scores[M,16,8] */
+
+    /* Activation & scratch GPU VAs */
+    uint64_t            gauss_lut_va;     /* FP32[256] Gaussian codebook LUT */
+    uint64_t            x_act_va;         /* Current hidden state FP32[2304] */
+    uint64_t            x_norm_f16_va;    /* RMSNorm output FP16[2304] */
+    uint64_t            x_norm_f32_va;    /* RMSNorm output FP32[2304] */
+    uint64_t            x_rot_va;         /* WHT128 rotated input FP32[8, 2304] (gate) */
+    uint64_t            x_rot_up_va;      /* WHT128 rotated input FP32[8, 2304] (up) */
+    uint64_t            exp_out8_va;      /* Batched Top-8 down_proj outputs FP32[8, 2304] */
+    uint64_t            qkv_buf_va;       /* Legacy QKV scratch */
+    uint64_t            q_buf_va;         /* FP32[3072] Q projection */
+    uint64_t            k_buf_va;         /* FP32[1024] K projection */
+    uint64_t            v_buf_va;         /* FP32[1024] V projection */
+    uint64_t            attn_out_va;      /* FP32[3072] Flash-Attn output */
+    uint64_t            attn_out_f16_va;  /* FP16[3072] cast for wo_ud */
+    uint64_t            attn_gate_va;     /* FP32[3072] attention output gate */
+    uint64_t            attn_partial_out_va; /* FP32[24, 4, 128] split-K partial outputs */
+    uint64_t            attn_partial_ml_va;  /* FP32[24, 4, 2] split-K partial (m, l) */
+    uint64_t            proj_tmp_va;      /* FP32[2304] attention/expert output tmp */
+    uint64_t            moe_acc_va;       /* FP32[2304] weighted top-8 MoE accumulator */
+    uint64_t            router_logits_va; /* FP32[128] */
+    uint64_t            router_idx_va;    /* uint32[8] */
+    uint64_t            router_w_va;      /* FP32[8] */
+    uint64_t            ffn_gate_va;      /* FP32[1152] expert gate_proj out */
+    uint64_t            ffn_up_va;        /* FP32[1152] expert up_proj out */
+    uint64_t            ffn_inter_va;     /* FP16[1152] legacy SwiGLU out */
+    uint64_t            ffn_inter_f32_va; /* FP32[1152] softcap SwiGLU out */
+    uint64_t            loop_resid_va[2]; /* Cross-pass residual blocks */
+    uint64_t            gate_tmp_va;      /* Rank-64 gate pre-activation [2304] */
+    uint64_t            logits_out_va;    /* Final output logits FP32[vocab_size] */
+
+    uint32_t            max_seq;
+    uint32_t            vocab_size;
+    uint32_t            mcg_mult;         /* 0xCBAC1FED */
+    bool                has_real_weights; /* true when real Inkling-2-Mini weights bound */
+} ik2_runtime_t;
+
+void ik2_virt_to_phys(uint32_t vlayer, uint32_t *phys_layer_out, uint32_t *pass_out);
+
+/* Legacy single-IB 48-visit builder (used by test_e2e_runtime & synthetic fallback) */
+int  ik2_build_decode_ib(pm4_ib_t *ib, const ik2_kernels_t *k,
+                         const ik2_runtime_t *rt, uint32_t seq_pos);
+
+/* Real autoregressive decode staged IB builders (fused for minimal GPU submits) */
+int  ik2_emit_embed(pm4_ib_t *ib, const ik2_kernels_t *k,
+                    const ik2_runtime_t *rt, uint32_t token_id);
+int  ik2_emit_layer_pre_moe(pm4_ib_t *ib, const ik2_kernels_t *k,
+                            const ik2_runtime_t *rt, uint32_t vlayer, uint32_t seq_pos);
+int  ik2_emit_pre_moe_subbench(pm4_ib_t *ib, const ik2_kernels_t *k,
+                               const ik2_runtime_t *rt, uint32_t max_vlayers,
+                               uint32_t seq_pos, uint32_t sub_id);
+int  ik2_emit_layer_moe(pm4_ib_t *ib, const ik2_kernels_t *k,
+                        const ik2_runtime_t *rt, uint32_t vlayer,
+                        const uint32_t top8_ids[IK2_TOP_K]);
+int  ik2_emit_layer_moe_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                 const ik2_runtime_t *rt, uint32_t vlayer);
+int  ik2_emit_unembed(pm4_ib_t *ib, const ik2_kernels_t *k,
+                      const ik2_runtime_t *rt, bool use_shortlist);
+int  ik2_emit_full_token_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                  const ik2_runtime_t *rt, uint32_t token_id,
+                                  uint32_t seq_pos, uint32_t max_vlayers,
+                                  bool compute_logits, bool use_shortlist);
+int  ik2_emit_dflash2_draft(pm4_ib_t *ib, const ik2_kernels_t *k,
+                            const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                            uint64_t df_scratch_va, bool use_shortlist);
+int  ik2_emit_dflash2_ctx_append(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                 const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                 uint64_t df_scratch_va, uint32_t ctx_pos);
+int  ik2_emit_dflash2_block(pm4_ib_t *ib, const ik2_kernels_t *k,
+                            const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                            uint64_t df_scratch_va, uint32_t last_token_id,
+                            uint32_t seq_pos, uint32_t ctx_len, uint32_t block_size,
+                            bool use_shortlist);
+/* Staged DFlash2 block emitters for exact GroupedDynamicCausalConv (attention_conv / mlp_conv) */
+#define IK2_DF2_OFF_X_BLK    0x00000ull
+#define IK2_DF2_OFF_X_NORM32 0x12000ull
+#define IK2_DF2_OFF_X_NORM16 0x24000ull
+#define IK2_DF2_OFF_CONV_D   0x2D000ull
+#define IK2_DF2_OFF_Q_F32    0x32000ull
+#define IK2_DF2_OFF_ATTN_O   0x52000ull
+#define IK2_DF2_OFF_ATTN_O16 0x72000ull
+#define IK2_DF2_OFF_TMP_F32  0x82000ull
+#define IK2_DF2_OFF_GATE_F32 0x94000ull
+#define IK2_DF2_OFF_UP_F32   0xCA000ull
+#define IK2_DF2_OFF_INTER16  0x100000ull
+
+int  ik2_emit_dflash2_embed_blk(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                const ik2_runtime_t *rt, uint64_t df_scratch_va,
+                                uint32_t last_token_id, uint32_t block_size);
+int  ik2_emit_dflash2_norm_convproj(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                    uint64_t df_scratch_va, uint64_t norm_w_va,
+                                    uint64_t conv_proj_va, uint32_t block_size);
+int  ik2_emit_dflash2_layer_attn(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                 const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                 uint64_t df_scratch_va, uint32_t layer_idx,
+                                 uint32_t seq_pos, uint32_t ctx_len, uint32_t block_size);
+int  ik2_emit_dflash2_layer_mlp(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                const ik2_dflash2_weights_t *df, uint64_t df_scratch_va,
+                                uint32_t layer_idx, uint32_t block_size);
+int  ik2_emit_dflash2_unembed_blk(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                  const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                  uint64_t df_scratch_va, uint32_t block_size,
+                                  bool use_shortlist);
+int  ik2_emit_dflash2_block_conv1ib(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                    const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                    uint64_t df_scratch_va, uint32_t cur_tok,
+                                    uint32_t seq_pos, uint32_t ctx_len,
+                                    uint32_t block_size, bool use_shortlist);
+int  ik2_emit_spec_verify_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                            const ik2_runtime_t *rt, const uint32_t *token_ids,
+                            uint32_t M, uint32_t seq_pos, uint32_t max_vlayers,
+                            bool use_shortlist);
+
+/* Stage 2 Dynamic Tree-Verification (M <= 16) with 100% Bit-Exact Inkling-2-Mini Aux Ops */
+#define IK2_SCONV_SAVE_ELEMS_PER_TOK (1024u + 1024u + 2304u + 2304u)
+
+int  ik2_emit_tree_embed_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                           const ik2_runtime_t *rt, const uint32_t *token_ids, uint32_t M);
+int  ik2_emit_tree_pre_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                             const ik2_runtime_t *rt, uint32_t vlayer,
+                             uint32_t seq_pos, uint32_t M,
+                             uint64_t tree_mask_va, uint64_t tree_depth_va,
+                             uint64_t tree_parent_va, const uint16_t *tree_depth_cpu,
+                             uint64_t sconv_save_vl_va);
+int  ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                         const ik2_runtime_t *rt, uint32_t vlayer,
+                         uint32_t M, uint64_t tree_parent_va,
+                         uint64_t sconv_save_vl_va);
+int  ik2_emit_tree_unembed_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                             const ik2_runtime_t *rt, uint32_t M, bool use_shortlist);
+int  ik2_emit_kv_compact_branch(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                const ik2_runtime_t *rt, uint64_t branch_slots_va,
+                                uint32_t base_seq, uint32_t n_acc, uint32_t max_vlayers);
+int  ik2_emit_dflash2_ctx_append_slot(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                      const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                      uint64_t df_scratch_va, uint32_t ctx_pos,
+                                      uint32_t tap_slot, uint32_t tap_M);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* INKLING2_FORWARD_H */

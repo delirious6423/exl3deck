@@ -1,0 +1,11 @@
+Reference implementation:
+float dot_product_f32(const float *a, const float *b, size_t n) {
+    float acc = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        acc += a[i] * b[i];
+    }
+    return acc;
+}
+
+Exact copy of reference implementation:
+float dot_product_f32(

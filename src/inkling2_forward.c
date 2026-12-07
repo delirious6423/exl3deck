@@ -1,0 +1,3262 @@
+/*
+ * inkling2_forward.c — 48-Visit PM4 Forward-Pass Graph Builder
+ * Supports both:
+ *   1. Real grant-ai/Inkling-2-Mini-EXL3 autoregressive decode (EXL3 K=4 embed,
+ *      BF16 RMSNorm, Block-FP8 Q/K/V/gate/O/unembed, FP8 KV append, Flash-Attn,
+ *      BF16 router + dynamic Top-8 EXL3 WHT128 experts + softcap SwiGLU/logits).
+ *   2. Legacy single-IB synthetic graph (ik2_build_decode_ib) for test_e2e_runtime.
+ */
+
+#include "inkling2_forward.h"
+#include <errno.h>
+
+#define IK2_RMS_EPS_BITS      0x358637BDu /* 1e-6f */
+#define IK2_ONE_F32_BITS      0x3F800000u /* 1.0f */
+#define IK2_QK_CLIP_BITS      0x41B504F3u /* 22.627416997969522f */
+#define IK2_REL_CLIP_BITS     0x41000000u /* 8.0f */
+#define IK2_ROUTE_SCALE_BITS  0x41000000u /* 8.0f */
+#define IK2_ROPE_THETA_BITS   0x461C4000u /* 10000.0f */
+#define IK2_DFLASH_MASK_TOK   200056u
+
+typedef struct {
+    uint64_t sink_ptr;
+    uint32_t seq_len;
+    uint32_t window;
+    uint32_t max_seq;
+    uint32_t M;
+    uint64_t tree_mask_ptr;
+    uint64_t tree_depth_ptr;
+} ik2_attn_rel_extra_t;
+
+static void emit_gpu_copy_f32_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                 uint64_t src_va, uint64_t dst_va, uint32_t n, bool barrier) {
+    uint32_t ud[8] = {
+        (uint32_t)(src_va & 0xFFFFFFFFu), (uint32_t)(src_va >> 32),
+        (uint32_t)(src_va & 0xFFFFFFFFu), (uint32_t)(src_va >> 32),
+        (uint32_t)(dst_va & 0xFFFFFFFFu), (uint32_t)(dst_va >> 32),
+        n, 0u /* scale = 0.0f -> y = src + 0 * src */
+    };
+    if (barrier) pm4_dispatch_kernel(ib, &k->k_residual_add_f32, (n + 31u) / 32u, 1, 1, 32, 1, 1, ud, 8);
+    else         pm4_dispatch_kernel_nobarrier(ib, &k->k_residual_add_f32, (n + 31u) / 32u, 1, 1, 32, 1, 1, ud, 8);
+}
+
+static void emit_gpu_copy_f32(pm4_ib_t *ib, const ik2_kernels_t *k,
+                              uint64_t src_va, uint64_t dst_va, uint32_t n) {
+    emit_gpu_copy_f32_ex(ib, k, src_va, dst_va, n, true);
+}
+
+typedef struct {
+    uint64_t w_va;
+    uint64_t scale_va;
+    uint64_t y_va;
+    uint32_t row_start;
+    uint32_t row_count;
+} ik2_qkvg_desc_t;
+
+static void emit_qkvg_fused_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                              const ik2_runtime_t *rt, const ik2_layer_weights_t *lw,
+                              uint32_t vlayer, uint64_t x_f16_va,
+                              uint64_t k_dst_va, uint64_t v_dst_va,
+                              uint32_t M, bool barrier) {
+    ik2_qkvg_desc_t *d = (ik2_qkvg_desc_t *)((uint8_t *)rt->qkvg_desc_cpu + (size_t)vlayer * 128u);
+    d[0].w_va = lw->wq_fp8_va;        d[0].scale_va = lw->wq_scale_va;        d[0].y_va = rt->q_buf_va;     d[0].row_start = 0u;    d[0].row_count = 3072u;
+    d[1].w_va = lw->wk_fp8_va;        d[1].scale_va = lw->wk_scale_va;        d[1].y_va = k_dst_va;         d[1].row_start = 3072u; d[1].row_count = 1024u;
+    d[2].w_va = lw->wv_fp8_va;        d[2].scale_va = lw->wv_scale_va;        d[2].y_va = v_dst_va;         d[2].row_start = 4096u; d[2].row_count = 1024u;
+    d[3].w_va = lw->gate_attn_fp8_va; d[3].scale_va = lw->gate_attn_scale_va; d[3].y_va = rt->attn_gate_va; d[3].row_start = 5120u; d[3].row_count = 3072u;
+    uint64_t d_va = rt->qkvg_desc_va + (uint64_t)vlayer * 128ull;
+    uint32_t ud[7] = {
+        (uint32_t)(d_va & 0xFFFFFFFFu),     (uint32_t)(d_va >> 32),
+        (uint32_t)(x_f16_va & 0xFFFFFFFFu), (uint32_t)(x_f16_va >> 32),
+        IK2_HIDDEN_DIM / 128u, 8192u, M
+    };
+    const gfx_kernel_t *kf = &k->k_block_fp8_qkvg_fused_m;
+    uint32_t gx = 8192u;
+    if (M == 1u && k->k_block_fp8_qkvg_fused_4row_m.code_bo.bo_handle != NULL) {
+        kf = &k->k_block_fp8_qkvg_fused_4row_m;
+        gx = 8192u / 4u;
+    }
+    if (barrier) pm4_dispatch_kernel(ib, kf, gx, 1, 1, 32, 1, 1, ud, 7);
+    else         pm4_dispatch_kernel_nobarrier(ib, kf, gx, 1, 1, 32, 1, 1, ud, 7);
+}
+
+static void emit_exl3_h128_svh_swiglu_suh_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                            uint64_t gate_va, uint64_t up_va,
+                                            uint64_t gate_svh_ptrs_va, uint64_t up_svh_ptrs_va,
+                                            uint64_t down_suh_ptrs_va, uint64_t out_va,
+                                            uint64_t router_idx_va, uint32_t D, uint32_t M) {
+    uint32_t ud[16] = {
+        (uint32_t)(gate_va & 0xFFFFFFFFu),          (uint32_t)(gate_va >> 32),
+        (uint32_t)(up_va & 0xFFFFFFFFu),            (uint32_t)(up_va >> 32),
+        (uint32_t)(gate_svh_ptrs_va & 0xFFFFFFFFu), (uint32_t)(gate_svh_ptrs_va >> 32),
+        (uint32_t)(up_svh_ptrs_va & 0xFFFFFFFFu),   (uint32_t)(up_svh_ptrs_va >> 32),
+        (uint32_t)(down_suh_ptrs_va & 0xFFFFFFFFu), (uint32_t)(down_suh_ptrs_va >> 32),
+        (uint32_t)(out_va & 0xFFFFFFFFu),           (uint32_t)(out_va >> 32),
+        (uint32_t)(router_idx_va & 0xFFFFFFFFu),    (uint32_t)(router_idx_va >> 32),
+        (M << 16) | (D & 0xFFFFu), 0u /* 4/25 softcap SwiGLU */
+    };
+    pm4_dispatch_kernel(ib, &k->k_exl3_h128_svh_swiglu_suh_m, (D / 128u) * M, IK2_TOP_K, 1, 32, 1, 1, ud, 16);
+}
+
+static void emit_rmsnorm_bf16w_h128_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                      uint64_t x_va, uint64_t w_va, uint64_t suh_va,
+                                      uint64_t y_norm_va, uint64_t y_rot_va,
+                                      uint32_t D, uint32_t M, uint32_t flags) {
+    uint32_t ud[12] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),      (uint32_t)(x_va >> 32),
+        (uint32_t)(w_va & 0xFFFFFFFFu),      (uint32_t)(w_va >> 32),
+        (uint32_t)(suh_va & 0xFFFFFFFFu),    (uint32_t)(suh_va >> 32),
+        (uint32_t)(y_norm_va & 0xFFFFFFFFu), (uint32_t)(y_norm_va >> 32),
+        (uint32_t)(y_rot_va & 0xFFFFFFFFu),  (uint32_t)(y_rot_va >> 32),
+        D, (M << 16) | (flags & 0xFFFFu)
+    };
+    pm4_dispatch_kernel(ib, &k->k_rmsnorm_bf16w_h128_f32_m, M, 1, 1, 32, 1, 1, ud, 12);
+}
+
+static void emit_l2_clip_logscale_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                       uint64_t x_va, uint64_t scale_bf16_va, uint64_t y_va,
+                                       uint32_t D, uint32_t H, uint32_t thr_bits,
+                                       uint32_t pos0, uint32_t M, uint32_t flags, bool barrier) {
+    uint32_t ud[11] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),          (uint32_t)(x_va >> 32),
+        (uint32_t)(scale_bf16_va & 0xFFFFFFFFu), (uint32_t)(scale_bf16_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),          (uint32_t)(y_va >> 32),
+        D, H, thr_bits, pos0, (M << 16) | (flags & 0xFFFFu)
+    };
+    if (barrier) pm4_dispatch_kernel(ib, &k->k_l2_clip_logscale_m, H, M, 1, 32, 1, 1, ud, 11);
+    else         pm4_dispatch_kernel_nobarrier(ib, &k->k_l2_clip_logscale_m, H, M, 1, 32, 1, 1, ud, 11);
+}
+
+static void emit_l2_clip_logscale_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                    uint64_t x_va, uint64_t scale_bf16_va, uint64_t y_va,
+                                    uint32_t D, uint32_t H, uint32_t thr_bits,
+                                    uint32_t pos0, uint32_t M, uint32_t flags) {
+    emit_l2_clip_logscale_m_ex(ib, k, x_va, scale_bf16_va, y_va, D, H, thr_bits, pos0, M, flags, true);
+}
+
+static void emit_sconv4_static_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                    uint64_t x_va, uint64_t w_bf16_va, uint64_t state_va,
+                                    uint64_t y_va, uint32_t D, uint32_t M, bool barrier) {
+    uint32_t ud[10] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),     (uint32_t)(x_va >> 32),
+        (uint32_t)(w_bf16_va & 0xFFFFFFFFu),(uint32_t)(w_bf16_va >> 32),
+        (uint32_t)(state_va & 0xFFFFFFFFu), (uint32_t)(state_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),     (uint32_t)(y_va >> 32),
+        D, M
+    };
+    if (barrier) pm4_dispatch_kernel(ib, &k->k_sconv4_static_m, (D + 31u) / 32u, 1, 1, 32, 1, 1, ud, 10);
+    else         pm4_dispatch_kernel_nobarrier(ib, &k->k_sconv4_static_m, (D + 31u) / 32u, 1, 1, 32, 1, 1, ud, 10);
+}
+
+static void emit_sconv4_static_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                 uint64_t x_va, uint64_t w_bf16_va, uint64_t state_va,
+                                 uint64_t y_va, uint32_t D, uint32_t M) {
+    emit_sconv4_static_m_ex(ib, k, x_va, w_bf16_va, state_va, y_va, D, M, true);
+}
+
+static void emit_sconv4_dynamic_kv_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                     uint64_t x_va, uint64_t sw_bf16_va, uint64_t dyn_w_va,
+                                     uint64_t state_va, uint64_t y_va, uint32_t D, uint32_t M) {
+    uint32_t ud[12] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),       (uint32_t)(x_va >> 32),
+        (uint32_t)(sw_bf16_va & 0xFFFFFFFFu), (uint32_t)(sw_bf16_va >> 32),
+        (uint32_t)(dyn_w_va & 0xFFFFFFFFu),   (uint32_t)(dyn_w_va >> 32),
+        (uint32_t)(state_va & 0xFFFFFFFFu),   (uint32_t)(state_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),       (uint32_t)(y_va >> 32),
+        D, M
+    };
+    pm4_dispatch_kernel(ib, &k->k_sconv4_dynamic_kv_m, (D + 31u) / 32u, 1, 1, 32, 1, 1, ud, 12);
+}
+
+static void emit_sconv4_static_tree_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                         uint64_t x_va, uint64_t w_bf16_va, uint64_t state_va,
+                                         uint64_t y_va, uint64_t parent_va, uint32_t D, uint32_t M, bool barrier) {
+    uint32_t ud[12] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),      (uint32_t)(x_va >> 32),
+        (uint32_t)(w_bf16_va & 0xFFFFFFFFu), (uint32_t)(w_bf16_va >> 32),
+        (uint32_t)(state_va & 0xFFFFFFFFu),  (uint32_t)(state_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),      (uint32_t)(y_va >> 32),
+        (uint32_t)(parent_va & 0xFFFFFFFFu), (uint32_t)(parent_va >> 32),
+        D, M
+    };
+    if (barrier) pm4_dispatch_kernel(ib, &k->k_sconv4_static_tree_m, (D + 31u) / 32u, M, 1, 32, 1, 1, ud, 12);
+    else         pm4_dispatch_kernel_nobarrier(ib, &k->k_sconv4_static_tree_m, (D + 31u) / 32u, M, 1, 32, 1, 1, ud, 12);
+}
+
+static void emit_sconv4_static_tree_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                      uint64_t x_va, uint64_t w_bf16_va, uint64_t state_va,
+                                      uint64_t y_va, uint64_t parent_va, uint32_t D, uint32_t M) {
+    emit_sconv4_static_tree_m_ex(ib, k, x_va, w_bf16_va, state_va, y_va, parent_va, D, M, true);
+}
+
+static void emit_sconv4_dynamic_kv_tree_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                          uint64_t x_va, uint64_t sw_bf16_va, uint64_t dyn_w_va,
+                                          uint64_t state_va, uint64_t y_va, uint64_t parent_va,
+                                          uint32_t D, uint32_t M) {
+    uint32_t ud[14] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),       (uint32_t)(x_va >> 32),
+        (uint32_t)(sw_bf16_va & 0xFFFFFFFFu), (uint32_t)(sw_bf16_va >> 32),
+        (uint32_t)(dyn_w_va & 0xFFFFFFFFu),   (uint32_t)(dyn_w_va >> 32),
+        (uint32_t)(state_va & 0xFFFFFFFFu),   (uint32_t)(state_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),       (uint32_t)(y_va >> 32),
+        (uint32_t)(parent_va & 0xFFFFFFFFu),  (uint32_t)(parent_va >> 32),
+        D, M
+    };
+    pm4_dispatch_kernel(ib, &k->k_sconv4_dynamic_kv_tree_m, (D + 31u) / 32u, M, 1, 32, 1, 1, ud, 14);
+}
+
+static void emit_attn_res_mix_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                const ik2_runtime_t *rt,
+                                uint64_t blocks_va, uint64_t partial_va,
+                                uint64_t queries_va, uint64_t out_va,
+                                uint32_t B, uint32_t Q, uint32_t D, uint32_t M) {
+    if (rt && rt->aux_scratch_va &&
+        k->k_attn_res_mix_scores_m.code_bo.bo_handle &&
+        k->k_attn_res_mix_apply_m.code_bo.bo_handle &&
+        B <= 8u && Q >= 1u && Q <= 4u) {
+        uint64_t sc_va = rt->aux_scratch_va;
+        uint32_t ud_sc[12] = {
+            (uint32_t)(blocks_va & 0xFFFFFFFFu),  (uint32_t)(blocks_va >> 32),
+            (uint32_t)(partial_va & 0xFFFFFFFFu), (uint32_t)(partial_va >> 32),
+            (uint32_t)(queries_va & 0xFFFFFFFFu), (uint32_t)(queries_va >> 32),
+            (uint32_t)(sc_va & 0xFFFFFFFFu),      (uint32_t)(sc_va >> 32),
+            B, Q, D, M
+        };
+        pm4_dispatch_kernel(ib, &k->k_attn_res_mix_scores_m, (B + 1u) * M, 1, 1, 32, 1, 1, ud_sc, 12);
+        uint32_t ud_ap[12] = {
+            (uint32_t)(blocks_va & 0xFFFFFFFFu),  (uint32_t)(blocks_va >> 32),
+            (uint32_t)(partial_va & 0xFFFFFFFFu), (uint32_t)(partial_va >> 32),
+            (uint32_t)(sc_va & 0xFFFFFFFFu),      (uint32_t)(sc_va >> 32),
+            (uint32_t)(out_va & 0xFFFFFFFFu),     (uint32_t)(out_va >> 32),
+            B, Q, D, M
+        };
+        pm4_dispatch_kernel(ib, &k->k_attn_res_mix_apply_m, ((D + 127u) / 128u) * M, 1, 1, 32, 1, 1, ud_ap, 12);
+        return;
+    }
+    uint32_t ud[12] = {
+        (uint32_t)(blocks_va & 0xFFFFFFFFu),  (uint32_t)(blocks_va >> 32),
+        (uint32_t)(partial_va & 0xFFFFFFFFu), (uint32_t)(partial_va >> 32),
+        (uint32_t)(queries_va & 0xFFFFFFFFu), (uint32_t)(queries_va >> 32),
+        (uint32_t)(out_va & 0xFFFFFFFFu),     (uint32_t)(out_va >> 32),
+        B, Q, D, M
+    };
+    pm4_dispatch_kernel(ib, &k->k_attn_res_mix_m, M, 1, 1, 32, 1, 1, ud, 12);
+}
+
+static void emit_message_gate_r64_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                    const ik2_runtime_t *rt,
+                                    uint64_t h_va, uint64_t msg_va,
+                                    uint64_t down_va, uint64_t forget_va, uint64_t gain_va,
+                                    uint64_t out_va, uint32_t D, uint32_t M) {
+    if (rt && rt->aux_scratch_va &&
+        k->k_message_gate_r64_down_m.code_bo.bo_handle &&
+        k->k_message_gate_r64_up_m.code_bo.bo_handle &&
+        (D % 4u) == 0u) {
+        uint64_t z_va = rt->aux_scratch_va;
+        uint32_t ud_dn[10] = {
+            (uint32_t)(h_va & 0xFFFFFFFFu),    (uint32_t)(h_va >> 32),
+            (uint32_t)(msg_va & 0xFFFFFFFFu),  (uint32_t)(msg_va >> 32),
+            (uint32_t)(down_va & 0xFFFFFFFFu), (uint32_t)(down_va >> 32),
+            (uint32_t)(z_va & 0xFFFFFFFFu),    (uint32_t)(z_va >> 32),
+            D, M
+        };
+        pm4_dispatch_kernel(ib, &k->k_message_gate_r64_down_m, 64u * M, 1, 1, 32, 1, 1, ud_dn, 10);
+        uint32_t ud_up[14] = {
+            (uint32_t)(h_va & 0xFFFFFFFFu),      (uint32_t)(h_va >> 32),
+            (uint32_t)(msg_va & 0xFFFFFFFFu),    (uint32_t)(msg_va >> 32),
+            (uint32_t)(z_va & 0xFFFFFFFFu),      (uint32_t)(z_va >> 32),
+            (uint32_t)(forget_va & 0xFFFFFFFFu), (uint32_t)(forget_va >> 32),
+            (uint32_t)(gain_va & 0xFFFFFFFFu),   (uint32_t)(gain_va >> 32),
+            (uint32_t)(out_va & 0xFFFFFFFFu),    (uint32_t)(out_va >> 32),
+            D, M
+        };
+        pm4_dispatch_kernel(ib, &k->k_message_gate_r64_up_m, (D / 4u) * M, 1, 1, 32, 1, 1, ud_up, 14);
+        return;
+    }
+    uint32_t ud[14] = {
+        (uint32_t)(h_va & 0xFFFFFFFFu),      (uint32_t)(h_va >> 32),
+        (uint32_t)(msg_va & 0xFFFFFFFFu),    (uint32_t)(msg_va >> 32),
+        (uint32_t)(down_va & 0xFFFFFFFFu),   (uint32_t)(down_va >> 32),
+        (uint32_t)(forget_va & 0xFFFFFFFFu), (uint32_t)(forget_va >> 32),
+        (uint32_t)(gain_va & 0xFFFFFFFFu),   (uint32_t)(gain_va >> 32),
+        (uint32_t)(out_va & 0xFFFFFFFFu),    (uint32_t)(out_va >> 32),
+        D, M
+    };
+    pm4_dispatch_kernel(ib, &k->k_message_gate_r64_m, M, 1, 1, 64, 1, 1, ud, 14);
+}
+#define IK2_GATE_CAP_BITS     0x40800000u /* 4.0f */
+#define IK2_UP_CAP_BITS       0x41C80000u /* 25.0f */
+#define IK2_LOGIT_CAP_BITS    0x41F00000u /* 30.0f */
+
+void ik2_virt_to_phys(uint32_t vlayer, uint32_t *phys_layer_out, uint32_t *pass_out) {
+    if (vlayer < IK2_LOOP_START) {
+        *phys_layer_out = vlayer;
+        *pass_out = 0;
+    } else if (vlayer < IK2_LOOP_START + 12u * IK2_LOOP_PASSES) {
+        uint32_t rel = vlayer - IK2_LOOP_START;
+        *pass_out = rel / 12u;
+        *phys_layer_out = IK2_LOOP_START + (rel % 12u);
+    } else {
+        *phys_layer_out = 18u + (vlayer - (IK2_LOOP_START + 12u * IK2_LOOP_PASSES));
+        *pass_out = 0;
+    }
+}
+
+static void emit_block_fp8(pm4_ib_t *ib, const gfx_kernel_t *k,
+                           uint64_t w_va, uint64_t scale_va,
+                           uint64_t x_va, uint64_t y_va,
+                           uint32_t K_dim, uint32_t N_dim) {
+    uint32_t ud[10] = {
+        (uint32_t)(w_va & 0xFFFFFFFFu),     (uint32_t)(w_va >> 32),
+        (uint32_t)(scale_va & 0xFFFFFFFFu), (uint32_t)(scale_va >> 32),
+        (uint32_t)(x_va & 0xFFFFFFFFu),     (uint32_t)(x_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),     (uint32_t)(y_va >> 32),
+        K_dim / 128u, N_dim
+    };
+    pm4_dispatch_kernel(ib, k, N_dim, 1, 1, 32, 1, 1, ud, 10);
+}
+
+static void emit_block_fp8_fast_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                   uint64_t w_va, uint64_t scale_va,
+                                   uint64_t x_va, uint64_t y_va,
+                                   uint32_t K_dim, uint32_t N_dim,
+                                   bool barrier) {
+    uint32_t ud[10] = {
+        (uint32_t)(w_va & 0xFFFFFFFFu),     (uint32_t)(w_va >> 32),
+        (uint32_t)(scale_va & 0xFFFFFFFFu), (uint32_t)(scale_va >> 32),
+        (uint32_t)(x_va & 0xFFFFFFFFu),     (uint32_t)(x_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),     (uint32_t)(y_va >> 32),
+        K_dim / 128u, N_dim
+    };
+    const gfx_kernel_t *kern = &k->k_block_fp8_gemv;
+    uint32_t gx = N_dim;
+    if ((N_dim % 4u) == 0u) {
+        if (k->k_block_fp8_gemv_lut.code_bo.bo_handle) {
+            kern = &k->k_block_fp8_gemv_lut;
+            gx = N_dim / 4u;
+        } else if (k->k_block_fp8_gemv_4row.code_bo.bo_handle) {
+            kern = &k->k_block_fp8_gemv_4row;
+            gx = N_dim / 4u;
+        }
+    }
+    if (barrier) {
+        pm4_dispatch_kernel(ib, kern, gx, 1, 1, 32, 1, 1, ud, 10);
+    } else {
+        pm4_dispatch_kernel_nobarrier(ib, kern, gx, 1, 1, 32, 1, 1, ud, 10);
+    }
+}
+
+static void emit_block_fp8_fast(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                uint64_t w_va, uint64_t scale_va,
+                                uint64_t x_va, uint64_t y_va,
+                                uint32_t K_dim, uint32_t N_dim) {
+    emit_block_fp8_fast_ex(ib, k, w_va, scale_va, x_va, y_va, K_dim, N_dim, true);
+}
+
+static void emit_hadamard128_top8(pm4_ib_t *ib, const gfx_kernel_t *k,
+                                  uint64_t x_va, uint64_t scale_ptrs_va, uint64_t y_va,
+                                  uint64_t router_idx_va, uint32_t D,
+                                  uint32_t pre_scale, uint32_t x_stride_elems,
+                                  bool barrier) {
+    uint32_t ud[11] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),          (uint32_t)(x_va >> 32),
+        (uint32_t)(scale_ptrs_va & 0xFFFFFFFFu), (uint32_t)(scale_ptrs_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),          (uint32_t)(y_va >> 32),
+        (uint32_t)(router_idx_va & 0xFFFFFFFFu), (uint32_t)(router_idx_va >> 32),
+        D, pre_scale, x_stride_elems
+    };
+    if (barrier) {
+        pm4_dispatch_kernel(ib, k, D / 128u, IK2_TOP_K, 1, 32, 1, 1, ud, 11);
+    } else {
+        pm4_dispatch_kernel_nobarrier(ib, k, D / 128u, IK2_TOP_K, 1, 32, 1, 1, ud, 11);
+    }
+}
+
+static void emit_exl3_trellis_top8(pm4_ib_t *ib, const gfx_kernel_t *k,
+                                   uint64_t expert_ptrs_va, uint64_t router_idx_va,
+                                   uint64_t x_rot_va, uint64_t y_pre_va,
+                                   uint32_t K_dim, uint32_t N_dim,
+                                   uint32_t k_bits, uint32_t x_stride_elems,
+                                   bool barrier) {
+    uint32_t K_tiles = K_dim / 16u;
+    uint32_t N_tiles = N_dim / 16u;
+    uint32_t ud[12] = {
+        (uint32_t)(expert_ptrs_va & 0xFFFFFFFFu), (uint32_t)(expert_ptrs_va >> 32),
+        (uint32_t)(router_idx_va & 0xFFFFFFFFu),  (uint32_t)(router_idx_va >> 32),
+        (uint32_t)(x_rot_va & 0xFFFFFFFFu),       (uint32_t)(x_rot_va >> 32),
+        (uint32_t)(y_pre_va & 0xFFFFFFFFu),       (uint32_t)(y_pre_va >> 32),
+        K_tiles, N_tiles, k_bits, x_stride_elems
+    };
+    if (barrier) {
+        pm4_dispatch_kernel(ib, k, N_tiles, IK2_TOP_K, 1, 32, 1, 1, ud, 12);
+    } else {
+        pm4_dispatch_kernel_nobarrier(ib, k, N_tiles, IK2_TOP_K, 1, 32, 1, 1, ud, 12);
+    }
+}
+
+static void emit_hadamard128_ind(pm4_ib_t *ib, const gfx_kernel_t *k,
+                                 uint64_t x_va, uint64_t scale_ptrs_va, uint64_t y_va,
+                                 uint64_t router_idx_va, uint32_t D,
+                                 uint32_t pre_scale, uint32_t slot) {
+    uint32_t ud[11] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),          (uint32_t)(x_va >> 32),
+        (uint32_t)(scale_ptrs_va & 0xFFFFFFFFu), (uint32_t)(scale_ptrs_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),          (uint32_t)(y_va >> 32),
+        (uint32_t)(router_idx_va & 0xFFFFFFFFu), (uint32_t)(router_idx_va >> 32),
+        D, pre_scale, slot
+    };
+    pm4_dispatch_kernel(ib, k, D / 128u, 1, 1, 32, 1, 1, ud, 11);
+}
+
+static void emit_exl3_trellis_ind(pm4_ib_t *ib, const gfx_kernel_t *k,
+                                  uint64_t expert_ptrs_va, uint64_t router_idx_va,
+                                  uint64_t x_rot_va, uint64_t y_pre_va,
+                                  uint32_t K_dim, uint32_t N_dim,
+                                  uint32_t k_bits, uint32_t slot) {
+    uint32_t K_tiles = K_dim / 16u;
+    uint32_t N_tiles = N_dim / 16u;
+    uint32_t ud[12] = {
+        (uint32_t)(expert_ptrs_va & 0xFFFFFFFFu), (uint32_t)(expert_ptrs_va >> 32),
+        (uint32_t)(router_idx_va & 0xFFFFFFFFu),  (uint32_t)(router_idx_va >> 32),
+        (uint32_t)(x_rot_va & 0xFFFFFFFFu),       (uint32_t)(x_rot_va >> 32),
+        (uint32_t)(y_pre_va & 0xFFFFFFFFu),       (uint32_t)(y_pre_va >> 32),
+        K_tiles, N_tiles, k_bits, slot
+    };
+    pm4_dispatch_kernel(ib, k, N_tiles, 1, 1, 32, 1, 1, ud, 12);
+}
+
+static void emit_exl3_v3(pm4_ib_t *ib, const gfx_kernel_t *k,
+                         uint64_t w_va, uint64_t suh_va, uint64_t svh_va,
+                         uint64_t lut_va, uint64_t x_va, uint64_t y_va,
+                         uint32_t K_dim, uint32_t N_dim,
+                         uint32_t k_bits, uint32_t mcg_mult) {
+    uint32_t n_tiles = (N_dim + 15u) / 16u;
+    uint32_t ud[16] = {
+        (uint32_t)(w_va & 0xFFFFFFFFu),   (uint32_t)(w_va >> 32),
+        (uint32_t)(suh_va & 0xFFFFFFFFu), (uint32_t)(suh_va >> 32),
+        (uint32_t)(svh_va & 0xFFFFFFFFu), (uint32_t)(svh_va >> 32),
+        (uint32_t)(lut_va & 0xFFFFFFFFu), (uint32_t)(lut_va >> 32),
+        (uint32_t)(x_va & 0xFFFFFFFFu),   (uint32_t)(x_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),   (uint32_t)(y_va >> 32),
+        K_dim / 16u, n_tiles, k_bits, mcg_mult
+    };
+    pm4_dispatch_kernel(ib, k, n_tiles, 1, 1, 32, 1, 1, ud, 16);
+}
+
+static void emit_rmsnorm_bf16w(pm4_ib_t *ib, const gfx_kernel_t *k,
+                               uint64_t x_va, uint64_t w_va, uint64_t y_va,
+                               uint32_t D, uint32_t out_f32) {
+    uint32_t ud[9] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu), (uint32_t)(x_va >> 32),
+        (uint32_t)(w_va & 0xFFFFFFFFu), (uint32_t)(w_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu), (uint32_t)(y_va >> 32),
+        D, IK2_RMS_EPS_BITS, out_f32
+    };
+    pm4_dispatch_kernel(ib, k, 1, 1, 1, 32, 1, 1, ud, 9);
+}
+
+static void emit_hadamard128(pm4_ib_t *ib, const gfx_kernel_t *k,
+                             uint64_t x_va, uint64_t scale_va, uint64_t y_va,
+                             uint32_t D, uint32_t pre_scale) {
+    uint32_t ud[8] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),     (uint32_t)(x_va >> 32),
+        (uint32_t)(scale_va & 0xFFFFFFFFu), (uint32_t)(scale_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),     (uint32_t)(y_va >> 32),
+        D, pre_scale
+    };
+    pm4_dispatch_kernel(ib, k, D / 128u, 1, 1, 32, 1, 1, ud, 8);
+}
+
+static void emit_exl3_trellis(pm4_ib_t *ib, const gfx_kernel_t *k,
+                              uint64_t trellis_va, uint64_t x_rot_va, uint64_t y_pre_va,
+                              uint32_t K_dim, uint32_t N_dim, uint32_t k_bits) {
+    uint32_t K_tiles = K_dim / 16u;
+    uint32_t N_tiles = N_dim / 16u;
+    uint32_t ud[9] = {
+        (uint32_t)(trellis_va & 0xFFFFFFFFu), (uint32_t)(trellis_va >> 32),
+        (uint32_t)(x_rot_va & 0xFFFFFFFFu),   (uint32_t)(x_rot_va >> 32),
+        (uint32_t)(y_pre_va & 0xFFFFFFFFu),   (uint32_t)(y_pre_va >> 32),
+        K_tiles, N_tiles, k_bits
+    };
+    pm4_dispatch_kernel(ib, k, N_tiles, 1, 1, 32, 1, 1, ud, 9);
+}
+
+int ik2_emit_embed(pm4_ib_t *ib, const ik2_kernels_t *k,
+                   const ik2_runtime_t *rt, uint32_t token_id) {
+    if (token_id >= rt->vocab_size && rt->vocab_size > 0) {
+        token_id = 0;
+    }
+
+    /* 1. EXL3 K=4 embedding row lookup -> x_act_va (FP32[2304]) */
+    uint32_t ud_emb[8] = {
+        (uint32_t)(rt->embed_trellis_va & 0xFFFFFFFFu), (uint32_t)(rt->embed_trellis_va >> 32),
+        (uint32_t)(rt->embed_suh_va & 0xFFFFFFFFu),     (uint32_t)(rt->embed_suh_va >> 32),
+        (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),         (uint32_t)(rt->x_act_va >> 32),
+        IK2_HIDDEN_DIM / 16u, token_id
+    };
+    pm4_dispatch_kernel(ib, &k->k_exl3_k4_embed_lookup,
+                        IK2_HIDDEN_DIM / 16u, 1, 1, 32, 1, 1, ud_emb, 8);
+
+    /* 2. Column-side 128-pt WHT + embed.svh scale (in-place) */
+    emit_hadamard128(ib, &k->k_exl3_hadamard128_scale_f32,
+                     rt->x_act_va, rt->embed_svh_va, rt->x_act_va,
+                     IK2_HIDDEN_DIM, 0u);
+
+    /* 3. Optional embed_norm (BF16[2304] -> FP32[2304] in-place) */
+    if (rt->embed_norm_va) {
+        emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16,
+                           rt->x_act_va, rt->embed_norm_va, rt->x_act_va,
+                           IK2_HIDDEN_DIM, 1u);
+    }
+
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_layer_pre_moe(pm4_ib_t *ib, const ik2_kernels_t *k,
+                           const ik2_runtime_t *rt, uint32_t vlayer, uint32_t seq_pos) {
+    uint32_t pl = 0, pass = 0;
+    ik2_virt_to_phys(vlayer, &pl, &pass);
+    const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
+    const ik2_virt_state_t *vs = &rt->virt_state[vlayer];
+    uint32_t seq_len = seq_pos + 1u;
+
+    /* Stage 1 Full Exact Inkling-2-Mini Aux Path (AttnRes + Controllers + SConv4 + RelBias + Dynamic Sinks) */
+    bool use_aux = (k->k_l2_clip_logscale_m.code_bo.bo_handle != NULL &&
+                    k->k_flash_attn_swa_gqa_rel.code_bo.bo_handle != NULL &&
+                    rt->attn_res_output_q_va != 0 && rt->attn_rel_extra_cpu != NULL);
+    if (use_aux) {
+        const size_t h_bytes = (size_t)IK2_HIDDEN_DIM * sizeof(float);
+        uint32_t B_pre  = (pl == 0u) ? 0u : ((pl - 1u) / 6u + 1u);
+        uint32_t B_post = pl / 6u + 1u;
+
+        /* 0. Loop pass restart for passes 2 & 3 (vl=18, 30 -> pl=6, pass>0) */
+        if (pass > 0u && pl == IK2_LOOP_START && rt->pre_loop_blocks_va) {
+            emit_gpu_copy_f32_ex(ib, k, rt->pre_loop_blocks_va, rt->attn_res_blocks_va, IK2_HIDDEN_DIM, false);
+            emit_gpu_copy_f32_ex(ib, k, rt->pre_loop_blocks_va + h_bytes, rt->x_act_va, IK2_HIDDEN_DIM, true);
+        }
+
+        /* 1. Pre-Attention AttnRes */
+        uint64_t h_q_va = rt->x_act_va;
+        uint64_t h_k_va = rt->x_act_va;
+        uint64_t h_v_va = rt->x_act_va;
+        if (pl >= 1u && rt->attn_res_attn_q_va[pl - 1u]) {
+            uint32_t Q_ar = lw->is_full_attn ? 3u : 1u;
+            emit_attn_res_mix_m(ib, k, rt, rt->attn_res_blocks_va, rt->x_act_va,
+                                rt->attn_res_attn_q_va[pl - 1u], rt->attn_res_mix_out_va,
+                                B_pre, Q_ar, IK2_HIDDEN_DIM, 1u);
+            h_q_va = rt->attn_res_mix_out_va;
+            h_k_va = lw->is_full_attn ? (rt->attn_res_mix_out_va + h_bytes) : h_q_va;
+            h_v_va = lw->is_full_attn ? (rt->attn_res_mix_out_va + 2u * h_bytes) : h_q_va;
+        }
+        if (rt->dflash_taps_va) {
+            int tap = (vlayer == 5u) ? 0 : ((vlayer == 23u) ? 1 : ((vlayer == 41u) ? 2 : -1));
+            if (tap >= 0) {
+                emit_gpu_copy_f32(ib, k, h_q_va, rt->dflash_taps_va + (uint64_t)tap * h_bytes, IK2_HIDDEN_DIM);
+            }
+        }
+
+        /* 1b. Cross-pass MessageGate for core layers on passes 2 & 3 */
+        if (pass > 0u && pl >= IK2_LOOP_START && pl <= IK2_LOOP_END &&
+            rt->prev_pass_blocks_va && rt->cross_pass_q_va && lw->ctrl_down_va[0]) {
+            if (!lw->is_full_attn) {
+                emit_gpu_copy_f32_ex(ib, k, h_q_va, rt->attn_res_mix_out_va + h_bytes, IK2_HIDDEN_DIM, false);
+                emit_gpu_copy_f32_ex(ib, k, h_q_va, rt->attn_res_mix_out_va + 2u * h_bytes, IK2_HIDDEN_DIM, true);
+                h_k_va = rt->attn_res_mix_out_va + h_bytes;
+                h_v_va = rt->attn_res_mix_out_va + 2u * h_bytes;
+            }
+            uint32_t ci = pl - IK2_LOOP_START;
+            uint64_t prev_partial_va = rt->prev_pass_blocks_va + 2u * h_bytes;
+            emit_attn_res_mix_m(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
+                                rt->cross_pass_q_va + (uint64_t)(2u * ci) * h_bytes,
+                                rt->ctrl_tmp_va, 2u, 1u, IK2_HIDDEN_DIM, 1u);
+            emit_message_gate_r64_m(ib, k, rt, h_q_va, rt->ctrl_tmp_va,
+                                    lw->ctrl_down_va[0], lw->ctrl_forget_va[0], lw->ctrl_gain_va[0],
+                                    h_q_va, IK2_HIDDEN_DIM, 1u);
+            if (rt->cross_pass_kv_q_va && lw->ctrl_down_va[1]) {
+                emit_attn_res_mix_m(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
+                                    rt->cross_pass_kv_q_va + (uint64_t)(2u * ci) * h_bytes,
+                                    rt->ctrl_tmp_va, 2u, 1u, IK2_HIDDEN_DIM, 1u);
+                emit_message_gate_r64_m(ib, k, rt, h_k_va, rt->ctrl_tmp_va,
+                                        lw->ctrl_down_va[1], lw->ctrl_forget_va[1], lw->ctrl_gain_va[1],
+                                        h_k_va, IK2_HIDDEN_DIM, 1u);
+            }
+            if (rt->cross_pass_kv_q_va && lw->ctrl_down_va[2]) {
+                emit_attn_res_mix_m(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
+                                    rt->cross_pass_kv_q_va + (uint64_t)(2u * ci + 1u) * h_bytes,
+                                    rt->ctrl_tmp_va, 2u, 1u, IK2_HIDDEN_DIM, 1u);
+                emit_message_gate_r64_m(ib, k, rt, h_v_va, rt->ctrl_tmp_va,
+                                        lw->ctrl_down_va[2], lw->ctrl_forget_va[2], lw->ctrl_gain_va[2],
+                                        h_v_va, IK2_HIDDEN_DIM, 1u);
+            }
+        }
+
+        /* 2. Input RMSNorms + Q/Gate/R/Sink/K/V projections */
+        uint64_t q_norm_va = lw->is_full_attn ? lw->q_input_norm_va : lw->attn_norm_va;
+        emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16, h_q_va, q_norm_va, rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u);
+        uint32_t ud_cq[5] = {
+            (uint32_t)(rt->x_norm_f32_va & 0xFFFFFFFFu), (uint32_t)(rt->x_norm_f32_va >> 32),
+            (uint32_t)(rt->x_norm_f16_va & 0xFFFFFFFFu), (uint32_t)(rt->x_norm_f16_va >> 32),
+            IK2_HIDDEN_DIM
+        };
+        pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_cq, 5);
+
+        bool shared_kv = (h_k_va == h_q_va && h_v_va == h_q_va && !lw->is_full_attn);
+        bool use_qkvg_fused = (shared_kv &&
+                               (k->k_block_fp8_qkvg_fused_4row_m.code_bo.bo_handle != NULL ||
+                                k->k_block_fp8_qkvg_fused_m.code_bo.bo_handle != NULL) &&
+                               rt->qkvg_desc_cpu != NULL);
+        if (use_qkvg_fused) {
+            emit_qkvg_fused_m(ib, k, rt, lw, vlayer, rt->x_norm_f16_va,
+                              rt->k_buf_va, rt->v_buf_va, 1u, false);
+        } else {
+            emit_block_fp8_fast_ex(ib, k, lw->wq_fp8_va, lw->wq_scale_va, rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, false);
+            emit_block_fp8_fast_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, false);
+        }
+        if (lw->wr_fp8_va) {
+            emit_block_fp8_fast_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, false);
+        }
+        if (lw->attn_sink_proj_va) {
+            uint32_t ud_skp[11] = {
+                (uint32_t)(lw->attn_sink_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->attn_sink_proj_va >> 32),
+                (uint32_t)(rt->x_norm_f32_va & 0xFFFFFFFFu),     (uint32_t)(rt->x_norm_f32_va >> 32),
+                0u, 0u,
+                (uint32_t)(rt->sink_logits_va & 0xFFFFFFFFu),    (uint32_t)(rt->sink_logits_va >> 32),
+                IK2_HIDDEN_DIM, IK2_Q_HEADS, 0u
+            };
+            pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemv_f32, IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_skp, 11);
+        }
+        if (use_qkvg_fused) {
+            pm4_cs_partial_flush_and_acquire(ib);
+        } else {
+            if (!shared_kv) pm4_cs_partial_flush_and_acquire(ib);
+
+            /* K projection + SConv4 (static local / dynamic global) */
+            if (!shared_kv) {
+                uint64_t k_norm_va = lw->is_full_attn ? lw->k_input_norm_va : lw->attn_norm_va;
+                emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16, h_k_va, k_norm_va, rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u);
+                pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_cq, 5);
+            }
+            emit_block_fp8_fast_ex(ib, k, lw->wk_fp8_va, lw->wk_scale_va, rt->x_norm_f16_va, rt->k_buf_va, IK2_HIDDEN_DIM, 1024u, !shared_kv);
+            if (lw->is_full_attn && lw->k_sconv_proj_va && lw->k_sconv_w_va) {
+                uint32_t ud_kp[11] = {
+                    (uint32_t)(lw->k_sconv_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->k_sconv_proj_va >> 32),
+                    (uint32_t)(rt->x_norm_f32_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_norm_f32_va >> 32),
+                    0u, 0u,
+                    (uint32_t)(rt->dyn_sconv_w_va & 0xFFFFFFFFu),  (uint32_t)(rt->dyn_sconv_w_va >> 32),
+                    IK2_HIDDEN_DIM, 32u, 0u
+                };
+                pm4_dispatch_kernel(ib, &k->k_bf16_gemv_f32, 32u, 1, 1, 32, 1, 1, ud_kp, 11);
+                emit_sconv4_dynamic_kv_m(ib, k, rt->k_buf_va, lw->k_sconv_w_va, rt->dyn_sconv_w_va,
+                                         vs->k_sconv_state_va, rt->k_buf_va, 1024u, 1u);
+            }
+
+            /* V projection + SConv4 (static local / dynamic global) */
+            if (!shared_kv) {
+                uint64_t v_norm_va = lw->is_full_attn ? lw->v_input_norm_va : lw->attn_norm_va;
+                emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16, h_v_va, v_norm_va, rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u);
+                pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_cq, 5);
+            }
+            emit_block_fp8_fast_ex(ib, k, lw->wv_fp8_va, lw->wv_scale_va, rt->x_norm_f16_va, rt->v_buf_va, IK2_HIDDEN_DIM, 1024u, true);
+            if (lw->is_full_attn && lw->v_sconv_proj_va && lw->v_sconv_w_va) {
+                uint32_t ud_vp[11] = {
+                    (uint32_t)(lw->v_sconv_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->v_sconv_proj_va >> 32),
+                    (uint32_t)(rt->x_norm_f32_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_norm_f32_va >> 32),
+                    0u, 0u,
+                    (uint32_t)(rt->dyn_sconv_w_va & 0xFFFFFFFFu),  (uint32_t)(rt->dyn_sconv_w_va >> 32),
+                    IK2_HIDDEN_DIM, 32u, 0u
+                };
+                pm4_dispatch_kernel(ib, &k->k_bf16_gemv_f32, 32u, 1, 1, 32, 1, 1, ud_vp, 11);
+                emit_sconv4_dynamic_kv_m(ib, k, rt->v_buf_va, lw->v_sconv_w_va, rt->dyn_sconv_w_va,
+                                         vs->v_sconv_state_va, rt->v_buf_va, 1024u, 1u);
+            }
+        }
+        if (!lw->is_full_attn && lw->k_sconv_w_va && lw->v_sconv_w_va) {
+            emit_sconv4_static_m_ex(ib, k, rt->k_buf_va, lw->k_sconv_w_va, vs->k_sconv_state_va, rt->k_buf_va, 1024u, 1u, false);
+            emit_sconv4_static_m_ex(ib, k, rt->v_buf_va, lw->v_sconv_w_va, vs->v_sconv_state_va, rt->v_buf_va, 1024u, 1u, true);
+        }
+
+        /* 3. L2Clip + LogScale + V-RMSNorm + RelBias (barrier-eliminated across disjoint Q/K/V/R!) */
+        uint32_t full_flag = lw->is_full_attn ? 4u : 0u;
+        emit_l2_clip_logscale_m_ex(ib, k, rt->q_buf_va, lw->q_l2_clip_scale_va, rt->q_buf_va,
+                                   128u, IK2_Q_HEADS, IK2_QK_CLIP_BITS, seq_pos, 1u,
+                                   (lw->q_l2_clip_scale_va ? 1u : 0u) | full_flag, false);
+        emit_l2_clip_logscale_m_ex(ib, k, rt->k_buf_va, 0ull, rt->k_buf_va,
+                                   128u, IK2_KV_HEADS, IK2_QK_CLIP_BITS, seq_pos, 1u, 0u, false);
+        emit_l2_clip_logscale_m_ex(ib, k, rt->v_buf_va, 0ull, rt->v_buf_va,
+                                   128u, IK2_KV_HEADS, 0u, seq_pos, 1u, 2u, !(lw->wr_fp8_va && lw->rel_logits_proj_va));
+        if (lw->wr_fp8_va && lw->rel_logits_proj_va) {
+            emit_l2_clip_logscale_m(ib, k, rt->rel_q_buf_va, lw->rel_l2_clip_scale_va, rt->rel_q_buf_va,
+                                    16u, IK2_Q_HEADS, IK2_REL_CLIP_BITS, seq_pos, 1u,
+                                    (lw->rel_l2_clip_scale_va ? 1u : 0u) | full_flag);
+            uint32_t rel_len = (seq_len < 1024u) ? seq_len : 1024u;
+            uint32_t rel_gy  = (rel_len + 31u) / 32u;
+            uint32_t ud_rb[8] = {
+                (uint32_t)(rt->rel_q_buf_va & 0xFFFFFFFFu),       (uint32_t)(rt->rel_q_buf_va >> 32),
+                (uint32_t)(lw->rel_logits_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->rel_logits_proj_va >> 32),
+                (uint32_t)(rt->rel_bias_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->rel_bias_buf_va >> 32),
+                1u, 1024u /* keep row stride = 1024; grid_y clamps active columns to rel_len */
+            };
+            pm4_dispatch_kernel_nobarrier(ib, &k->k_rel_bias_proj_m, IK2_Q_HEADS, rel_gy, 1, 32, 1, 1, ud_rb, 8);
+        }
+
+        /* 4. Append K/V to FP8 KV cache (overlapped with rel_bias_proj_m!) + flash_attn_swa_gqa_rel[_splitk] */
+        uint32_t kv_cap = vs->kv_cap ? vs->kv_cap : rt->max_seq;
+        uint32_t kv_pos = lw->is_full_attn ? seq_pos : (seq_pos % kv_cap);
+        uint32_t logical_seq_len = seq_len;
+        if (lw->is_full_attn && logical_seq_len > kv_cap) logical_seq_len = kv_cap;
+
+        uint32_t ud_kv[13] = {
+            (uint32_t)(rt->k_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->k_buf_va >> 32),
+            (uint32_t)(rt->v_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->v_buf_va >> 32),
+            (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->k_cache_va >> 32),
+            (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->v_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu), (uint32_t)(vs->kv_scale_va >> 32),
+            kv_pos, kv_cap, IK2_KV_HEADS
+        };
+        pm4_dispatch_kernel(ib, &k->k_kv_cache_append_fp8, IK2_KV_HEADS, 1, 1, 32, 1, 1, ud_kv, 13);
+
+        uint64_t ex_va = rt->attn_rel_extra_va + (uint64_t)vlayer * 64ull;
+        uint64_t rb_va = (lw->wr_fp8_va && lw->rel_logits_proj_va) ? rt->rel_bias_buf_va : 0ull;
+        bool use_rel_splitk = (lw->is_full_attn && logical_seq_len >= 1536u &&
+                               k->k_flash_attn_swa_gqa_rel_splitk.code_bo.bo_handle != NULL &&
+                               k->k_flash_attn_rel_merge_splitk.code_bo.bo_handle != NULL &&
+                               rt->attn_partial_out_va != 0ull && rt->attn_partial_ml_va != 0ull);
+        if (use_rel_splitk) {
+            const uint32_t S_splits = 16u;
+            uint32_t *ex_sk = (uint32_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vlayer * 64u);
+            ex_sk[0] = logical_seq_len;
+            ex_sk[1] = 0u; /* window = 0 (Full-Attn) */
+            ex_sk[2] = kv_cap;
+            ex_sk[3] = S_splits;
+            uint32_t ud_sk[16] = {
+                (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),            (uint32_t)(rt->q_buf_va >> 32),
+                (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->k_cache_va >> 32),
+                (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->v_cache_va >> 32),
+                (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),         (uint32_t)(vs->kv_scale_va >> 32),
+                (uint32_t)(rb_va & 0xFFFFFFFFu),                   (uint32_t)(rb_va >> 32),
+                (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+                (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+                (uint32_t)(ex_va & 0xFFFFFFFFu),                   (uint32_t)(ex_va >> 32)
+            };
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_splitk, IK2_Q_HEADS, S_splits, 1, 32, 1, 1, ud_sk, 16);
+            uint32_t ud_mg[11] = {
+                (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+                (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+                (uint32_t)(rt->sink_logits_va & 0xFFFFFFFFu),      (uint32_t)(rt->sink_logits_va >> 32),
+                (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu),        (uint32_t)(rt->attn_gate_va >> 32),
+                (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),         (uint32_t)(rt->attn_out_va >> 32),
+                S_splits
+            };
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_rel_merge_splitk, IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_mg, 11);
+        } else {
+            ik2_attn_rel_extra_t *ex = (ik2_attn_rel_extra_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vlayer * 64u);
+            ex->sink_ptr = rt->sink_logits_va;
+            ex->seq_len  = logical_seq_len;
+            ex->window   = lw->is_full_attn ? 0u : IK2_SWA_WINDOW;
+            ex->max_seq  = kv_cap;
+            ex->M        = 1u;
+            uint32_t ud_ar[16] = {
+                (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),     (uint32_t)(rt->q_buf_va >> 32),
+                (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->k_cache_va >> 32),
+                (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->v_cache_va >> 32),
+                (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),  (uint32_t)(vs->kv_scale_va >> 32),
+                (uint32_t)(rb_va & 0xFFFFFFFFu),            (uint32_t)(rb_va >> 32),
+                (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_gate_va >> 32),
+                (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_out_va >> 32),
+                (uint32_t)(ex_va & 0xFFFFFFFFu),            (uint32_t)(ex_va >> 32)
+            };
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel, IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_ar, 16);
+        }
+
+        /* 5. wo_ud + attn_sconv + AttnRes block push / residual add */
+        uint32_t ud_cast[5] = {
+            (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),     (uint32_t)(rt->attn_out_va >> 32),
+            (uint32_t)(rt->attn_out_f16_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_out_f16_va >> 32),
+            3072u
+        };
+        pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (3072u + 31u) / 32u, 1, 1, 32, 1, 1, ud_cast, 5);
+        emit_block_fp8_fast(ib, k, lw->dense_o_fp8_va, lw->dense_o_scale_va,
+                            rt->attn_out_f16_va, rt->proj_tmp_va, 3072u, IK2_HIDDEN_DIM);
+        if (lw->attn_sconv_w_va) {
+            emit_sconv4_static_m(ib, k, rt->proj_tmp_va, lw->attn_sconv_w_va,
+                                 vs->attn_sconv_state_va, rt->proj_tmp_va, IK2_HIDDEN_DIM, 1u);
+        }
+        if ((pl % 6u) == 0u) {
+            emit_gpu_copy_f32(ib, k, rt->x_act_va, rt->attn_res_blocks_va + (uint64_t)B_pre * h_bytes, IK2_HIDDEN_DIM);
+            emit_gpu_copy_f32(ib, k, rt->proj_tmp_va, rt->x_act_va, IK2_HIDDEN_DIM);
+        } else {
+            uint32_t ud_res[8] = {
+                (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+                (uint32_t)(rt->proj_tmp_va & 0xFFFFFFFFu), (uint32_t)(rt->proj_tmp_va >> 32),
+                (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+                IK2_HIDDEN_DIM, IK2_ONE_F32_BITS
+            };
+            pm4_dispatch_kernel(ib, &k->k_residual_add_f32, (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_res, 8);
+        }
+
+        /* 6. Pre-MLP AttnRes + Cross-Pass MessageGate + mlp_norm + Sigmoid+Bias Top-8 Router */
+        uint64_t h_mlp_va = rt->x_act_va;
+        if (rt->attn_res_mlp_q_va[pl]) {
+            emit_attn_res_mix_m(ib, k, rt, rt->attn_res_blocks_va, rt->x_act_va,
+                                rt->attn_res_mlp_q_va[pl], rt->attn_res_mix_out_va,
+                                B_post, 1u, IK2_HIDDEN_DIM, 1u);
+            h_mlp_va = rt->attn_res_mix_out_va;
+        }
+        if (pass > 0u && pl >= IK2_LOOP_START && pl <= IK2_LOOP_END &&
+            rt->prev_pass_blocks_va && rt->cross_pass_q_va && lw->ctrl_down_va[3]) {
+            uint32_t ci = pl - IK2_LOOP_START;
+            uint64_t prev_partial_va = rt->prev_pass_blocks_va + 2u * h_bytes;
+            emit_attn_res_mix_m(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
+                                rt->cross_pass_q_va + (uint64_t)(2u * ci + 1u) * h_bytes,
+                                rt->ctrl_tmp_va, 2u, 1u, IK2_HIDDEN_DIM, 1u);
+            emit_message_gate_r64_m(ib, k, rt, h_mlp_va, rt->ctrl_tmp_va,
+                                    lw->ctrl_down_va[3], lw->ctrl_forget_va[3], lw->ctrl_gain_va[3],
+                                    h_mlp_va, IK2_HIDDEN_DIM, 1u);
+        }
+        emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16, h_mlp_va, lw->mlp_norm_va, rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u);
+
+        uint32_t ud_rgemv[11] = {
+            (uint32_t)(lw->router_w_va & 0xFFFFFFFFu),      (uint32_t)(lw->router_w_va >> 32),
+            (uint32_t)(rt->x_norm_f32_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_norm_f32_va >> 32),
+            0u, 0u,
+            (uint32_t)(rt->router_logits_va & 0xFFFFFFFFu), (uint32_t)(rt->router_logits_va >> 32),
+            IK2_HIDDEN_DIM, IK2_NUM_EXPERTS, 0u /* bias applied AFTER sigmoid inside router! */
+        };
+        pm4_dispatch_kernel(ib, &k->k_bf16_gemv_f32, IK2_NUM_EXPERTS, 1, 1, 32, 1, 1, ud_rgemv, 11);
+
+        uint32_t ud_rt[10] = {
+            (uint32_t)(rt->router_logits_va & 0xFFFFFFFFu), (uint32_t)(rt->router_logits_va >> 32),
+            (uint32_t)(lw->router_bias_va & 0xFFFFFFFFu),   (uint32_t)(lw->router_bias_va >> 32),
+            (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),    (uint32_t)(rt->router_idx_va >> 32),
+            (uint32_t)(rt->router_w_va & 0xFFFFFFFFu),      (uint32_t)(rt->router_w_va >> 32),
+            IK2_ROUTE_SCALE_BITS, 1u
+        };
+        pm4_dispatch_kernel(ib, &k->k_moe_router_top8_sigmoid_bias, 1, 1, 1, 32, 1, 1, ud_rt, 10);
+        return ib->overflow ? -ENOSPC : 0;
+    }
+    (void)pass;
+
+    /* 1. Pre-attention RMSNorm + Q/K/V/gate_attn Block-FP8 projections */
+    uint64_t q_norm_va = lw->is_full_attn ? lw->q_input_norm_va : lw->attn_norm_va;
+    if (q_norm_va) {
+        emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16,
+                           rt->x_act_va, q_norm_va, rt->x_norm_f16_va,
+                           IK2_HIDDEN_DIM, 0u);
+    } else {
+        uint32_t ud_c[5] = {
+            (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),      (uint32_t)(rt->x_act_va >> 32),
+            (uint32_t)(rt->x_norm_f16_va & 0xFFFFFFFFu), (uint32_t)(rt->x_norm_f16_va >> 32),
+            IK2_HIDDEN_DIM
+        };
+        pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16,
+                            (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_c, 5);
+    }
+
+    /* Q [3072, 2304], gate_attn [3072, 2304], K [1024, 2304], V [1024, 2304]
+     * On local layers all 4 share x_norm_f16_va -> overlap with nobarrier + 1 trailing barrier! */
+    bool shared_qkv_norm = (!lw->is_full_attn) || (!lw->k_input_norm_va && !lw->v_input_norm_va);
+    emit_block_fp8_fast_ex(ib, k,
+                           lw->wq_fp8_va, lw->wq_scale_va,
+                           rt->x_norm_f16_va, rt->q_buf_va,
+                           IK2_HIDDEN_DIM, 3072u, false);
+    emit_block_fp8_fast_ex(ib, k,
+                           lw->gate_attn_fp8_va, lw->gate_attn_scale_va,
+                           rt->x_norm_f16_va, rt->attn_gate_va,
+                           IK2_HIDDEN_DIM, 3072u, !shared_qkv_norm);
+
+    if (lw->is_full_attn && lw->k_input_norm_va) {
+        emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16,
+                           rt->x_act_va, lw->k_input_norm_va, rt->x_norm_f16_va,
+                           IK2_HIDDEN_DIM, 0u);
+    }
+    emit_block_fp8_fast_ex(ib, k,
+                           lw->wk_fp8_va, lw->wk_scale_va,
+                           rt->x_norm_f16_va, rt->k_buf_va,
+                           IK2_HIDDEN_DIM, 1024u, !shared_qkv_norm);
+
+    if (lw->is_full_attn && lw->v_input_norm_va) {
+        emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16,
+                           rt->x_act_va, lw->v_input_norm_va, rt->x_norm_f16_va,
+                           IK2_HIDDEN_DIM, 0u);
+    }
+    emit_block_fp8_fast_ex(ib, k,
+                           lw->wv_fp8_va, lw->wv_scale_va,
+                           rt->x_norm_f16_va, rt->v_buf_va,
+                           IK2_HIDDEN_DIM, 1024u, true);
+
+    /* 2. Quantize & append K, V into FP8 KV cache (ring-buffered at 1024 for SWA, full for global) */
+    uint32_t kv_cap = vs->kv_cap ? vs->kv_cap : rt->max_seq;
+    uint32_t kv_pos = lw->is_full_attn ? seq_pos : (seq_pos % kv_cap);
+    uint32_t eff_seq_len = lw->is_full_attn ? seq_len : ((seq_len < kv_cap) ? seq_len : kv_cap);
+
+    uint32_t ud_kv[13] = {
+        (uint32_t)(rt->k_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->k_buf_va >> 32),
+        (uint32_t)(rt->v_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->v_buf_va >> 32),
+        (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->k_cache_va >> 32),
+        (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->v_cache_va >> 32),
+        (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu), (uint32_t)(vs->kv_scale_va >> 32),
+        kv_pos, kv_cap, IK2_KV_HEADS
+    };
+    pm4_dispatch_kernel(ib, &k->k_kv_cache_append_fp8,
+                        IK2_KV_HEADS, 1, 1, 32, 1, 1, ud_kv, 13);
+
+    /* 3. Fused GQA Flash-Attention (use 8-wave split-K kernel when eff_seq_len >= 64) */
+    uint32_t ud_attn[16] = {
+        (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),     (uint32_t)(rt->q_buf_va >> 32),
+        (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->k_cache_va >> 32),
+        (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->v_cache_va >> 32),
+        (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),  (uint32_t)(vs->kv_scale_va >> 32),
+        (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_out_va >> 32),
+        (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_gate_va >> 32),
+        eff_seq_len, lw->is_full_attn ? 0u : IK2_SWA_WINDOW,
+        lw->sink_logit_bits, kv_cap
+    };
+    if (lw->is_full_attn && eff_seq_len >= 1024u &&
+        k->k_flash_attn_swa_gqa_3q_splitk.code_bo.bo_handle &&
+        k->k_flash_attn_merge_splitk.code_bo.bo_handle &&
+        rt->attn_partial_out_va != 0 && rt->attn_partial_ml_va != 0) {
+        const uint32_t S_splits = 8u;
+        uint32_t ud_sk[16] = {
+            (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),            (uint32_t)(rt->q_buf_va >> 32),
+            (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->k_cache_va >> 32),
+            (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->v_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),         (uint32_t)(vs->kv_scale_va >> 32),
+            (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+            (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+            eff_seq_len, 0u, lw->sink_logit_bits,
+            (S_splits << 24) | (kv_cap & 0x00FFFFFFu)
+        };
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_3q_splitk,
+                            IK2_KV_HEADS, S_splits, 1, 256, 1, 1, ud_sk, 16);
+
+        uint32_t ud_mg[9] = {
+            (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+            (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+            (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu),        (uint32_t)(rt->attn_gate_va >> 32),
+            (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),         (uint32_t)(rt->attn_out_va >> 32),
+            S_splits
+        };
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_merge_splitk,
+                            IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_mg, 9);
+    } else if (eff_seq_len >= 64u && k->k_flash_attn_swa_gqa_3q.code_bo.bo_handle) {
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_3q,
+                            IK2_KV_HEADS, 1, 1, 256, 1, 1, ud_attn, 16);
+    } else if (eff_seq_len >= 64u && k->k_flash_attn_swa_gqa_splitk.code_bo.bo_handle) {
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_splitk,
+                            IK2_Q_HEADS, 1, 1, 256, 1, 1, ud_attn, 16);
+    } else {
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa,
+                            IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_attn, 16);
+    }
+
+    /* 4. Cast attn_out FP32[3072] -> FP16[3072] -> Block-FP8 wo_ud -> residual add */
+    uint32_t ud_cast[5] = {
+        (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),     (uint32_t)(rt->attn_out_va >> 32),
+        (uint32_t)(rt->attn_out_f16_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_out_f16_va >> 32),
+        3072u
+    };
+    pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16,
+                        (3072u + 31u) / 32u, 1, 1, 32, 1, 1, ud_cast, 5);
+
+    emit_block_fp8_fast(ib, k,
+                        lw->dense_o_fp8_va, lw->dense_o_scale_va,
+                        rt->attn_out_f16_va, rt->proj_tmp_va,
+                        3072u, IK2_HIDDEN_DIM);
+
+    uint32_t ud_res[8] = {
+        (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+        (uint32_t)(rt->proj_tmp_va & 0xFFFFFFFFu), (uint32_t)(rt->proj_tmp_va >> 32),
+        (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+        IK2_HIDDEN_DIM, IK2_ONE_F32_BITS
+    };
+    pm4_dispatch_kernel(ib, &k->k_residual_add_f32,
+                        (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_res, 8);
+
+    /* 5. Pre-MLP RMSNorm (BF16[2304] -> FP32[2304] in x_norm_f32_va) */
+    emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16,
+                       rt->x_act_va, lw->mlp_norm_va, rt->x_norm_f32_va,
+                       IK2_HIDDEN_DIM, 1u);
+
+    /* 6. MoE Router: BF16[128, 2304] + F32[128] bias -> moe_router_top8 */
+    uint32_t ud_rgemv[11] = {
+        (uint32_t)(lw->router_w_va & 0xFFFFFFFFu),      (uint32_t)(lw->router_w_va >> 32),
+        (uint32_t)(rt->x_norm_f32_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_norm_f32_va >> 32),
+        (uint32_t)(lw->router_bias_va & 0xFFFFFFFFu),   (uint32_t)(lw->router_bias_va >> 32),
+        (uint32_t)(rt->router_logits_va & 0xFFFFFFFFu), (uint32_t)(rt->router_logits_va >> 32),
+        IK2_HIDDEN_DIM, IK2_NUM_EXPERTS, (lw->router_bias_va != 0) ? 1u : 0u
+    };
+    pm4_dispatch_kernel(ib, &k->k_bf16_gemv_f32,
+                        IK2_NUM_EXPERTS, 1, 1, 32, 1, 1, ud_rgemv, 11);
+
+    uint32_t ud_router[6] = {
+        (uint32_t)(rt->router_logits_va & 0xFFFFFFFFu), (uint32_t)(rt->router_logits_va >> 32),
+        (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),    (uint32_t)(rt->router_idx_va >> 32),
+        (uint32_t)(rt->router_w_va & 0xFFFFFFFFu),      (uint32_t)(rt->router_w_va >> 32)
+    };
+    pm4_dispatch_kernel(ib, &k->k_moe_router_top8, 1, 1, 1, 32, 1, 1, ud_router, 6);
+
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_pre_moe_subbench(pm4_ib_t *ib, const ik2_kernels_t *k,
+                              const ik2_runtime_t *rt, uint32_t max_vlayers,
+                              uint32_t seq_pos, uint32_t sub_id) {
+    if (max_vlayers == 0 || max_vlayers > IK2_NUM_VIRT_LAYERS) max_vlayers = IK2_NUM_VIRT_LAYERS;
+    uint32_t seq_len = seq_pos + 1u;
+    for (uint32_t vl = 0; vl < max_vlayers; ++vl) {
+        uint32_t pl = 0, pass = 0;
+        ik2_virt_to_phys(vl, &pl, &pass);
+        const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
+        const ik2_virt_state_t *vs = &rt->virt_state[vl];
+        if (sub_id == 0u) {
+            /* QKV + Gate + Wr projections */
+            bool shared_kv = (!lw->is_full_attn && !(pass > 0u && pl >= IK2_LOOP_START && pl <= IK2_LOOP_END &&
+                                                     rt->prev_pass_blocks_va && rt->cross_pass_q_va && lw->ctrl_down_va[0]));
+            if (shared_kv && (k->k_block_fp8_qkvg_fused_4row_m.code_bo.bo_handle || k->k_block_fp8_qkvg_fused_m.code_bo.bo_handle) &&
+                rt->qkvg_desc_cpu) {
+                emit_qkvg_fused_m(ib, k, rt, lw, vl, rt->x_norm_f16_va, rt->k_buf_va, rt->v_buf_va, 1u, false);
+            } else {
+                emit_block_fp8_fast_ex(ib, k, lw->wq_fp8_va, lw->wq_scale_va, rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, false);
+                emit_block_fp8_fast_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, false);
+                emit_block_fp8_fast_ex(ib, k, lw->wk_fp8_va, lw->wk_scale_va, rt->x_norm_f16_va, rt->k_buf_va, IK2_HIDDEN_DIM, 1024u, false);
+                emit_block_fp8_fast_ex(ib, k, lw->wv_fp8_va, lw->wv_scale_va, rt->x_norm_f16_va, rt->v_buf_va, IK2_HIDDEN_DIM, 1024u, false);
+            }
+            if (lw->wr_fp8_va) {
+                emit_block_fp8_fast_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, false);
+            }
+            pm4_cs_partial_flush_and_acquire(ib);
+        } else if (sub_id == 1u) {
+            /* Attention (Split-K Full-Attn >= 1536 or single-pass rel attn) */
+            uint32_t kv_cap = vs->kv_cap ? vs->kv_cap : rt->max_seq;
+            uint32_t logical_seq_len = (lw->is_full_attn && seq_len > kv_cap) ? kv_cap : seq_len;
+            uint64_t ex_va = rt->attn_rel_extra_va + (uint64_t)vl * 64ull;
+            uint64_t rb_va = (lw->wr_fp8_va && lw->rel_logits_proj_va) ? rt->rel_bias_buf_va : 0ull;
+            if (lw->is_full_attn && logical_seq_len >= 1536u &&
+                k->k_flash_attn_swa_gqa_rel_splitk.code_bo.bo_handle &&
+                k->k_flash_attn_rel_merge_splitk.code_bo.bo_handle &&
+                rt->attn_partial_out_va && rt->attn_partial_ml_va) {
+                const uint32_t S_splits = 16u;
+                uint32_t *ex_sk = (uint32_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vl * 64u);
+                ex_sk[0] = logical_seq_len; ex_sk[1] = 0u; ex_sk[2] = kv_cap; ex_sk[3] = S_splits;
+                uint32_t ud_sk[16] = {
+                    (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),            (uint32_t)(rt->q_buf_va >> 32),
+                    (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->k_cache_va >> 32),
+                    (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->v_cache_va >> 32),
+                    (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),         (uint32_t)(vs->kv_scale_va >> 32),
+                    (uint32_t)(rb_va & 0xFFFFFFFFu),                   (uint32_t)(rb_va >> 32),
+                    (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+                    (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+                    (uint32_t)(ex_va & 0xFFFFFFFFu),                   (uint32_t)(ex_va >> 32)
+                };
+                pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_splitk, IK2_Q_HEADS, S_splits, 1, 32, 1, 1, ud_sk, 16);
+                uint32_t ud_mg[11] = {
+                    (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+                    (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+                    (uint32_t)(rt->sink_logits_va & 0xFFFFFFFFu),      (uint32_t)(rt->sink_logits_va >> 32),
+                    (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu),        (uint32_t)(rt->attn_gate_va >> 32),
+                    (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),         (uint32_t)(rt->attn_out_va >> 32),
+                    S_splits
+                };
+                pm4_dispatch_kernel(ib, &k->k_flash_attn_rel_merge_splitk, IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_mg, 11);
+            } else {
+                ik2_attn_rel_extra_t *ex = (ik2_attn_rel_extra_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vl * 64u);
+                ex->sink_ptr = rt->sink_logits_va; ex->seq_len = logical_seq_len;
+                ex->window = lw->is_full_attn ? 0u : IK2_SWA_WINDOW; ex->max_seq = kv_cap; ex->M = 1u;
+                uint32_t ud_ar[16] = {
+                    (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),     (uint32_t)(rt->q_buf_va >> 32),
+                    (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->k_cache_va >> 32),
+                    (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->v_cache_va >> 32),
+                    (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),  (uint32_t)(vs->kv_scale_va >> 32),
+                    (uint32_t)(rb_va & 0xFFFFFFFFu),            (uint32_t)(rb_va >> 32),
+                    (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_gate_va >> 32),
+                    (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_out_va >> 32),
+                    (uint32_t)(ex_va & 0xFFFFFFFFu),            (uint32_t)(ex_va >> 32)
+                };
+                pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel, IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_ar, 16);
+            }
+        } else if (sub_id == 2u) {
+            /* O-projection (wo_ud) */
+            emit_block_fp8_fast(ib, k, lw->dense_o_fp8_va, lw->dense_o_scale_va,
+                                rt->attn_out_f16_va, rt->proj_tmp_va, 3072u, IK2_HIDDEN_DIM);
+        }
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_layer_moe(pm4_ib_t *ib, const ik2_kernels_t *k,
+                       const ik2_runtime_t *rt, uint32_t vlayer,
+                       const uint32_t top8_ids[IK2_TOP_K]) {
+    uint32_t pl = 0, pass = 0;
+    ik2_virt_to_phys(vlayer, &pl, &pass);
+    const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
+    (void)pass;
+
+    for (uint32_t slot = 0; slot < IK2_TOP_K; ++slot) {
+        uint32_t e = top8_ids[slot] % IK2_NUM_EXPERTS;
+        const ik2_expert_weights_t *ex = &lw->experts[e];
+
+        /* gate_proj: H128(x * suh) -> trellis GEMV -> H128(y) * svh */
+        emit_hadamard128(ib, &k->k_exl3_hadamard128_scale_f32,
+                         rt->x_norm_f32_va, ex->gate_suh_va, rt->x_rot_va,
+                         IK2_HIDDEN_DIM, 1u);
+        emit_exl3_trellis(ib, &k->k_exl3_trellis_gemv,
+                          ex->gate_trellis_va, rt->x_rot_va, rt->ffn_gate_va,
+                          IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM, lw->k_bits_gate_up);
+        emit_hadamard128(ib, &k->k_exl3_hadamard128_scale_f32,
+                         rt->ffn_gate_va, ex->gate_svh_va, rt->ffn_gate_va,
+                         IK2_EXPERT_INTER_DIM, 0u);
+
+        /* up_proj: H128(x * suh) -> trellis GEMV -> H128(y) * svh */
+        emit_hadamard128(ib, &k->k_exl3_hadamard128_scale_f32,
+                         rt->x_norm_f32_va, ex->up_suh_va, rt->x_rot_va,
+                         IK2_HIDDEN_DIM, 1u);
+        emit_exl3_trellis(ib, &k->k_exl3_trellis_gemv,
+                          ex->up_trellis_va, rt->x_rot_va, rt->ffn_up_va,
+                          IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM, lw->k_bits_gate_up);
+        emit_hadamard128(ib, &k->k_exl3_hadamard128_scale_f32,
+                         rt->ffn_up_va, ex->up_svh_va, rt->ffn_up_va,
+                         IK2_EXPERT_INTER_DIM, 0u);
+
+        /* SwiGLU with Inkling-2-Mini softcaps (gate=4.0, up=25.0) */
+        uint32_t ud_swi[9] = {
+            (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),      (uint32_t)(rt->ffn_gate_va >> 32),
+            (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),        (uint32_t)(rt->ffn_up_va >> 32),
+            (uint32_t)(rt->ffn_inter_f32_va & 0xFFFFFFFFu), (uint32_t)(rt->ffn_inter_f32_va >> 32),
+            IK2_EXPERT_INTER_DIM, IK2_GATE_CAP_BITS, IK2_UP_CAP_BITS
+        };
+        pm4_dispatch_kernel(ib, &k->k_swiglu_softcap_f32,
+                            (IK2_EXPERT_INTER_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_swi, 9);
+
+        /* down_proj: H128(inter * suh) -> trellis GEMV -> H128(y) * svh */
+        emit_hadamard128(ib, &k->k_exl3_hadamard128_scale_f32,
+                         rt->ffn_inter_f32_va, ex->down_suh_va, rt->ffn_inter_f32_va,
+                         IK2_EXPERT_INTER_DIM, 1u);
+        emit_exl3_trellis(ib, &k->k_exl3_trellis_gemv,
+                          ex->down_trellis_va, rt->ffn_inter_f32_va, rt->proj_tmp_va,
+                          IK2_EXPERT_INTER_DIM, IK2_HIDDEN_DIM, lw->k_bits_down);
+        emit_hadamard128(ib, &k->k_exl3_hadamard128_scale_f32,
+                         rt->proj_tmp_va, ex->down_svh_va, rt->proj_tmp_va,
+                         IK2_HIDDEN_DIM, 0u);
+
+        /* Weighted accumulation into moe_acc_va */
+        uint32_t ud_acc[9] = {
+            (uint32_t)(rt->moe_acc_va & 0xFFFFFFFFu),  (uint32_t)(rt->moe_acc_va >> 32),
+            (uint32_t)(rt->proj_tmp_va & 0xFFFFFFFFu), (uint32_t)(rt->proj_tmp_va >> 32),
+            (uint32_t)(rt->router_w_va & 0xFFFFFFFFu), (uint32_t)(rt->router_w_va >> 32),
+            IK2_HIDDEN_DIM, slot, (slot == 0u) ? 1u : 0u
+        };
+        pm4_dispatch_kernel(ib, &k->k_moe_weighted_accum_f32,
+                            (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_acc, 9);
+    }
+
+    /* Residual add: x_act += moe_acc */
+    uint32_t ud_res[8] = {
+        (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_act_va >> 32),
+        (uint32_t)(rt->moe_acc_va & 0xFFFFFFFFu), (uint32_t)(rt->moe_acc_va >> 32),
+        (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_act_va >> 32),
+        IK2_HIDDEN_DIM, IK2_ONE_F32_BITS
+    };
+    pm4_dispatch_kernel(ib, &k->k_residual_add_f32,
+                        (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_res, 8);
+
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_layer_moe_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                const ik2_runtime_t *rt, uint32_t vlayer) {
+    uint32_t pl = 0, pass = 0;
+    ik2_virt_to_phys(vlayer, &pl, &pass);
+    const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
+    (void)pass;
+
+    /* Round 2/3/4/5 fast path: batched grid_y=8 all-8-experts dispatch (v3 u24-MCG + bpermute when available) */
+    const gfx_kernel_t *k_top8 = k->k_exl3_trellis_gemv_top8_v3.code_bo.bo_handle
+                                     ? &k->k_exl3_trellis_gemv_top8_v3
+                                     : (k->k_exl3_trellis_gemv_top8_v2.code_bo.bo_handle
+                                            ? &k->k_exl3_trellis_gemv_top8_v2
+                                            : (k->k_exl3_trellis_gemv_top8_pk.code_bo.bo_handle
+                                                   ? &k->k_exl3_trellis_gemv_top8_pk
+                                                   : &k->k_exl3_trellis_gemv_top8));
+    if (k_top8->code_bo.bo_handle &&
+        k->k_exl3_hadamard128_scale_top8.code_bo.bo_handle &&
+        k->k_moe_weighted_reduce8_f32.code_bo.bo_handle &&
+        rt->x_rot_up_va != 0 && rt->exp_out8_va != 0) {
+        /* 1. Batched input WHT128 + suh for gate (x_rot_va) and up (x_rot_up_va) concurrently */
+        emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                              rt->x_norm_f32_va, lw->gate_suh_ptrs_va, rt->x_rot_va,
+                              rt->router_idx_va, IK2_HIDDEN_DIM, 1u, 0u, false);
+        emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                              rt->x_norm_f32_va, lw->up_suh_ptrs_va, rt->x_rot_up_va,
+                              rt->router_idx_va, IK2_HIDDEN_DIM, 1u, 0u, true);
+
+        /* 2. Batched gate_proj + up_proj EXL3 GEMV concurrently */
+        emit_exl3_trellis_top8(ib, k_top8,
+                               lw->gate_trellis_ptrs_va, rt->router_idx_va,
+                               rt->x_rot_va, rt->ffn_gate_va,
+                               IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
+                               lw->k_bits_gate_up, IK2_HIDDEN_DIM, false);
+        emit_exl3_trellis_top8(ib, k_top8,
+                               lw->up_trellis_ptrs_va, rt->router_idx_va,
+                               rt->x_rot_up_va, rt->ffn_up_va,
+                               IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
+                               lw->k_bits_gate_up, IK2_HIDDEN_DIM, true);
+
+        /* 3+4+5a. Fused H128(gate)*svh + H128(up)*svh + Softcap SwiGLU + H128(inter*down_suh) (4 dispatches -> 1!) */
+        if (k->k_exl3_h128_svh_swiglu_suh_m.code_bo.bo_handle) {
+            emit_exl3_h128_svh_swiglu_suh_m(ib, k,
+                                            rt->ffn_gate_va, rt->ffn_up_va,
+                                            lw->gate_svh_ptrs_va, lw->up_svh_ptrs_va,
+                                            lw->down_suh_ptrs_va, rt->ffn_inter_f32_va,
+                                            rt->router_idx_va, IK2_EXPERT_INTER_DIM, 1u);
+        } else {
+            emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                                  rt->ffn_gate_va, lw->gate_svh_ptrs_va, rt->ffn_gate_va,
+                                  rt->router_idx_va, IK2_EXPERT_INTER_DIM, 0u, IK2_EXPERT_INTER_DIM, false);
+            emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                                  rt->ffn_up_va, lw->up_svh_ptrs_va, rt->ffn_up_va,
+                                  rt->router_idx_va, IK2_EXPERT_INTER_DIM, 0u, IK2_EXPERT_INTER_DIM, true);
+
+            /* 4. Single batched SwiGLU with softcap over all 8 * 1152 = 9216 elements */
+            uint32_t total_inter = IK2_TOP_K * IK2_EXPERT_INTER_DIM;
+            uint32_t ud_swi[9] = {
+                (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),      (uint32_t)(rt->ffn_gate_va >> 32),
+                (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),        (uint32_t)(rt->ffn_up_va >> 32),
+                (uint32_t)(rt->ffn_inter_f32_va & 0xFFFFFFFFu), (uint32_t)(rt->ffn_inter_f32_va >> 32),
+                total_inter, IK2_GATE_CAP_BITS, IK2_UP_CAP_BITS
+            };
+            const gfx_kernel_t *k_swi = k->k_swiglu_softcap_mul.code_bo.bo_handle
+                                            ? &k->k_swiglu_softcap_mul : &k->k_swiglu_softcap_f32;
+            pm4_dispatch_kernel(ib, k_swi,
+                                (total_inter + 31u) / 32u, 1, 1, 32, 1, 1, ud_swi, 9);
+
+            /* 5. Batched down_proj: suh */
+            emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                                  rt->ffn_inter_f32_va, lw->down_suh_ptrs_va, rt->ffn_inter_f32_va,
+                                  rt->router_idx_va, IK2_EXPERT_INTER_DIM, 1u, IK2_EXPERT_INTER_DIM, true);
+        }
+        emit_exl3_trellis_top8(ib, k_top8,
+                               lw->down_trellis_ptrs_va, rt->router_idx_va,
+                               rt->ffn_inter_f32_va, rt->exp_out8_va,
+                               IK2_EXPERT_INTER_DIM, IK2_HIDDEN_DIM,
+                               lw->k_bits_down, IK2_EXPERT_INTER_DIM, true);
+        emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                              rt->exp_out8_va, lw->down_svh_ptrs_va, rt->exp_out8_va,
+                              rt->router_idx_va, IK2_HIDDEN_DIM, 0u, IK2_HIDDEN_DIM, true);
+
+        /* 6. Weighted reduction + optional mlp_sconv + residual add + loop boundary/DFlash2 taps */
+        bool use_mlp_sconv = (k->k_sconv4_static_m.code_bo.bo_handle != NULL && lw->mlp_sconv_w_va != 0);
+        if (use_mlp_sconv) {
+            uint32_t ud_red[8] = {
+                (uint32_t)(rt->moe_acc_va & 0xFFFFFFFFu),  (uint32_t)(rt->moe_acc_va >> 32),
+                (uint32_t)(rt->exp_out8_va & 0xFFFFFFFFu), (uint32_t)(rt->exp_out8_va >> 32),
+                (uint32_t)(rt->router_w_va & 0xFFFFFFFFu), (uint32_t)(rt->router_w_va >> 32),
+                IK2_HIDDEN_DIM, 0u /* pure moe_out before mlp_sconv */
+            };
+            pm4_dispatch_kernel(ib, &k->k_moe_weighted_reduce8_f32,
+                                (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_red, 8);
+            emit_sconv4_static_m(ib, k, rt->moe_acc_va, lw->mlp_sconv_w_va,
+                                 rt->virt_state[vlayer].mlp_sconv_state_va,
+                                 rt->moe_acc_va, IK2_HIDDEN_DIM, 1u);
+            uint32_t ud_res[8] = {
+                (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_act_va >> 32),
+                (uint32_t)(rt->moe_acc_va & 0xFFFFFFFFu), (uint32_t)(rt->moe_acc_va >> 32),
+                (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_act_va >> 32),
+                IK2_HIDDEN_DIM, IK2_ONE_F32_BITS
+            };
+            pm4_dispatch_kernel(ib, &k->k_residual_add_f32,
+                                (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_res, 8);
+        } else {
+            uint32_t ud_red[8] = {
+                (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+                (uint32_t)(rt->exp_out8_va & 0xFFFFFFFFu), (uint32_t)(rt->exp_out8_va >> 32),
+                (uint32_t)(rt->router_w_va & 0xFFFFFFFFu), (uint32_t)(rt->router_w_va >> 32),
+                IK2_HIDDEN_DIM, 1u /* add_to_acc = 1 */
+            };
+            pm4_dispatch_kernel(ib, &k->k_moe_weighted_reduce8_f32,
+                                (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_red, 8);
+        }
+        /* Save loop pass boundaries & DFlash2 taps [5, 23, 41, 48] */
+        const size_t h_bytes = (size_t)IK2_HIDDEN_DIM * sizeof(float);
+        if (vlayer == 5u && rt->pre_loop_blocks_va) {
+            emit_gpu_copy_f32(ib, k, rt->attn_res_blocks_va, rt->pre_loop_blocks_va, IK2_HIDDEN_DIM);
+            emit_gpu_copy_f32(ib, k, rt->x_act_va, rt->pre_loop_blocks_va + h_bytes, IK2_HIDDEN_DIM);
+        }
+        if ((vlayer == 17u || vlayer == 29u) && rt->prev_pass_blocks_va) {
+            emit_gpu_copy_f32(ib, k, rt->attn_res_blocks_va + h_bytes, rt->prev_pass_blocks_va, IK2_HIDDEN_DIM);
+            emit_gpu_copy_f32(ib, k, rt->attn_res_blocks_va + 2u * h_bytes, rt->prev_pass_blocks_va + h_bytes, IK2_HIDDEN_DIM);
+            emit_gpu_copy_f32(ib, k, rt->x_act_va, rt->prev_pass_blocks_va + 2u * h_bytes, IK2_HIDDEN_DIM);
+        }
+        return ib->overflow ? -ENOSPC : 0;
+    }
+
+    for (uint32_t slot = 0; slot < IK2_TOP_K; ++slot) {
+        /* gate_proj: indirect suh -> indirect trellis -> indirect svh */
+        emit_hadamard128_ind(ib, &k->k_exl3_hadamard128_scale_indirect,
+                             rt->x_norm_f32_va, lw->gate_suh_ptrs_va, rt->x_rot_va,
+                             rt->router_idx_va, IK2_HIDDEN_DIM, 1u, slot);
+        emit_exl3_trellis_ind(ib, &k->k_exl3_trellis_gemv_indirect,
+                              lw->gate_trellis_ptrs_va, rt->router_idx_va,
+                              rt->x_rot_va, rt->ffn_gate_va,
+                              IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM, lw->k_bits_gate_up, slot);
+        emit_hadamard128_ind(ib, &k->k_exl3_hadamard128_scale_indirect,
+                             rt->ffn_gate_va, lw->gate_svh_ptrs_va, rt->ffn_gate_va,
+                             rt->router_idx_va, IK2_EXPERT_INTER_DIM, 0u, slot);
+
+        /* up_proj: indirect suh -> indirect trellis -> indirect svh */
+        emit_hadamard128_ind(ib, &k->k_exl3_hadamard128_scale_indirect,
+                             rt->x_norm_f32_va, lw->up_suh_ptrs_va, rt->x_rot_va,
+                             rt->router_idx_va, IK2_HIDDEN_DIM, 1u, slot);
+        emit_exl3_trellis_ind(ib, &k->k_exl3_trellis_gemv_indirect,
+                              lw->up_trellis_ptrs_va, rt->router_idx_va,
+                              rt->x_rot_va, rt->ffn_up_va,
+                              IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM, lw->k_bits_gate_up, slot);
+        emit_hadamard128_ind(ib, &k->k_exl3_hadamard128_scale_indirect,
+                             rt->ffn_up_va, lw->up_svh_ptrs_va, rt->ffn_up_va,
+                             rt->router_idx_va, IK2_EXPERT_INTER_DIM, 0u, slot);
+
+        /* SwiGLU with softcap */
+        uint32_t ud_swi[9] = {
+            (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),      (uint32_t)(rt->ffn_gate_va >> 32),
+            (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),        (uint32_t)(rt->ffn_up_va >> 32),
+            (uint32_t)(rt->ffn_inter_f32_va & 0xFFFFFFFFu), (uint32_t)(rt->ffn_inter_f32_va >> 32),
+            IK2_EXPERT_INTER_DIM, IK2_GATE_CAP_BITS, IK2_UP_CAP_BITS
+        };
+        pm4_dispatch_kernel(ib, &k->k_swiglu_softcap_f32,
+                            (IK2_EXPERT_INTER_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_swi, 9);
+
+        /* down_proj: indirect suh -> indirect trellis -> indirect svh */
+        emit_hadamard128_ind(ib, &k->k_exl3_hadamard128_scale_indirect,
+                             rt->ffn_inter_f32_va, lw->down_suh_ptrs_va, rt->ffn_inter_f32_va,
+                             rt->router_idx_va, IK2_EXPERT_INTER_DIM, 1u, slot);
+        emit_exl3_trellis_ind(ib, &k->k_exl3_trellis_gemv_indirect,
+                              lw->down_trellis_ptrs_va, rt->router_idx_va,
+                              rt->ffn_inter_f32_va, rt->proj_tmp_va,
+                              IK2_EXPERT_INTER_DIM, IK2_HIDDEN_DIM, lw->k_bits_down, slot);
+        emit_hadamard128_ind(ib, &k->k_exl3_hadamard128_scale_indirect,
+                             rt->proj_tmp_va, lw->down_svh_ptrs_va, rt->proj_tmp_va,
+                             rt->router_idx_va, IK2_HIDDEN_DIM, 0u, slot);
+
+        /* Weighted accumulation into moe_acc_va */
+        uint32_t ud_acc[9] = {
+            (uint32_t)(rt->moe_acc_va & 0xFFFFFFFFu),  (uint32_t)(rt->moe_acc_va >> 32),
+            (uint32_t)(rt->proj_tmp_va & 0xFFFFFFFFu), (uint32_t)(rt->proj_tmp_va >> 32),
+            (uint32_t)(rt->router_w_va & 0xFFFFFFFFu), (uint32_t)(rt->router_w_va >> 32),
+            IK2_HIDDEN_DIM, slot, (slot == 0u) ? 1u : 0u
+        };
+        pm4_dispatch_kernel(ib, &k->k_moe_weighted_accum_f32,
+                            (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_acc, 9);
+    }
+
+    /* Residual add: x_act += moe_acc */
+    uint32_t ud_res[8] = {
+        (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_act_va >> 32),
+        (uint32_t)(rt->moe_acc_va & 0xFFFFFFFFu), (uint32_t)(rt->moe_acc_va >> 32),
+        (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_act_va >> 32),
+        IK2_HIDDEN_DIM, IK2_ONE_F32_BITS
+    };
+    pm4_dispatch_kernel(ib, &k->k_residual_add_f32,
+                        (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_res, 8);
+
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_unembed(pm4_ib_t *ib, const ik2_kernels_t *k,
+                     const ik2_runtime_t *rt, bool use_shortlist) {
+    /* 1. Optional Final Output AttnRes + Final RMSNorm (BF16[2304] -> FP16[2304]) */
+    uint64_t final_in_va = rt->x_act_va;
+    if (k->k_attn_res_mix_m.code_bo.bo_handle && rt->attn_res_output_q_va && rt->attn_res_blocks_va) {
+        emit_attn_res_mix_m(ib, k, rt, rt->attn_res_blocks_va, rt->x_act_va,
+                            rt->attn_res_output_q_va, rt->attn_res_mix_out_va,
+                            4u, 1u, IK2_HIDDEN_DIM, 1u);
+        final_in_va = rt->attn_res_mix_out_va;
+        if (rt->dflash_taps_va) {
+            emit_gpu_copy_f32(ib, k, final_in_va,
+                              rt->dflash_taps_va + 3ull * (size_t)IK2_HIDDEN_DIM * sizeof(float),
+                              IK2_HIDDEN_DIM);
+        }
+    }
+    if (k->k_rmsnorm_bf16w_h128_f32_m.code_bo.bo_handle) {
+        emit_rmsnorm_bf16w_h128_m(ib, k, final_in_va, rt->final_norm_va, 0ull,
+                                  rt->x_norm_f16_va, 0ull, IK2_HIDDEN_DIM, 1u, 1u);
+    } else {
+        emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16,
+                           final_in_va, rt->final_norm_va, rt->x_norm_f16_va,
+                           IK2_HIDDEN_DIM, 0u);
+    }
+
+    uint32_t out_n = rt->vocab_size;
+    /* 2. Block-FP8 LM head: 32K shortlist (75 MB, 66 GB/s LUT) or full 201K (463 MB, 4-row LUT) */
+    if (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0 &&
+        (k->k_block_fp8_gemv_shortlist_lut.code_bo.bo_handle ||
+         k->k_block_fp8_gemv_shortlist.code_bo.bo_handle)) {
+        out_n = rt->shortlist_size;
+        uint32_t ud_sl[12] = {
+            (uint32_t)(rt->lm_head_fp8_va & 0xFFFFFFFFu),   (uint32_t)(rt->lm_head_fp8_va >> 32),
+            (uint32_t)(rt->lm_head_scale_va & 0xFFFFFFFFu), (uint32_t)(rt->lm_head_scale_va >> 32),
+            (uint32_t)(rt->x_norm_f16_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_norm_f16_va >> 32),
+            (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu),    (uint32_t)(rt->logits_out_va >> 32),
+            (uint32_t)(rt->shortlist_ids_va & 0xFFFFFFFFu), (uint32_t)(rt->shortlist_ids_va >> 32),
+            IK2_HIDDEN_DIM / 128u, out_n
+        };
+        if (k->k_block_fp8_gemv_shortlist_lut.code_bo.bo_handle && (out_n % 4u) == 0u) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_gemv_shortlist_lut,
+                                out_n / 4u, 1, 1, 32, 1, 1, ud_sl, 12);
+        } else {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_gemv_shortlist,
+                                out_n, 1, 1, 32, 1, 1, ud_sl, 12);
+        }
+    } else {
+        emit_block_fp8_fast(ib, k,
+                            rt->lm_head_fp8_va, rt->lm_head_scale_va,
+                            rt->x_norm_f16_va, rt->logits_out_va,
+                            IK2_HIDDEN_DIM, out_n);
+    }
+
+    /* 3. Final logit softcap (30.0f) */
+    uint32_t ud_cap[4] = {
+        (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu), (uint32_t)(rt->logits_out_va >> 32),
+        out_n, IK2_LOGIT_CAP_BITS
+    };
+    pm4_dispatch_kernel(ib, &k->k_logit_softcap_f32,
+                        (out_n + 31u) / 32u, 1, 1, 32, 1, 1, ud_cap, 4);
+
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_full_token_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                 const ik2_runtime_t *rt, uint32_t token_id,
+                                 uint32_t seq_pos, uint32_t max_vlayers,
+                                 bool compute_logits, bool use_shortlist) {
+    if (max_vlayers == 0 || max_vlayers > IK2_NUM_VIRT_LAYERS) {
+        max_vlayers = IK2_NUM_VIRT_LAYERS;
+    }
+    if (ik2_emit_embed(ib, k, rt, token_id) != 0) return -ENOSPC;
+    for (uint32_t vl = 0; vl < max_vlayers; ++vl) {
+        if (ik2_emit_layer_pre_moe(ib, k, rt, vl, seq_pos) != 0) return -ENOSPC;
+        if (ik2_emit_layer_moe_indirect(ib, k, rt, vl) != 0) return -ENOSPC;
+    }
+    if (compute_logits) {
+        if (ik2_emit_unembed(ib, k, rt, use_shortlist) != 0) return -ENOSPC;
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+static void emit_nvfp4_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                          const ik2_nvfp4_lin_t *lin,
+                          uint64_t x_f16_va, uint64_t y_f32_va,
+                          uint32_t K_dim, uint32_t N_dim, bool barrier) {
+    uint32_t ud[11] = {
+        (uint32_t)(lin->w_va & 0xFFFFFFFFu), (uint32_t)(lin->w_va >> 32),
+        (uint32_t)(lin->s_va & 0xFFFFFFFFu), (uint32_t)(lin->s_va >> 32),
+        (uint32_t)(x_f16_va & 0xFFFFFFFFu),  (uint32_t)(x_f16_va >> 32),
+        (uint32_t)(y_f32_va & 0xFFFFFFFFu),  (uint32_t)(y_f32_va >> 32),
+        K_dim / 16u, N_dim, lin->scale2_bits
+    };
+    const gfx_kernel_t *kern = &k->k_nvfp4_gemv;
+    uint32_t gx = N_dim;
+    if (k->k_nvfp4_gemv_4row.code_bo.bo_handle && (N_dim % 4u) == 0u && (K_dim % 256u) == 0u) {
+        kern = &k->k_nvfp4_gemv_4row;
+        gx = N_dim / 4u;
+    }
+    if (barrier) {
+        pm4_dispatch_kernel(ib, kern, gx, 1, 1, 32, 1, 1, ud, 11);
+    } else {
+        pm4_dispatch_kernel_nobarrier(ib, kern, gx, 1, 1, 32, 1, 1, ud, 11);
+    }
+}
+
+/*
+ * DFlash2 r4 5-layer NVFP4 drafter forward pass (1 Single-IB).
+ * df_scratch_va layout (all 256B aligned, >= 256 KB):
+ *   +0x00000: x_df_f32   FP32[2304]   (9216 B)
+ *   +0x03000: x_norm_f16 FP16[9216]   (18432 B, reused for fc input + norms)
+ *   +0x08000: q_f32      FP32[4096]   (16384 B)
+ *   +0x0C000: q_f16      FP16[4096]   (8192 B)
+ *   +0x0E000: k_f32      FP32[1024]   (4096 B)
+ *   +0x0F000: v_f32      FP32[1024]   (4096 B)
+ *   +0x10000: tmp_f32    FP32[2304]   (9216 B)
+ *   +0x13000: gate_f32   FP32[6912]   (27648 B)
+ *   +0x1A000: up_f32     FP32[6912]   (27648 B)
+ *   +0x21000: inter_f16  FP16[6912]   (13824 B)
+ */
+int ik2_emit_dflash2_draft(pm4_ib_t *ib, const ik2_kernels_t *k,
+                           const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                           uint64_t df_scratch_va, bool use_shortlist) {
+    if (!df || !df->loaded) return -EINVAL;
+    uint64_t x_df_va     = df_scratch_va + 0x00000ull;
+    uint64_t x_norm16_va = df_scratch_va + 0x03000ull;
+    uint64_t q_f32_va    = df_scratch_va + 0x08000ull;
+    uint64_t q_f16_va    = df_scratch_va + 0x0C000ull;
+    uint64_t k_f32_va    = df_scratch_va + 0x0E000ull;
+    uint64_t v_f32_va    = df_scratch_va + 0x0F000ull;
+    uint64_t tmp_f32_va  = df_scratch_va + 0x10000ull;
+    uint64_t gate_f32_va = df_scratch_va + 0x13000ull;
+    uint64_t up_f32_va      = df_scratch_va + 0x1A000ull;
+    uint64_t inter16_va     = df_scratch_va + 0x21000ull;
+    uint64_t df_k_cache_va  = df_scratch_va + 0x25000ull; /* 8 KV heads * 16 * 128 B = 16 KiB */
+    uint64_t df_v_cache_va  = df_scratch_va + 0x29000ull; /* 8 KV heads * 16 * 128 B = 16 KiB */
+    uint64_t df_kv_scale_va = df_scratch_va + 0x2D000ull; /* 8 KV heads * 16 * 8 B   =  1 KiB */
+    uint64_t df_attn_out_va = df_scratch_va + 0x2E000ull; /* FP32[4096]              = 16 KiB */
+    uint64_t df_attn_g_va   = df_scratch_va + 0x32000ull; /* FP32[4096] zero gate    = 16 KiB */
+
+    /* 1. Target hidden fusion projection fc (K=9216 -> N=2304) + hidden_norm */
+    emit_nvfp4_ex(ib, k, &df->fc, x_norm16_va, x_df_va, 9216u, IK2_HIDDEN_DIM, true);
+    emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16, x_df_va, df->hidden_norm_va, x_df_va, IK2_HIDDEN_DIM, 1u);
+
+    /* 2. 5 NVFP4 Qwen3-style drafter layers with real FP8 KV-cache self-attention */
+    const uint32_t df_kv_cap = 16u;
+    for (uint32_t l = 0; l < IK2_DFLASH2_LAYERS; ++l) {
+        const ik2_dflash2_layer_t *dl = &df->layers[l];
+
+        emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16, x_df_va, dl->in_norm_va, x_norm16_va, IK2_HIDDEN_DIM, 0u);
+        emit_nvfp4_ex(ib, k, &dl->q_proj, x_norm16_va, q_f32_va, IK2_HIDDEN_DIM, 4096u, false);
+        emit_nvfp4_ex(ib, k, &dl->k_proj, x_norm16_va, k_f32_va, IK2_HIDDEN_DIM, 1024u, false);
+        emit_nvfp4_ex(ib, k, &dl->v_proj, x_norm16_va, v_f32_va, IK2_HIDDEN_DIM, 1024u, true);
+
+        /* Append projected K/V into DFlash2 FP8 KV cache and run Flash-Attention across all 32 Q heads */
+        uint32_t ud_dfkv[13] = {
+            (uint32_t)(k_f32_va & 0xFFFFFFFFu),       (uint32_t)(k_f32_va >> 32),
+            (uint32_t)(v_f32_va & 0xFFFFFFFFu),       (uint32_t)(v_f32_va >> 32),
+            (uint32_t)(df_k_cache_va & 0xFFFFFFFFu),  (uint32_t)(df_k_cache_va >> 32),
+            (uint32_t)(df_v_cache_va & 0xFFFFFFFFu),  (uint32_t)(df_v_cache_va >> 32),
+            (uint32_t)(df_kv_scale_va & 0xFFFFFFFFu), (uint32_t)(df_kv_scale_va >> 32),
+            0u, df_kv_cap, IK2_KV_HEADS
+        };
+        pm4_dispatch_kernel(ib, &k->k_kv_cache_append_fp8, IK2_KV_HEADS, 1, 1, 32, 1, 1, ud_dfkv, 13);
+
+        uint32_t ud_dfa0[16] = {
+            (uint32_t)(q_f32_va & 0xFFFFFFFFu),       (uint32_t)(q_f32_va >> 32),
+            (uint32_t)(df_k_cache_va & 0xFFFFFFFFu),  (uint32_t)(df_k_cache_va >> 32),
+            (uint32_t)(df_v_cache_va & 0xFFFFFFFFu),  (uint32_t)(df_v_cache_va >> 32),
+            (uint32_t)(df_kv_scale_va & 0xFFFFFFFFu), (uint32_t)(df_kv_scale_va >> 32),
+            (uint32_t)(df_attn_out_va & 0xFFFFFFFFu), (uint32_t)(df_attn_out_va >> 32),
+            (uint32_t)(df_attn_g_va & 0xFFFFFFFFu),   (uint32_t)(df_attn_g_va >> 32),
+            1u, 0u, 0xF1000000u, df_kv_cap
+        };
+        pm4_dispatch_kernel_nobarrier(ib, &k->k_flash_attn_swa_gqa, 24u, 1, 1, 32, 1, 1, ud_dfa0, 16);
+
+        uint64_t q_hi_va = q_f32_va + 3072ull * sizeof(float);
+        uint64_t o_hi_va = df_attn_out_va + 3072ull * sizeof(float);
+        uint64_t g_hi_va = df_attn_g_va + 3072ull * sizeof(float);
+        uint32_t ud_dfa1[16] = {
+            (uint32_t)(q_hi_va & 0xFFFFFFFFu),        (uint32_t)(q_hi_va >> 32),
+            (uint32_t)(df_k_cache_va & 0xFFFFFFFFu),  (uint32_t)(df_k_cache_va >> 32),
+            (uint32_t)(df_v_cache_va & 0xFFFFFFFFu),  (uint32_t)(df_v_cache_va >> 32),
+            (uint32_t)(df_kv_scale_va & 0xFFFFFFFFu), (uint32_t)(df_kv_scale_va >> 32),
+            (uint32_t)(o_hi_va & 0xFFFFFFFFu),        (uint32_t)(o_hi_va >> 32),
+            (uint32_t)(g_hi_va & 0xFFFFFFFFu),        (uint32_t)(g_hi_va >> 32),
+            1u, 0u, 0xF1000000u, df_kv_cap
+        };
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa, 8u, 1, 1, 32, 1, 1, ud_dfa1, 16);
+
+        uint32_t ud_c[5] = {
+            (uint32_t)(df_attn_out_va & 0xFFFFFFFFu), (uint32_t)(df_attn_out_va >> 32),
+            (uint32_t)(q_f16_va & 0xFFFFFFFFu),       (uint32_t)(q_f16_va >> 32),
+            4096u
+        };
+        pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (4096u + 31u) / 32u, 1, 1, 32, 1, 1, ud_c, 5);
+        emit_nvfp4_ex(ib, k, &dl->o_proj, q_f16_va, tmp_f32_va, 4096u, IK2_HIDDEN_DIM, true);
+
+        uint32_t ud_r1[8] = {
+            (uint32_t)(x_df_va & 0xFFFFFFFFu),    (uint32_t)(x_df_va >> 32),
+            (uint32_t)(tmp_f32_va & 0xFFFFFFFFu), (uint32_t)(tmp_f32_va >> 32),
+            (uint32_t)(x_df_va & 0xFFFFFFFFu),    (uint32_t)(x_df_va >> 32),
+            IK2_HIDDEN_DIM, IK2_ONE_F32_BITS
+        };
+        pm4_dispatch_kernel(ib, &k->k_residual_add_f32, (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_r1, 8);
+
+        emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16, x_df_va, dl->post_norm_va, x_norm16_va, IK2_HIDDEN_DIM, 0u);
+        emit_nvfp4_ex(ib, k, &dl->gate_proj, x_norm16_va, gate_f32_va, IK2_HIDDEN_DIM, IK2_DFLASH2_INTER, false);
+        emit_nvfp4_ex(ib, k, &dl->up_proj,   x_norm16_va, up_f32_va,   IK2_HIDDEN_DIM, IK2_DFLASH2_INTER, true);
+
+        uint32_t ud_swi[7] = {
+            (uint32_t)(gate_f32_va & 0xFFFFFFFFu), (uint32_t)(gate_f32_va >> 32),
+            (uint32_t)(up_f32_va & 0xFFFFFFFFu),   (uint32_t)(up_f32_va >> 32),
+            (uint32_t)(inter16_va & 0xFFFFFFFFu),  (uint32_t)(inter16_va >> 32),
+            IK2_DFLASH2_INTER
+        };
+        pm4_dispatch_kernel(ib, &k->k_swiglu_mul, (IK2_DFLASH2_INTER + 31u) / 32u, 1, 1, 32, 1, 1, ud_swi, 7);
+
+        emit_nvfp4_ex(ib, k, &dl->down_proj, inter16_va, tmp_f32_va, IK2_DFLASH2_INTER, IK2_HIDDEN_DIM, true);
+        pm4_dispatch_kernel(ib, &k->k_residual_add_f32, (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_r1, 8);
+    }
+
+    /* 3. Final norm + shared 32K LUT shortlist LM head */
+    emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16, x_df_va, df->final_norm_va, rt->x_norm_f16_va, IK2_HIDDEN_DIM, 0u);
+    if (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0 &&
+        k->k_block_fp8_gemv_shortlist_lut.code_bo.bo_handle) {
+        uint32_t ud_sl[12] = {
+            (uint32_t)(rt->lm_head_fp8_va & 0xFFFFFFFFu),   (uint32_t)(rt->lm_head_fp8_va >> 32),
+            (uint32_t)(rt->lm_head_scale_va & 0xFFFFFFFFu), (uint32_t)(rt->lm_head_scale_va >> 32),
+            (uint32_t)(rt->x_norm_f16_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_norm_f16_va >> 32),
+            (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu),    (uint32_t)(rt->logits_out_va >> 32),
+            (uint32_t)(rt->shortlist_ids_va & 0xFFFFFFFFu), (uint32_t)(rt->shortlist_ids_va >> 32),
+            IK2_HIDDEN_DIM / 128u, rt->shortlist_size
+        };
+        pm4_dispatch_kernel(ib, &k->k_block_fp8_gemv_shortlist_lut,
+                            rt->shortlist_size / 4u, 1, 1, 32, 1, 1, ud_sl, 12);
+    }
+
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_dflash2_ctx_append_slot(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                     const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                     uint64_t df_scratch_va, uint32_t ctx_pos,
+                                     uint32_t tap_slot, uint32_t tap_M) {
+    if (!df || !df->loaded || !rt->dflash_kv_va || ctx_pos >= rt->dflash_kv_cap) return 0;
+    if (tap_M == 0u || tap_slot >= tap_M) return -EINVAL;
+    uint64_t taps_f32_va = df_scratch_va + 0x00000ull; /* FP32[4, 2304] = 36864 B */
+    uint64_t ctx_f32_va  = df_scratch_va + 0x14000ull; /* FP32[2304] */
+    uint64_t x_norm16_va = df_scratch_va + 0x18000ull; /* FP16[9216] */
+    uint64_t ctx_f16_va  = df_scratch_va + 0x21000ull; /* FP16[2304] */
+
+    /* 1. Gather 4 tapped target hidden states [5, 23, 41, 48] for tap_slot out of [4, tap_M, 2304] */
+    uint64_t src_taps_va = rt->dflash_taps_va;
+    if (tap_M > 1u) {
+        for (uint32_t t = 0; t < 4u; ++t) {
+            uint64_t src = rt->dflash_taps_va + ((uint64_t)t * (uint64_t)tap_M + (uint64_t)tap_slot) *
+                           (uint64_t)IK2_HIDDEN_DIM * sizeof(float);
+            uint64_t dst = taps_f32_va + (uint64_t)t * (uint64_t)IK2_HIDDEN_DIM * sizeof(float);
+            emit_gpu_copy_f32(ib, k, src, dst, IK2_HIDDEN_DIM);
+        }
+        src_taps_va = taps_f32_va;
+    }
+
+    uint32_t ud_ctap[5] = {
+        (uint32_t)(src_taps_va & 0xFFFFFFFFu), (uint32_t)(src_taps_va >> 32),
+        (uint32_t)(x_norm16_va & 0xFFFFFFFFu), (uint32_t)(x_norm16_va >> 32),
+        4u * IK2_HIDDEN_DIM
+    };
+    pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (4u * IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_ctap, 5);
+    emit_nvfp4_ex(ib, k, &df->fc, x_norm16_va, ctx_f32_va, 4u * IK2_HIDDEN_DIM, IK2_HIDDEN_DIM, true);
+    emit_rmsnorm_bf16w(ib, &k->k_rmsnorm_bf16w_to_f16, ctx_f32_va, df->hidden_norm_va, ctx_f32_va, IK2_HIDDEN_DIM, 1u);
+    uint32_t ud_cctx[5] = {
+        (uint32_t)(ctx_f32_va & 0xFFFFFFFFu), (uint32_t)(ctx_f32_va >> 32),
+        (uint32_t)(ctx_f16_va & 0xFFFFFFFFu), (uint32_t)(ctx_f16_va >> 32),
+        IK2_HIDDEN_DIM
+    };
+    pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_cctx, 5);
+
+    /* 2. Project & cache RoPE'd K and V for all 5 DFlash2 layers at slot ctx_pos */
+    uint64_t kv_stride = (uint64_t)(rt->dflash_kv_cap + 8u) * 1024ull * sizeof(float);
+    for (uint32_t l = 0; l < IK2_DFLASH2_LAYERS; ++l) {
+        const ik2_dflash2_layer_t *dl = &df->layers[l];
+        uint64_t lk_base = rt->dflash_kv_va + (uint64_t)(2u * l) * kv_stride;
+        uint64_t lv_base = rt->dflash_kv_va + (uint64_t)(2u * l + 1u) * kv_stride;
+        uint64_t km = lk_base + (uint64_t)ctx_pos * 1024ull * sizeof(float);
+        uint64_t vm = lv_base + (uint64_t)ctx_pos * 1024ull * sizeof(float);
+        emit_nvfp4_ex(ib, k, &dl->k_proj, ctx_f16_va, km, IK2_HIDDEN_DIM, 1024u, false);
+        emit_nvfp4_ex(ib, k, &dl->v_proj, ctx_f16_va, vm, IK2_HIDDEN_DIM, 1024u, true);
+        if (dl->k_norm_va && k->k_qwen3_qknorm_rope_m.code_bo.bo_handle) {
+            uint32_t ud_kr[8] = {
+                (uint32_t)(km & 0xFFFFFFFFu),            (uint32_t)(km >> 32),
+                (uint32_t)(dl->k_norm_va & 0xFFFFFFFFu), (uint32_t)(dl->k_norm_va >> 32),
+                8u, ctx_pos, IK2_ROPE_THETA_BITS, 1u
+            };
+            pm4_dispatch_kernel(ib, &k->k_qwen3_qknorm_rope_m, 8u, 1u, 1, 32, 1, 1, ud_kr, 8);
+        }
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_dflash2_ctx_append(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                uint64_t df_scratch_va, uint32_t ctx_pos) {
+    return ik2_emit_dflash2_ctx_append_slot(ib, k, rt, df, df_scratch_va, ctx_pos, 0u, 1u);
+}
+
+int ik2_emit_dflash2_block(pm4_ib_t *ib, const ik2_kernels_t *k,
+                           const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                           uint64_t df_scratch_va, uint32_t last_token_id,
+                           uint32_t seq_pos, uint32_t ctx_len, uint32_t block_size,
+                           bool use_shortlist) {
+    if (!df || !df->loaded || block_size == 0 || block_size > 8u) return -EINVAL;
+    uint64_t x_blk_va    = df_scratch_va + 0x00000ull; /* FP32[8, 2304] */
+    uint64_t x_norm16_va = df_scratch_va + 0x18000ull; /* FP16[8, 2304] */
+    uint64_t q_f32_va    = df_scratch_va + 0x23000ull; /* FP32[8, 4096] */
+    uint64_t attn_o_va   = df_scratch_va + 0x57000ull; /* FP32[8, 4096] */
+    uint64_t attn_o16_va = df_scratch_va + 0x77000ull; /* FP16[8, 4096] */
+    uint64_t tmp_f32_va  = df_scratch_va + 0x87000ull; /* FP32[8, 2304] */
+    uint64_t gate_f32_va = df_scratch_va + 0x99000ull; /* FP32[6912] */
+    uint64_t up_f32_va   = df_scratch_va + 0xA1000ull; /* FP32[6912] */
+    uint64_t inter16_va  = df_scratch_va + 0xA9000ull; /* FP16[6912] */
+
+    /* 1. Embed block tokens: [last_token_id, MASK, MASK, ...] via target EXL3 K=4 embed */
+    for (uint32_t m = 0; m < block_size; ++m) {
+        uint32_t tid = (m == 0u) ? last_token_id : IK2_DFLASH_MASK_TOK;
+        if (tid >= rt->vocab_size) tid = 0u;
+        uint64_t dst_va = x_blk_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+        uint32_t ud_emb[8] = {
+            (uint32_t)(rt->embed_trellis_va & 0xFFFFFFFFu), (uint32_t)(rt->embed_trellis_va >> 32),
+            (uint32_t)(rt->embed_suh_va & 0xFFFFFFFFu),     (uint32_t)(rt->embed_suh_va >> 32),
+            (uint32_t)(dst_va & 0xFFFFFFFFu),               (uint32_t)(dst_va >> 32),
+            IK2_HIDDEN_DIM / 16u, tid
+        };
+        if (m + 1 < block_size) pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_k4_embed_lookup, IK2_HIDDEN_DIM / 16u, 1, 1, 32, 1, 1, ud_emb, 8);
+        else                    pm4_dispatch_kernel(ib, &k->k_exl3_k4_embed_lookup, IK2_HIDDEN_DIM / 16u, 1, 1, 32, 1, 1, ud_emb, 8);
+    }
+    for (uint32_t m = 0; m < block_size; ++m) {
+        uint64_t dst_va = x_blk_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+        uint32_t ud_h[8] = {
+            (uint32_t)(dst_va & 0xFFFFFFFFu),          (uint32_t)(dst_va >> 32),
+            (uint32_t)(rt->embed_svh_va & 0xFFFFFFFFu),(uint32_t)(rt->embed_svh_va >> 32),
+            (uint32_t)(dst_va & 0xFFFFFFFFu),          (uint32_t)(dst_va >> 32),
+            IK2_HIDDEN_DIM, 0u
+        };
+        if (m + 1 < block_size) pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_hadamard128_scale_f32, IK2_HIDDEN_DIM / 128u, 1, 1, 32, 1, 1, ud_h, 8);
+        else                    pm4_dispatch_kernel(ib, &k->k_exl3_hadamard128_scale_f32, IK2_HIDDEN_DIM / 128u, 1, 1, 32, 1, 1, ud_h, 8);
+    }
+    if (rt->embed_norm_va) {
+        uint32_t ud_rn[9] = {
+            (uint32_t)(x_blk_va & 0xFFFFFFFFu),          (uint32_t)(x_blk_va >> 32),
+            (uint32_t)(rt->embed_norm_va & 0xFFFFFFFFu), (uint32_t)(rt->embed_norm_va >> 32),
+            (uint32_t)(x_blk_va & 0xFFFFFFFFu),          (uint32_t)(x_blk_va >> 32),
+            IK2_HIDDEN_DIM, IK2_RMS_EPS_BITS, 1u
+        };
+        pm4_dispatch_kernel(ib, &k->k_rmsnorm_bf16w_m, block_size, 1, 1, 32, 1, 1, ud_rn, 9);
+    }
+
+    /* 2. 5 NVFP4 Qwen3 bidirectional drafter layers attending to FULL context KV [0..ctx_len-1] + block [ctx_len..+7] */
+    if (ctx_len > rt->dflash_kv_cap) ctx_len = rt->dflash_kv_cap;
+    uint32_t kv_len = ctx_len + block_size;
+    uint64_t kv_stride = (uint64_t)(rt->dflash_kv_cap + 8u) * 1024ull * sizeof(float);
+    for (uint32_t l = 0; l < IK2_DFLASH2_LAYERS; ++l) {
+        const ik2_dflash2_layer_t *dl = &df->layers[l];
+        uint64_t lk_base = rt->dflash_kv_va + (uint64_t)(2u * l) * kv_stride;
+        uint64_t lv_base = rt->dflash_kv_va + (uint64_t)(2u * l + 1u) * kv_stride;
+        uint64_t blk_k_va = lk_base + (uint64_t)ctx_len * 1024ull * sizeof(float);
+        uint64_t blk_v_va = lv_base + (uint64_t)ctx_len * 1024ull * sizeof(float);
+
+        uint32_t ud_in[9] = {
+            (uint32_t)(x_blk_va & 0xFFFFFFFFu),       (uint32_t)(x_blk_va >> 32),
+            (uint32_t)(dl->in_norm_va & 0xFFFFFFFFu), (uint32_t)(dl->in_norm_va >> 32),
+            (uint32_t)(x_norm16_va & 0xFFFFFFFFu),    (uint32_t)(x_norm16_va >> 32),
+            IK2_HIDDEN_DIM, IK2_RMS_EPS_BITS, 0u
+        };
+        pm4_dispatch_kernel(ib, &k->k_rmsnorm_bf16w_m, block_size, 1, 1, 32, 1, 1, ud_in, 9);
+
+        for (uint32_t m = 0; m < block_size; ++m) {
+            uint64_t xm = x_norm16_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(uint16_t);
+            uint64_t qm = q_f32_va + (uint64_t)m * 4096ull * sizeof(float);
+            uint64_t km = blk_k_va + (uint64_t)m * 1024ull * sizeof(float);
+            uint64_t vm = blk_v_va + (uint64_t)m * 1024ull * sizeof(float);
+            emit_nvfp4_ex(ib, k, &dl->q_proj, xm, qm, IK2_HIDDEN_DIM, 4096u, false);
+            emit_nvfp4_ex(ib, k, &dl->k_proj, xm, km, IK2_HIDDEN_DIM, 1024u, false);
+            emit_nvfp4_ex(ib, k, &dl->v_proj, xm, vm, IK2_HIDDEN_DIM, 1024u, (m + 1u == block_size));
+        }
+
+        /* QK-norm + half-split RoPE (theta=10000) on block Q & block K (context K already RoPE'd!) */
+        if (dl->q_norm_va && dl->k_norm_va && k->k_qwen3_qknorm_rope_m.code_bo.bo_handle) {
+            uint32_t ud_qr[8] = {
+                (uint32_t)(q_f32_va & 0xFFFFFFFFu),      (uint32_t)(q_f32_va >> 32),
+                (uint32_t)(dl->q_norm_va & 0xFFFFFFFFu), (uint32_t)(dl->q_norm_va >> 32),
+                32u, seq_pos, IK2_ROPE_THETA_BITS, block_size
+            };
+            pm4_dispatch_kernel_nobarrier(ib, &k->k_qwen3_qknorm_rope_m, 32u, block_size, 1, 32, 1, 1, ud_qr, 8);
+            uint32_t ud_kr[8] = {
+                (uint32_t)(blk_k_va & 0xFFFFFFFFu),      (uint32_t)(blk_k_va >> 32),
+                (uint32_t)(dl->k_norm_va & 0xFFFFFFFFu), (uint32_t)(dl->k_norm_va >> 32),
+                8u, seq_pos, IK2_ROPE_THETA_BITS, block_size
+            };
+            pm4_dispatch_kernel(ib, &k->k_qwen3_qknorm_rope_m, 8u, block_size, 1, 32, 1, 1, ud_kr, 8);
+        }
+        uint32_t ud_ba[10] = {
+            (uint32_t)(q_f32_va & 0xFFFFFFFFu),  (uint32_t)(q_f32_va >> 32),
+            (uint32_t)(lk_base & 0xFFFFFFFFu),   (uint32_t)(lk_base >> 32),
+            (uint32_t)(lv_base & 0xFFFFFFFFu),   (uint32_t)(lv_base >> 32),
+            (uint32_t)(attn_o_va & 0xFFFFFFFFu), (uint32_t)(attn_o_va >> 32),
+            block_size, kv_len
+        };
+        pm4_dispatch_kernel(ib, &k->k_dflash2_bidir_attn, 32u, block_size, 1, 32, 1, 1, ud_ba, 10);
+
+        uint32_t ud_co[5] = {
+            (uint32_t)(attn_o_va & 0xFFFFFFFFu),   (uint32_t)(attn_o_va >> 32),
+            (uint32_t)(attn_o16_va & 0xFFFFFFFFu), (uint32_t)(attn_o16_va >> 32),
+            block_size * 4096u
+        };
+        pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (block_size * 4096u + 31u) / 32u, 1, 1, 32, 1, 1, ud_co, 5);
+        for (uint32_t m = 0; m < block_size; ++m) {
+            uint64_t om = attn_o16_va + (uint64_t)m * 4096ull * sizeof(uint16_t);
+            uint64_t tm = tmp_f32_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+            emit_nvfp4_ex(ib, k, &dl->o_proj, om, tm, 4096u, IK2_HIDDEN_DIM, (m + 1u == block_size));
+        }
+        uint32_t ud_r1[8] = {
+            (uint32_t)(x_blk_va & 0xFFFFFFFFu),   (uint32_t)(x_blk_va >> 32),
+            (uint32_t)(tmp_f32_va & 0xFFFFFFFFu), (uint32_t)(tmp_f32_va >> 32),
+            (uint32_t)(x_blk_va & 0xFFFFFFFFu),   (uint32_t)(x_blk_va >> 32),
+            block_size * IK2_HIDDEN_DIM, IK2_ONE_F32_BITS
+        };
+        pm4_dispatch_kernel(ib, &k->k_residual_add_f32, (block_size * IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_r1, 8);
+
+        /* Post-attn norm + NVFP4 SwiGLU MLP */
+        uint32_t ud_pn[9] = {
+            (uint32_t)(x_blk_va & 0xFFFFFFFFu),         (uint32_t)(x_blk_va >> 32),
+            (uint32_t)(dl->post_norm_va & 0xFFFFFFFFu), (uint32_t)(dl->post_norm_va >> 32),
+            (uint32_t)(x_norm16_va & 0xFFFFFFFFu),      (uint32_t)(x_norm16_va >> 32),
+            IK2_HIDDEN_DIM, IK2_RMS_EPS_BITS, 0u
+        };
+        pm4_dispatch_kernel(ib, &k->k_rmsnorm_bf16w_m, block_size, 1, 1, 32, 1, 1, ud_pn, 9);
+        for (uint32_t m = 0; m < block_size; ++m) {
+            uint64_t xm = x_norm16_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(uint16_t);
+            uint64_t tm = tmp_f32_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+            emit_nvfp4_ex(ib, k, &dl->gate_proj, xm, gate_f32_va, IK2_HIDDEN_DIM, IK2_DFLASH2_INTER, false);
+            emit_nvfp4_ex(ib, k, &dl->up_proj,   xm, up_f32_va,   IK2_HIDDEN_DIM, IK2_DFLASH2_INTER, true);
+            uint32_t ud_swi[7] = {
+                (uint32_t)(gate_f32_va & 0xFFFFFFFFu), (uint32_t)(gate_f32_va >> 32),
+                (uint32_t)(up_f32_va & 0xFFFFFFFFu),   (uint32_t)(up_f32_va >> 32),
+                (uint32_t)(inter16_va & 0xFFFFFFFFu),  (uint32_t)(inter16_va >> 32),
+                IK2_DFLASH2_INTER
+            };
+            pm4_dispatch_kernel(ib, &k->k_swiglu_mul, (IK2_DFLASH2_INTER + 31u) / 32u, 1, 1, 32, 1, 1, ud_swi, 7);
+            emit_nvfp4_ex(ib, k, &dl->down_proj, inter16_va, tm, IK2_DFLASH2_INTER, IK2_HIDDEN_DIM, true);
+        }
+        pm4_dispatch_kernel(ib, &k->k_residual_add_f32, (block_size * IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_r1, 8);
+    }
+
+    /* 4. Final norm + shared LM head (32K shortlist or full 201K) + 30.0 softcap for all block_size tokens */
+    uint32_t ud_fn[9] = {
+        (uint32_t)(x_blk_va & 0xFFFFFFFFu),          (uint32_t)(x_blk_va >> 32),
+        (uint32_t)(df->final_norm_va & 0xFFFFFFFFu), (uint32_t)(df->final_norm_va >> 32),
+        (uint32_t)(x_norm16_va & 0xFFFFFFFFu),       (uint32_t)(x_norm16_va >> 32),
+        IK2_HIDDEN_DIM, IK2_RMS_EPS_BITS, 0u
+    };
+    pm4_dispatch_kernel(ib, &k->k_rmsnorm_bf16w_m, block_size, 1, 1, 32, 1, 1, ud_fn, 9);
+
+    uint32_t out_n = (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0)
+                         ? rt->shortlist_size : rt->vocab_size;
+    if (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0) {
+        uint32_t ud_sl[13] = {
+            (uint32_t)(rt->lm_head_fp8_va & 0xFFFFFFFFu),   (uint32_t)(rt->lm_head_fp8_va >> 32),
+            (uint32_t)(rt->lm_head_scale_va & 0xFFFFFFFFu), (uint32_t)(rt->lm_head_scale_va >> 32),
+            (uint32_t)(x_norm16_va & 0xFFFFFFFFu),          (uint32_t)(x_norm16_va >> 32),
+            (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu),    (uint32_t)(rt->logits_out_va >> 32),
+            (uint32_t)(rt->shortlist_ids_va & 0xFFFFFFFFu), (uint32_t)(rt->shortlist_ids_va >> 32),
+            IK2_HIDDEN_DIM / 128u, out_n, block_size
+        };
+        pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_lut_m, out_n, 1, 1, 32, 1, 1, ud_sl, 13);
+    } else {
+        uint32_t ud_lm[11] = {
+            (uint32_t)(rt->lm_head_fp8_va & 0xFFFFFFFFu),   (uint32_t)(rt->lm_head_fp8_va >> 32),
+            (uint32_t)(rt->lm_head_scale_va & 0xFFFFFFFFu), (uint32_t)(rt->lm_head_scale_va >> 32),
+            (uint32_t)(x_norm16_va & 0xFFFFFFFFu),          (uint32_t)(x_norm16_va >> 32),
+            (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu),    (uint32_t)(rt->logits_out_va >> 32),
+            IK2_HIDDEN_DIM / 128u, out_n, block_size
+        };
+        pm4_dispatch_kernel(ib, &k->k_block_fp8_gemm_lut_m, out_n, 1, 1, 32, 1, 1, ud_lm, 11);
+    }
+    uint32_t ud_cap[4] = {
+        (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu), (uint32_t)(rt->logits_out_va >> 32),
+        out_n * block_size, IK2_LOGIT_CAP_BITS
+    };
+    const gfx_kernel_t *k_cap = k->k_aux_logit_softcap_f32.code_bo.bo_handle
+                                    ? &k->k_aux_logit_softcap_f32 : &k->k_logit_softcap_f32;
+    pm4_dispatch_kernel(ib, k_cap, (out_n * block_size + 31u) / 32u, 1, 1, 32, 1, 1, ud_cap, 4);
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_dflash2_embed_blk(pm4_ib_t *ib, const ik2_kernels_t *k,
+                               const ik2_runtime_t *rt, uint64_t df_scratch_va,
+                               uint32_t last_token_id, uint32_t block_size) {
+    if (block_size == 0u || block_size > 8u) return -EINVAL;
+    uint64_t x_blk_va = df_scratch_va + IK2_DF2_OFF_X_BLK;
+    for (uint32_t m = 0; m < block_size; ++m) {
+        uint32_t tid = (m == 0u) ? last_token_id : IK2_DFLASH_MASK_TOK;
+        if (tid >= rt->vocab_size) tid = 0u;
+        uint64_t dst_va = x_blk_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+        uint32_t ud_emb[8] = {
+            (uint32_t)(rt->embed_trellis_va & 0xFFFFFFFFu), (uint32_t)(rt->embed_trellis_va >> 32),
+            (uint32_t)(rt->embed_suh_va & 0xFFFFFFFFu),     (uint32_t)(rt->embed_suh_va >> 32),
+            (uint32_t)(dst_va & 0xFFFFFFFFu),               (uint32_t)(dst_va >> 32),
+            IK2_HIDDEN_DIM / 16u, tid
+        };
+        if (m + 1u < block_size) pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_k4_embed_lookup, IK2_HIDDEN_DIM / 16u, 1, 1, 32, 1, 1, ud_emb, 8);
+        else                     pm4_dispatch_kernel(ib, &k->k_exl3_k4_embed_lookup, IK2_HIDDEN_DIM / 16u, 1, 1, 32, 1, 1, ud_emb, 8);
+    }
+    for (uint32_t m = 0; m < block_size; ++m) {
+        uint64_t dst_va = x_blk_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+        uint32_t ud_h[8] = {
+            (uint32_t)(dst_va & 0xFFFFFFFFu),          (uint32_t)(dst_va >> 32),
+            (uint32_t)(rt->embed_svh_va & 0xFFFFFFFFu),(uint32_t)(rt->embed_svh_va >> 32),
+            (uint32_t)(dst_va & 0xFFFFFFFFu),          (uint32_t)(dst_va >> 32),
+            IK2_HIDDEN_DIM, 0u
+        };
+        if (m + 1u < block_size) pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_hadamard128_scale_f32, IK2_HIDDEN_DIM / 128u, 1, 1, 32, 1, 1, ud_h, 8);
+        else                     pm4_dispatch_kernel(ib, &k->k_exl3_hadamard128_scale_f32, IK2_HIDDEN_DIM / 128u, 1, 1, 32, 1, 1, ud_h, 8);
+    }
+    if (rt->embed_norm_va) {
+        uint32_t ud_rn[9] = {
+            (uint32_t)(x_blk_va & 0xFFFFFFFFu),          (uint32_t)(x_blk_va >> 32),
+            (uint32_t)(rt->embed_norm_va & 0xFFFFFFFFu), (uint32_t)(rt->embed_norm_va >> 32),
+            (uint32_t)(x_blk_va & 0xFFFFFFFFu),          (uint32_t)(x_blk_va >> 32),
+            IK2_HIDDEN_DIM, IK2_RMS_EPS_BITS, 1u
+        };
+        pm4_dispatch_kernel(ib, &k->k_rmsnorm_bf16w_m, block_size, 1, 1, 32, 1, 1, ud_rn, 9);
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_dflash2_norm_convproj(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                   uint64_t df_scratch_va, uint64_t norm_w_va,
+                                   uint64_t conv_proj_va, uint32_t block_size) {
+    if (block_size == 0u || block_size > 8u) return -EINVAL;
+    uint64_t x_blk_va    = df_scratch_va + IK2_DF2_OFF_X_BLK;
+    uint64_t x_norm32_va = df_scratch_va + IK2_DF2_OFF_X_NORM32;
+    uint64_t conv_d_va   = df_scratch_va + IK2_DF2_OFF_CONV_D;
+    uint32_t ud_in[9] = {
+        (uint32_t)(x_blk_va & 0xFFFFFFFFu),    (uint32_t)(x_blk_va >> 32),
+        (uint32_t)(norm_w_va & 0xFFFFFFFFu),   (uint32_t)(norm_w_va >> 32),
+        (uint32_t)(x_norm32_va & 0xFFFFFFFFu), (uint32_t)(x_norm32_va >> 32),
+        IK2_HIDDEN_DIM, IK2_RMS_EPS_BITS, 1u
+    };
+    pm4_dispatch_kernel(ib, &k->k_rmsnorm_bf16w_m, block_size, 1, 1, 32, 1, 1, ud_in, 9);
+    if (conv_proj_va) {
+        for (uint32_t m = 0; m < block_size; ++m) {
+            uint64_t xm = x_norm32_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+            uint64_t dm = conv_d_va   + (uint64_t)m * 576ull * sizeof(float);
+            uint32_t ud_cp[11] = {
+                (uint32_t)(conv_proj_va & 0xFFFFFFFFu), (uint32_t)(conv_proj_va >> 32),
+                (uint32_t)(xm & 0xFFFFFFFFu),           (uint32_t)(xm >> 32),
+                0u, 0u,
+                (uint32_t)(dm & 0xFFFFFFFFu),           (uint32_t)(dm >> 32),
+                IK2_HIDDEN_DIM, 576u, 0u
+            };
+            if (m + 1u < block_size) pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemv_f32, 576u, 1, 1, 32, 1, 1, ud_cp, 11);
+            else                     pm4_dispatch_kernel(ib, &k->k_bf16_gemv_f32, 576u, 1, 1, 32, 1, 1, ud_cp, 11);
+        }
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_dflash2_layer_attn(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                uint64_t df_scratch_va, uint32_t layer_idx,
+                                uint32_t seq_pos, uint32_t ctx_len, uint32_t block_size) {
+    if (!df || !df->loaded || layer_idx >= IK2_DFLASH2_LAYERS || block_size == 0u || block_size > 8u) return -EINVAL;
+    if (ctx_len > rt->dflash_kv_cap) ctx_len = rt->dflash_kv_cap;
+    uint32_t kv_len = ctx_len + block_size;
+    uint64_t kv_stride = (uint64_t)(rt->dflash_kv_cap + 8u) * 1024ull * sizeof(float);
+    const ik2_dflash2_layer_t *dl = &df->layers[layer_idx];
+    uint64_t lk_base  = rt->dflash_kv_va + (uint64_t)(2u * layer_idx) * kv_stride;
+    uint64_t lv_base  = rt->dflash_kv_va + (uint64_t)(2u * layer_idx + 1u) * kv_stride;
+    uint64_t blk_k_va = lk_base + (uint64_t)ctx_len * 1024ull * sizeof(float);
+    uint64_t blk_v_va = lv_base + (uint64_t)ctx_len * 1024ull * sizeof(float);
+
+    uint64_t x_norm16_va = df_scratch_va + IK2_DF2_OFF_X_NORM16;
+    uint64_t q_f32_va    = df_scratch_va + IK2_DF2_OFF_Q_F32;
+    uint64_t attn_o_va   = df_scratch_va + IK2_DF2_OFF_ATTN_O;
+    uint64_t attn_o16_va = df_scratch_va + IK2_DF2_OFF_ATTN_O16;
+    uint64_t tmp_f32_va  = df_scratch_va + IK2_DF2_OFF_TMP_F32;
+
+    for (uint32_t m = 0; m < block_size; ++m) {
+        uint64_t xm = x_norm16_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(uint16_t);
+        uint64_t qm = q_f32_va    + (uint64_t)m * 4096ull * sizeof(float);
+        uint64_t km = blk_k_va    + (uint64_t)m * 1024ull * sizeof(float);
+        uint64_t vm = blk_v_va    + (uint64_t)m * 1024ull * sizeof(float);
+        emit_nvfp4_ex(ib, k, &dl->q_proj, xm, qm, IK2_HIDDEN_DIM, 4096u, false);
+        emit_nvfp4_ex(ib, k, &dl->k_proj, xm, km, IK2_HIDDEN_DIM, 1024u, false);
+        emit_nvfp4_ex(ib, k, &dl->v_proj, xm, vm, IK2_HIDDEN_DIM, 1024u, (m + 1u == block_size));
+    }
+    if (dl->q_norm_va && dl->k_norm_va && k->k_qwen3_qknorm_rope_m.code_bo.bo_handle) {
+        uint32_t ud_qr[8] = {
+            (uint32_t)(q_f32_va & 0xFFFFFFFFu),      (uint32_t)(q_f32_va >> 32),
+            (uint32_t)(dl->q_norm_va & 0xFFFFFFFFu), (uint32_t)(dl->q_norm_va >> 32),
+            32u, seq_pos, IK2_ROPE_THETA_BITS, block_size
+        };
+        pm4_dispatch_kernel_nobarrier(ib, &k->k_qwen3_qknorm_rope_m, 32u, block_size, 1, 32, 1, 1, ud_qr, 8);
+        uint32_t ud_kr[8] = {
+            (uint32_t)(blk_k_va & 0xFFFFFFFFu),      (uint32_t)(blk_k_va >> 32),
+            (uint32_t)(dl->k_norm_va & 0xFFFFFFFFu), (uint32_t)(dl->k_norm_va >> 32),
+            8u, seq_pos, IK2_ROPE_THETA_BITS, block_size
+        };
+        pm4_dispatch_kernel(ib, &k->k_qwen3_qknorm_rope_m, 8u, block_size, 1, 32, 1, 1, ud_kr, 8);
+    }
+    uint32_t ud_ba[10] = {
+        (uint32_t)(q_f32_va & 0xFFFFFFFFu),  (uint32_t)(q_f32_va >> 32),
+        (uint32_t)(lk_base & 0xFFFFFFFFu),   (uint32_t)(lk_base >> 32),
+        (uint32_t)(lv_base & 0xFFFFFFFFu),   (uint32_t)(lv_base >> 32),
+        (uint32_t)(attn_o_va & 0xFFFFFFFFu), (uint32_t)(attn_o_va >> 32),
+        block_size, kv_len
+    };
+    pm4_dispatch_kernel(ib, &k->k_dflash2_bidir_attn, 32u, block_size, 1, 32, 1, 1, ud_ba, 10);
+    uint32_t ud_co[5] = {
+        (uint32_t)(attn_o_va & 0xFFFFFFFFu),   (uint32_t)(attn_o_va >> 32),
+        (uint32_t)(attn_o16_va & 0xFFFFFFFFu), (uint32_t)(attn_o16_va >> 32),
+        block_size * 4096u
+    };
+    pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (block_size * 4096u + 31u) / 32u, 1, 1, 32, 1, 1, ud_co, 5);
+    for (uint32_t m = 0; m < block_size; ++m) {
+        uint64_t om = attn_o16_va + (uint64_t)m * 4096ull * sizeof(uint16_t);
+        uint64_t tm = tmp_f32_va  + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+        emit_nvfp4_ex(ib, k, &dl->o_proj, om, tm, 4096u, IK2_HIDDEN_DIM, (m + 1u == block_size));
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_dflash2_layer_mlp(pm4_ib_t *ib, const ik2_kernels_t *k,
+                               const ik2_dflash2_weights_t *df, uint64_t df_scratch_va,
+                               uint32_t layer_idx, uint32_t block_size) {
+    if (!df || !df->loaded || layer_idx >= IK2_DFLASH2_LAYERS || block_size == 0u || block_size > 8u) return -EINVAL;
+    const ik2_dflash2_layer_t *dl = &df->layers[layer_idx];
+    uint64_t x_norm16_va = df_scratch_va + IK2_DF2_OFF_X_NORM16;
+    uint64_t tmp_f32_va  = df_scratch_va + IK2_DF2_OFF_TMP_F32;
+    uint64_t gate_f32_va = df_scratch_va + IK2_DF2_OFF_GATE_F32;
+    uint64_t up_f32_va   = df_scratch_va + IK2_DF2_OFF_UP_F32;
+    uint64_t inter16_va  = df_scratch_va + IK2_DF2_OFF_INTER16;
+    /* Emit all block_size gate+up projections without inter-token barriers (L2/SLC weight reuse!) */
+    for (uint32_t m = 0; m < block_size; ++m) {
+        uint64_t xm = x_norm16_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(uint16_t);
+        uint64_t gm = gate_f32_va + (uint64_t)m * IK2_DFLASH2_INTER * sizeof(float);
+        uint64_t um = up_f32_va   + (uint64_t)m * IK2_DFLASH2_INTER * sizeof(float);
+        emit_nvfp4_ex(ib, k, &dl->gate_proj, xm, gm, IK2_HIDDEN_DIM, IK2_DFLASH2_INTER, false);
+        emit_nvfp4_ex(ib, k, &dl->up_proj,   xm, um, IK2_HIDDEN_DIM, IK2_DFLASH2_INTER, (m + 1u == block_size));
+    }
+    uint32_t total_inter = block_size * IK2_DFLASH2_INTER;
+    uint32_t ud_swi[7] = {
+        (uint32_t)(gate_f32_va & 0xFFFFFFFFu), (uint32_t)(gate_f32_va >> 32),
+        (uint32_t)(up_f32_va & 0xFFFFFFFFu),   (uint32_t)(up_f32_va >> 32),
+        (uint32_t)(inter16_va & 0xFFFFFFFFu),  (uint32_t)(inter16_va >> 32),
+        total_inter
+    };
+    pm4_dispatch_kernel(ib, &k->k_swiglu_mul, (total_inter + 31u) / 32u, 1, 1, 32, 1, 1, ud_swi, 7);
+    for (uint32_t m = 0; m < block_size; ++m) {
+        uint64_t im = inter16_va + (uint64_t)m * IK2_DFLASH2_INTER * sizeof(uint16_t);
+        uint64_t tm = tmp_f32_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+        emit_nvfp4_ex(ib, k, &dl->down_proj, im, tm, IK2_DFLASH2_INTER, IK2_HIDDEN_DIM, (m + 1u == block_size));
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_dflash2_unembed_blk(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                 const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                 uint64_t df_scratch_va, uint32_t block_size,
+                                 bool use_shortlist) {
+    if (!df || !df->loaded || block_size == 0u || block_size > 8u) return -EINVAL;
+    /* Slot 0 is the known root token; only draft slots 1..block_size-1 need logits! */
+    uint32_t m_start = (block_size >= 2u) ? 1u : 0u;
+    uint32_t m_cnt   = block_size - m_start;
+    uint32_t out_n   = (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0)
+                           ? rt->shortlist_size : rt->vocab_size;
+    uint64_t x_blk_va    = df_scratch_va + IK2_DF2_OFF_X_BLK    + (uint64_t)m_start * IK2_HIDDEN_DIM * sizeof(float);
+    uint64_t x_norm16_va = df_scratch_va + IK2_DF2_OFF_X_NORM16 + (uint64_t)m_start * IK2_HIDDEN_DIM * sizeof(uint16_t);
+    uint64_t log_dst_va  = rt->logits_out_va + (uint64_t)m_start * (uint64_t)out_n * sizeof(float);
+    uint32_t ud_fn[9] = {
+        (uint32_t)(x_blk_va & 0xFFFFFFFFu),          (uint32_t)(x_blk_va >> 32),
+        (uint32_t)(df->final_norm_va & 0xFFFFFFFFu), (uint32_t)(df->final_norm_va >> 32),
+        (uint32_t)(x_norm16_va & 0xFFFFFFFFu),       (uint32_t)(x_norm16_va >> 32),
+        IK2_HIDDEN_DIM, IK2_RMS_EPS_BITS, 0u
+    };
+    pm4_dispatch_kernel(ib, &k->k_rmsnorm_bf16w_m, m_cnt, 1, 1, 32, 1, 1, ud_fn, 9);
+
+    if (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0) {
+        uint32_t ud_sl[13] = {
+            (uint32_t)(rt->lm_head_fp8_va & 0xFFFFFFFFu),   (uint32_t)(rt->lm_head_fp8_va >> 32),
+            (uint32_t)(rt->lm_head_scale_va & 0xFFFFFFFFu), (uint32_t)(rt->lm_head_scale_va >> 32),
+            (uint32_t)(x_norm16_va & 0xFFFFFFFFu),          (uint32_t)(x_norm16_va >> 32),
+            (uint32_t)(log_dst_va & 0xFFFFFFFFu),           (uint32_t)(log_dst_va >> 32),
+            (uint32_t)(rt->shortlist_ids_va & 0xFFFFFFFFu), (uint32_t)(rt->shortlist_ids_va >> 32),
+            IK2_HIDDEN_DIM / 128u, out_n, m_cnt
+        };
+        if (m_cnt >= 2u && k->k_block_fp8_shortlist_lut_tiled.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_lut_tiled, (out_n + 3u) / 4u, 1, 1, 128, 1, 1, ud_sl, 13);
+        } else {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_lut_m, out_n, 1, 1, 32, 1, 1, ud_sl, 13);
+        }
+    } else {
+        uint32_t ud_lm[11] = {
+            (uint32_t)(rt->lm_head_fp8_va & 0xFFFFFFFFu),   (uint32_t)(rt->lm_head_fp8_va >> 32),
+            (uint32_t)(rt->lm_head_scale_va & 0xFFFFFFFFu), (uint32_t)(rt->lm_head_scale_va >> 32),
+            (uint32_t)(x_norm16_va & 0xFFFFFFFFu),          (uint32_t)(x_norm16_va >> 32),
+            (uint32_t)(log_dst_va & 0xFFFFFFFFu),           (uint32_t)(log_dst_va >> 32),
+            IK2_HIDDEN_DIM / 128u, out_n, m_cnt
+        };
+        if (m_cnt >= 2u && k->k_block_fp8_gemm_lut_tiled.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_gemm_lut_tiled, (out_n + 3u) / 4u, 1, 1, 128, 1, 1, ud_lm, 11);
+        } else {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_gemm_lut_m, out_n, 1, 1, 32, 1, 1, ud_lm, 11);
+        }
+    }
+    uint32_t ud_cap[4] = {
+        (uint32_t)(log_dst_va & 0xFFFFFFFFu), (uint32_t)(log_dst_va >> 32),
+        out_n * m_cnt, IK2_LOGIT_CAP_BITS
+    };
+    const gfx_kernel_t *k_cap = k->k_aux_logit_softcap_f32.code_bo.bo_handle
+                                    ? &k->k_aux_logit_softcap_f32 : &k->k_logit_softcap_f32;
+    pm4_dispatch_kernel(ib, k_cap, (out_n * m_cnt + 31u) / 32u, 1, 1, 32, 1, 1, ud_cap, 4);
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+static void emit_df2_conv2_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                             uint64_t x_va, uint64_t delta_va, uint64_t base_k_va,
+                             uint64_t out_va, uint32_t D, uint32_t blk, uint32_t flags) {
+    uint32_t ud[11] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),      (uint32_t)(x_va >> 32),
+        (uint32_t)(delta_va & 0xFFFFFFFFu),  (uint32_t)(delta_va >> 32),
+        (uint32_t)(base_k_va & 0xFFFFFFFFu), (uint32_t)(base_k_va >> 32),
+        (uint32_t)(out_va & 0xFFFFFFFFu),    (uint32_t)(out_va >> 32),
+        D, blk, flags
+    };
+    pm4_dispatch_kernel(ib, &k->k_df2_conv2_m, (D + 31u) / 32u, 1, 1, 32, 1, 1, ud, 11);
+}
+
+int ik2_emit_dflash2_block_conv1ib(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                   const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                   uint64_t df_scratch_va, uint32_t cur_tok,
+                                   uint32_t seq_pos, uint32_t ctx_len,
+                                   uint32_t block_size, bool use_shortlist) {
+    if (!df || !df->loaded || !k->k_df2_conv2_m.code_bo.bo_handle || block_size == 0u || block_size > 8u) {
+        return -EINVAL;
+    }
+    uint64_t x_blk_va    = df_scratch_va + IK2_DF2_OFF_X_BLK;
+    uint64_t x_norm32_va = df_scratch_va + IK2_DF2_OFF_X_NORM32;
+    uint64_t x_norm16_va = df_scratch_va + IK2_DF2_OFF_X_NORM16;
+    uint64_t conv_d_va   = df_scratch_va + IK2_DF2_OFF_CONV_D;
+    uint64_t tmp_f32_va  = df_scratch_va + IK2_DF2_OFF_TMP_F32;
+
+    int r = ik2_emit_dflash2_embed_blk(ib, k, rt, df_scratch_va, cur_tok, block_size);
+    if (r != 0) return r;
+
+    for (uint32_t l = 0; l < IK2_DFLASH2_LAYERS; ++l) {
+        const ik2_dflash2_layer_t *dl = &df->layers[l];
+        uint64_t ad_va = dl->attn_conv_proj_va ? conv_d_va : 0ull;
+        uint64_t md_va = dl->mlp_conv_proj_va  ? conv_d_va : 0ull;
+
+        if ((r = ik2_emit_dflash2_norm_convproj(ib, k, df_scratch_va, dl->in_norm_va,
+                                                dl->attn_conv_proj_va, block_size)) != 0) return r;
+        emit_df2_conv2_m(ib, k, x_norm32_va, ad_va, dl->attn_conv_base_va, x_norm16_va,
+                         IK2_HIDDEN_DIM, block_size, 0u);
+        if ((r = ik2_emit_dflash2_layer_attn(ib, k, rt, df, df_scratch_va, l,
+                                             seq_pos, ctx_len, block_size)) != 0) return r;
+        emit_df2_conv2_m(ib, k, tmp_f32_va, ad_va, dl->attn_conv_base_va, x_blk_va,
+                         IK2_HIDDEN_DIM, block_size, 1u);
+
+        if ((r = ik2_emit_dflash2_norm_convproj(ib, k, df_scratch_va, dl->post_norm_va,
+                                                dl->mlp_conv_proj_va, block_size)) != 0) return r;
+        emit_df2_conv2_m(ib, k, x_norm32_va, md_va, dl->mlp_conv_base_va, x_norm16_va,
+                         IK2_HIDDEN_DIM, block_size, 0u);
+        if ((r = ik2_emit_dflash2_layer_mlp(ib, k, df, df_scratch_va, l, block_size)) != 0) return r;
+        emit_df2_conv2_m(ib, k, tmp_f32_va, md_va, dl->mlp_conv_base_va, x_blk_va,
+                         IK2_HIDDEN_DIM, block_size, 1u);
+    }
+
+    if ((r = ik2_emit_dflash2_unembed_blk(ib, k, rt, df, df_scratch_va, block_size, use_shortlist)) != 0) return r;
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+static void emit_rmsnorm_bf16w_m(pm4_ib_t *ib, const gfx_kernel_t *k,
+                                 uint64_t x_va, uint64_t w_va, uint64_t y_va,
+                                 uint32_t D, uint32_t out_f32, uint32_t M) {
+    uint32_t ud[9] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu), (uint32_t)(x_va >> 32),
+        (uint32_t)(w_va & 0xFFFFFFFFu), (uint32_t)(w_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu), (uint32_t)(y_va >> 32),
+        D, IK2_RMS_EPS_BITS, out_f32
+    };
+    pm4_dispatch_kernel(ib, k, M, 1, 1, 32, 1, 1, ud, 9);
+}
+
+static void emit_block_fp8_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                uint64_t w_va, uint64_t scale_va,
+                                uint64_t x_va, uint64_t y_va,
+                                uint32_t K_dim, uint32_t N_dim, uint32_t M,
+                                bool barrier) {
+    uint32_t ud[11] = {
+        (uint32_t)(w_va & 0xFFFFFFFFu),     (uint32_t)(w_va >> 32),
+        (uint32_t)(scale_va & 0xFFFFFFFFu), (uint32_t)(scale_va >> 32),
+        (uint32_t)(x_va & 0xFFFFFFFFu),     (uint32_t)(x_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),     (uint32_t)(y_va >> 32),
+        K_dim / 128u, N_dim, M
+    };
+    const gfx_kernel_t *kern = &k->k_block_fp8_gemm_lut_m;
+    uint32_t gx = N_dim, bx = 32u;
+    if (M > 32u && k->k_block_fp8_gemm_pk16max.code_bo.bo_handle) {
+        kern = &k->k_block_fp8_gemm_pk16max;
+        gx = ((N_dim + 63u) / 64u) * ((M + 63u) / 64u);
+        bx = 128u;
+    } else if (M > 32u && k->k_block_fp8_gemm_pk16.code_bo.bo_handle) {
+        kern = &k->k_block_fp8_gemm_pk16;
+        gx = ((N_dim + 63u) / 64u) * ((M + 63u) / 64u);
+        bx = 128u;
+    } else if (M > 32u && k->k_block_fp8_gemm_ultra.code_bo.bo_handle) {
+        kern = &k->k_block_fp8_gemm_ultra;
+        gx = ((N_dim + 63u) / 64u) * ((M + 63u) / 64u);
+        bx = 128u;
+    } else if (M > 16u && k->k_block_fp8_gemm_roof.code_bo.bo_handle) {
+        kern = &k->k_block_fp8_gemm_roof;
+        gx = ((N_dim + 63u) / 64u) * ((M + 31u) / 32u);
+        bx = 64u;
+    } else if (M > 8u && k->k_block_fp8_gemm_lut_tiled.code_bo.bo_handle) {
+        kern = &k->k_block_fp8_gemm_lut_tiled;
+        gx = (N_dim + 3u) / 4u;
+        bx = 128u;
+    }
+    if (barrier) pm4_dispatch_kernel(ib, kern, gx, 1, 1, bx, 1, 1, ud, 11);
+    else         pm4_dispatch_kernel_nobarrier(ib, kern, gx, 1, 1, bx, 1, 1, ud, 11);
+}
+
+static void emit_hadamard128_top8_m(pm4_ib_t *ib, const gfx_kernel_t *k,
+                                    uint64_t x_va, uint64_t scale_ptrs_va, uint64_t y_va,
+                                    uint64_t router_idx_va, uint32_t D,
+                                    uint32_t pre_scale, uint32_t x_slot_stride,
+                                    uint32_t M, bool barrier) {
+    uint32_t ud[12] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),          (uint32_t)(x_va >> 32),
+        (uint32_t)(scale_ptrs_va & 0xFFFFFFFFu), (uint32_t)(scale_ptrs_va >> 32),
+        (uint32_t)(y_va & 0xFFFFFFFFu),          (uint32_t)(y_va >> 32),
+        (uint32_t)(router_idx_va & 0xFFFFFFFFu), (uint32_t)(router_idx_va >> 32),
+        D, pre_scale, x_slot_stride, M
+    };
+    if (barrier) pm4_dispatch_kernel(ib, k, D / 128u, IK2_TOP_K, 1, 32, 1, 1, ud, 12);
+    else         pm4_dispatch_kernel_nobarrier(ib, k, D / 128u, IK2_TOP_K, 1, 32, 1, 1, ud, 12);
+}
+
+static void emit_exl3_gemm_top8_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                     uint64_t expert_ptrs_va, uint64_t router_idx_va,
+                                     uint64_t x_rot_va, uint64_t y_pre_va,
+                                     uint32_t K_dim, uint32_t N_dim, uint32_t k_bits,
+                                     uint32_t x_slot_stride, uint32_t M, bool barrier) {
+    uint32_t ud[13] = {
+        (uint32_t)(expert_ptrs_va & 0xFFFFFFFFu), (uint32_t)(expert_ptrs_va >> 32),
+        (uint32_t)(router_idx_va & 0xFFFFFFFFu),  (uint32_t)(router_idx_va >> 32),
+        (uint32_t)(x_rot_va & 0xFFFFFFFFu),       (uint32_t)(x_rot_va >> 32),
+        (uint32_t)(y_pre_va & 0xFFFFFFFFu),       (uint32_t)(y_pre_va >> 32),
+        K_dim / 16u, N_dim / 16u, k_bits, x_slot_stride, M
+    };
+    const gfx_kernel_t *kern = &k->k_exl3_trellis_gemm_top8_m;
+    uint32_t n_tiles = N_dim / 16u;
+    uint32_t k_tiles = K_dim / 16u;
+    uint32_t gx = n_tiles, gy = IK2_TOP_K, bx = 32u;
+    if (M >= 64u && (n_tiles % 4u) == 0u && (k_tiles % 2u) == 0u &&
+        k->k_exl3_trellis_gemm_top8_pk16max.code_bo.bo_handle) {
+        kern = &k->k_exl3_trellis_gemm_top8_pk16max;
+        gx = n_tiles / 4u;
+        gy = IK2_TOP_K * ((M + 63u) / 64u);
+        bx = 128u;
+    } else if (M >= 64u && (n_tiles % 4u) == 0u && (k_tiles % 2u) == 0u &&
+               k->k_exl3_trellis_gemm_top8_pk16.code_bo.bo_handle) {
+        kern = &k->k_exl3_trellis_gemm_top8_pk16;
+        gx = n_tiles / 4u;
+        gy = IK2_TOP_K * ((M + 63u) / 64u);
+        bx = 128u;
+    } else if (M >= 64u && (n_tiles % 4u) == 0u && k->k_exl3_trellis_gemm_top8_ultra.code_bo.bo_handle) {
+        kern = &k->k_exl3_trellis_gemm_top8_ultra;
+        gx = n_tiles / 4u;
+        gy = IK2_TOP_K * ((M + 63u) / 64u);
+        bx = 128u;
+    } else if (M >= 32u && (n_tiles % 4u) == 0u && k->k_exl3_trellis_gemm_top8_roof.code_bo.bo_handle) {
+        kern = &k->k_exl3_trellis_gemm_top8_roof;
+        gx = n_tiles / 4u;
+        gy = IK2_TOP_K * ((M + 31u) / 32u);
+        bx = 64u;
+    } else if (M >= 16u && k->k_exl3_trellis_gemm_top8_tiled.code_bo.bo_handle) {
+        kern = &k->k_exl3_trellis_gemm_top8_tiled;
+        bx = 128u;
+    }
+    if (barrier) pm4_dispatch_kernel(ib, kern, gx, gy, 1, bx, 1, 1, ud, 13);
+    else         pm4_dispatch_kernel_nobarrier(ib, kern, gx, gy, 1, bx, 1, 1, ud, 13);
+}
+
+int ik2_emit_spec_verify_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                           const ik2_runtime_t *rt, const uint32_t *token_ids,
+                           uint32_t M, uint32_t seq_pos, uint32_t max_vlayers,
+                           bool use_shortlist) {
+    if (M == 0 || M > IK2_SPEC_MAX_M) return -EINVAL;
+    if (max_vlayers == 0 || max_vlayers > IK2_NUM_VIRT_LAYERS) {
+        max_vlayers = IK2_NUM_VIRT_LAYERS;
+    }
+
+    /* 1. Batched EXL3 K=4 Embedding Lookup for all M draft tokens */
+    for (uint32_t m = 0; m < M; ++m) {
+        uint32_t tid = (token_ids[m] < rt->vocab_size) ? token_ids[m] : 0u;
+        uint64_t dst_va = rt->x_act_va + (uint64_t)m * (uint64_t)IK2_HIDDEN_DIM * sizeof(float);
+        uint32_t ud_emb[8] = {
+            (uint32_t)(rt->embed_trellis_va & 0xFFFFFFFFu), (uint32_t)(rt->embed_trellis_va >> 32),
+            (uint32_t)(rt->embed_suh_va & 0xFFFFFFFFu),     (uint32_t)(rt->embed_suh_va >> 32),
+            (uint32_t)(dst_va & 0xFFFFFFFFu),               (uint32_t)(dst_va >> 32),
+            IK2_HIDDEN_DIM / 16u, tid
+        };
+        if (m + 1 < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_k4_embed_lookup, IK2_HIDDEN_DIM / 16u, 1, 1, 32, 1, 1, ud_emb, 8);
+        else           pm4_dispatch_kernel(ib, &k->k_exl3_k4_embed_lookup, IK2_HIDDEN_DIM / 16u, 1, 1, 32, 1, 1, ud_emb, 8);
+    }
+    for (uint32_t m = 0; m < M; ++m) {
+        uint64_t dst_va = rt->x_act_va + (uint64_t)m * (uint64_t)IK2_HIDDEN_DIM * sizeof(float);
+        uint32_t ud_h[8] = {
+            (uint32_t)(dst_va & 0xFFFFFFFFu),         (uint32_t)(dst_va >> 32),
+            (uint32_t)(rt->embed_svh_va & 0xFFFFFFFFu),(uint32_t)(rt->embed_svh_va >> 32),
+            (uint32_t)(dst_va & 0xFFFFFFFFu),         (uint32_t)(dst_va >> 32),
+            IK2_HIDDEN_DIM, 0u
+        };
+        if (m + 1 < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_hadamard128_scale_f32, IK2_HIDDEN_DIM / 128u, 1, 1, 32, 1, 1, ud_h, 8);
+        else           pm4_dispatch_kernel(ib, &k->k_exl3_hadamard128_scale_f32, IK2_HIDDEN_DIM / 128u, 1, 1, 32, 1, 1, ud_h, 8);
+    }
+    if (rt->embed_norm_va) {
+        emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, rt->x_act_va, rt->embed_norm_va,
+                             rt->x_act_va, IK2_HIDDEN_DIM, 1u, M);
+    }
+
+    /* 2. All 48 virtual layers in ONE Single-IB with M-token register reuse */
+    for (uint32_t vl = 0; vl < max_vlayers; ++vl) {
+        uint32_t pl = 0, pass = 0;
+        ik2_virt_to_phys(vl, &pl, &pass);
+        const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
+        const ik2_virt_state_t *vs = &rt->virt_state[vl];
+        (void)pass;
+
+        uint64_t q_norm_va = lw->is_full_attn ? lw->q_input_norm_va : lw->attn_norm_va;
+        emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, rt->x_act_va, q_norm_va,
+                             rt->x_norm_f16_va, IK2_HIDDEN_DIM, 0u, M);
+
+        bool shared_qkv_norm = (!lw->is_full_attn) || (!lw->k_input_norm_va && !lw->v_input_norm_va);
+        emit_block_fp8_m_ex(ib, k, lw->wq_fp8_va, lw->wq_scale_va,
+                            rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, M, false);
+        emit_block_fp8_m_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_scale_va,
+                            rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, M, !shared_qkv_norm);
+
+        if (lw->is_full_attn && lw->k_input_norm_va) {
+            emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, rt->x_act_va, lw->k_input_norm_va,
+                                 rt->x_norm_f16_va, IK2_HIDDEN_DIM, 0u, M);
+        }
+        emit_block_fp8_m_ex(ib, k, lw->wk_fp8_va, lw->wk_scale_va,
+                            rt->x_norm_f16_va, rt->k_buf_va, IK2_HIDDEN_DIM, 1024u, M, !shared_qkv_norm);
+
+        if (lw->is_full_attn && lw->v_input_norm_va) {
+            emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, rt->x_act_va, lw->v_input_norm_va,
+                                 rt->x_norm_f16_va, IK2_HIDDEN_DIM, 0u, M);
+        }
+        emit_block_fp8_m_ex(ib, k, lw->wv_fp8_va, lw->wv_scale_va,
+                            rt->x_norm_f16_va, rt->v_buf_va, IK2_HIDDEN_DIM, 1024u, M, true);
+
+        /* Append all M tokens into FP8 KV cache */
+        uint32_t kv_cap = vs->kv_cap ? vs->kv_cap : rt->max_seq;
+        for (uint32_t m = 0; m < M; ++m) {
+            uint32_t p_m = lw->is_full_attn ? (seq_pos + m) : ((seq_pos + m) % kv_cap);
+            uint64_t k_m = rt->k_buf_va + (uint64_t)m * 1024ull * sizeof(float);
+            uint64_t v_m = rt->v_buf_va + (uint64_t)m * 1024ull * sizeof(float);
+            uint32_t ud_kv[13] = {
+                (uint32_t)(k_m & 0xFFFFFFFFu),             (uint32_t)(k_m >> 32),
+                (uint32_t)(v_m & 0xFFFFFFFFu),             (uint32_t)(v_m >> 32),
+                (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->k_cache_va >> 32),
+                (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->v_cache_va >> 32),
+                (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu), (uint32_t)(vs->kv_scale_va >> 32),
+                p_m, kv_cap, IK2_KV_HEADS
+            };
+            if (m + 1 < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_kv_cache_append_fp8, IK2_KV_HEADS, 1, 1, 32, 1, 1, ud_kv, 13);
+            else           pm4_dispatch_kernel(ib, &k->k_kv_cache_append_fp8, IK2_KV_HEADS, 1, 1, 32, 1, 1, ud_kv, 13);
+        }
+
+        /* M-batched Split-K Flash-Attention + Merge (PK16MAX/PK16/Ultra M>=64, Roof M>=32, Tiled M>=16, GQA-3 M<16) */
+        uint32_t eff_seq_len = lw->is_full_attn ? (seq_pos + M) : (((seq_pos + M) < kv_cap) ? (seq_pos + M) : kv_cap);
+        if (eff_seq_len > kv_cap) eff_seq_len = kv_cap;
+        bool use_pk16max = (M >= 64u && M <= 255u && k->k_flash_attn_swa_gqa_3q_pk16max.code_bo.bo_handle != NULL);
+        bool use_pk16    = (!use_pk16max && M >= 64u && M <= 255u && k->k_flash_attn_swa_gqa_3q_pk16.code_bo.bo_handle != NULL);
+        bool use_ultra   = (!use_pk16max && !use_pk16 && M >= 64u && M <= 255u && k->k_flash_attn_swa_gqa_3q_ultra.code_bo.bo_handle != NULL);
+        bool use_roof    = (!use_pk16max && !use_pk16 && !use_ultra && M >= 32u && M <= 127u && k->k_flash_attn_swa_gqa_3q_roof.code_bo.bo_handle != NULL);
+        bool use_tiled   = (!use_pk16max && !use_pk16 && !use_ultra && !use_roof && M >= 16u && M <= 63u && k->k_flash_attn_swa_gqa_3q_tiled_m.code_bo.bo_handle != NULL);
+        bool use_3q      = (!use_pk16max && !use_pk16 && !use_ultra && !use_roof && !use_tiled && M <= 15u && k->k_flash_attn_swa_gqa_3q_splitk_m.code_bo.bo_handle != NULL);
+        if (!use_pk16max && !use_pk16 && !use_ultra && !use_roof && !use_tiled && !use_3q && M > 15u) {
+            return -EINVAL; /* Refuse silent s15_packed M bit-width overflow on missing higher-tier kernel */
+        }
+        /* Always use S_splits >= 2 on ALL split-K dispatches so grid_y >= 2 and TGID_Y_EN is guaranteed active */
+        uint32_t S_splits = (lw->is_full_attn && eff_seq_len >= 1024u)
+                                ? ((use_pk16max || use_pk16 || use_ultra || use_roof || use_tiled || use_3q) ? 8u : 4u)
+                                : 2u;
+        uint32_t s15_packed = (use_pk16max || use_pk16 || use_ultra)
+                                  ? ((M << 24) | (S_splits << 20) | (kv_cap & 0xFFFFFu))
+                                  : (use_roof
+                                         ? ((M << 25) | (S_splits << 20) | (kv_cap & 0xFFFFFu))
+                                         : (use_tiled
+                                                ? ((M << 26) | (S_splits << 20) | (kv_cap & 0xFFFFFu))
+                                                : ((M << 28) | (S_splits << 20) | (kv_cap & 0xFFFFFu))));
+        uint32_t ud_sk[16] = {
+            (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),            (uint32_t)(rt->q_buf_va >> 32),
+            (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->k_cache_va >> 32),
+            (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),          (uint32_t)(vs->v_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),         (uint32_t)(vs->kv_scale_va >> 32),
+            (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+            (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+            eff_seq_len, lw->is_full_attn ? 0u : IK2_SWA_WINDOW, lw->sink_logit_bits,
+            s15_packed
+        };
+        if (use_pk16max) {
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_3q_pk16max,
+                                IK2_Q_HEADS, S_splits * ((M + 63u) / 64u), 1, 128, 1, 1, ud_sk, 16);
+        } else if (use_pk16) {
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_3q_pk16,
+                                IK2_Q_HEADS, S_splits * ((M + 63u) / 64u), 1, 128, 1, 1, ud_sk, 16);
+        } else if (use_ultra) {
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_3q_ultra,
+                                IK2_Q_HEADS, S_splits * ((M + 63u) / 64u), 1, 128, 1, 1, ud_sk, 16);
+        } else if (use_roof) {
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_3q_roof,
+                                IK2_Q_HEADS, S_splits * ((M + 31u) / 32u), 1, 128, 1, 1, ud_sk, 16);
+        } else if (use_tiled) {
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_3q_tiled_m,
+                                IK2_Q_HEADS, S_splits, 1, 128, 1, 1, ud_sk, 16);
+        } else if (use_3q) {
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_3q_splitk_m,
+                                IK2_KV_HEADS, S_splits, 1, 256, 1, 1, ud_sk, 16);
+        } else {
+            pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_splitk_m,
+                                IK2_Q_HEADS, S_splits, 1, 256, 1, 1, ud_sk, 16);
+        }
+
+        uint32_t ud_mg[9] = {
+            (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+            (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+            (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu),        (uint32_t)(rt->attn_gate_va >> 32),
+            (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),         (uint32_t)(rt->attn_out_va >> 32),
+            S_splits
+        };
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_merge_splitk_m,
+                            IK2_Q_HEADS * M, 1, 1, 32, 1, 1, ud_mg, 9);
+
+        /* Output projection wo_ud + residual add for all M tokens */
+        uint32_t ud_cast[5] = {
+            (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),     (uint32_t)(rt->attn_out_va >> 32),
+            (uint32_t)(rt->attn_out_f16_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_out_f16_va >> 32),
+            3072u * M
+        };
+        pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (3072u * M + 31u) / 32u, 1, 1, 32, 1, 1, ud_cast, 5);
+
+        emit_block_fp8_m_ex(ib, k, lw->dense_o_fp8_va, lw->dense_o_scale_va,
+                            rt->attn_out_f16_va, rt->proj_tmp_va, 3072u, IK2_HIDDEN_DIM, M, true);
+
+        uint32_t ud_res[8] = {
+            (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+            (uint32_t)(rt->proj_tmp_va & 0xFFFFFFFFu), (uint32_t)(rt->proj_tmp_va >> 32),
+            (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+            IK2_HIDDEN_DIM * M, IK2_ONE_F32_BITS
+        };
+        pm4_dispatch_kernel(ib, &k->k_residual_add_f32, (IK2_HIDDEN_DIM * M + 31u) / 32u, 1, 1, 32, 1, 1, ud_res, 8);
+
+        /* Pre-MLP RMSNorm + Per-Token MoE Router (batched across all M tokens in 2 barriers!) */
+        emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, rt->x_act_va, lw->mlp_norm_va,
+                             rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u, M);
+
+        for (uint32_t m = 0; m < M; ++m) {
+            uint64_t xm_va = rt->x_norm_f32_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
+            uint64_t lm_va = rt->router_logits_va + (uint64_t)m * IK2_NUM_EXPERTS * sizeof(float);
+            uint32_t ud_rgemv[11] = {
+                (uint32_t)(lw->router_w_va & 0xFFFFFFFFu),    (uint32_t)(lw->router_w_va >> 32),
+                (uint32_t)(xm_va & 0xFFFFFFFFu),              (uint32_t)(xm_va >> 32),
+                (uint32_t)(lw->router_bias_va & 0xFFFFFFFFu), (uint32_t)(lw->router_bias_va >> 32),
+                (uint32_t)(lm_va & 0xFFFFFFFFu),              (uint32_t)(lm_va >> 32),
+                IK2_HIDDEN_DIM, IK2_NUM_EXPERTS, (lw->router_bias_va != 0) ? 1u : 0u
+            };
+            if (m + 1 < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemv_f32, IK2_NUM_EXPERTS, 1, 1, 32, 1, 1, ud_rgemv, 11);
+            else           pm4_dispatch_kernel(ib, &k->k_bf16_gemv_f32, IK2_NUM_EXPERTS, 1, 1, 32, 1, 1, ud_rgemv, 11);
+        }
+        for (uint32_t m = 0; m < M; ++m) {
+            uint64_t lm_va = rt->router_logits_va + (uint64_t)m * IK2_NUM_EXPERTS * sizeof(float);
+            uint64_t im_va = rt->router_idx_va + (uint64_t)m * IK2_TOP_K * sizeof(uint32_t);
+            uint64_t wm_va = rt->router_w_va + (uint64_t)m * IK2_TOP_K * sizeof(float);
+            uint32_t ud_router[6] = {
+                (uint32_t)(lm_va & 0xFFFFFFFFu), (uint32_t)(lm_va >> 32),
+                (uint32_t)(im_va & 0xFFFFFFFFu), (uint32_t)(im_va >> 32),
+                (uint32_t)(wm_va & 0xFFFFFFFFu), (uint32_t)(wm_va >> 32)
+            };
+            if (m + 1 < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_moe_router_top8, 1, 1, 1, 32, 1, 1, ud_router, 6);
+            else           pm4_dispatch_kernel(ib, &k->k_moe_router_top8, 1, 1, 1, 32, 1, 1, ud_router, 6);
+        }
+
+        /* M-batched Register-Reused Top-8 EXL3 MoE */
+        emit_hadamard128_top8_m(ib, &k->k_exl3_hadamard128_scale_top8_m,
+                                rt->x_norm_f32_va, lw->gate_suh_ptrs_va, rt->x_rot_va,
+                                rt->router_idx_va, IK2_HIDDEN_DIM, 1u, 0u, M, false);
+        emit_hadamard128_top8_m(ib, &k->k_exl3_hadamard128_scale_top8_m,
+                                rt->x_norm_f32_va, lw->up_suh_ptrs_va, rt->x_rot_up_va,
+                                rt->router_idx_va, IK2_HIDDEN_DIM, 1u, 0u, M, true);
+
+        emit_exl3_gemm_top8_m_ex(ib, k,
+                                 lw->gate_trellis_ptrs_va, rt->router_idx_va,
+                                 rt->x_rot_va, rt->ffn_gate_va,
+                                 IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
+                                 lw->k_bits_gate_up, M * IK2_HIDDEN_DIM, M, false);
+        emit_exl3_gemm_top8_m_ex(ib, k,
+                                 lw->up_trellis_ptrs_va, rt->router_idx_va,
+                                 rt->x_rot_up_va, rt->ffn_up_va,
+                                 IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
+                                 lw->k_bits_gate_up, M * IK2_HIDDEN_DIM, M, true);
+
+        if (k->k_exl3_h128_svh_swiglu_suh_m.code_bo.bo_handle) {
+            emit_exl3_h128_svh_swiglu_suh_m(ib, k,
+                                            rt->ffn_gate_va, rt->ffn_up_va,
+                                            lw->gate_svh_ptrs_va, lw->up_svh_ptrs_va,
+                                            lw->down_suh_ptrs_va, rt->ffn_inter_f32_va,
+                                            rt->router_idx_va, IK2_EXPERT_INTER_DIM, M);
+        } else {
+            emit_hadamard128_top8_m(ib, &k->k_exl3_hadamard128_scale_top8_m,
+                                    rt->ffn_gate_va, lw->gate_svh_ptrs_va, rt->ffn_gate_va,
+                                    rt->router_idx_va, IK2_EXPERT_INTER_DIM, 0u, M * IK2_EXPERT_INTER_DIM, M, false);
+            emit_hadamard128_top8_m(ib, &k->k_exl3_hadamard128_scale_top8_m,
+                                    rt->ffn_up_va, lw->up_svh_ptrs_va, rt->ffn_up_va,
+                                    rt->router_idx_va, IK2_EXPERT_INTER_DIM, 0u, M * IK2_EXPERT_INTER_DIM, M, true);
+
+            uint32_t total_inter = IK2_TOP_K * M * IK2_EXPERT_INTER_DIM;
+            uint32_t ud_swi[9] = {
+                (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),      (uint32_t)(rt->ffn_gate_va >> 32),
+                (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),        (uint32_t)(rt->ffn_up_va >> 32),
+                (uint32_t)(rt->ffn_inter_f32_va & 0xFFFFFFFFu), (uint32_t)(rt->ffn_inter_f32_va >> 32),
+                total_inter, IK2_GATE_CAP_BITS, IK2_UP_CAP_BITS
+            };
+            pm4_dispatch_kernel(ib, &k->k_swiglu_softcap_f32, (total_inter + 31u) / 32u, 1, 1, 32, 1, 1, ud_swi, 9);
+
+            emit_hadamard128_top8_m(ib, &k->k_exl3_hadamard128_scale_top8_m,
+                                    rt->ffn_inter_f32_va, lw->down_suh_ptrs_va, rt->ffn_inter_f32_va,
+                                    rt->router_idx_va, IK2_EXPERT_INTER_DIM, 1u, M * IK2_EXPERT_INTER_DIM, M, true);
+        }
+        emit_exl3_gemm_top8_m_ex(ib, k,
+                                 lw->down_trellis_ptrs_va, rt->router_idx_va,
+                                 rt->ffn_inter_f32_va, rt->exp_out8_va,
+                                 IK2_EXPERT_INTER_DIM, IK2_HIDDEN_DIM,
+                                 lw->k_bits_down, M * IK2_EXPERT_INTER_DIM, M, true);
+        emit_hadamard128_top8_m(ib, &k->k_exl3_hadamard128_scale_top8_m,
+                                rt->exp_out8_va, lw->down_svh_ptrs_va, rt->exp_out8_va,
+                                rt->router_idx_va, IK2_HIDDEN_DIM, 0u, M * IK2_HIDDEN_DIM, M, true);
+
+        uint32_t ud_red[9] = {
+            (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+            (uint32_t)(rt->exp_out8_va & 0xFFFFFFFFu), (uint32_t)(rt->exp_out8_va >> 32),
+            (uint32_t)(rt->router_w_va & 0xFFFFFFFFu), (uint32_t)(rt->router_w_va >> 32),
+            IK2_HIDDEN_DIM, 1u, M
+        };
+        pm4_dispatch_kernel(ib, &k->k_moe_weighted_reduce8_m,
+                            (IK2_HIDDEN_DIM + 31u) / 32u, M, 1, 32, 1, 1, ud_red, 9);
+    }
+
+    /* 3. Batched Final Norm + 32K Shortlist Unembed + Logit Softcap for all M tokens */
+    emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, rt->x_act_va, rt->final_norm_va,
+                         rt->x_norm_f16_va, IK2_HIDDEN_DIM, 0u, M);
+
+    uint32_t out_n = (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0)
+                         ? rt->shortlist_size : rt->vocab_size;
+    if (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0) {
+        uint32_t ud_sl[13] = {
+            (uint32_t)(rt->lm_head_fp8_va & 0xFFFFFFFFu),   (uint32_t)(rt->lm_head_fp8_va >> 32),
+            (uint32_t)(rt->lm_head_scale_va & 0xFFFFFFFFu), (uint32_t)(rt->lm_head_scale_va >> 32),
+            (uint32_t)(rt->x_norm_f16_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_norm_f16_va >> 32),
+            (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu),    (uint32_t)(rt->logits_out_va >> 32),
+            (uint32_t)(rt->shortlist_ids_va & 0xFFFFFFFFu), (uint32_t)(rt->shortlist_ids_va >> 32),
+            IK2_HIDDEN_DIM / 128u, out_n, M
+        };
+        if (M >= 64u && k->k_block_fp8_shortlist_pk16max.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_pk16max,
+                                ((out_n + 63u) / 64u) * ((M + 63u) / 64u), 1, 1, 128, 1, 1, ud_sl, 13);
+        } else if (M >= 64u && k->k_block_fp8_shortlist_pk16.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_pk16,
+                                ((out_n + 63u) / 64u) * ((M + 63u) / 64u), 1, 1, 128, 1, 1, ud_sl, 13);
+        } else if (M >= 64u && k->k_block_fp8_shortlist_ultra.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_ultra,
+                                ((out_n + 63u) / 64u) * ((M + 63u) / 64u), 1, 1, 128, 1, 1, ud_sl, 13);
+        } else if (M >= 32u && k->k_block_fp8_shortlist_roof.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_roof,
+                                ((out_n + 63u) / 64u) * ((M + 31u) / 32u), 1, 1, 64, 1, 1, ud_sl, 13);
+        } else if (M >= 16u && k->k_block_fp8_shortlist_lut_tiled.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_lut_tiled,
+                                (out_n + 3u) / 4u, 1, 1, 128, 1, 1, ud_sl, 13);
+        } else {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_lut_m, out_n, 1, 1, 32, 1, 1, ud_sl, 13);
+        }
+    } else {
+        emit_block_fp8_m_ex(ib, k, rt->lm_head_fp8_va, rt->lm_head_scale_va,
+                            rt->x_norm_f16_va, rt->logits_out_va, IK2_HIDDEN_DIM, out_n, M, true);
+    }
+
+    uint32_t ud_cap[4] = {
+        (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu), (uint32_t)(rt->logits_out_va >> 32),
+        out_n * M, IK2_LOGIT_CAP_BITS
+    };
+    pm4_dispatch_kernel(ib, &k->k_logit_softcap_f32, (out_n * M + 31u) / 32u, 1, 1, 32, 1, 1, ud_cap, 4);
+
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_tree_embed_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                          const ik2_runtime_t *rt, const uint32_t *token_ids, uint32_t M) {
+    if (M == 0u || M > 64u) return -EINVAL;
+    for (uint32_t m = 0; m < M; ++m) {
+        uint32_t tid = (token_ids[m] < rt->vocab_size && rt->vocab_size > 0) ? token_ids[m] : 0u;
+        uint64_t dst_va = rt->x_act_va + (uint64_t)m * (uint64_t)IK2_HIDDEN_DIM * sizeof(float);
+        uint32_t ud_emb[8] = {
+            (uint32_t)(rt->embed_trellis_va & 0xFFFFFFFFu), (uint32_t)(rt->embed_trellis_va >> 32),
+            (uint32_t)(rt->embed_suh_va & 0xFFFFFFFFu),     (uint32_t)(rt->embed_suh_va >> 32),
+            (uint32_t)(dst_va & 0xFFFFFFFFu),               (uint32_t)(dst_va >> 32),
+            IK2_HIDDEN_DIM / 16u, tid
+        };
+        if (m + 1u < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_k4_embed_lookup, IK2_HIDDEN_DIM / 16u, 1, 1, 32, 1, 1, ud_emb, 8);
+        else            pm4_dispatch_kernel(ib, &k->k_exl3_k4_embed_lookup, IK2_HIDDEN_DIM / 16u, 1, 1, 32, 1, 1, ud_emb, 8);
+    }
+    for (uint32_t m = 0; m < M; ++m) {
+        uint64_t dst_va = rt->x_act_va + (uint64_t)m * (uint64_t)IK2_HIDDEN_DIM * sizeof(float);
+        uint32_t ud_h[8] = {
+            (uint32_t)(dst_va & 0xFFFFFFFFu),          (uint32_t)(dst_va >> 32),
+            (uint32_t)(rt->embed_svh_va & 0xFFFFFFFFu),(uint32_t)(rt->embed_svh_va >> 32),
+            (uint32_t)(dst_va & 0xFFFFFFFFu),          (uint32_t)(dst_va >> 32),
+            IK2_HIDDEN_DIM, 0u
+        };
+        if (m + 1u < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_hadamard128_scale_f32, IK2_HIDDEN_DIM / 128u, 1, 1, 32, 1, 1, ud_h, 8);
+        else            pm4_dispatch_kernel(ib, &k->k_exl3_hadamard128_scale_f32, IK2_HIDDEN_DIM / 128u, 1, 1, 32, 1, 1, ud_h, 8);
+    }
+    if (rt->embed_norm_va) {
+        emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, rt->x_act_va, rt->embed_norm_va,
+                             rt->x_act_va, IK2_HIDDEN_DIM, 1u, M);
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_tree_pre_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                            const ik2_runtime_t *rt, uint32_t vlayer,
+                            uint32_t seq_pos, uint32_t M,
+                            uint64_t tree_mask_va, uint64_t tree_depth_va,
+                            uint64_t tree_parent_va, const uint16_t *tree_depth_cpu,
+                            uint64_t sconv_save_vl_va) {
+    if (M == 0u || M > 64u || !rt->attn_rel_extra_cpu) return -EINVAL;
+    if (M > 16u && tree_mask_va != 0ull) return -EINVAL;
+    uint32_t pl = 0, pass = 0;
+    ik2_virt_to_phys(vlayer, &pl, &pass);
+    const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
+    const ik2_virt_state_t *vs = &rt->virt_state[vlayer];
+
+    const size_t h_bytes   = (size_t)IK2_HIDDEN_DIM * sizeof(float);
+    const size_t h_m_bytes = (size_t)M * h_bytes;
+    uint32_t B_pre  = (pl == 0u) ? 0u : ((pl - 1u) / 6u + 1u);
+    uint32_t B_post = pl / 6u + 1u;
+
+    uint64_t k_raw_va    = sconv_save_vl_va;
+    uint64_t v_raw_va    = k_raw_va    + (uint64_t)M * 1024ull * sizeof(float);
+    uint64_t attn_raw_va = v_raw_va    + (uint64_t)M * 1024ull * sizeof(float);
+
+    /* 0. Loop pass restart for passes 2 & 3 (vl=18, 30 -> pl=6, pass>0) */
+    if (pass > 0u && pl == IK2_LOOP_START && rt->pre_loop_blocks_va) {
+        emit_gpu_copy_f32_ex(ib, k, rt->pre_loop_blocks_va, rt->attn_res_blocks_va, M * IK2_HIDDEN_DIM, false);
+        emit_gpu_copy_f32_ex(ib, k, rt->pre_loop_blocks_va + h_m_bytes, rt->x_act_va, M * IK2_HIDDEN_DIM, true);
+    }
+
+    /* 1. Pre-Attention AttnRes */
+    uint64_t h_q_va = rt->x_act_va;
+    uint64_t h_k_va = rt->x_act_va;
+    uint64_t h_v_va = rt->x_act_va;
+    if (pl >= 1u && rt->attn_res_attn_q_va[pl - 1u]) {
+        uint32_t Q_ar = lw->is_full_attn ? 3u : 1u;
+        emit_attn_res_mix_m(ib, k, rt, rt->attn_res_blocks_va, rt->x_act_va,
+                            rt->attn_res_attn_q_va[pl - 1u], rt->attn_res_mix_out_va,
+                            B_pre, Q_ar, IK2_HIDDEN_DIM, M);
+        h_q_va = rt->attn_res_mix_out_va;
+        h_k_va = lw->is_full_attn ? (rt->attn_res_mix_out_va + h_m_bytes) : h_q_va;
+        h_v_va = lw->is_full_attn ? (rt->attn_res_mix_out_va + 2u * h_m_bytes) : h_q_va;
+    }
+    if (rt->dflash_taps_va) {
+        int tap = (vlayer == 5u) ? 0 : ((vlayer == 23u) ? 1 : ((vlayer == 41u) ? 2 : -1));
+        if (tap >= 0) {
+            emit_gpu_copy_f32(ib, k, h_q_va, rt->dflash_taps_va + (uint64_t)tap * h_m_bytes, M * IK2_HIDDEN_DIM);
+        }
+    }
+
+    /* 1b. Cross-pass MessageGate for core layers on passes 2 & 3 */
+    if (pass > 0u && pl >= IK2_LOOP_START && pl <= IK2_LOOP_END &&
+        rt->prev_pass_blocks_va && rt->cross_pass_q_va && lw->ctrl_down_va[0]) {
+        if (!lw->is_full_attn) {
+            emit_gpu_copy_f32_ex(ib, k, h_q_va, rt->attn_res_mix_out_va + h_m_bytes, M * IK2_HIDDEN_DIM, false);
+            emit_gpu_copy_f32_ex(ib, k, h_q_va, rt->attn_res_mix_out_va + 2u * h_m_bytes, M * IK2_HIDDEN_DIM, true);
+            h_k_va = rt->attn_res_mix_out_va + h_m_bytes;
+            h_v_va = rt->attn_res_mix_out_va + 2u * h_m_bytes;
+        }
+        uint32_t ci = pl - IK2_LOOP_START;
+        uint64_t prev_partial_va = rt->prev_pass_blocks_va + 2u * h_m_bytes;
+        emit_attn_res_mix_m(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
+                            rt->cross_pass_q_va + (uint64_t)(2u * ci) * h_bytes,
+                            rt->ctrl_tmp_va, 2u, 1u, IK2_HIDDEN_DIM, M);
+        emit_message_gate_r64_m(ib, k, rt, h_q_va, rt->ctrl_tmp_va,
+                                lw->ctrl_down_va[0], lw->ctrl_forget_va[0], lw->ctrl_gain_va[0],
+                                h_q_va, IK2_HIDDEN_DIM, M);
+        if (rt->cross_pass_kv_q_va && lw->ctrl_down_va[1]) {
+            emit_attn_res_mix_m(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
+                                rt->cross_pass_kv_q_va + (uint64_t)(2u * ci) * h_bytes,
+                                rt->ctrl_tmp_va, 2u, 1u, IK2_HIDDEN_DIM, M);
+            emit_message_gate_r64_m(ib, k, rt, h_k_va, rt->ctrl_tmp_va,
+                                    lw->ctrl_down_va[1], lw->ctrl_forget_va[1], lw->ctrl_gain_va[1],
+                                    h_k_va, IK2_HIDDEN_DIM, M);
+        }
+        if (rt->cross_pass_kv_q_va && lw->ctrl_down_va[2]) {
+            emit_attn_res_mix_m(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
+                                rt->cross_pass_kv_q_va + (uint64_t)(2u * ci + 1u) * h_bytes,
+                                rt->ctrl_tmp_va, 2u, 1u, IK2_HIDDEN_DIM, M);
+            emit_message_gate_r64_m(ib, k, rt, h_v_va, rt->ctrl_tmp_va,
+                                    lw->ctrl_down_va[2], lw->ctrl_forget_va[2], lw->ctrl_gain_va[2],
+                                    h_v_va, IK2_HIDDEN_DIM, M);
+        }
+    }
+
+    /* 2. Input RMSNorms + M-batched Block-FP8 Q/Gate/R/Sink/K/V projections */
+    uint64_t q_norm_va = lw->is_full_attn ? lw->q_input_norm_va : lw->attn_norm_va;
+    emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, h_q_va, q_norm_va, rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u, M);
+    uint32_t ud_cq[5] = {
+        (uint32_t)(rt->x_norm_f32_va & 0xFFFFFFFFu), (uint32_t)(rt->x_norm_f32_va >> 32),
+        (uint32_t)(rt->x_norm_f16_va & 0xFFFFFFFFu), (uint32_t)(rt->x_norm_f16_va >> 32),
+        M * IK2_HIDDEN_DIM
+    };
+    pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (M * IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_cq, 5);
+
+    bool shared_kv = (h_k_va == h_q_va && h_v_va == h_q_va && !lw->is_full_attn);
+    bool has_k_dyn = (lw->is_full_attn && lw->k_sconv_proj_va && lw->k_sconv_w_va);
+    bool has_v_dyn = (lw->is_full_attn && lw->v_sconv_proj_va && lw->v_sconv_w_va);
+    bool has_kv_loc = (!lw->is_full_attn && lw->k_sconv_w_va && lw->v_sconv_w_va);
+    uint64_t wk_dst = (has_k_dyn || has_kv_loc) ? k_raw_va : rt->k_buf_va;
+    uint64_t wv_dst = (has_v_dyn || has_kv_loc) ? v_raw_va : rt->v_buf_va;
+    bool use_qkvg_fused = (shared_kv && M <= 8u &&
+                           (k->k_block_fp8_qkvg_fused_4row_m.code_bo.bo_handle != NULL ||
+                            k->k_block_fp8_qkvg_fused_m.code_bo.bo_handle != NULL) &&
+                           rt->qkvg_desc_cpu != NULL);
+    if (use_qkvg_fused) {
+        emit_qkvg_fused_m(ib, k, rt, lw, vlayer, rt->x_norm_f16_va, wk_dst, wv_dst, M, false);
+    } else {
+        emit_block_fp8_m_ex(ib, k, lw->wq_fp8_va, lw->wq_scale_va, rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, M, false);
+        emit_block_fp8_m_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, M, false);
+    }
+    if (lw->wr_fp8_va) {
+        emit_block_fp8_m_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, M, false);
+    }
+    if (lw->attn_sink_proj_va) {
+        for (uint32_t m = 0; m < M; ++m) {
+            uint64_t xm = rt->x_norm_f32_va + (uint64_t)m * h_bytes;
+            uint64_t sm = rt->sink_logits_va + (uint64_t)m * IK2_Q_HEADS * sizeof(float);
+            uint32_t ud_skp[11] = {
+                (uint32_t)(lw->attn_sink_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->attn_sink_proj_va >> 32),
+                (uint32_t)(xm & 0xFFFFFFFFu),                    (uint32_t)(xm >> 32),
+                0u, 0u,
+                (uint32_t)(sm & 0xFFFFFFFFu),                    (uint32_t)(sm >> 32),
+                IK2_HIDDEN_DIM, IK2_Q_HEADS, 0u
+            };
+            pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemv_f32, IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_skp, 11);
+        }
+    }
+    if (use_qkvg_fused) {
+        pm4_cs_partial_flush_and_acquire(ib);
+    } else {
+        if (!shared_kv) pm4_cs_partial_flush_and_acquire(ib);
+
+        /* K projection + Tree SConv4 (static local / dynamic global, raw saved in k_raw_va) */
+        if (!shared_kv) {
+            uint64_t k_norm_va = lw->is_full_attn ? lw->k_input_norm_va : lw->attn_norm_va;
+            emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, h_k_va, k_norm_va, rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u, M);
+            pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (M * IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_cq, 5);
+        }
+        emit_block_fp8_m_ex(ib, k, lw->wk_fp8_va, lw->wk_scale_va, rt->x_norm_f16_va, wk_dst, IK2_HIDDEN_DIM, 1024u, M, !shared_kv);
+        if (has_k_dyn) {
+            for (uint32_t m = 0; m < M; ++m) {
+                uint64_t xm = rt->x_norm_f32_va + (uint64_t)m * h_bytes;
+                uint64_t dm = rt->dyn_sconv_w_va + (uint64_t)m * 32ull * sizeof(float);
+                uint32_t ud_kp[11] = {
+                    (uint32_t)(lw->k_sconv_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->k_sconv_proj_va >> 32),
+                    (uint32_t)(xm & 0xFFFFFFFFu),                  (uint32_t)(xm >> 32),
+                    0u, 0u,
+                    (uint32_t)(dm & 0xFFFFFFFFu),                  (uint32_t)(dm >> 32),
+                    IK2_HIDDEN_DIM, 32u, 0u
+                };
+                if (m + 1u < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemv_f32, 32u, 1, 1, 32, 1, 1, ud_kp, 11);
+                else            pm4_dispatch_kernel(ib, &k->k_bf16_gemv_f32, 32u, 1, 1, 32, 1, 1, ud_kp, 11);
+            }
+            emit_sconv4_dynamic_kv_tree_m(ib, k, k_raw_va, lw->k_sconv_w_va, rt->dyn_sconv_w_va,
+                                          vs->k_sconv_state_va, rt->k_buf_va, tree_parent_va, 1024u, M);
+        }
+
+        /* V projection + Tree SConv4 */
+        if (!shared_kv) {
+            uint64_t v_norm_va = lw->is_full_attn ? lw->v_input_norm_va : lw->attn_norm_va;
+            emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, h_v_va, v_norm_va, rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u, M);
+            pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (M * IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_cq, 5);
+        }
+        emit_block_fp8_m_ex(ib, k, lw->wv_fp8_va, lw->wv_scale_va, rt->x_norm_f16_va, wv_dst, IK2_HIDDEN_DIM, 1024u, M, true);
+        if (has_v_dyn) {
+            for (uint32_t m = 0; m < M; ++m) {
+                uint64_t xm = rt->x_norm_f32_va + (uint64_t)m * h_bytes;
+                uint64_t dm = rt->dyn_sconv_w_va + (uint64_t)m * 32ull * sizeof(float);
+                uint32_t ud_vp[11] = {
+                    (uint32_t)(lw->v_sconv_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->v_sconv_proj_va >> 32),
+                    (uint32_t)(xm & 0xFFFFFFFFu),                  (uint32_t)(xm >> 32),
+                    0u, 0u,
+                    (uint32_t)(dm & 0xFFFFFFFFu),                  (uint32_t)(dm >> 32),
+                    IK2_HIDDEN_DIM, 32u, 0u
+                };
+                if (m + 1u < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemv_f32, 32u, 1, 1, 32, 1, 1, ud_vp, 11);
+                else            pm4_dispatch_kernel(ib, &k->k_bf16_gemv_f32, 32u, 1, 1, 32, 1, 1, ud_vp, 11);
+            }
+            emit_sconv4_dynamic_kv_tree_m(ib, k, v_raw_va, lw->v_sconv_w_va, rt->dyn_sconv_w_va,
+                                          vs->v_sconv_state_va, rt->v_buf_va, tree_parent_va, 1024u, M);
+        }
+    }
+    if (has_kv_loc) {
+        emit_sconv4_static_tree_m_ex(ib, k, k_raw_va, lw->k_sconv_w_va, vs->k_sconv_state_va,
+                                     rt->k_buf_va, tree_parent_va, 1024u, M, false);
+        emit_sconv4_static_tree_m_ex(ib, k, v_raw_va, lw->v_sconv_w_va, vs->v_sconv_state_va,
+                                     rt->v_buf_va, tree_parent_va, 1024u, M, true);
+    }
+
+    /* 3. L2Clip + Exact Tree-Depth LogScale + V-RMSNorm + RelBias (barrier-eliminated across disjoint Q/K/V/R!) */
+    uint32_t full_flag = lw->is_full_attn ? 4u : 0u;
+    bool has_rel = (lw->wr_fp8_va != 0 && lw->rel_logits_proj_va != 0);
+    if (lw->is_full_attn && tree_depth_cpu) {
+        for (uint32_t m = 0; m < M; ++m) {
+            uint64_t qm = rt->q_buf_va + (uint64_t)m * 3072ull * sizeof(float);
+            uint32_t pos_m = seq_pos + (uint32_t)tree_depth_cpu[m];
+            emit_l2_clip_logscale_m_ex(ib, k, qm, lw->q_l2_clip_scale_va, qm,
+                                       128u, IK2_Q_HEADS, IK2_QK_CLIP_BITS, pos_m, 1u,
+                                       (lw->q_l2_clip_scale_va ? 1u : 0u) | full_flag, false);
+        }
+    } else {
+        emit_l2_clip_logscale_m_ex(ib, k, rt->q_buf_va, lw->q_l2_clip_scale_va, rt->q_buf_va,
+                                   128u, IK2_Q_HEADS, IK2_QK_CLIP_BITS, seq_pos, M,
+                                   (lw->q_l2_clip_scale_va ? 1u : 0u) | full_flag, false);
+    }
+    emit_l2_clip_logscale_m_ex(ib, k, rt->k_buf_va, 0ull, rt->k_buf_va,
+                               128u, IK2_KV_HEADS, IK2_QK_CLIP_BITS, seq_pos, M, 0u, false);
+    emit_l2_clip_logscale_m_ex(ib, k, rt->v_buf_va, 0ull, rt->v_buf_va,
+                               128u, IK2_KV_HEADS, 0u, seq_pos, M, 2u, !has_rel);
+    if (has_rel) {
+        if (lw->is_full_attn && tree_depth_cpu) {
+            for (uint32_t m = 0; m < M; ++m) {
+                uint64_t rm = rt->rel_q_buf_va + (uint64_t)m * 384ull * sizeof(float);
+                uint32_t pos_m = seq_pos + (uint32_t)tree_depth_cpu[m];
+                emit_l2_clip_logscale_m_ex(ib, k, rm, lw->rel_l2_clip_scale_va, rm,
+                                           16u, IK2_Q_HEADS, IK2_REL_CLIP_BITS, pos_m, 1u,
+                                           (lw->rel_l2_clip_scale_va ? 1u : 0u) | full_flag, (m + 1u == M));
+            }
+        } else {
+            emit_l2_clip_logscale_m(ib, k, rt->rel_q_buf_va, lw->rel_l2_clip_scale_va, rt->rel_q_buf_va,
+                                    16u, IK2_Q_HEADS, IK2_REL_CLIP_BITS, seq_pos, M,
+                                    (lw->rel_l2_clip_scale_va ? 1u : 0u) | full_flag);
+        }
+        uint32_t seq_len_m = seq_pos + M;
+        uint32_t rel_len = (seq_len_m < 1024u) ? seq_len_m : 1024u;
+        uint32_t rel_gy  = (rel_len + 31u) / 32u;
+        uint32_t ud_rb[8] = {
+            (uint32_t)(rt->rel_q_buf_va & 0xFFFFFFFFu),       (uint32_t)(rt->rel_q_buf_va >> 32),
+            (uint32_t)(lw->rel_logits_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->rel_logits_proj_va >> 32),
+            (uint32_t)(rt->rel_bias_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->rel_bias_buf_va >> 32),
+            M, 1024u /* keep row stride = 1024; grid_y clamps active columns to rel_len */
+        };
+        pm4_dispatch_kernel_nobarrier(ib, &k->k_rel_bias_proj_m, IK2_Q_HEADS * M, rel_gy, 1, 32, 1, 1, ud_rb, 8);
+    }
+
+    /* 4. Append all M tree nodes' K/V to FP8 KV cache (overlapped with rel_bias_proj_m!) + flash_attn_swa_gqa_rel[_tree] */
+    uint32_t kv_cap = vs->kv_cap ? vs->kv_cap : rt->max_seq;
+    for (uint32_t m = 0; m < M; ++m) {
+        uint32_t p_m = lw->is_full_attn ? (seq_pos + m) : ((seq_pos + m) % kv_cap);
+        uint64_t k_m = rt->k_buf_va + (uint64_t)m * 1024ull * sizeof(float);
+        uint64_t v_m = rt->v_buf_va + (uint64_t)m * 1024ull * sizeof(float);
+        uint32_t ud_kv[13] = {
+            (uint32_t)(k_m & 0xFFFFFFFFu),             (uint32_t)(k_m >> 32),
+            (uint32_t)(v_m & 0xFFFFFFFFu),             (uint32_t)(v_m >> 32),
+            (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->k_cache_va >> 32),
+            (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->v_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu), (uint32_t)(vs->kv_scale_va >> 32),
+            p_m, kv_cap, IK2_KV_HEADS
+        };
+        if (m + 1u < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_kv_cache_append_fp8, IK2_KV_HEADS, 1, 1, 32, 1, 1, ud_kv, 13);
+        else            pm4_dispatch_kernel(ib, &k->k_kv_cache_append_fp8, IK2_KV_HEADS, 1, 1, 32, 1, 1, ud_kv, 13);
+    }
+
+    ik2_attn_rel_extra_t *ex = (ik2_attn_rel_extra_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vlayer * 64u);
+    ex->sink_ptr       = rt->sink_logits_va;
+    ex->seq_len        = seq_pos + M;
+    ex->window         = lw->is_full_attn ? 0u : IK2_SWA_WINDOW;
+    ex->max_seq        = kv_cap;
+    ex->M              = M;
+    ex->tree_mask_ptr  = tree_mask_va;
+    ex->tree_depth_ptr = tree_depth_va;
+    uint64_t ex_va = rt->attn_rel_extra_va + (uint64_t)vlayer * 64ull;
+    uint64_t rb_va = (lw->wr_fp8_va && lw->rel_logits_proj_va) ? rt->rel_bias_buf_va : 0ull;
+    uint32_t ud_ar[16] = {
+        (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),     (uint32_t)(rt->q_buf_va >> 32),
+        (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->k_cache_va >> 32),
+        (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->v_cache_va >> 32),
+        (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),  (uint32_t)(vs->kv_scale_va >> 32),
+        (uint32_t)(rb_va & 0xFFFFFFFFu),            (uint32_t)(rb_va >> 32),
+        (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_gate_va >> 32),
+        (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_out_va >> 32),
+        (uint32_t)(ex_va & 0xFFFFFFFFu),            (uint32_t)(ex_va >> 32)
+    };
+    const gfx_kernel_t *k_attn = (tree_mask_va != 0ull || tree_depth_va != 0ull)
+                                     ? &k->k_flash_attn_swa_gqa_rel_tree
+                                     : &k->k_flash_attn_swa_gqa_rel;
+    pm4_dispatch_kernel(ib, k_attn, IK2_Q_HEADS, M, 1, 32, 1, 1, ud_ar, 16);
+
+    /* 5. wo_ud + Tree attn_sconv + AttnRes block push / residual add */
+    uint32_t ud_cast[5] = {
+        (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),     (uint32_t)(rt->attn_out_va >> 32),
+        (uint32_t)(rt->attn_out_f16_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_out_f16_va >> 32),
+        3072u * M
+    };
+    pm4_dispatch_kernel(ib, &k->k_cast_f32_to_f16, (3072u * M + 31u) / 32u, 1, 1, 32, 1, 1, ud_cast, 5);
+    uint64_t wo_dst = lw->attn_sconv_w_va ? attn_raw_va : rt->proj_tmp_va;
+    emit_block_fp8_m_ex(ib, k, lw->dense_o_fp8_va, lw->dense_o_scale_va,
+                        rt->attn_out_f16_va, wo_dst, 3072u, IK2_HIDDEN_DIM, M, true);
+    if (lw->attn_sconv_w_va) {
+        emit_sconv4_static_tree_m(ib, k, attn_raw_va, lw->attn_sconv_w_va,
+                                  vs->attn_sconv_state_va, rt->proj_tmp_va,
+                                  tree_parent_va, IK2_HIDDEN_DIM, M);
+    }
+    if ((pl % 6u) == 0u) {
+        emit_gpu_copy_f32(ib, k, rt->x_act_va, rt->attn_res_blocks_va + (uint64_t)B_pre * h_m_bytes, M * IK2_HIDDEN_DIM);
+        emit_gpu_copy_f32(ib, k, rt->proj_tmp_va, rt->x_act_va, M * IK2_HIDDEN_DIM);
+    } else {
+        uint32_t ud_res[8] = {
+            (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+            (uint32_t)(rt->proj_tmp_va & 0xFFFFFFFFu), (uint32_t)(rt->proj_tmp_va >> 32),
+            (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+            M * IK2_HIDDEN_DIM, IK2_ONE_F32_BITS
+        };
+        pm4_dispatch_kernel(ib, &k->k_residual_add_f32, (M * IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_res, 8);
+    }
+
+    /* 6. Pre-MLP AttnRes + Cross-Pass MessageGate + mlp_norm + Sigmoid+Bias Top-8 Router */
+    uint64_t h_mlp_va = rt->x_act_va;
+    if (rt->attn_res_mlp_q_va[pl]) {
+        emit_attn_res_mix_m(ib, k, rt, rt->attn_res_blocks_va, rt->x_act_va,
+                            rt->attn_res_mlp_q_va[pl], rt->attn_res_mix_out_va,
+                            B_post, 1u, IK2_HIDDEN_DIM, M);
+        h_mlp_va = rt->attn_res_mix_out_va;
+    }
+    if (pass > 0u && pl >= IK2_LOOP_START && pl <= IK2_LOOP_END &&
+        rt->prev_pass_blocks_va && rt->cross_pass_q_va && lw->ctrl_down_va[3]) {
+        uint32_t ci = pl - IK2_LOOP_START;
+        uint64_t prev_partial_va = rt->prev_pass_blocks_va + 2u * h_m_bytes;
+        emit_attn_res_mix_m(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
+                            rt->cross_pass_q_va + (uint64_t)(2u * ci + 1u) * h_bytes,
+                            rt->ctrl_tmp_va, 2u, 1u, IK2_HIDDEN_DIM, M);
+        emit_message_gate_r64_m(ib, k, rt, h_mlp_va, rt->ctrl_tmp_va,
+                                lw->ctrl_down_va[3], lw->ctrl_forget_va[3], lw->ctrl_gain_va[3],
+                                h_mlp_va, IK2_HIDDEN_DIM, M);
+    }
+    emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, h_mlp_va, lw->mlp_norm_va, rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u, M);
+
+    for (uint32_t m = 0; m < M; ++m) {
+        uint64_t xm = rt->x_norm_f32_va + (uint64_t)m * h_bytes;
+        uint64_t lm = rt->router_logits_va + (uint64_t)m * IK2_NUM_EXPERTS * sizeof(float);
+        uint32_t ud_rgemv[11] = {
+            (uint32_t)(lw->router_w_va & 0xFFFFFFFFu), (uint32_t)(lw->router_w_va >> 32),
+            (uint32_t)(xm & 0xFFFFFFFFu),              (uint32_t)(xm >> 32),
+            0u, 0u,
+            (uint32_t)(lm & 0xFFFFFFFFu),              (uint32_t)(lm >> 32),
+            IK2_HIDDEN_DIM, IK2_NUM_EXPERTS, 0u
+        };
+        if (m + 1u < M) pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemv_f32, IK2_NUM_EXPERTS, 1, 1, 32, 1, 1, ud_rgemv, 11);
+        else            pm4_dispatch_kernel(ib, &k->k_bf16_gemv_f32, IK2_NUM_EXPERTS, 1, 1, 32, 1, 1, ud_rgemv, 11);
+    }
+
+    uint32_t ud_rt[10] = {
+        (uint32_t)(rt->router_logits_va & 0xFFFFFFFFu), (uint32_t)(rt->router_logits_va >> 32),
+        (uint32_t)(lw->router_bias_va & 0xFFFFFFFFu),   (uint32_t)(lw->router_bias_va >> 32),
+        (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),    (uint32_t)(rt->router_idx_va >> 32),
+        (uint32_t)(rt->router_w_va & 0xFFFFFFFFu),      (uint32_t)(rt->router_w_va >> 32),
+        IK2_ROUTE_SCALE_BITS, M
+    };
+    pm4_dispatch_kernel(ib, &k->k_moe_router_top8_sigmoid_bias, M, 1, 1, 32, 1, 1, ud_rt, 10);
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                        const ik2_runtime_t *rt, uint32_t vlayer,
+                        uint32_t M, uint64_t tree_parent_va,
+                        uint64_t sconv_save_vl_va) {
+    if (M == 0u || M > 64u) return -EINVAL;
+    uint32_t pl = 0, pass = 0;
+    ik2_virt_to_phys(vlayer, &pl, &pass);
+    const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
+    const ik2_virt_state_t *vs = &rt->virt_state[vlayer];
+    (void)pass;
+
+    const size_t h_bytes   = (size_t)IK2_HIDDEN_DIM * sizeof(float);
+    const size_t h_m_bytes = (size_t)M * h_bytes;
+    uint64_t mlp_raw_va = sconv_save_vl_va + (uint64_t)M * (1024ull + 1024ull + 2304ull) * sizeof(float);
+    bool use_mlp_sconv = (k->k_sconv4_static_tree_m.code_bo.bo_handle != NULL && lw->mlp_sconv_w_va != 0);
+
+    const gfx_kernel_t *k_top8 = k->k_exl3_trellis_gemv_top8_v3.code_bo.bo_handle
+                                     ? &k->k_exl3_trellis_gemv_top8_v3
+                                     : (k->k_exl3_trellis_gemv_top8_v2.code_bo.bo_handle
+                                            ? &k->k_exl3_trellis_gemv_top8_v2
+                                            : &k->k_exl3_trellis_gemv_top8);
+    const gfx_kernel_t *k_swi = k->k_swiglu_softcap_mul.code_bo.bo_handle
+                                    ? &k->k_swiglu_softcap_mul : &k->k_swiglu_softcap_f32;
+    uint32_t total_inter = IK2_TOP_K * IK2_EXPERT_INTER_DIM;
+
+    /* Exact per-node Top-8 EXL3 MoE (100% bit-exact identical to M=1!) */
+    for (uint32_t m = 0; m < M; ++m) {
+        uint64_t xm_norm = rt->x_norm_f32_va + (uint64_t)m * h_bytes;
+        uint64_t rm_idx  = rt->router_idx_va + (uint64_t)m * IK2_TOP_K * sizeof(uint32_t);
+        uint64_t rm_w    = rt->router_w_va   + (uint64_t)m * IK2_TOP_K * sizeof(float);
+        uint64_t ym_dst  = use_mlp_sconv
+                               ? (mlp_raw_va + (uint64_t)m * h_bytes)
+                               : (rt->x_act_va + (uint64_t)m * h_bytes);
+
+        emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                              xm_norm, lw->gate_suh_ptrs_va, rt->x_rot_va,
+                              rm_idx, IK2_HIDDEN_DIM, 1u, 0u, false);
+        emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                              xm_norm, lw->up_suh_ptrs_va, rt->x_rot_up_va,
+                              rm_idx, IK2_HIDDEN_DIM, 1u, 0u, true);
+
+        emit_exl3_trellis_top8(ib, k_top8, lw->gate_trellis_ptrs_va, rm_idx,
+                               rt->x_rot_va, rt->ffn_gate_va,
+                               IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
+                               lw->k_bits_gate_up, IK2_HIDDEN_DIM, false);
+        emit_exl3_trellis_top8(ib, k_top8, lw->up_trellis_ptrs_va, rm_idx,
+                               rt->x_rot_up_va, rt->ffn_up_va,
+                               IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
+                               lw->k_bits_gate_up, IK2_HIDDEN_DIM, true);
+
+        if (k->k_exl3_h128_svh_swiglu_suh_m.code_bo.bo_handle) {
+            emit_exl3_h128_svh_swiglu_suh_m(ib, k,
+                                            rt->ffn_gate_va, rt->ffn_up_va,
+                                            lw->gate_svh_ptrs_va, lw->up_svh_ptrs_va,
+                                            lw->down_suh_ptrs_va, rt->ffn_inter_f32_va,
+                                            rm_idx, IK2_EXPERT_INTER_DIM, 1u);
+        } else {
+            emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                                  rt->ffn_gate_va, lw->gate_svh_ptrs_va, rt->ffn_gate_va,
+                                  rm_idx, IK2_EXPERT_INTER_DIM, 0u, IK2_EXPERT_INTER_DIM, false);
+            emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                                  rt->ffn_up_va, lw->up_svh_ptrs_va, rt->ffn_up_va,
+                                  rm_idx, IK2_EXPERT_INTER_DIM, 0u, IK2_EXPERT_INTER_DIM, true);
+
+            uint32_t ud_swi[9] = {
+                (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),      (uint32_t)(rt->ffn_gate_va >> 32),
+                (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),        (uint32_t)(rt->ffn_up_va >> 32),
+                (uint32_t)(rt->ffn_inter_f32_va & 0xFFFFFFFFu), (uint32_t)(rt->ffn_inter_f32_va >> 32),
+                total_inter, IK2_GATE_CAP_BITS, IK2_UP_CAP_BITS
+            };
+            pm4_dispatch_kernel(ib, k_swi, (total_inter + 31u) / 32u, 1, 1, 32, 1, 1, ud_swi, 9);
+
+            emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                                  rt->ffn_inter_f32_va, lw->down_suh_ptrs_va, rt->ffn_inter_f32_va,
+                                  rm_idx, IK2_EXPERT_INTER_DIM, 1u, IK2_EXPERT_INTER_DIM, true);
+        }
+        emit_exl3_trellis_top8(ib, k_top8, lw->down_trellis_ptrs_va, rm_idx,
+                               rt->ffn_inter_f32_va, rt->exp_out8_va,
+                               IK2_EXPERT_INTER_DIM, IK2_HIDDEN_DIM,
+                               lw->k_bits_down, IK2_EXPERT_INTER_DIM, true);
+        emit_hadamard128_top8(ib, &k->k_exl3_hadamard128_scale_top8,
+                              rt->exp_out8_va, lw->down_svh_ptrs_va, rt->exp_out8_va,
+                              rm_idx, IK2_HIDDEN_DIM, 0u, IK2_HIDDEN_DIM, true);
+
+        uint32_t ud_red[8] = {
+            (uint32_t)(ym_dst & 0xFFFFFFFFu),          (uint32_t)(ym_dst >> 32),
+            (uint32_t)(rt->exp_out8_va & 0xFFFFFFFFu), (uint32_t)(rt->exp_out8_va >> 32),
+            (uint32_t)(rm_w & 0xFFFFFFFFu),            (uint32_t)(rm_w >> 32),
+            IK2_HIDDEN_DIM, use_mlp_sconv ? 0u : 1u
+        };
+        pm4_dispatch_kernel(ib, &k->k_moe_weighted_reduce8_f32, (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_red, 8);
+    }
+
+    if (use_mlp_sconv) {
+        emit_sconv4_static_tree_m(ib, k, mlp_raw_va, lw->mlp_sconv_w_va,
+                                  vs->mlp_sconv_state_va, rt->moe_acc_va,
+                                  tree_parent_va, IK2_HIDDEN_DIM, M);
+        uint32_t ud_res[8] = {
+            (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_act_va >> 32),
+            (uint32_t)(rt->moe_acc_va & 0xFFFFFFFFu), (uint32_t)(rt->moe_acc_va >> 32),
+            (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),   (uint32_t)(rt->x_act_va >> 32),
+            M * IK2_HIDDEN_DIM, IK2_ONE_F32_BITS
+        };
+        pm4_dispatch_kernel(ib, &k->k_residual_add_f32, (M * IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_res, 8);
+    }
+
+    /* Save loop pass boundaries & DFlash2 taps [5, 23, 41, 48] for all M tree nodes */
+    if (vlayer == 5u && rt->pre_loop_blocks_va) {
+        emit_gpu_copy_f32(ib, k, rt->attn_res_blocks_va, rt->pre_loop_blocks_va, M * IK2_HIDDEN_DIM);
+        emit_gpu_copy_f32(ib, k, rt->x_act_va, rt->pre_loop_blocks_va + h_m_bytes, M * IK2_HIDDEN_DIM);
+    }
+    if ((vlayer == 17u || vlayer == 29u) && rt->prev_pass_blocks_va) {
+        emit_gpu_copy_f32(ib, k, rt->attn_res_blocks_va + h_m_bytes, rt->prev_pass_blocks_va, M * IK2_HIDDEN_DIM);
+        emit_gpu_copy_f32(ib, k, rt->attn_res_blocks_va + 2u * h_m_bytes, rt->prev_pass_blocks_va + h_m_bytes, M * IK2_HIDDEN_DIM);
+        emit_gpu_copy_f32(ib, k, rt->x_act_va, rt->prev_pass_blocks_va + 2u * h_m_bytes, M * IK2_HIDDEN_DIM);
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_tree_unembed_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                            const ik2_runtime_t *rt, uint32_t M, bool use_shortlist) {
+    if (M == 0u || M > 64u) return -EINVAL;
+    const size_t h_m_bytes = (size_t)M * (size_t)IK2_HIDDEN_DIM * sizeof(float);
+
+    uint64_t final_in_va = rt->x_act_va;
+    if (k->k_attn_res_mix_m.code_bo.bo_handle && rt->attn_res_output_q_va && rt->attn_res_blocks_va) {
+        emit_attn_res_mix_m(ib, k, rt, rt->attn_res_blocks_va, rt->x_act_va,
+                            rt->attn_res_output_q_va, rt->attn_res_mix_out_va,
+                            4u, 1u, IK2_HIDDEN_DIM, M);
+        final_in_va = rt->attn_res_mix_out_va;
+        if (rt->dflash_taps_va) {
+            emit_gpu_copy_f32(ib, k, final_in_va, rt->dflash_taps_va + 3ull * h_m_bytes, M * IK2_HIDDEN_DIM);
+        }
+    }
+    if (k->k_rmsnorm_bf16w_h128_f32_m.code_bo.bo_handle) {
+        emit_rmsnorm_bf16w_h128_m(ib, k, final_in_va, rt->final_norm_va, 0ull,
+                                  rt->x_norm_f16_va, 0ull, IK2_HIDDEN_DIM, M, 1u);
+    } else {
+        emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, final_in_va, rt->final_norm_va,
+                             rt->x_norm_f16_va, IK2_HIDDEN_DIM, 0u, M);
+    }
+
+    uint32_t out_n = (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0)
+                         ? rt->shortlist_size : rt->vocab_size;
+    if (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0) {
+        uint32_t ud_sl[13] = {
+            (uint32_t)(rt->lm_head_fp8_va & 0xFFFFFFFFu),   (uint32_t)(rt->lm_head_fp8_va >> 32),
+            (uint32_t)(rt->lm_head_scale_va & 0xFFFFFFFFu), (uint32_t)(rt->lm_head_scale_va >> 32),
+            (uint32_t)(rt->x_norm_f16_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_norm_f16_va >> 32),
+            (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu),    (uint32_t)(rt->logits_out_va >> 32),
+            (uint32_t)(rt->shortlist_ids_va & 0xFFFFFFFFu), (uint32_t)(rt->shortlist_ids_va >> 32),
+            IK2_HIDDEN_DIM / 128u, out_n, M
+        };
+        if (M > 32u && k->k_block_fp8_shortlist_pk16max.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_pk16max,
+                                ((out_n + 63u) / 64u) * ((M + 63u) / 64u), 1, 1, 128, 1, 1, ud_sl, 13);
+        } else if (M > 16u && k->k_block_fp8_shortlist_roof.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_roof,
+                                ((out_n + 63u) / 64u) * ((M + 31u) / 32u), 1, 1, 64, 1, 1, ud_sl, 13);
+        } else if (M > 8u && k->k_block_fp8_shortlist_lut_tiled.code_bo.bo_handle) {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_lut_tiled,
+                                (out_n + 3u) / 4u, 1, 1, 128, 1, 1, ud_sl, 13);
+        } else {
+            pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_lut_m, out_n, 1, 1, 32, 1, 1, ud_sl, 13);
+        }
+    } else {
+        emit_block_fp8_m_ex(ib, k, rt->lm_head_fp8_va, rt->lm_head_scale_va,
+                            rt->x_norm_f16_va, rt->logits_out_va, IK2_HIDDEN_DIM, out_n, M, true);
+    }
+
+    uint32_t ud_cap[4] = {
+        (uint32_t)(rt->logits_out_va & 0xFFFFFFFFu), (uint32_t)(rt->logits_out_va >> 32),
+        out_n * M, IK2_LOGIT_CAP_BITS
+    };
+    const gfx_kernel_t *k_cap = k->k_aux_logit_softcap_f32.code_bo.bo_handle
+                                    ? &k->k_aux_logit_softcap_f32 : &k->k_logit_softcap_f32;
+    pm4_dispatch_kernel(ib, k_cap, (out_n * M + 31u) / 32u, 1, 1, 32, 1, 1, ud_cap, 4);
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+int ik2_emit_kv_compact_branch(pm4_ib_t *ib, const ik2_kernels_t *k,
+                               const ik2_runtime_t *rt, uint64_t branch_slots_va,
+                               uint32_t base_seq, uint32_t n_acc, uint32_t max_vlayers) {
+    if (n_acc == 0u || !k->k_kv_compact_branch_fp8.code_bo.bo_handle) return 0;
+    if (max_vlayers == 0u || max_vlayers > IK2_NUM_VIRT_LAYERS) max_vlayers = IK2_NUM_VIRT_LAYERS;
+    for (uint32_t vl = 0; vl < max_vlayers; ++vl) {
+        const ik2_virt_state_t *vs = &rt->virt_state[vl];
+        uint32_t kv_cap = vs->kv_cap ? vs->kv_cap : rt->max_seq;
+        uint32_t ud_kvc[11] = {
+            (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),      (uint32_t)(vs->k_cache_va >> 32),
+            (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),      (uint32_t)(vs->v_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),     (uint32_t)(vs->kv_scale_va >> 32),
+            (uint32_t)(branch_slots_va & 0xFFFFFFFFu),     (uint32_t)(branch_slots_va >> 32),
+            base_seq, kv_cap, n_acc
+        };
+        if (vl + 1u < max_vlayers) {
+            pm4_dispatch_kernel_nobarrier(ib, &k->k_kv_compact_branch_fp8, IK2_KV_HEADS, 1, 1, 32, 1, 1, ud_kvc, 11);
+        } else {
+            pm4_dispatch_kernel(ib, &k->k_kv_compact_branch_fp8, IK2_KV_HEADS, 1, 1, 32, 1, 1, ud_kvc, 11);
+        }
+    }
+    return ib->overflow ? -ENOSPC : 0;
+}
+
+/* Legacy single-IB 48-visit builder (kept intact for test_e2e_runtime & synthetic fallback) */
+int ik2_build_decode_ib(pm4_ib_t *ib, const ik2_kernels_t *k,
+                        const ik2_runtime_t *rt, uint32_t seq_pos) {
+    uint32_t seq_len = seq_pos + 1u;
+
+    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        uint32_t pl = 0, pass = 0;
+        ik2_virt_to_phys(vl, &pl, &pass);
+        const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
+        const ik2_virt_state_t *vs = &rt->virt_state[vl];
+
+        if (pass > 0) {
+            uint64_t msg_va = rt->loop_resid_va[(pass - 1u) & 1u];
+            uint32_t ud_gate[9] = {
+                (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+                (uint32_t)(rt->gate_tmp_va & 0xFFFFFFFFu), (uint32_t)(rt->gate_tmp_va >> 32),
+                (uint32_t)(msg_va & 0xFFFFFFFFu),          (uint32_t)(msg_va >> 32),
+                (uint32_t)(rt->x_act_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_act_va >> 32),
+                IK2_HIDDEN_DIM
+            };
+            pm4_dispatch_kernel(ib, &k->k_cross_pass_gate_r64,
+                                (IK2_HIDDEN_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_gate, 9);
+        }
+
+        emit_block_fp8(ib, &k->k_block_fp8_gemv,
+                       lw->dense_qkv_fp8_va, lw->dense_qkv_scale_va,
+                       rt->x_act_va, rt->qkv_buf_va,
+                       IK2_HIDDEN_DIM, 3072u);
+
+        if (lw->is_full_attn) {
+            uint32_t res_scale_bits = 0x3F800000u;
+            uint32_t kv_dim = IK2_KV_HEADS * 128u;
+            uint32_t ud_conv[10] = {
+                (uint32_t)(rt->qkv_buf_va & 0xFFFFFFFFu),     (uint32_t)(rt->qkv_buf_va >> 32),
+                (uint32_t)(vs->conv4_state_va & 0xFFFFFFFFu), (uint32_t)(vs->conv4_state_va >> 32),
+                (uint32_t)(lw->conv4_w_va & 0xFFFFFFFFu),     (uint32_t)(lw->conv4_w_va >> 32),
+                (uint32_t)(rt->qkv_buf_va & 0xFFFFFFFFu),     (uint32_t)(rt->qkv_buf_va >> 32),
+                kv_dim, res_scale_bits
+            };
+            pm4_dispatch_kernel(ib, &k->k_short_conv4_kv,
+                                (kv_dim + 31u) / 32u, 1, 1, 32, 1, 1, ud_conv, 10);
+        }
+
+        uint32_t ud_attn[16] = {
+            (uint32_t)(rt->qkv_buf_va & 0xFFFFFFFFu),   (uint32_t)(rt->qkv_buf_va >> 32),
+            (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->k_cache_va >> 32),
+            (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),   (uint32_t)(vs->v_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu),  (uint32_t)(vs->kv_scale_va >> 32),
+            (uint32_t)(rt->attn_out_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_out_va >> 32),
+            (uint32_t)(rt->attn_gate_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_gate_va >> 32),
+            seq_len, lw->is_full_attn ? 0u : IK2_SWA_WINDOW,
+            lw->sink_logit_bits, rt->max_seq
+        };
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa,
+                            IK2_Q_HEADS, 1, 1, 32, 1, 1, ud_attn, 16);
+
+        emit_block_fp8(ib, &k->k_block_fp8_gemv,
+                       lw->dense_o_fp8_va, lw->dense_o_scale_va,
+                       rt->attn_out_va, rt->x_act_va,
+                       3072u, IK2_HIDDEN_DIM);
+
+        uint32_t ud_router[6] = {
+            (uint32_t)(rt->router_logits_va & 0xFFFFFFFFu), (uint32_t)(rt->router_logits_va >> 32),
+            (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),    (uint32_t)(rt->router_idx_va >> 32),
+            (uint32_t)(rt->router_w_va & 0xFFFFFFFFu),      (uint32_t)(rt->router_w_va >> 32)
+        };
+        pm4_dispatch_kernel(ib, &k->k_moe_router_top8, 1, 1, 1, 32, 1, 1, ud_router, 6);
+
+        emit_exl3_v3(ib, &k->k_exl3_mcg_gemv,
+                     lw->exl3_experts_va, lw->shared_suh_va, lw->shared_svh_va, rt->gauss_lut_va,
+                     rt->x_act_va, rt->ffn_gate_va,
+                     IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM, lw->k_bits_gate_up, rt->mcg_mult);
+
+        emit_exl3_v3(ib, &k->k_exl3_mcg_gemv,
+                     lw->exl3_experts_va, lw->shared_suh_va, lw->shared_svh_va, rt->gauss_lut_va,
+                     rt->x_act_va, rt->ffn_up_va,
+                     IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM, lw->k_bits_gate_up, rt->mcg_mult);
+
+        uint32_t ud_swi[7] = {
+            (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),  (uint32_t)(rt->ffn_gate_va >> 32),
+            (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),    (uint32_t)(rt->ffn_up_va >> 32),
+            (uint32_t)(rt->ffn_inter_va & 0xFFFFFFFFu), (uint32_t)(rt->ffn_inter_va >> 32),
+            IK2_EXPERT_INTER_DIM
+        };
+        pm4_dispatch_kernel(ib, &k->k_swiglu_mul,
+                            (IK2_EXPERT_INTER_DIM + 31u) / 32u, 1, 1, 32, 1, 1, ud_swi, 7);
+
+        emit_exl3_v3(ib, &k->k_exl3_mcg_gemv,
+                     lw->exl3_experts_va, lw->shared_suh_va, lw->shared_svh_va, rt->gauss_lut_va,
+                     rt->ffn_inter_va, rt->x_act_va,
+                     IK2_EXPERT_INTER_DIM, IK2_HIDDEN_DIM, lw->k_bits_down, rt->mcg_mult);
+    }
+
+    if (rt->lm_head_fp8_va && rt->vocab_size > 0) {
+        emit_block_fp8(ib, &k->k_block_fp8_gemv,
+                       rt->lm_head_fp8_va, rt->lm_head_scale_va,
+                       rt->x_act_va, rt->logits_out_va,
+                       IK2_HIDDEN_DIM, rt->vocab_size);
+    }
+
+    return ib->overflow ? -ENOSPC : 0;
+}

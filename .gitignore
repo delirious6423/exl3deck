@@ -1,0 +1,24 @@
+# Build artifacts
+*.o
+*.elf
+*.bin
+*.so
+*.a
+*.zip
+*.log
+
+# Compiled binaries
+src/inkling2_cli
+src/pm4_bench
+src/test_loader
+src/test_e2e_runtime
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor / OS
+.DS_Store
+*.swp
+*~

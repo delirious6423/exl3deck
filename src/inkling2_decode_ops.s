@@ -1,0 +1,3021 @@
+; ============================================================================
+; inkling2_decode_ops.s — RDNA 2 (gfx1033, Wave32) M=1 Decode Primitives
+;
+; Target: Steam Deck OLED (-triple=amdgcn-amd-amdhsa -mcpu=gfx1033)
+;
+; Kernels included (all 256-byte aligned for PM4 COMPUTE_PGM_LO):
+;   1. rmsnorm_f32_to_f16        — RMSNorm FP32[D] * w(FP32[D]) -> FP16[D]
+;   2. rmsnorm_heads_f32         — Per-head RMSNorm FP32[H, D] -> FP32[H, D]
+;   3. cast_f32_to_f16           — FP32[N] -> FP16[N]
+;   4. residual_add_f32          — dst[i] = a[i] + scale * b[i] (FP32)
+;   5. moe_weighted_accum_f32    — acc[i] (+)= router_w[slot] * expert_out[i]
+;   6. kv_cache_append_fp8       — Quantize K/V FP32[H, 128] -> OCP FP8 E4M3FN
+;                                  + per-token (k_scale, v_scale) at seq_pos
+;   7. rope_apply_f32            — In-place NeoX half-split RoPE on FP32[H, D]
+;   8. embed_lookup_f16_to_f32   — FP16[V, D] row lookup -> FP32[D]
+;   9. embed_lookup_bf16_to_f32  — BF16[V, D] row lookup -> FP32[D]
+;  10. exl3_hadamard128_scale_f32— In-register 128-pt WHT + FP16 suh/svh scale
+;  11. exl3_trellis_gemv         — Real EXL3 [K_tiles, N_tiles, 16*K] K=2/3/4
+;                                  tiled GEMV with exact MCG codebook (0 LDS)
+;  12. exl3_k4_embed_lookup      — Real EXL3 K=4 embed row lookup -> FP32[D]
+;  13. bf16_gemv_f32             — BF16[N, K] @ FP32[K] + optional FP32 bias
+;  14. rmsnorm_bf16w_to_f16      — RMSNorm FP32[D] * w(BF16[D]) -> FP16[D]
+;  15. swiglu_softcap_f32        — Softcapped SwiGLU (gate_cap, up_cap) -> FP32
+;  16. logit_softcap_f32         — In-place cap * tanh(x / cap) on FP32[N]
+; ============================================================================
+
+.text
+
+; ----------------------------------------------------------------------------
+; Macro: WAVE32_REDUCE_ADD (reduces FP32 in \val across all 32 lanes)
+; Clobbers \tmp. Result is uniform across all 32 lanes.
+; ----------------------------------------------------------------------------
+.macro WAVE32_REDUCE_ADD val, tmp
+    ds_swizzle_b32  \tmp, \val offset:0x041F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       \val, \val, \tmp
+    ds_swizzle_b32  \tmp, \val offset:0x081F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       \val, \val, \tmp
+    ds_swizzle_b32  \tmp, \val offset:0x101F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       \val, \val, \tmp
+    ds_swizzle_b32  \tmp, \val offset:0x201F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       \val, \val, \tmp
+    v_permlanex16_b32 \tmp, \val, 0, 0
+    v_add_f32       \val, \val, \tmp
+.endm
+
+; ----------------------------------------------------------------------------
+; Macro: WAVE32_REDUCE_MAX (reduces FP32 max in \val across all 32 lanes)
+; Clobbers \tmp. Result is uniform across all 32 lanes.
+; ----------------------------------------------------------------------------
+.macro WAVE32_REDUCE_MAX val, tmp
+    ds_swizzle_b32  \tmp, \val offset:0x041F
+    s_waitcnt       lgkmcnt(0)
+    v_max_f32       \val, \val, \tmp
+    ds_swizzle_b32  \tmp, \val offset:0x081F
+    s_waitcnt       lgkmcnt(0)
+    v_max_f32       \val, \val, \tmp
+    ds_swizzle_b32  \tmp, \val offset:0x101F
+    s_waitcnt       lgkmcnt(0)
+    v_max_f32       \val, \val, \tmp
+    ds_swizzle_b32  \tmp, \val offset:0x201F
+    s_waitcnt       lgkmcnt(0)
+    v_max_f32       \val, \val, \tmp
+    v_permlanex16_b32 \tmp, \val, 0, 0
+    v_max_f32       \val, \val, \tmp
+.endm
+
+; ----------------------------------------------------------------------------
+; Macro: ENCODE_FP8_E4M3 (FP32 \src -> OCP FP8 E4M3FN byte in low 8 bits \dst)
+; Clamps to [-448.0, +448.0]; handles normal, subnormal, and zero; never NaN.
+; Clobbers \t1, \t2, \t3.
+; ----------------------------------------------------------------------------
+.macro ENCODE_FP8_E4M3 dst, src, t1, t2, t3
+    ; Clamp src to [-448.0, +448.0]
+    v_min_f32       \t1, 0x43E00000, \src       ; +448.0f
+    v_max_f32       \t1, 0xC3E00000, \t1        ; -448.0f
+
+    ; Extract sign bit -> bit 7 of byte
+    v_and_b32       \t2, 0x80000000, \t1
+    v_lshrrev_b32   \t2, 24, \t2                ; sign << 7
+
+    ; Magnitude ax = |clamped| (bit pattern in \t1)
+    v_and_b32       \t1, 0x7FFFFFFF, \t1
+
+    ; Normal path (ax >= 2^-6 = 0x3C800000):
+    ;   rounded = ax_bits + 0x80000 (half-ULP of mant bit 20)
+    ;   norm_u8 = (rounded >> 20) - 960
+    v_add_nc_u32    \dst, 0x00080000, \t1
+    v_lshrrev_b32   \dst, 20, \dst
+    v_sub_nc_u32    \dst, \dst, 960
+
+    ; Subnormal / zero path (ax < 2^-6):
+    ;   sub_u8 = uint32(rint(ax * 512.0f)) in [0..8]
+    v_mul_f32       \t3, 0x44000000, \t1        ; ax * 512.0f
+    v_rndne_f32     \t3, \t3
+    v_cvt_u32_f32   \t3, \t3
+
+    ; Select subnormal when ax_bits < 0x3C800000
+    v_cmp_gt_u32    vcc_lo, 0x3C800000, \t1
+    v_cndmask_b32   \dst, \dst, \t3, vcc_lo
+
+    ; Attach sign bit
+    v_or_b32        \dst, \dst, \t2
+.endm
+
+
+; ============================================================================
+; 1. rmsnorm_f32_to_f16
+;    y_f16[i] = fp16(x[i] * rsqrt(mean(x^2) + eps) * w[i])
+;
+; User SGPRs (8):
+;   s[0:1] = x_ptr    (FP32[D])
+;   s[2:3] = w_ptr    (FP32[D])
+;   s[4:5] = y_ptr    (FP16[D])
+;   s6     = D        (vector length)
+;   s7     = eps_bits (FP32 bits, e.g. 0x358637BD for 1e-6f)
+; System SGPR: s8 = tgid_x (unused)
+; Grid: (1, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl rmsnorm_f32_to_f16
+.p2align 8
+.type rmsnorm_f32_to_f16,@function
+
+rmsnorm_f32_to_f16:
+    s_cmp_eq_u32    s6, 0
+    s_cbranch_scc1  .Lrms16_exit
+
+    ; Pass 1: accumulate sum(x[i]^2) across strided Wave32 loop
+    v_mov_b32       v4, 0                       ; sum_sq = 0.0f
+    s_mov_b32       s10, 0                      ; base = 0
+
+.Lrms16_sq_loop:
+    v_add_nc_u32    v1, s10, v0                 ; idx = base + lane
+    v_cmp_gt_u32    vcc_lo, s6, v1              ; idx < D
+    s_and_saveexec_b32 s11, vcc_lo
+    s_cbranch_execz .Lrms16_sq_next
+
+    v_lshlrev_b32   v2, 2, v1                   ; idx * 4 B
+    global_load_dword v5, v2, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_fma_f32       v4, v5, v5, v4
+
+.Lrms16_sq_next:
+    s_or_b32        exec_lo, exec_lo, s11
+    s_add_u32       s10, s10, 32
+    s_cmp_lt_u32    s10, s6
+    s_cbranch_scc1  .Lrms16_sq_loop
+
+    ; Wave32 reduction -> total sum_sq in v4
+    WAVE32_REDUCE_ADD v4, v6
+
+    ; inv_rms = rsqrt(sum_sq / float(D) + eps)
+    v_cvt_f32_u32   v6, s6
+    v_rcp_f32       v6, v6
+    v_fma_f32       v4, v4, v6, s7              ; mean_sq + eps
+    v_rsq_f32       v4, v4                      ; inv_rms
+
+    ; Pass 2: normalize, scale by w[i], convert to FP16, store y_f16[i]
+    s_mov_b32       s10, 0
+
+.Lrms16_out_loop:
+    v_add_nc_u32    v1, s10, v0
+    v_cmp_gt_u32    vcc_lo, s6, v1
+    s_and_saveexec_b32 s11, vcc_lo
+    s_cbranch_execz .Lrms16_out_next
+
+    v_lshlrev_b32   v2, 2, v1                   ; idx * 4 B
+    global_load_dword v5, v2, s[0:1]            ; x[idx]
+    global_load_dword v6, v2, s[2:3]            ; w[idx]
+    s_waitcnt       vmcnt(0)
+
+    v_mul_f32       v5, v5, v4                  ; x * inv_rms
+    v_mul_f32       v5, v5, v6                  ; * w
+    v_cvt_f16_f32   v5, v5
+
+    v_lshlrev_b32   v3, 1, v1                   ; idx * 2 B
+    global_store_short v3, v5, s[4:5]
+
+.Lrms16_out_next:
+    s_or_b32        exec_lo, exec_lo, s11
+    s_add_u32       s10, s10, 32
+    s_cmp_lt_u32    s10, s6
+    s_cbranch_scc1  .Lrms16_out_loop
+
+.Lrms16_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 2. rmsnorm_heads_f32
+;    Per-head (or full-vector when num_heads=1) RMSNorm FP32 -> FP32.
+;    y[h, i] = x[h, i] * rsqrt(mean(x[h]^2) + eps) * w[i]
+;    Safe for in-place (y_ptr == x_ptr).
+;
+; User SGPRs (9):
+;   s[0:1] = x_ptr     (FP32[num_heads, head_dim])
+;   s[2:3] = w_ptr     (FP32[head_dim])
+;   s[4:5] = y_ptr     (FP32[num_heads, head_dim])
+;   s6     = head_dim  (e.g. 128 or 2304)
+;   s7     = eps_bits  (FP32 bits)
+;   s8     = num_heads (bounds check)
+; System SGPR: s9 = tgid_x (head index 0..num_heads-1)
+; Grid: (num_heads, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl rmsnorm_heads_f32
+.p2align 8
+.type rmsnorm_heads_f32,@function
+
+rmsnorm_heads_f32:
+    s_cmp_lt_u32    s9, s8
+    s_cbranch_scc0  .Lrmsh_exit
+    s_cmp_eq_u32    s6, 0
+    s_cbranch_scc1  .Lrmsh_exit
+
+    ; Advance x_ptr and y_ptr by head_idx * head_dim * 4 B
+    s_mul_i32       s10, s9, s6
+    s_lshl_b32      s10, s10, 2
+    s_add_u32       s0, s0, s10
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, s10
+    s_addc_u32      s5, s5, 0
+
+    ; Pass 1: sum(x[h, i]^2)
+    v_mov_b32       v4, 0
+    s_mov_b32       s11, 0
+
+.Lrmsh_sq_loop:
+    v_add_nc_u32    v1, s11, v0
+    v_cmp_gt_u32    vcc_lo, s6, v1
+    s_and_saveexec_b32 s12, vcc_lo
+    s_cbranch_execz .Lrmsh_sq_next
+
+    v_lshlrev_b32   v2, 2, v1
+    global_load_dword v5, v2, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_fma_f32       v4, v5, v5, v4
+
+.Lrmsh_sq_next:
+    s_or_b32        exec_lo, exec_lo, s12
+    s_add_u32       s11, s11, 32
+    s_cmp_lt_u32    s11, s6
+    s_cbranch_scc1  .Lrmsh_sq_loop
+
+    WAVE32_REDUCE_ADD v4, v6
+
+    v_cvt_f32_u32   v6, s6
+    v_rcp_f32       v6, v6
+    v_fma_f32       v4, v4, v6, s7
+    v_rsq_f32       v4, v4                      ; inv_rms
+
+    ; Pass 2: y[h, i] = x[h, i] * inv_rms * w[i]
+    s_mov_b32       s11, 0
+
+.Lrmsh_out_loop:
+    v_add_nc_u32    v1, s11, v0
+    v_cmp_gt_u32    vcc_lo, s6, v1
+    s_and_saveexec_b32 s12, vcc_lo
+    s_cbranch_execz .Lrmsh_out_next
+
+    v_lshlrev_b32   v2, 2, v1
+    global_load_dword v5, v2, s[0:1]
+    global_load_dword v6, v2, s[2:3]
+    s_waitcnt       vmcnt(0)
+
+    v_mul_f32       v5, v5, v4
+    v_mul_f32       v5, v5, v6
+    global_store_dword v2, v5, s[4:5]
+
+.Lrmsh_out_next:
+    s_or_b32        exec_lo, exec_lo, s12
+    s_add_u32       s11, s11, 32
+    s_cmp_lt_u32    s11, s6
+    s_cbranch_scc1  .Lrmsh_out_loop
+
+.Lrmsh_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 3. cast_f32_to_f16
+;    dst_f16[i] = fp16(src_f32[i])
+;
+; User SGPRs (5):
+;   s[0:1] = src_ptr (FP32[N])
+;   s[2:3] = dst_ptr (FP16[N])
+;   s4     = N
+; System SGPR: s5 = tgid_x
+; Grid: ((N + 31) / 32, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl cast_f32_to_f16
+.p2align 8
+.type cast_f32_to_f16,@function
+
+cast_f32_to_f16:
+    s_lshl_b32      s6, s5, 5
+    v_add_nc_u32    v1, s6, v0
+    v_cmp_gt_u32    vcc_lo, s4, v1
+    s_and_saveexec_b32 s7, vcc_lo
+    s_cbranch_execz .Lcast_exit
+
+    v_lshlrev_b32   v2, 2, v1
+    global_load_dword v4, v2, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_cvt_f16_f32   v4, v4
+    v_lshlrev_b32   v3, 1, v1
+    global_store_short v3, v4, s[2:3]
+
+.Lcast_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 4. residual_add_f32
+;    dst[i] = a[i] + scale * b[i]  (safe if dst == a or dst == b)
+;
+; User SGPRs (8):
+;   s[0:1] = a_ptr      (FP32[N])
+;   s[2:3] = b_ptr      (FP32[N])
+;   s[4:5] = dst_ptr    (FP32[N])
+;   s6     = N
+;   s7     = scale_bits (FP32 bits, e.g. 0x3F800000 for 1.0f)
+; System SGPR: s8 = tgid_x
+; Grid: ((N + 31) / 32, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl residual_add_f32
+.p2align 8
+.type residual_add_f32,@function
+
+residual_add_f32:
+    s_lshl_b32      s9, s8, 5
+    v_add_nc_u32    v1, s9, v0
+    v_cmp_gt_u32    vcc_lo, s6, v1
+    s_and_saveexec_b32 s10, vcc_lo
+    s_cbranch_execz .Lresadd_exit
+
+    v_lshlrev_b32   v2, 2, v1
+    global_load_dword v4, v2, s[0:1]            ; a[i]
+    global_load_dword v5, v2, s[2:3]            ; b[i]
+    s_waitcnt       vmcnt(0)
+    v_fma_f32       v4, s7, v5, v4              ; a[i] + scale * b[i]
+    global_store_dword v2, v4, s[4:5]
+
+.Lresadd_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 5. moe_weighted_accum_f32
+;    Accumulates a routed MoE expert output into acc[D] using router_w[slot]:
+;      if (zero_init != 0): acc[i] = router_w[slot] * expert_out[i]
+;      else:                acc[i] = acc[i] + router_w[slot] * expert_out[i]
+;
+; User SGPRs (9):
+;   s[0:1] = acc_ptr        (FP32[D], read-modify-write)
+;   s[2:3] = expert_out_ptr (FP32[D])
+;   s[4:5] = router_w_ptr   (FP32[8])
+;   s6     = D
+;   s7     = slot_idx       (0..7)
+;   s8     = zero_init      (1 = overwrite, 0 = accumulate)
+; System SGPR: s9 = tgid_x
+; Grid: ((D + 31) / 32, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl moe_weighted_accum_f32
+.p2align 8
+.type moe_weighted_accum_f32,@function
+
+moe_weighted_accum_f32:
+    s_lshl_b32      s10, s9, 5
+    v_add_nc_u32    v1, s10, v0
+    v_cmp_gt_u32    vcc_lo, s6, v1
+    s_and_saveexec_b32 s11, vcc_lo
+    s_cbranch_execz .Lmoeacc_exit
+
+    ; Load scalar routing weight router_w[slot_idx] via SMEM
+    s_lshl_b32      s12, s7, 2
+    s_load_dword    s13, s[4:5], s12
+
+    v_lshlrev_b32   v2, 2, v1
+    global_load_dword v5, v2, s[2:3]            ; expert_out[i]
+
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc0  .Lmoeacc_overwrite
+
+    global_load_dword v4, v2, s[0:1]            ; acc[i]
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    v_fma_f32       v4, s13, v5, v4
+    global_store_dword v2, v4, s[0:1]
+    s_endpgm
+
+.Lmoeacc_overwrite:
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    v_mul_f32       v4, s13, v5
+    global_store_dword v2, v4, s[0:1]
+
+.Lmoeacc_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 6. kv_cache_append_fp8
+;    Quantizes K_new[num_kv_heads, 128] and V_new[num_kv_heads, 128] (FP32)
+;    to OCP FP8 E4M3FN and writes at position seq_pos in:
+;      k_cache[num_kv_heads, max_seq, 128]  (uint8_t)
+;      v_cache[num_kv_heads, max_seq, 128]  (uint8_t)
+;      kv_scale[num_kv_heads, max_seq, 2]   (FP32: [0]=k_scale, [1]=v_scale)
+;
+; User SGPRs (13):
+;   s[0:1]  = k_in_ptr     (FP32[num_kv_heads, 128])
+;   s[2:3]  = v_in_ptr     (FP32[num_kv_heads, 128])
+;   s[4:5]  = k_cache_ptr  (uint8_t[num_kv_heads, max_seq, 128])
+;   s[6:7]  = v_cache_ptr  (uint8_t[num_kv_heads, max_seq, 128])
+;   s[8:9]  = kv_scale_ptr (FP32[num_kv_heads, max_seq, 2])
+;   s10     = seq_pos      (0..max_seq-1)
+;   s11     = max_seq
+;   s12     = num_kv_heads (e.g. 8)
+; System SGPR: s13 = tgid_x (kv_head 0..num_kv_heads-1)
+; Grid: (num_kv_heads, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl kv_cache_append_fp8
+.p2align 8
+.type kv_cache_append_fp8,@function
+
+kv_cache_append_fp8:
+    s_cmp_lt_u32    s13, s12
+    s_cbranch_scc0  .Lkvapp_exit
+    s_cmp_lt_u32    s10, s11
+    s_cbranch_scc0  .Lkvapp_exit
+
+    ; Input head offset = kv_head * 128 * 4 B = kv_head * 512 B
+    s_lshl_b32      s14, s13, 9
+    s_add_u32       s0, s0, s14
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s2, s2, s14
+    s_addc_u32      s3, s3, 0
+
+    ; Load 4 K floats and 4 V floats per lane (32 * 4 = 128)
+    v_lshlrev_b32   v1, 4, v0                   ; lane * 16 B
+    global_load_dwordx4 v[4:7], v1, s[0:1]      ; K[lane*4..+3]
+    global_load_dwordx4 v[8:11], v1, s[2:3]     ; V[lane*4..+3]
+    s_waitcnt       vmcnt(0)
+
+    ; --- Compute K amax and k_scale = max(amax / 448.0f, 1e-12f) ---
+    v_and_b32       v12, 0x7FFFFFFF, v4
+    v_and_b32       v13, 0x7FFFFFFF, v5
+    v_max_f32       v12, v12, v13
+    v_and_b32       v13, 0x7FFFFFFF, v6
+    v_max_f32       v12, v12, v13
+    v_and_b32       v13, 0x7FFFFFFF, v7
+    v_max_f32       v12, v12, v13
+    WAVE32_REDUCE_MAX v12, v13                  ; v12 = k_amax
+
+    s_mov_b32       s15, 0x3B124925             ; 1.0f / 448.0f = 0.0022321429f
+    s_mov_b32       s16, 0x2B8CBCCC             ; 1e-12f floor
+    v_mul_f32       v12, s15, v12               ; k_amax / 448.0f
+    v_max_f32       v12, s16, v12               ; v12 = k_scale
+    v_rcp_f32       v14, v12                    ; v14 = inv_k_scale
+
+    ; --- Compute V amax and v_scale = max(amax / 448.0f, 1e-12f) ---
+    v_and_b32       v13, 0x7FFFFFFF, v8
+    v_and_b32       v15, 0x7FFFFFFF, v9
+    v_max_f32       v13, v13, v15
+    v_and_b32       v15, 0x7FFFFFFF, v10
+    v_max_f32       v13, v13, v15
+    v_and_b32       v15, 0x7FFFFFFF, v11
+    v_max_f32       v13, v13, v15
+    WAVE32_REDUCE_MAX v13, v15                  ; v13 = v_amax
+
+    v_mul_f32       v13, s15, v13
+    v_max_f32       v13, s16, v13               ; v13 = v_scale
+    v_rcp_f32       v15, v13                    ; v15 = inv_v_scale
+
+    ; --- Quantize 4 K floats -> packed uint32 in v16 ---
+    v_mul_f32       v4, v4, v14
+    v_mul_f32       v5, v5, v14
+    v_mul_f32       v6, v6, v14
+    v_mul_f32       v7, v7, v14
+
+    ENCODE_FP8_E4M3 v16, v4, v20, v21, v22
+    ENCODE_FP8_E4M3 v17, v5, v20, v21, v22
+    v_lshlrev_b32   v17, 8, v17
+    v_or_b32        v16, v16, v17
+    ENCODE_FP8_E4M3 v17, v6, v20, v21, v22
+    v_lshlrev_b32   v17, 16, v17
+    v_or_b32        v16, v16, v17
+    ENCODE_FP8_E4M3 v17, v7, v20, v21, v22
+    v_lshlrev_b32   v17, 24, v17
+    v_or_b32        v16, v16, v17
+
+    ; --- Quantize 4 V floats -> packed uint32 in v18 ---
+    v_mul_f32       v8,  v8,  v15
+    v_mul_f32       v9,  v9,  v15
+    v_mul_f32       v10, v10, v15
+    v_mul_f32       v11, v11, v15
+
+    ENCODE_FP8_E4M3 v18, v8, v20, v21, v22
+    ENCODE_FP8_E4M3 v19, v9, v20, v21, v22
+    v_lshlrev_b32   v19, 8, v19
+    v_or_b32        v18, v18, v19
+    ENCODE_FP8_E4M3 v19, v10, v20, v21, v22
+    v_lshlrev_b32   v19, 16, v19
+    v_or_b32        v18, v18, v19
+    ENCODE_FP8_E4M3 v19, v11, v20, v21, v22
+    v_lshlrev_b32   v19, 24, v19
+    v_or_b32        v18, v18, v19
+
+    ; --- Store 4 K bytes and 4 V bytes at (kv_head * max_seq + seq_pos) * 128 + lane * 4 ---
+    s_mul_i32       s17, s13, s11               ; kv_head * max_seq
+    s_add_u32       s17, s17, s10               ; token_slot = kv_head * max_seq + seq_pos
+    s_lshl_b32      s18, s17, 7                 ; token_slot * 128 B
+    s_add_u32       s4, s4, s18
+    s_addc_u32      s5, s5, 0
+    s_add_u32       s6, s6, s18
+    s_addc_u32      s7, s7, 0
+
+    v_lshlrev_b32   v2, 2, v0                   ; lane * 4 B
+    global_store_dword v2, v16, s[4:5]
+    global_store_dword v2, v18, s[6:7]
+
+    ; --- Lane 0 stores (k_scale, v_scale) at kv_scale[token_slot * 8 B] ---
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s19, vcc_lo
+    s_cbranch_execz .Lkvapp_exit
+
+    s_lshl_b32      s18, s17, 3                 ; token_slot * 8 B
+    s_add_u32       s8, s8, s18
+    s_addc_u32      s9, s9, 0
+    v_mov_b32       v2, 0
+    global_store_dwordx2 v2, v[12:13], s[8:9]
+
+.Lkvapp_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 7. rope_apply_f32
+;    In-place NeoX half-split RoPE on FP32[num_heads, head_dim]:
+;      for i in 0 .. rotary_dim/2 - 1:
+;        theta = seq_pos * inv_freq[i]
+;        x[h, i]            = x0 * cos(theta) - x1 * sin(theta)
+;        x[h, i + half_rot] = x1 * cos(theta) + x0 * sin(theta)
+;
+; User SGPRs (8):
+;   s[0:1] = x_ptr        (FP32[num_heads, head_dim], in-place)
+;   s[2:3] = inv_freq_ptr (FP32[rotary_dim / 2])
+;   s4     = head_dim     (e.g. 128)
+;   s5     = rotary_dim   (even, <= head_dim, e.g. 128 or 64)
+;   s6     = seq_pos      (uint32)
+;   s7     = num_heads    (bounds check)
+; System SGPR: s8 = tgid_x (head index)
+; Grid: (num_heads, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl rope_apply_f32
+.p2align 8
+.type rope_apply_f32,@function
+
+rope_apply_f32:
+    s_cmp_lt_u32    s8, s7
+    s_cbranch_scc0  .Lrope_exit
+    s_lshr_b32      s9, s5, 1                   ; half_rot = rotary_dim / 2
+    s_cmp_eq_u32    s9, 0
+    s_cbranch_scc1  .Lrope_exit
+
+    ; Advance x_ptr to head s8: offset = s8 * head_dim * 4 B
+    s_mul_i32       s10, s8, s4
+    s_lshl_b32      s10, s10, 2
+    s_add_u32       s0, s0, s10
+    s_addc_u32      s1, s1, 0
+
+    ; half_rot_bytes = half_rot * 4
+    s_lshl_b32      s11, s9, 2
+
+    ; pos_over_2pi = float(seq_pos) * (1 / (2*pi))
+    v_cvt_f32_u32   v10, s6
+    s_mov_b32       s12, 0x3E22F983             ; 1.0f / (2*pi) = 0.15915494f
+    v_mul_f32       v10, s12, v10               ; seq_pos / (2*pi)
+
+    s_mov_b32       s13, 0                      ; base = 0
+
+.Lrope_loop:
+    v_add_nc_u32    v1, s13, v0                 ; i = base + lane
+    v_cmp_gt_u32    vcc_lo, s9, v1              ; i < half_rot
+    s_and_saveexec_b32 s14, vcc_lo
+    s_cbranch_execz .Lrope_next
+
+    v_lshlrev_b32   v2, 2, v1                   ; i * 4 B
+    v_add_nc_u32    v3, s11, v2                 ; (i + half_rot) * 4 B
+
+    global_load_dword v4, v2, s[0:1]            ; x0 = x[h, i]
+    global_load_dword v5, v3, s[0:1]            ; x1 = x[h, i + half_rot]
+    global_load_dword v6, v2, s[2:3]            ; inv_freq[i]
+    s_waitcnt       vmcnt(0)
+
+    ; turns = fract(inv_freq[i] * seq_pos / (2*pi)) in [0, 1)
+    v_mul_f32       v6, v6, v10
+    v_fract_f32     v6, v6
+    v_cos_f32       v7, v6                      ; cos(theta)
+    v_sin_f32       v8, v6                      ; sin(theta)
+
+    ; new_x0 = x0 * cos - x1 * sin
+    ; new_x1 = x1 * cos + x0 * sin
+    v_mul_f32       v9, v4, v7
+    v_fma_f32       v9, -v5, v8, v9             ; new_x0
+    v_mul_f32       v11, v5, v7
+    v_fma_f32       v11, v4, v8, v11            ; new_x1
+
+    global_store_dword v2, v9, s[0:1]
+    global_store_dword v3, v11, s[0:1]
+
+.Lrope_next:
+    s_or_b32        exec_lo, exec_lo, s14
+    s_add_u32       s13, s13, 32
+    s_cmp_lt_u32    s13, s9
+    s_cbranch_scc1  .Lrope_loop
+
+.Lrope_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 8. embed_lookup_f16_to_f32
+;    out_f32[i] = float(embed_f16[token_id, i])
+;
+; User SGPRs (6):
+;   s[0:1] = embed_ptr (FP16[vocab_size, D])
+;   s[2:3] = out_ptr   (FP32[D])
+;   s4     = D
+;   s5     = token_id
+; System SGPR: s6 = tgid_x
+; Grid: ((D + 31) / 32, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl embed_lookup_f16_to_f32
+.p2align 8
+.type embed_lookup_f16_to_f32,@function
+
+embed_lookup_f16_to_f32:
+    s_lshl_b32      s7, s6, 5
+    v_add_nc_u32    v1, s7, v0
+    v_cmp_gt_u32    vcc_lo, s4, v1
+    s_and_saveexec_b32 s8, vcc_lo
+    s_cbranch_execz .Lembf16_exit
+
+    ; 64-bit byte offset = uint64(token_id) * uint64(D) * 2
+    s_mul_i32       s10, s5, s4                 ; low32(token_id * D)
+    s_mul_hi_u32    s11, s5, s4                 ; hi32(token_id * D)
+    s_lshl_b64      s[10:11], s[10:11], 1       ; * 2 bytes
+    s_add_u32       s0, s0, s10
+    s_addc_u32      s1, s1, s11
+
+    v_lshlrev_b32   v2, 1, v1                   ; i * 2 B
+    global_load_ushort v4, v2, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_cvt_f32_f16   v4, v4
+
+    v_lshlrev_b32   v3, 2, v1                   ; i * 4 B
+    global_store_dword v3, v4, s[2:3]
+
+.Lembf16_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 9. embed_lookup_bf16_to_f32
+;    out_f32[i] = float(embed_bf16[token_id, i])
+;
+; User SGPRs (6):
+;   s[0:1] = embed_ptr (BF16[vocab_size, D])
+;   s[2:3] = out_ptr   (FP32[D])
+;   s4     = D
+;   s5     = token_id
+; System SGPR: s6 = tgid_x
+; Grid: ((D + 31) / 32, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl embed_lookup_bf16_to_f32
+.p2align 8
+.type embed_lookup_bf16_to_f32,@function
+
+embed_lookup_bf16_to_f32:
+    s_lshl_b32      s7, s6, 5
+    v_add_nc_u32    v1, s7, v0
+    v_cmp_gt_u32    vcc_lo, s4, v1
+    s_and_saveexec_b32 s8, vcc_lo
+    s_cbranch_execz .Lembbf16_exit
+
+    ; 64-bit byte offset = uint64(token_id) * uint64(D) * 2
+    s_mul_i32       s10, s5, s4
+    s_mul_hi_u32    s11, s5, s4
+    s_lshl_b64      s[10:11], s[10:11], 1
+    s_add_u32       s0, s0, s10
+    s_addc_u32      s1, s1, s11
+
+    v_lshlrev_b32   v2, 1, v1                   ; i * 2 B
+    global_load_ushort v4, v2, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v4, 16, v4                  ; BF16 -> FP32
+
+    v_lshlrev_b32   v3, 2, v1                   ; i * 4 B
+    global_store_dword v3, v4, s[2:3]
+
+.Lembbf16_exit:
+    s_endpgm
+
+
+; ----------------------------------------------------------------------------
+; Macros for real-checkpoint EXL3 (128-pt WHT + exact official exl3_dq.cuh)
+; ----------------------------------------------------------------------------
+; Sign-bit XOR WHT butterfly (inspired by ExLlamaV3 shuffle_had_h2x32):
+;   bit == 0 -> val + tmp; bit == 1 -> (-val) + tmp = tmp - val (0 vcc, 2.5x fewer ops!)
+.macro WHT_SWZ_STAGE val, tmp, lane, bit_idx, swz_imm, t_a, t_b
+    ds_swizzle_b32  \tmp, \val offset:\swz_imm
+    s_waitcnt       lgkmcnt(0)
+    v_lshlrev_b32   \t_a, (31 - \bit_idx), \lane
+    v_and_b32       \t_a, 0x80000000, \t_a
+    v_xor_b32       \val, \val, \t_a
+    v_add_f32       \val, \val, \tmp
+.endm
+
+.macro WHT_HALF_STAGE val, tmp, lane, s_p0, s_p1, t_a, t_b
+    v_permlanex16_b32 \tmp, \val, \s_p0, \s_p1
+    v_lshlrev_b32   \t_a, 27, \lane
+    v_and_b32       \t_a, 0x80000000, \t_a
+    v_xor_b32       \val, \val, \t_a
+    v_add_f32       \val, \val, \tmp
+.endm
+
+; Official ExLlamaV3 exl3_dq.cuh 2-dword backward-wrap address setup (K=2,3,4):
+;   Outputs: v_i0 = i0*4 (byte off of a/HI), v_i2 = i2*4 (byte off of b/LO), v_s2 = s2 (0..24)
+.macro EXL3_DQ_OFFSETS v_i0, v_i2, v_s2, v_tmp, s_kbits, s_dwords
+    v_add_nc_u32    \v_tmp, 1, v0
+    v_mul_lo_u32    \v_tmp, \v_tmp, \s_dwords   ; b2_sub = (lane + 1) * 8 * k_bits
+    v_sub_nc_u32    \v_s2, 0, \v_tmp
+    v_and_b32       \v_s2, 31, \v_s2            ; s2 = (-b2_sub) & 31
+    v_sub_nc_u32    \v_i2, \v_tmp, 1
+    v_lshrrev_b32   \v_i2, 5, \v_i2             ; i2 in [0..s_dwords-1]
+    v_lshlrev_b32   \v_i0, 3, v0
+    v_add_nc_u32    \v_i0, 1, \v_i0
+    v_mul_lo_u32    \v_i0, \v_i0, \s_kbits      ; (lane * 8 + 1) * k_bits
+    v_lshlrev_b32   \v_tmp, 5, \s_dwords
+    v_sub_nc_u32    \v_tmp, \v_tmp, 16
+    v_add_nc_u32    \v_i0, \v_i0, \v_tmp
+    v_lshrrev_b32   \v_i0, 5, \v_i0
+    v_cmp_le_u32    vcc_lo, \s_dwords, \v_i0
+    v_sub_nc_u32    \v_tmp, \v_i0, \s_dwords
+    v_cndmask_b32   \v_i0, \v_i0, \v_tmp, vcc_lo
+    v_lshlrev_b32   \v_i0, 2, \v_i0             ; i0 * 4 B (HI dword a)
+    v_lshlrev_b32   \v_i2, 2, \v_i2             ; i2 * 4 B (LO dword b)
+.endm
+
+.macro DECODE_EXL3_MCG dst, cw, s_mult, s_mask, s_xor, t1
+    v_mul_lo_u32    \t1, \cw, \s_mult           ; cw * 0xCBAC1FED
+    v_and_b32       \t1, \s_mask, \t1           ; & 0x8FFF8FFF
+    v_xor_b32       \t1, \s_xor, \t1            ; ^ 0x3B603B60
+    v_cvt_f32_f16   \dst, \t1                   ; f16(lo)
+    v_lshrrev_b32   \t1, 16, \t1
+    v_cvt_f32_f16   \t1, \t1                    ; f16(hi)
+    v_add_f32       \dst, \dst, \t1             ; lo + hi
+.endm
+
+
+; ============================================================================
+; 10. exl3_hadamard128_scale_f32
+;     In-register 128-point orthonormal Walsh-Hadamard Transform + FP16 scale
+;     (ZERO LDS, 1 Wave32 = 128 elements, 4 elements/lane at lane+{0,32,64,96}):
+;       pre_scale != 0 (input suh):  y = H128(x * scale_f16)
+;       pre_scale == 0 (output svh): y = H128(x) * scale_f16
+;     Safe for in-place (y_ptr == x_ptr).
+;
+; User SGPRs (8):
+;   s[0:1] = x_ptr      (FP32[D])
+;   s[2:3] = scale_ptr  (FP16[D], suh or svh)
+;   s[4:5] = y_ptr      (FP32[D])
+;   s6     = D          (multiple of 128)
+;   s7     = pre_scale  (1 = multiply before H128, 0 = multiply after H128)
+; System SGPR: s8 = tgid_x (128-element block index, 0..D/128-1)
+; Grid: (D / 128, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl exl3_hadamard128_scale_f32
+.p2align 8
+.type exl3_hadamard128_scale_f32,@function
+
+exl3_hadamard128_scale_f32:
+    s_lshr_b32      s9, s6, 7                   ; num_blocks = D / 128
+    s_cmp_lt_u32    s8, s9
+    s_cbranch_scc0  .Lwht128_exit
+
+    ; Block base offsets: x/y = block * 128 * 4 B = block * 512 B; scale = block * 256 B
+    s_lshl_b32      s10, s8, 9
+    s_add_u32       s0, s0, s10
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, s10
+    s_addc_u32      s5, s5, 0
+    s_lshl_b32      s11, s8, 8
+    s_add_u32       s2, s2, s11
+    s_addc_u32      s3, s3, 0
+
+    ; Offsets for lane, lane+32, lane+64, lane+96
+    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B (FP32)
+    v_add_nc_u32    v2, 128, v1                 ; (lane+32) * 4 B
+    v_add_nc_u32    v3, 256, v1                 ; (lane+64) * 4 B
+    v_add_nc_u32    v12, 384, v1                ; (lane+96) * 4 B
+
+    global_load_dword v4, v1,  s[0:1]
+    global_load_dword v5, v2,  s[0:1]
+    global_load_dword v6, v3,  s[0:1]
+    global_load_dword v7, v12, s[0:1]
+
+    v_lshlrev_b32   v13, 1, v0                  ; lane * 2 B (FP16)
+    v_add_nc_u32    v14, 64,  v13               ; (lane+32) * 2 B
+    v_add_nc_u32    v15, 128, v13               ; (lane+64) * 2 B
+    v_add_nc_u32    v16, 192, v13               ; (lane+96) * 2 B
+
+    global_load_ushort v8,  v13, s[2:3]
+    global_load_ushort v9,  v14, s[2:3]
+    global_load_ushort v10, v15, s[2:3]
+    global_load_ushort v11, v16, s[2:3]
+    s_waitcnt       vmcnt(0)
+
+    v_cvt_f32_f16   v8,  v8
+    v_cvt_f32_f16   v9,  v9
+    v_cvt_f32_f16   v10, v10
+    v_cvt_f32_f16   v11, v11
+
+    ; If pre_scale != 0, multiply by scale_f16 BEFORE H128
+    s_cmp_eq_u32    s7, 0
+    s_cbranch_scc1  .Lwht128_transform
+    v_mul_f32       v4, v4, v8
+    v_mul_f32       v5, v5, v9
+    v_mul_f32       v6, v6, v10
+    v_mul_f32       v7, v7, v11
+
+.Lwht128_transform:
+    s_mov_b32       s12, 0x76543210
+    s_mov_b32       s13, 0xFEDCBA98
+
+    ; Stages 1, 2, 4, 8, 16 on each of v4, v5, v6, v7
+    WHT_SWZ_STAGE   v4, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v4, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v4, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v4, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v4, v17, v0, s12, s13, v18, v19
+
+    WHT_SWZ_STAGE   v5, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v5, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v5, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v5, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v5, v17, v0, s12, s13, v18, v19
+
+    WHT_SWZ_STAGE   v6, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v6, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v6, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v6, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v6, v17, v0, s12, s13, v18, v19
+
+    WHT_SWZ_STAGE   v7, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v7, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v7, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v7, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v7, v17, v0, s12, s13, v18, v19
+
+    ; Stage 32: (v4 <-> v5) and (v6 <-> v7)
+    v_add_f32       v18, v4, v5
+    v_sub_f32       v19, v4, v5
+    v_mov_b32       v4,  v18
+    v_mov_b32       v5,  v19
+    v_add_f32       v18, v6, v7
+    v_sub_f32       v19, v6, v7
+    v_mov_b32       v6,  v18
+    v_mov_b32       v7,  v19
+
+    ; Stage 64: (v4 <-> v6) and (v5 <-> v7)
+    v_add_f32       v18, v4, v6
+    v_sub_f32       v19, v4, v6
+    v_mov_b32       v4,  v18
+    v_mov_b32       v6,  v19
+    v_add_f32       v18, v5, v7
+    v_sub_f32       v19, v5, v7
+    v_mov_b32       v5,  v18
+    v_mov_b32       v7,  v19
+
+    ; Normalize by 1/sqrt(128) = 0.0883883476f (0x3DB504F3)
+    s_mov_b32       s14, 0x3DB504F3
+    v_mul_f32       v4, s14, v4
+    v_mul_f32       v5, s14, v5
+    v_mul_f32       v6, s14, v6
+    v_mul_f32       v7, s14, v7
+
+    ; If pre_scale == 0, multiply by scale_f16 AFTER H128
+    s_cmp_eq_u32    s7, 0
+    s_cbranch_scc0  .Lwht128_store
+    v_mul_f32       v4, v4, v8
+    v_mul_f32       v5, v5, v9
+    v_mul_f32       v6, v6, v10
+    v_mul_f32       v7, v7, v11
+
+.Lwht128_store:
+    global_store_dword v1,  v4, s[4:5]
+    global_store_dword v2,  v5, s[4:5]
+    global_store_dword v3,  v6, s[4:5]
+    global_store_dword v12, v7, s[4:5]
+
+.Lwht128_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 11. exl3_trellis_gemv
+;     Real ExLlamaV3 [K_tiles, N_tiles, 16 * k_bits] uint16 tiled GEMV
+;     (K=2, K=3, K=4) with exact procedural MCG codebook (0xCBAC1FED,
+;     0x8FFF8FFF, 0x3B603B60) and zero LDS!
+;     Computes y_pre = x_rot @ Q_trellis.
+;     Full EXL3 linear:
+;       1. exl3_hadamard128_scale_f32(x, suh, x_rot, K_dim, pre_scale=1)
+;       2. exl3_trellis_gemv(trellis, x_rot, y_pre, K_tiles, N_tiles, k_bits)
+;       3. exl3_hadamard128_scale_f32(y_pre, svh, y, N_dim, pre_scale=0)
+;
+; User SGPRs (9):
+;   s[0:1] = trellis_ptr (uint16[K_tiles, N_tiles, 16 * k_bits])
+;   s[2:3] = x_rot_ptr   (FP32[K_dim])
+;   s[4:5] = y_pre_ptr   (FP32[N_dim])
+;   s6     = K_tiles     (K_dim / 16)
+;   s7     = N_tiles     (N_dim / 16)
+;   s8     = k_bits      (2, 3, or 4)
+; System SGPR: s9 = tgid_x (n_tile 0..N_tiles-1)
+; Grid: (N_tiles, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl exl3_trellis_gemv
+.p2align 8
+.type exl3_trellis_gemv,@function
+
+exl3_trellis_gemv:
+    s_cmp_lt_u32    s9, s7
+    s_cbranch_scc0  .Ltrellis_exit
+    s_cmp_eq_u32    s6, 0
+    s_cbranch_scc1  .Ltrellis_exit
+
+    ; tile_dwords = 8 * k_bits (16, 24, 32); tile_bytes = 32 * k_bits (64, 96, 128)
+    s_lshl_b32      s10, s8, 3                  ; tile_dwords
+    s_lshl_b32      s11, s8, 5                  ; tile_bytes
+    ; k_row_stride_bytes = N_tiles * tile_bytes
+    s_mul_i32       s12, s7, s11
+
+    ; Base pointer for n_tile = s9 at k_tile = 0: trellis_ptr + n_tile * tile_bytes
+    s_mul_i32       s13, s9, s11
+    s_add_u32       s0, s0, s13
+    s_addc_u32      s1, s1, 0
+
+    ; Official exl3_dq.cuh 2-dword offsets: v3=i2*4 (b/LO), v4=i0*4 (a/HI), v2=s2
+    EXL3_DQ_OFFSETS v4, v3, v2, v5, s8, s10
+
+    ; Per-lane row offsets in x_rot (r0 = (lane & 3) * 2):
+    ;   r3 = r0 + 9, r2 = r0 + 8, r1 = r0 + 1, r0 = r0
+    v_and_b32       v6, 3, v0
+    v_lshlrev_b32   v6, 1, v6                   ; r0
+    v_lshlrev_b32   v6, 2, v6                   ; r0 * 4 B
+    v_add_nc_u32    v7, 4,  v6                  ; (r0 + 1) * 4 B
+    v_add_nc_u32    v8, 32, v6                  ; (r0 + 8) * 4 B
+    v_add_nc_u32    v9, 36, v6                  ; (r0 + 9) * 4 B
+
+    ; MCG constants in SGPRs
+    s_mov_b32       s14, 0xCBAC1FED
+    s_mov_b32       s15, 0x8FFF8FFF
+    s_mov_b32       s16, 0x3B603B60
+
+    ; Accumulators for col c0 = lane>>2 and c1 = (lane>>2)+8
+    v_mov_b32       v16, 0                      ; acc_c0
+    v_mov_b32       v17, 0                      ; acc_c1
+
+    s_mov_b32       s17, 0                      ; k_tile = 0
+
+.Ltrellis_k_loop:
+    ; Load 2 uint32s of this lane's trellis slice (b=v10 LO, a=v11 HI)
+    global_load_dword v10, v3, s[0:1] slc       ; b = ptr[i2] (LO)
+    global_load_dword v11, v4, s[0:1] slc       ; a = ptr[i0] (HI)
+
+    ; Load 4 x_rot values for (r0, r1, r2, r3) (L1/L2 cached)
+    global_load_dword v18, v6, s[2:3]           ; x[r0]
+    global_load_dword v19, v7, s[2:3]           ; x[r1]
+    global_load_dword v20, v8, s[2:3]           ; x[r2]
+    global_load_dword v21, v9, s[2:3]           ; x[r3]
+    s_waitcnt       vmcnt(0)
+
+    ; Pre-align (a, b) right by s2: lo32 in v10, hi32 in v12
+    v_alignbit_b32  v10, v11, v10, v2           ; lo32 = ((a<<32)|b) >> s2
+    v_lshrrev_b32   v12, v2,  v11               ; hi32 = a >> s2
+
+    ; Running bit offset b = m * k_bits (0..28, always < 32!)
+    v_mov_b32       v13, 0
+
+    ; m=0 (w7): (r3, c1) -> v17
+    v_alignbit_b32  v14, v12, v10, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, s14, s15, s16, v22
+    v_fma_f32       v17, v15, v21, v17
+    v_add_nc_u32    v13, s8, v13
+
+    ; m=1 (w6): (r2, c1) -> v17
+    v_alignbit_b32  v14, v12, v10, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, s14, s15, s16, v22
+    v_fma_f32       v17, v15, v20, v17
+    v_add_nc_u32    v13, s8, v13
+
+    ; m=2 (w5): (r1, c1) -> v17
+    v_alignbit_b32  v14, v12, v10, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, s14, s15, s16, v22
+    v_fma_f32       v17, v15, v19, v17
+    v_add_nc_u32    v13, s8, v13
+
+    ; m=3 (w4): (r0, c1) -> v17
+    v_alignbit_b32  v14, v12, v10, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, s14, s15, s16, v22
+    v_fma_f32       v17, v15, v18, v17
+    v_add_nc_u32    v13, s8, v13
+
+    ; m=4 (w3): (r3, c0) -> v16
+    v_alignbit_b32  v14, v12, v10, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, s14, s15, s16, v22
+    v_fma_f32       v16, v15, v21, v16
+    v_add_nc_u32    v13, s8, v13
+
+    ; m=5 (w2): (r2, c0) -> v16
+    v_alignbit_b32  v14, v12, v10, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, s14, s15, s16, v22
+    v_fma_f32       v16, v15, v20, v16
+    v_add_nc_u32    v13, s8, v13
+
+    ; m=6 (w1): (r1, c0) -> v16
+    v_alignbit_b32  v14, v12, v10, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, s14, s15, s16, v22
+    v_fma_f32       v16, v15, v19, v16
+    v_add_nc_u32    v13, s8, v13
+
+    ; m=7 (w0): (r0, c0) -> v16
+    v_alignbit_b32  v14, v12, v10, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, s14, s15, s16, v22
+    v_fma_f32       v16, v15, v18, v16
+
+    ; Advance trellis_ptr by k_row_stride_bytes, x_rot_ptr by 64 B (16 floats)
+    s_add_u32       s0, s0, s12
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s2, s2, 64
+    s_addc_u32      s3, s3, 0
+
+    s_add_u32       s17, s17, 1
+    s_cmp_lt_u32    s17, s6
+    s_cbranch_scc1  .Ltrellis_k_loop
+
+    ; Reduce acc_c0 and acc_c1 across each 4-lane group (t%4 = 0..3)
+    ds_swizzle_b32  v22, v16 offset:0x041F
+    ds_swizzle_b32  v23, v17 offset:0x041F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    ds_swizzle_b32  v22, v16 offset:0x081F
+    ds_swizzle_b32  v23, v17 offset:0x081F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    ; Lanes with (v0 & 3) == 0 write y_pre[n_tile*16 + c0] and y_pre[n_tile*16 + c1]
+    v_and_b32       v22, 3, v0
+    v_cmp_eq_u32    vcc_lo, 0, v22
+    s_and_saveexec_b32 s18, vcc_lo
+    s_cbranch_execz .Ltrellis_exit
+
+    s_lshl_b32      s19, s9, 6                  ; n_tile * 16 * 4 B = n_tile * 64 B
+    s_add_u32       s4, s4, s19
+    s_addc_u32      s5, s5, 0
+
+    v_lshrrev_b32   v22, 2, v0                  ; c0 = lane >> 2 (0..7)
+    v_lshlrev_b32   v22, 2, v22                 ; c0 * 4 B
+    v_add_nc_u32    v23, 32, v22                ; (c0 + 8) * 4 B
+
+    global_store_dword v22, v16, s[4:5]
+    global_store_dword v23, v17, s[4:5]
+
+.Ltrellis_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 12. exl3_k4_embed_lookup
+;     Real model.llm.embed EXL3 K=4 row lookup -> pre-WHT FP32[D]
+;     (Follow with exl3_hadamard128_scale_f32(..., embed.svh, ..., pre_scale=0)
+;      to complete the 128-pt column Hadamard + svh scaling!)
+;
+; User SGPRs (8):
+;   s[0:1] = trellis_ptr (uint16[V_tiles, D_tiles, 64])
+;   s[2:3] = suh_ptr     (FP16[vocab_size])
+;   s[4:5] = out_pre_ptr (FP32[D])
+;   s6     = D_tiles     (D / 16, e.g. 144)
+;   s7     = token_id
+; System SGPR: s8 = tgid_x (d_tile 0..D_tiles-1)
+; Grid: (D_tiles, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl exl3_k4_embed_lookup
+.p2align 8
+.type exl3_k4_embed_lookup,@function
+
+exl3_k4_embed_lookup:
+    s_cmp_lt_u32    s8, s6
+    s_cbranch_scc0  .Lembk4_exit
+
+    ; v_tile = token_id >> 4, v_sub = token_id & 15
+    s_lshr_b32      s9, s7, 4                   ; v_tile
+    s_and_b32       s10, s7, 15                 ; v_sub
+
+    ; Which t%4 owns v_sub? target_t4 = (v_sub & 7) >> 1 (0..3)
+    s_and_b32       s11, s10, 7
+    s_lshr_b32      s11, s11, 1                 ; target_t4
+
+    ; Which e_row in {0,1,2,3} corresponds to v_sub?
+    ;   ro = (9, 8, 1, 0):
+    ;     bit3=1, bit0=1 (9) -> e=0
+    ;     bit3=1, bit0=0 (8) -> e=1
+    ;     bit3=0, bit0=1 (1) -> e=2
+    ;     bit3=0, bit0=0 (0) -> e=3
+    ;   So e_row = 3 - (((v_sub >> 3) << 1) | (v_sub & 1))
+    s_lshr_b32      s12, s10, 3
+    s_lshl_b32      s12, s12, 1
+    s_and_b32       s13, s10, 1
+    s_or_b32        s12, s12, s13
+    s_sub_u32       s12, 3, s12                 ; e_row (0..3)
+
+    ; Only the 8 lanes with (lane & 3) == target_t4 do work
+    v_and_b32       v1, 3, v0
+    v_cmp_eq_u32    vcc_lo, s11, v1
+    s_and_saveexec_b32 s13, vcc_lo
+    s_cbranch_execz .Lembk4_exit
+
+    ; Load suh[token_id] (FP16 -> FP32)
+    s_lshl_b32      s14, s7, 1                  ; token_id * 2 B
+    v_mov_b32       v2, s14
+    global_load_ushort v3, v2, s[2:3]
+
+    ; 64-bit byte offset of tile (v_tile, d_tile):
+    ;   tile_idx = v_tile * D_tiles + d_tile; byte_off = tile_idx * 128
+    s_mul_i32       s14, s9, s6                 ; low32(v_tile * D_tiles)
+    s_mul_hi_u32    s15, s9, s6                 ; hi32
+    s_add_u32       s14, s14, s8
+    s_addc_u32      s15, s15, 0
+    s_lshl_b64      s[14:15], s[14:15], 7       ; * 128 bytes
+    s_add_u32       s0, s0, s14
+    s_addc_u32      s1, s1, s15
+
+    ; Official exl3_dq.cuh K=4: b = ptr_u32[lane] (LO), a = ptr_u32[(lane+31)&31] (HI), s2 = 0
+    v_lshlrev_b32   v4, 2, v0                   ; lane * 4 B (b/LO)
+    v_add_nc_u32    v5, 31, v0
+    v_and_b32       v5, 31, v5
+    v_lshlrev_b32   v5, 2, v5                   ; ((lane + 31) & 31) * 4 B (a/HI)
+
+    global_load_dword v7, v4, s[0:1]            ; b (LO)
+    global_load_dword v9, v5, s[0:1]            ; a (HI)
+    s_waitcnt       vmcnt(0)
+
+    v_cvt_f32_f16   v3, v3                      ; suh_val
+
+    s_mov_b32       s16, 0xCBAC1FED
+    s_mov_b32       s17, 0x8FFF8FFF
+    s_mov_b32       s18, 0x3B603B60
+
+    ; c1 element (w7..w4): bit_off = e_row * 4
+    s_lshl_b32      s19, s12, 2
+    v_alignbit_b32  v10, v9, v7, s19
+    v_and_b32       v10, 0xFFFF, v10
+    DECODE_EXL3_MCG v12, v10, s16, s17, s18, v14
+    v_mul_f32       v12, v12, v3                ; * suh[token_id] -> c1
+
+    ; c0 element (w3..w0): bit_off = (e_row + 4) * 4 = e_row * 4 + 16
+    s_add_u32       s19, s19, 16
+    v_alignbit_b32  v10, v9, v7, s19
+    v_and_b32       v10, 0xFFFF, v10
+    DECODE_EXL3_MCG v11, v10, s16, s17, s18, v14
+    v_mul_f32       v11, v11, v3                ; * suh[token_id] -> c0
+
+    ; Store at out_pre[d_tile * 16 + c0] and out_pre[d_tile * 16 + c0 + 8]
+    s_lshl_b32      s20, s8, 6                  ; d_tile * 64 B
+    s_add_u32       s4, s4, s20
+    s_addc_u32      s5, s5, 0
+
+    v_lshrrev_b32   v13, 2, v0                  ; c0 = lane >> 2
+    v_lshlrev_b32   v13, 2, v13                 ; c0 * 4 B
+    v_add_nc_u32    v14, 32, v13                ; (c0 + 8) * 4 B
+
+    global_store_dword v13, v11, s[4:5]
+    global_store_dword v14, v12, s[4:5]
+
+.Lembk4_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 13. bf16_gemv_f32
+;     y[row] = sum_k bf16(W[row, k]) * x[k] + (has_bias ? bias[row] : 0)
+;     Used for MoE router (mlp.gate BF16[128, 2304] + F32[128] bias),
+;     attn_sink_proj (BF16[24, 2304]), and cross-pass controllers.
+;
+; User SGPRs (11):
+;   s[0:1] = w_bf16_ptr (BF16[N, K])
+;   s[2:3] = x_f32_ptr  (FP32[K])
+;   s[4:5] = bias_ptr   (FP32[N], ignored if s10 == 0)
+;   s[6:7] = y_f32_ptr  (FP32[N])
+;   s8     = K
+;   s9     = N
+;   s10    = has_bias   (1 = add bias[row], 0 = no bias)
+; System SGPR: s11 = tgid_x (row 0..N-1)
+; Grid: (N, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl bf16_gemv_f32
+.p2align 8
+.type bf16_gemv_f32,@function
+
+bf16_gemv_f32:
+    s_cmp_lt_u32    s11, s9
+    s_cbranch_scc0  .Lbf16g_exit
+
+    ; w_row_ptr = w_bf16_ptr + uint64(row) * K * 2
+    s_mul_i32       s12, s11, s8
+    s_mul_hi_u32    s13, s11, s8
+    s_lshl_b64      s[12:13], s[12:13], 1
+    s_add_u32       s0, s0, s12
+    s_addc_u32      s1, s1, s13
+
+    v_mov_b32       v4, 0                       ; acc
+    s_mov_b32       s14, 0                      ; k_base = 0
+
+.Lbf16g_loop:
+    v_add_nc_u32    v1, s14, v0
+    v_cmp_gt_u32    vcc_lo, s8, v1
+    s_and_saveexec_b32 s15, vcc_lo
+    s_cbranch_execz .Lbf16g_next
+
+    v_lshlrev_b32   v2, 1, v1                   ; k * 2 B (BF16)
+    v_lshlrev_b32   v3, 2, v1                   ; k * 4 B (FP32)
+    global_load_ushort v5, v2, s[0:1]
+    global_load_dword  v6, v3, s[2:3]
+    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v5, 16, v5                  ; BF16 -> FP32
+    v_fma_f32       v4, v5, v6, v4
+
+.Lbf16g_next:
+    s_or_b32        exec_lo, exec_lo, s15
+    s_add_u32       s14, s14, 32
+    s_cmp_lt_u32    s14, s8
+    s_cbranch_scc1  .Lbf16g_loop
+
+    WAVE32_REDUCE_ADD v4, v5
+
+    ; Lane 0 adds optional bias[row] and stores y[row]
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s16, vcc_lo
+    s_cbranch_execz .Lbf16g_exit
+
+    s_lshl_b32      s17, s11, 2                 ; row * 4 B
+    s_cmp_eq_u32    s10, 0
+    s_cbranch_scc1  .Lbf16g_store
+    s_load_dword    s18, s[4:5], s17
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v4, s18, v4
+
+.Lbf16g_store:
+    v_mov_b32       v1, s17
+    global_store_dword v1, v4, s[6:7]
+
+.Lbf16g_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 14. rmsnorm_bf16w_to_f16
+;     RMSNorm with native BF16[D] weights (directly from dense-00001.safetensors):
+;       y_f16[i] = fp16(x[i] * rsqrt(mean(x^2) + eps) * bf16_to_f32(w[i]))
+;     Also supports outputting FP32 when out_f32 != 0 (e.g. for EXL3 input)!
+;
+; User SGPRs (9):
+;   s[0:1] = x_ptr    (FP32[D])
+;   s[2:3] = w_ptr    (BF16[D])
+;   s[4:5] = y_ptr    (FP16[D] if out_f32==0, else FP32[D])
+;   s6     = D
+;   s7     = eps_bits (FP32 bits, e.g. 0x358637BD = 1e-6f)
+;   s8     = out_f32  (0 = store FP16, 1 = store FP32)
+; System SGPR: s9 = tgid_x (unused)
+; Grid: (1, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl rmsnorm_bf16w_to_f16
+.p2align 8
+.type rmsnorm_bf16w_to_f16,@function
+
+rmsnorm_bf16w_to_f16:
+    s_cmp_eq_u32    s6, 0
+    s_cbranch_scc1  .Lrmsbf_exit
+
+    v_mov_b32       v4, 0
+    s_mov_b32       s10, 0
+
+.Lrmsbf_sq_loop:
+    v_add_nc_u32    v1, s10, v0
+    v_cmp_gt_u32    vcc_lo, s6, v1
+    s_and_saveexec_b32 s11, vcc_lo
+    s_cbranch_execz .Lrmsbf_sq_next
+
+    v_lshlrev_b32   v2, 2, v1
+    global_load_dword v5, v2, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_fma_f32       v4, v5, v5, v4
+
+.Lrmsbf_sq_next:
+    s_or_b32        exec_lo, exec_lo, s11
+    s_add_u32       s10, s10, 32
+    s_cmp_lt_u32    s10, s6
+    s_cbranch_scc1  .Lrmsbf_sq_loop
+
+    WAVE32_REDUCE_ADD v4, v6
+
+    v_cvt_f32_u32   v6, s6
+    v_rcp_f32       v6, v6
+    v_fma_f32       v4, v4, v6, s7
+    v_rsq_f32       v4, v4                      ; inv_rms
+
+    s_mov_b32       s10, 0
+
+.Lrmsbf_out_loop:
+    v_add_nc_u32    v1, s10, v0
+    v_cmp_gt_u32    vcc_lo, s6, v1
+    s_and_saveexec_b32 s11, vcc_lo
+    s_cbranch_execz .Lrmsbf_out_next
+
+    v_lshlrev_b32   v2, 2, v1                   ; idx * 4 B
+    v_lshlrev_b32   v3, 1, v1                   ; idx * 2 B
+    global_load_dword  v5, v2, s[0:1]
+    global_load_ushort v6, v3, s[2:3]
+    s_waitcnt       vmcnt(0)
+
+    v_lshlrev_b32   v6, 16, v6                  ; BF16 -> FP32
+    v_mul_f32       v5, v5, v4
+    v_mul_f32       v5, v5, v6
+
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc0  .Lrmsbf_st32
+    v_cvt_f16_f32   v5, v5
+    global_store_short v3, v5, s[4:5]
+    s_branch        .Lrmsbf_out_next
+
+.Lrmsbf_st32:
+    global_store_dword v2, v5, s[4:5]
+
+.Lrmsbf_out_next:
+    s_or_b32        exec_lo, exec_lo, s11
+    s_add_u32       s10, s10, 32
+    s_cmp_lt_u32    s10, s6
+    s_cbranch_scc1  .Lrmsbf_out_loop
+
+.Lrmsbf_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 15. swiglu_softcap_f32
+;     g = gate_cap * tanh(gate / gate_cap)   [if gate_cap > 0]
+;     u = up_cap   * tanh(up   / up_cap)     [if up_cap > 0]
+;     y_f32[i] = silu(g) * u
+;     Matches Inkling-2-Mini config: mlp_gate_softcap=4.0, mlp_up_softcap=25.0.
+;
+; User SGPRs (9):
+;   s[0:1] = gate_ptr      (FP32[N])
+;   s[2:3] = up_ptr        (FP32[N])
+;   s[4:5] = y_ptr         (FP32[N])
+;   s6     = N
+;   s7     = gate_cap_bits (FP32, e.g. 0x40800000 = 4.0f, or 0 to disable)
+;   s8     = up_cap_bits   (FP32, e.g. 0x41C80000 = 25.0f, or 0 to disable)
+; System SGPR: s9 = tgid_x
+; Grid: ((N + 31) / 32, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl swiglu_softcap_f32
+.p2align 8
+.type swiglu_softcap_f32,@function
+
+swiglu_softcap_f32:
+    s_lshl_b32      s10, s9, 5
+    v_add_nc_u32    v1, s10, v0
+    v_cmp_gt_u32    vcc_lo, s6, v1
+    s_and_saveexec_b32 s11, vcc_lo
+    s_cbranch_execz .Lswisc_exit
+
+    v_lshlrev_b32   v2, 2, v1
+    global_load_dword v4, v2, s[0:1]            ; gate
+    global_load_dword v5, v2, s[2:3]            ; up
+    s_waitcnt       vmcnt(0)
+
+    s_mov_b32       s12, 0xC038AA3B             ; -2 * log2(e)
+    s_mov_b32       s13, 0x41200000             ; +10.0f
+    s_mov_b32       s14, 0xC1200000             ; -10.0f
+
+    ; Optional gate softcap: g = gate_cap * tanh(gate / gate_cap)
+    s_cmp_eq_u32    s7, 0
+    s_cbranch_scc1  .Lswisc_upcap
+    v_rcp_f32       v6, s7
+    v_mul_f32       v6, v4, v6
+    v_min_f32       v6, s13, v6
+    v_max_f32       v6, s14, v6
+    v_mul_f32       v6, s12, v6
+    v_exp_f32       v6, v6
+    v_sub_f32       v7, 1.0, v6
+    v_add_f32       v6, 1.0, v6
+    v_rcp_f32       v6, v6
+    v_mul_f32       v6, v7, v6
+    v_mul_f32       v4, s7, v6
+
+.Lswisc_upcap:
+    ; Optional up softcap: u = up_cap * tanh(up / up_cap)
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Lswisc_silu
+    v_rcp_f32       v6, s8
+    v_mul_f32       v6, v5, v6
+    v_min_f32       v6, s13, v6
+    v_max_f32       v6, s14, v6
+    v_mul_f32       v6, s12, v6
+    v_exp_f32       v6, v6
+    v_sub_f32       v7, 1.0, v6
+    v_add_f32       v6, 1.0, v6
+    v_rcp_f32       v6, v6
+    v_mul_f32       v6, v7, v6
+    v_mul_f32       v5, s8, v6
+
+.Lswisc_silu:
+    s_mov_b32       s15, 0xBFB8AA3B             ; -log2(e)
+    v_mul_f32       v6, s15, v4
+    v_exp_f32       v6, v6
+    v_add_f32       v6, 1.0, v6
+    v_rcp_f32       v6, v6
+    v_mul_f32       v6, v4, v6                  ; silu(g)
+    v_mul_f32       v6, v6, v5                  ; silu(g) * u
+    global_store_dword v2, v6, s[4:5]
+
+.Lswisc_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 16. logit_softcap_f32
+;     In-place softcapping: x[i] = cap * tanh(x[i] / cap)
+;     Matches Inkling-2-Mini config: final_logit_softcapping = 30.0 (0x41F00000).
+;
+; User SGPRs (4):
+;   s[0:1] = x_ptr    (FP32[N], in-place)
+;   s2     = N
+;   s3     = cap_bits (FP32, e.g. 0x41F00000 = 30.0f)
+; System SGPR: s4 = tgid_x
+; Grid: ((N + 31) / 32, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl logit_softcap_f32
+.p2align 8
+.type logit_softcap_f32,@function
+
+logit_softcap_f32:
+    s_lshl_b32      s5, s4, 5
+    v_add_nc_u32    v1, s5, v0
+    v_cmp_gt_u32    vcc_lo, s2, v1
+    s_and_saveexec_b32 s6, vcc_lo
+    s_cbranch_execz .Llogcap_exit
+
+    v_lshlrev_b32   v2, 2, v1
+    global_load_dword v4, v2, s[0:1]
+    s_waitcnt       vmcnt(0)
+
+    v_rcp_f32       v5, s3
+    v_mul_f32       v5, v4, v5
+    s_mov_b32       s7, 0x41200000              ; +10.0f
+    s_mov_b32       s8, 0xC1200000              ; -10.0f
+    v_min_f32       v5, s7, v5
+    v_max_f32       v5, s8, v5
+    s_mov_b32       s9, 0xC038AA3B              ; -2 * log2(e)
+    v_mul_f32       v5, s9, v5
+    v_exp_f32       v5, v5
+    v_sub_f32       v6, 1.0, v5
+    v_add_f32       v5, 1.0, v5
+    v_rcp_f32       v5, v5
+    v_mul_f32       v5, v6, v5
+    v_mul_f32       v5, s3, v5
+
+    global_store_dword v2, v5, s[0:1]
+
+.Llogcap_exit:
+    s_endpgm
+
+
+; ----------------------------------------------------------------------------
+; Macro: EXL3_TRELLIS_STEP8 — Official exl3_dq.cuh 2-dword (b=LO, a=HI) decode
+;        and FMA with x[r0..r3] into acc_c1 (v17) and acc_c0 (v16).
+;        Clobbers v1, v12, v13, v14, v15, v22 (NEVER touches b/a / Buf A/B!).
+; ----------------------------------------------------------------------------
+.macro EXL3_TRELLIS_STEP8 dw_b, dw_a, xr0, xr1, xr2, xr3, s2_v, s_kbits, s_mult, s_mask, s_xor
+    v_alignbit_b32  v1,  \dw_a, \dw_b, \s2_v    ; lo32 = ((a<<32)|b) >> s2
+    v_lshrrev_b32   v12, \s2_v, \dw_a           ; hi32 = a >> s2
+    v_mov_b32       v13, 0
+
+    ; m=0 (w7): (r3, c1) -> v17
+    v_alignbit_b32  v14, v12, v1, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, \s_mult, \s_mask, \s_xor, v22
+    v_fma_f32       v17, v15, \xr3, v17
+    v_add_nc_u32    v13, \s_kbits, v13
+
+    ; m=1 (w6): (r2, c1) -> v17
+    v_alignbit_b32  v14, v12, v1, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, \s_mult, \s_mask, \s_xor, v22
+    v_fma_f32       v17, v15, \xr2, v17
+    v_add_nc_u32    v13, \s_kbits, v13
+
+    ; m=2 (w5): (r1, c1) -> v17
+    v_alignbit_b32  v14, v12, v1, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, \s_mult, \s_mask, \s_xor, v22
+    v_fma_f32       v17, v15, \xr1, v17
+    v_add_nc_u32    v13, \s_kbits, v13
+
+    ; m=3 (w4): (r0, c1) -> v17
+    v_alignbit_b32  v14, v12, v1, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, \s_mult, \s_mask, \s_xor, v22
+    v_fma_f32       v17, v15, \xr0, v17
+    v_add_nc_u32    v13, \s_kbits, v13
+
+    ; m=4 (w3): (r3, c0) -> v16
+    v_alignbit_b32  v14, v12, v1, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, \s_mult, \s_mask, \s_xor, v22
+    v_fma_f32       v16, v15, \xr3, v16
+    v_add_nc_u32    v13, \s_kbits, v13
+
+    ; m=5 (w2): (r2, c0) -> v16
+    v_alignbit_b32  v14, v12, v1, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, \s_mult, \s_mask, \s_xor, v22
+    v_fma_f32       v16, v15, \xr2, v16
+    v_add_nc_u32    v13, \s_kbits, v13
+
+    ; m=6 (w1): (r1, c0) -> v16
+    v_alignbit_b32  v14, v12, v1, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, \s_mult, \s_mask, \s_xor, v22
+    v_fma_f32       v16, v15, \xr1, v16
+    v_add_nc_u32    v13, \s_kbits, v13
+
+    ; m=7 (w0): (r0, c0) -> v16
+    v_alignbit_b32  v14, v12, v1, v13
+    v_and_b32       v14, 0xFFFF, v14
+    DECODE_EXL3_MCG v15, v14, \s_mult, \s_mask, \s_xor, v22
+    v_fma_f32       v16, v15, \xr0, v16
+.endm
+
+
+; ============================================================================
+; 17. exl3_trellis_gemv_indirect
+;     Indirect Top-8 MoE EXL3 GEMV with 2x double-buffered slc streaming!
+;     Reads eid = router_idx[slot] and trellis_ptr = expert_ptrs[eid] on GPU
+;     so all 48 virtual layers can be submitted in ONE single PM4 IB!
+;     Uses <= 32 VGPRs for max Wave32 occupancy on gfx1033.
+;
+; User SGPRs (12):
+;   s[0:1] = expert_ptrs_va (uint64_t[128] GPU VAs to each expert's trellis)
+;   s[2:3] = router_idx_va  (uint32_t[8] selected expert IDs)
+;   s[4:5] = x_rot_va       (FP32[K_dim])
+;   s[6:7] = y_pre_va       (FP32[N_dim])
+;   s8     = K_tiles        (K_dim / 16)
+;   s9     = N_tiles        (N_dim / 16)
+;   s10    = k_bits         (2, 3, or 4)
+;   s11    = slot           (0..7)
+; System SGPR: s12 = tgid_x (n_tile 0..N_tiles-1)
+; Grid: (N_tiles, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl exl3_trellis_gemv_indirect
+.p2align 8
+.type exl3_trellis_gemv_indirect,@function
+
+exl3_trellis_gemv_indirect:
+    s_cmp_lt_u32    s12, s9
+    s_cbranch_scc0  .Ltind_exit
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Ltind_exit
+
+    ; Indirect lookup: eid = router_idx[slot]; trellis_ptr = expert_ptrs[eid]
+    s_lshl_b32      s13, s11, 2
+    s_load_dword    s14, s[2:3], s13
+    s_waitcnt       lgkmcnt(0)
+    s_lshl_b32      s14, s14, 3                 ; eid * 8 B
+    s_load_dwordx2  s[0:1], s[0:1], s14
+    s_waitcnt       lgkmcnt(0)                  ; s[0:1] = trellis_ptr
+
+    ; tile_dwords = 8 * k_bits; tile_bytes = 32 * k_bits
+    s_lshl_b32      s13, s10, 3                 ; tile_dwords
+    s_lshl_b32      s14, s10, 5                 ; tile_bytes
+    s_mul_i32       s15, s9, s14                ; k_row_stride_bytes = N_tiles * tile_bytes
+
+    ; Advance trellis_ptr to n_tile = s12
+    s_mul_i32       s16, s12, s14
+    s_add_u32       s0, s0, s16
+    s_addc_u32      s1, s1, 0
+
+    ; Official exl3_dq.cuh 2-dword offsets: v3=i2*4 (b/LO), v4=i0*4 (a/HI), v2=s2
+    EXL3_DQ_OFFSETS v4, v3, v2, v5, s10, s13
+
+    ; Per-lane x_rot offsets (r0 = (lane & 3) * 2)
+    v_and_b32       v6, 3, v0
+    v_lshlrev_b32   v6, 3, v6                   ; r0 * 4 B = (lane & 3) * 8 B
+    v_add_nc_u32    v7, 4,  v6                  ; (r0 + 1) * 4 B
+    v_add_nc_u32    v8, 32, v6                  ; (r0 + 8) * 4 B
+    v_add_nc_u32    v9, 36, v6                  ; (r0 + 9) * 4 B
+
+    s_mov_b32       s16, 0xCBAC1FED
+    s_mov_b32       s17, 0x8FFF8FFF
+    s_mov_b32       s18, 0x3B603B60
+
+    v_mov_b32       v16, 0                      ; acc_c0
+    v_mov_b32       v17, 0                      ; acc_c1
+
+    ; Prologue: prefetch k_tile = 0 into Buf A (v10=b, v11=a, v18..v21) — 6 VMEM loads!
+    global_load_dword v10, v3, s[0:1] slc
+    global_load_dword v11, v4, s[0:1] slc
+    global_load_dword v18, v6, s[4:5]
+    global_load_dword v19, v7, s[4:5]
+    global_load_dword v20, v8, s[4:5]
+    global_load_dword v21, v9, s[4:5]
+
+    s_mov_b32       s19, 1                      ; next k_tile = 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Ltind_tail_A
+
+.Ltind_pp_loop:
+    ; Issue next k_tile -> Buf B (v24=b, v25=a, v27..v30)
+    s_add_u32       s0, s0, s15
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+
+    global_load_dword v24, v3, s[0:1] slc
+    global_load_dword v25, v4, s[0:1] slc
+    global_load_dword v27, v6, s[4:5]
+    global_load_dword v28, v7, s[4:5]
+    global_load_dword v29, v8, s[4:5]
+    global_load_dword v30, v9, s[4:5]
+
+    ; Drain Buf A while Buf B streams
+    s_waitcnt       vmcnt(6)
+    EXL3_TRELLIS_STEP8 v10, v11, v18, v19, v20, v21, v2, s10, s16, s17, s18
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Ltind_tail_B
+
+    ; Issue next k_tile -> Buf A (v10=b, v11=a, v18..v21)
+    s_add_u32       s0, s0, s15
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+
+    global_load_dword v10, v3, s[0:1] slc
+    global_load_dword v11, v4, s[0:1] slc
+    global_load_dword v18, v6, s[4:5]
+    global_load_dword v19, v7, s[4:5]
+    global_load_dword v20, v8, s[4:5]
+    global_load_dword v21, v9, s[4:5]
+
+    ; Drain Buf B while Buf A streams
+    s_waitcnt       vmcnt(6)
+    EXL3_TRELLIS_STEP8 v24, v25, v27, v28, v29, v30, v2, s10, s16, s17, s18
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc1  .Ltind_pp_loop
+
+.Ltind_tail_A:
+    s_waitcnt       vmcnt(0)
+    EXL3_TRELLIS_STEP8 v10, v11, v18, v19, v20, v21, v2, s10, s16, s17, s18
+    s_branch        .Ltind_reduce
+
+.Ltind_tail_B:
+    s_waitcnt       vmcnt(0)
+    EXL3_TRELLIS_STEP8 v24, v25, v27, v28, v29, v30, v2, s10, s16, s17, s18
+
+.Ltind_reduce:
+
+    ; 4-lane reduction across t%4 = 0..3
+    ds_swizzle_b32  v22, v16 offset:0x041F
+    ds_swizzle_b32  v23, v17 offset:0x041F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    ds_swizzle_b32  v22, v16 offset:0x081F
+    ds_swizzle_b32  v23, v17 offset:0x081F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    v_and_b32       v22, 3, v0
+    v_cmp_eq_u32    vcc_lo, 0, v22
+    s_and_saveexec_b32 s20, vcc_lo
+    s_cbranch_execz .Ltind_exit
+
+    s_lshl_b32      s21, s12, 6                 ; n_tile * 64 B
+    s_add_u32       s6, s6, s21
+    s_addc_u32      s7, s7, 0
+
+    v_lshrrev_b32   v22, 2, v0                  ; c0 = lane >> 2
+    v_lshlrev_b32   v22, 2, v22                 ; c0 * 4 B
+    v_add_nc_u32    v23, 32, v22                ; (c0 + 8) * 4 B
+
+    global_store_dword v22, v16, s[6:7]
+    global_store_dword v23, v17, s[6:7]
+
+.Ltind_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 18. exl3_hadamard128_scale_indirect
+;     Indirect in-register 128-pt WHT + per-expert FP16 suh/svh scale!
+;     Reads eid = router_idx[slot] and scale_ptr = scale_ptrs[eid] on GPU.
+;
+; User SGPRs (11):
+;   s[0:1] = x_ptr          (FP32[D])
+;   s[2:3] = scale_ptrs_va  (uint64_t[128] GPU VAs to each expert's suh/svh)
+;   s[4:5] = y_ptr          (FP32[D], may alias x_ptr)
+;   s[6:7] = router_idx_va  (uint32_t[8])
+;   s8     = D              (multiple of 128)
+;   s9     = pre_scale      (1 = input H128(x*suh), 0 = output H128(x)*svh)
+;   s10    = slot           (0..7)
+; System SGPR: s11 = tgid_x (128-element block index, 0..D/128-1)
+; Grid: (D / 128, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl exl3_hadamard128_scale_indirect
+.p2align 8
+.type exl3_hadamard128_scale_indirect,@function
+
+exl3_hadamard128_scale_indirect:
+    s_lshr_b32      s12, s8, 7
+    s_cmp_lt_u32    s11, s12
+    s_cbranch_scc0  .Lwhtind_exit
+
+    ; Indirect lookup: eid = router_idx[slot]; scale_ptr = scale_ptrs[eid]
+    s_lshl_b32      s13, s10, 2
+    s_load_dword    s14, s[6:7], s13
+    s_waitcnt       lgkmcnt(0)
+    s_lshl_b32      s14, s14, 3
+    s_load_dwordx2  s[2:3], s[2:3], s14
+    s_waitcnt       lgkmcnt(0)
+
+    s_lshl_b32      s13, s11, 9                 ; block * 512 B
+    s_add_u32       s0, s0, s13
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, s13
+    s_addc_u32      s5, s5, 0
+    s_lshl_b32      s14, s11, 8                 ; block * 256 B
+    s_add_u32       s2, s2, s14
+    s_addc_u32      s3, s3, 0
+
+    v_lshlrev_b32   v1, 2, v0
+    v_add_nc_u32    v2, 128, v1
+    v_add_nc_u32    v3, 256, v1
+    v_add_nc_u32    v12, 384, v1
+
+    global_load_dword v4, v1,  s[0:1]
+    global_load_dword v5, v2,  s[0:1]
+    global_load_dword v6, v3,  s[0:1]
+    global_load_dword v7, v12, s[0:1]
+
+    v_lshlrev_b32   v13, 1, v0
+    v_add_nc_u32    v14, 64,  v13
+    v_add_nc_u32    v15, 128, v13
+    v_add_nc_u32    v16, 192, v13
+
+    global_load_ushort v8,  v13, s[2:3]
+    global_load_ushort v9,  v14, s[2:3]
+    global_load_ushort v10, v15, s[2:3]
+    global_load_ushort v11, v16, s[2:3]
+    s_waitcnt       vmcnt(0)
+
+    v_cvt_f32_f16   v8,  v8
+    v_cvt_f32_f16   v9,  v9
+    v_cvt_f32_f16   v10, v10
+    v_cvt_f32_f16   v11, v11
+
+    s_cmp_eq_u32    s9, 0
+    s_cbranch_scc1  .Lwhtind_transform
+    v_mul_f32       v4, v4, v8
+    v_mul_f32       v5, v5, v9
+    v_mul_f32       v6, v6, v10
+    v_mul_f32       v7, v7, v11
+
+.Lwhtind_transform:
+    s_mov_b32       s15, 0x76543210
+    s_mov_b32       s16, 0xFEDCBA98
+
+    WHT_SWZ_STAGE   v4, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v4, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v4, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v4, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v4, v17, v0, s15, s16, v18, v19
+
+    WHT_SWZ_STAGE   v5, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v5, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v5, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v5, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v5, v17, v0, s15, s16, v18, v19
+
+    WHT_SWZ_STAGE   v6, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v6, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v6, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v6, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v6, v17, v0, s15, s16, v18, v19
+
+    WHT_SWZ_STAGE   v7, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v7, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v7, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v7, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v7, v17, v0, s15, s16, v18, v19
+
+    v_add_f32       v18, v4, v5
+    v_sub_f32       v19, v4, v5
+    v_mov_b32       v4,  v18
+    v_mov_b32       v5,  v19
+    v_add_f32       v18, v6, v7
+    v_sub_f32       v19, v6, v7
+    v_mov_b32       v6,  v18
+    v_mov_b32       v7,  v19
+
+    v_add_f32       v18, v4, v6
+    v_sub_f32       v19, v4, v6
+    v_mov_b32       v4,  v18
+    v_mov_b32       v6,  v19
+    v_add_f32       v18, v5, v7
+    v_sub_f32       v19, v5, v7
+    v_mov_b32       v5,  v18
+    v_mov_b32       v7,  v19
+
+    s_mov_b32       s17, 0x3DB504F3
+    v_mul_f32       v4, s17, v4
+    v_mul_f32       v5, s17, v5
+    v_mul_f32       v6, s17, v6
+    v_mul_f32       v7, s17, v7
+
+    s_cmp_eq_u32    s9, 0
+    s_cbranch_scc0  .Lwhtind_store
+    v_mul_f32       v4, v4, v8
+    v_mul_f32       v5, v5, v9
+    v_mul_f32       v6, v6, v10
+    v_mul_f32       v7, v7, v11
+
+.Lwhtind_store:
+    global_store_dword v1,  v4, s[4:5]
+    global_store_dword v2,  v5, s[4:5]
+    global_store_dword v3,  v6, s[4:5]
+    global_store_dword v12, v7, s[4:5]
+
+.Lwhtind_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 19. exl3_trellis_gemv_top8
+;     Batched ALL-8-EXPERTS EXL3 GEMV in ONE dispatch: grid=(N_tiles, 8, 1)!
+;     - tgid_y (s13) = slot (0..7), launching 8x waves simultaneously across
+;       all 8 CUs (576 waves for N=1152, 1152 waves for N=2304) and eliminating
+;       8x separate dispatches + 8x CS_PARTIAL_FLUSH/ACQUIRE_MEM barriers!
+;     - Supports BOTH indirect router_idx[slot] -> expert_ptrs[eid] (when
+;       router_idx_va != 0) AND direct expert_ptrs[slot] (when router_idx_va == 0,
+;       e.g. LRU-staged 8-slot pointer table!).
+;     - Uses dwordx2 x_rot loads (5 VMEM loads/K-tile instead of 7) + true
+;       ping-pong double-buffering (vmcnt(5)), <= 32 VGPRs!
+;
+; User SGPRs (12):
+;   s[0:1] = expert_ptrs_va (uint64_t[128] if router_idx!=0, else uint64_t[8])
+;   s[2:3] = router_idx_va  (uint32_t[8], or 0 for direct slot indexing)
+;   s[4:5] = x_rot_va       (FP32[K] if x_stride==0, else FP32[8, K])
+;   s[6:7] = y_pre_va       (FP32[8, N], slot writes at y_pre + slot*N*4)
+;   s8     = K_tiles        (K_dim / 16)
+;   s9     = N_tiles        (N_dim / 16)
+;   s10    = k_bits         (2, 3, or 4)
+;   s11    = x_stride_elems (0 for broadcast gate/up, K_dim for down_proj)
+; System SGPRs (grid_y=8 > 1):
+;   s12    = tgid_x         (n_tile 0..N_tiles-1)
+;   s13    = tgid_y         (slot 0..7)
+; Grid: (N_tiles, 8, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl exl3_trellis_gemv_top8
+.p2align 8
+.type exl3_trellis_gemv_top8,@function
+
+exl3_trellis_gemv_top8:
+    s_cmp_lt_u32    s12, s9
+    s_cbranch_scc0  .Ltop8_exit
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Ltop8_exit
+
+    ; Determine expert index: eid = (router_idx_va != 0) ? router_idx[slot] : slot
+    s_or_b32        s14, s2, s3
+    s_cmp_eq_u32    s14, 0
+    s_cbranch_scc1  .Ltop8_direct_slot
+
+    s_lshl_b32      s14, s13, 2                 ; slot * 4 B
+    s_load_dword    s14, s[2:3], s14            ; eid = router_idx[slot]
+    s_waitcnt       lgkmcnt(0)
+    s_branch        .Ltop8_load_ptr
+
+.Ltop8_direct_slot:
+    s_mov_b32       s14, s13                    ; eid = slot
+
+.Ltop8_load_ptr:
+    s_lshl_b32      s14, s14, 3                 ; eid * 8 B
+    s_load_dwordx2  s[0:1], s[0:1], s14         ; s[0:1] = trellis_ptr
+    s_waitcnt       lgkmcnt(0)
+
+    ; Advance x_rot_va by slot * x_stride_elems * 4 B
+    s_mul_i32       s14, s13, s11
+    s_lshl_b32      s14, s14, 2
+    s_add_u32       s4, s4, s14
+    s_addc_u32      s5, s5, 0
+
+    ; Advance y_pre_va by slot * (N_tiles * 16) * 4 B = slot * N_tiles * 64 B
+    s_mul_i32       s14, s13, s9
+    s_lshl_b32      s14, s14, 6
+    s_add_u32       s6, s6, s14
+    s_addc_u32      s7, s7, 0
+
+    ; tile_dwords = 8 * k_bits; tile_bytes = 32 * k_bits; k_stride = N_tiles * tile_bytes
+    s_lshl_b32      s14, s10, 3                 ; tile_dwords
+    s_lshl_b32      s15, s10, 5                 ; tile_bytes
+    s_mul_i32       s20, s9, s15                ; k_row_stride_bytes
+
+    ; Advance trellis_ptr to n_tile = s12
+    s_mul_i32       s16, s12, s15
+    s_add_u32       s0, s0, s16
+    s_addc_u32      s1, s1, 0
+
+    ; Official exl3_dq.cuh 2-dword offsets: v3=i2*4 (b/LO), v4=i0*4 (a/HI), v2=s2
+    EXL3_DQ_OFFSETS v4, v3, v2, v5, s10, s14
+
+    ; Per-lane dwordx2 x_rot offsets: (r0, r1) at (lane&3)*8 B, (r2, r3) at +32 B
+    v_and_b32       v6, 3, v0
+    v_lshlrev_b32   v6, 3, v6                   ; r0 * 4 B (8-byte aligned!)
+    v_add_nc_u32    v8, 32, v6                  ; (r0 + 8) * 4 B (8-byte aligned!)
+
+    s_mov_b32       s16, 0xCBAC1FED
+    s_mov_b32       s17, 0x8FFF8FFF
+    s_mov_b32       s18, 0x3B603B60
+
+    v_mov_b32       v16, 0                      ; acc_c0
+    v_mov_b32       v17, 0                      ; acc_c1
+
+    ; Prologue: prefetch k_tile = 0 into Buf A (v10=b, v11=a, v18..v21) — 4 VMEM loads!
+    global_load_dword   v10,      v3, s[0:1] slc
+    global_load_dword   v11,      v4, s[0:1] slc
+    global_load_dwordx2 v[18:19], v6, s[4:5]
+    global_load_dwordx2 v[20:21], v8, s[4:5]
+
+    s_mov_b32       s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Ltop8_tail_A
+
+.Ltop8_pp_loop:
+    ; Issue next k_tile -> Buf B (v24=b, v25=a, v27..v30) — 4 VMEM loads!
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+
+    global_load_dword   v24,      v3, s[0:1] slc
+    global_load_dword   v25,      v4, s[0:1] slc
+    global_load_dwordx2 v[27:28], v6, s[4:5]
+    global_load_dwordx2 v[29:30], v8, s[4:5]
+
+    ; Drain Buf A while Buf B streams
+    s_waitcnt       vmcnt(4)
+    EXL3_TRELLIS_STEP8 v10, v11, v18, v19, v20, v21, v2, s10, s16, s17, s18
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Ltop8_tail_B
+
+    ; Issue next k_tile -> Buf A (v10=b, v11=a, v18..v21)
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+
+    global_load_dword   v10,      v3, s[0:1] slc
+    global_load_dword   v11,      v4, s[0:1] slc
+    global_load_dwordx2 v[18:19], v6, s[4:5]
+    global_load_dwordx2 v[20:21], v8, s[4:5]
+
+    ; Drain Buf B while Buf A streams
+    s_waitcnt       vmcnt(4)
+    EXL3_TRELLIS_STEP8 v24, v25, v27, v28, v29, v30, v2, s10, s16, s17, s18
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc1  .Ltop8_pp_loop
+
+.Ltop8_tail_A:
+    s_waitcnt       vmcnt(0)
+    EXL3_TRELLIS_STEP8 v10, v11, v18, v19, v20, v21, v2, s10, s16, s17, s18
+    s_branch        .Ltop8_reduce
+
+.Ltop8_tail_B:
+    s_waitcnt       vmcnt(0)
+    EXL3_TRELLIS_STEP8 v24, v25, v27, v28, v29, v30, v2, s10, s16, s17, s18
+
+.Ltop8_reduce:
+    ds_swizzle_b32  v22, v16 offset:0x041F
+    ds_swizzle_b32  v23, v17 offset:0x041F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    ds_swizzle_b32  v22, v16 offset:0x081F
+    ds_swizzle_b32  v23, v17 offset:0x081F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    v_and_b32       v22, 3, v0
+    v_cmp_eq_u32    vcc_lo, 0, v22
+    s_and_saveexec_b32 s21, vcc_lo
+    s_cbranch_execz .Ltop8_exit
+
+    s_lshl_b32      s22, s12, 6                 ; n_tile * 64 B
+    s_add_u32       s6, s6, s22
+    s_addc_u32      s7, s7, 0
+
+    v_lshrrev_b32   v22, 2, v0                  ; c0 = lane >> 2
+    v_lshlrev_b32   v22, 2, v22
+    v_add_nc_u32    v23, 32, v22
+
+    global_store_dword v22, v16, s[6:7]
+    global_store_dword v23, v17, s[6:7]
+
+.Ltop8_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 20. exl3_hadamard128_scale_top8
+;     Batched ALL-8-EXPERTS in-register 128-pt WHT + FP16 suh/svh scale!
+;     grid = (D / 128, 8, 1), block = (32, 1, 1), LDS = 0 B.
+;
+; User SGPRs (11):
+;   s[0:1] = x_ptr          (FP32[D] if x_stride==0, else FP32[8, D])
+;   s[2:3] = scale_ptrs_va  (uint64_t[128] if router_idx!=0, else uint64_t[8])
+;   s[4:5] = y_ptr          (FP32[8, D], slot writes at y_ptr + slot*D*4)
+;   s[6:7] = router_idx_va  (uint32_t[8], or 0 for direct slot indexing)
+;   s8     = D              (multiple of 128)
+;   s9     = pre_scale      (1 = input H128(x*suh), 0 = output H128(x)*svh)
+;   s10    = x_stride_elems (0 = broadcast, D = [8, D])
+; System SGPRs (grid_y=8 > 1):
+;   s11    = tgid_x         (128-element block 0..D/128-1)
+;   s12    = tgid_y         (slot 0..7)
+; Grid: (D / 128, 8, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl exl3_hadamard128_scale_top8
+.p2align 8
+.type exl3_hadamard128_scale_top8,@function
+
+exl3_hadamard128_scale_top8:
+    s_lshr_b32      s13, s8, 7
+    s_cmp_lt_u32    s11, s13
+    s_cbranch_scc0  .Lwht8_exit
+
+    s_or_b32        s14, s6, s7
+    s_cmp_eq_u32    s14, 0
+    s_cbranch_scc1  .Lwht8_direct
+    s_lshl_b32      s14, s12, 2
+    s_load_dword    s14, s[6:7], s14
+    s_waitcnt       lgkmcnt(0)
+    s_branch        .Lwht8_load_sc
+.Lwht8_direct:
+    s_mov_b32       s14, s12
+.Lwht8_load_sc:
+    s_lshl_b32      s14, s14, 3
+    s_load_dwordx2  s[2:3], s[2:3], s14
+    s_waitcnt       lgkmcnt(0)
+
+    ; Advance x_ptr by slot * x_stride_elems * 4 B, y_ptr by slot * D * 4 B
+    s_mul_i32       s14, s12, s10
+    s_lshl_b32      s14, s14, 2
+    s_add_u32       s0, s0, s14
+    s_addc_u32      s1, s1, 0
+
+    s_mul_i32       s14, s12, s8
+    s_lshl_b32      s14, s14, 2
+    s_add_u32       s4, s4, s14
+    s_addc_u32      s5, s5, 0
+
+    ; Block offsets
+    s_lshl_b32      s13, s11, 9                 ; block * 512 B
+    s_add_u32       s0, s0, s13
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, s13
+    s_addc_u32      s5, s5, 0
+    s_lshl_b32      s14, s11, 8                 ; block * 256 B
+    s_add_u32       s2, s2, s14
+    s_addc_u32      s3, s3, 0
+
+    v_lshlrev_b32   v1, 2, v0
+    v_add_nc_u32    v2, 128, v1
+    v_add_nc_u32    v3, 256, v1
+    v_add_nc_u32    v12, 384, v1
+
+    global_load_dword v4, v1,  s[0:1]
+    global_load_dword v5, v2,  s[0:1]
+    global_load_dword v6, v3,  s[0:1]
+    global_load_dword v7, v12, s[0:1]
+
+    v_lshlrev_b32   v13, 1, v0
+    v_add_nc_u32    v14, 64,  v13
+    v_add_nc_u32    v15, 128, v13
+    v_add_nc_u32    v16, 192, v13
+
+    global_load_ushort v8,  v13, s[2:3]
+    global_load_ushort v9,  v14, s[2:3]
+    global_load_ushort v10, v15, s[2:3]
+    global_load_ushort v11, v16, s[2:3]
+    s_waitcnt       vmcnt(0)
+
+    v_cvt_f32_f16   v8,  v8
+    v_cvt_f32_f16   v9,  v9
+    v_cvt_f32_f16   v10, v10
+    v_cvt_f32_f16   v11, v11
+
+    s_cmp_eq_u32    s9, 0
+    s_cbranch_scc1  .Lwht8_transform
+    v_mul_f32       v4, v4, v8
+    v_mul_f32       v5, v5, v9
+    v_mul_f32       v6, v6, v10
+    v_mul_f32       v7, v7, v11
+
+.Lwht8_transform:
+    s_mov_b32       s15, 0x76543210
+    s_mov_b32       s16, 0xFEDCBA98
+
+    WHT_SWZ_STAGE   v4, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v4, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v4, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v4, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v4, v17, v0, s15, s16, v18, v19
+
+    WHT_SWZ_STAGE   v5, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v5, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v5, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v5, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v5, v17, v0, s15, s16, v18, v19
+
+    WHT_SWZ_STAGE   v6, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v6, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v6, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v6, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v6, v17, v0, s15, s16, v18, v19
+
+    WHT_SWZ_STAGE   v7, v17, v0, 0, 0x041F, v18, v19
+    WHT_SWZ_STAGE   v7, v17, v0, 1, 0x081F, v18, v19
+    WHT_SWZ_STAGE   v7, v17, v0, 2, 0x101F, v18, v19
+    WHT_SWZ_STAGE   v7, v17, v0, 3, 0x201F, v18, v19
+    WHT_HALF_STAGE  v7, v17, v0, s15, s16, v18, v19
+
+    v_add_f32       v18, v4, v5
+    v_sub_f32       v19, v4, v5
+    v_mov_b32       v4,  v18
+    v_mov_b32       v5,  v19
+    v_add_f32       v18, v6, v7
+    v_sub_f32       v19, v6, v7
+    v_mov_b32       v6,  v18
+    v_mov_b32       v7,  v19
+
+    v_add_f32       v18, v4, v6
+    v_sub_f32       v19, v4, v6
+    v_mov_b32       v4,  v18
+    v_mov_b32       v6,  v19
+    v_add_f32       v18, v5, v7
+    v_sub_f32       v19, v5, v7
+    v_mov_b32       v5,  v18
+    v_mov_b32       v7,  v19
+
+    s_mov_b32       s17, 0x3DB504F3
+    v_mul_f32       v4, s17, v4
+    v_mul_f32       v5, s17, v5
+    v_mul_f32       v6, s17, v6
+    v_mul_f32       v7, s17, v7
+
+    s_cmp_eq_u32    s9, 0
+    s_cbranch_scc0  .Lwht8_store
+    v_mul_f32       v4, v4, v8
+    v_mul_f32       v5, v5, v9
+    v_mul_f32       v6, v6, v10
+    v_mul_f32       v7, v7, v11
+
+.Lwht8_store:
+    global_store_dword v1,  v4, s[4:5]
+    global_store_dword v2,  v5, s[4:5]
+    global_store_dword v3,  v6, s[4:5]
+    global_store_dword v12, v7, s[4:5]
+
+.Lwht8_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 21. moe_weighted_reduce8_f32
+;     Reduces all 8 expert outputs exp_outs[8, D] weighted by router_w[8]
+;     into acc[D] in ONE single dispatch!
+;       acc[i] = (add_to_acc ? acc[i] : 0) + sum_{s=0}^{7} router_w[s] * exp_outs[s, i]
+;
+; User SGPRs (8):
+;   s[0:1] = acc_ptr      (FP32[D])
+;   s[2:3] = exp_outs_ptr (FP32[8, D])
+;   s[4:5] = router_w_ptr (FP32[8])
+;   s6     = D            (2304)
+;   s7     = add_to_acc   (1 = acc += sum, 0 = acc = sum)
+; System SGPR: s8 = tgid_x
+; Grid: ((D + 31) / 32, 1, 1), Block: (32, 1, 1), LDS: 0 B
+; ============================================================================
+.globl moe_weighted_reduce8_f32
+.p2align 8
+.type moe_weighted_reduce8_f32,@function
+
+moe_weighted_reduce8_f32:
+    s_lshl_b32      s9, s8, 5
+    v_add_nc_u32    v1, s9, v0
+    v_cmp_gt_u32    vcc_lo, s6, v1
+    s_and_saveexec_b32 s10, vcc_lo
+    s_cbranch_execz .Lred8_exit
+
+    ; Load all 8 router weights via SMEM into s[12:15] and s[16:19]
+    s_load_dwordx4  s[12:15], s[4:5], 0
+    s_load_dwordx4  s[16:19], s[4:5], 16
+
+    s_lshl_b32      s11, s6, 2                  ; stride = D * 4 B
+    v_lshlrev_b32   v2, 2, v1                   ; i * 4 B
+
+    ; Issue all 8 expert element loads in parallel
+    global_load_dword v4, v2, s[2:3]            ; slot 0
+    v_add_nc_u32    v3, s11, v2
+    global_load_dword v5, v3, s[2:3]            ; slot 1
+    v_add_nc_u32    v3, s11, v3
+    global_load_dword v6, v3, s[2:3]            ; slot 2
+    v_add_nc_u32    v3, s11, v3
+    global_load_dword v7, v3, s[2:3]            ; slot 3
+    v_add_nc_u32    v3, s11, v3
+    global_load_dword v8, v3, s[2:3]            ; slot 4
+    v_add_nc_u32    v3, s11, v3
+    global_load_dword v9, v3, s[2:3]            ; slot 5
+    v_add_nc_u32    v3, s11, v3
+    global_load_dword v10, v3, s[2:3]           ; slot 6
+    v_add_nc_u32    v3, s11, v3
+    global_load_dword v11, v3, s[2:3]           ; slot 7
+
+    v_mov_b32       v12, 0
+    s_cmp_eq_u32    s7, 0
+    s_cbranch_scc1  .Lred8_wait
+    global_load_dword v12, v2, s[0:1]           ; existing acc[i]
+
+.Lred8_wait:
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+
+    v_fma_f32       v12, s12, v4,  v12
+    v_fma_f32       v12, s13, v5,  v12
+    v_fma_f32       v12, s14, v6,  v12
+    v_fma_f32       v12, s15, v7,  v12
+    v_fma_f32       v12, s16, v8,  v12
+    v_fma_f32       v12, s17, v9,  v12
+    v_fma_f32       v12, s18, v10, v12
+    v_fma_f32       v12, s19, v11, v12
+
+    global_store_dword v2, v12, s[0:1]
+
+.Lred8_exit:
+    s_endpgm
+
+
+; ----------------------------------------------------------------------------
+; Macro: DECODE_EXL3_MCG_F16 — Exact MCG codebook directly into FP16 (4 VALU!)
+;   dst.lo = f16(lo) + f16(hi) via native RDNA 2 op_sel:[0,1,0]
+; ----------------------------------------------------------------------------
+.macro DECODE_EXL3_MCG_F16 dst, cw, s_mult, s_mask, s_xor
+    v_mul_lo_u32    \dst, \cw, \s_mult
+    v_and_b32       \dst, \s_mask, \dst
+    v_xor_b32       \dst, \s_xor, \dst
+    v_pk_add_f16    \dst, \dst, \dst op_sel:[0,1]
+.endm
+
+; ----------------------------------------------------------------------------
+; Macro: EXL3_TRELLIS_STEP8_PK — Official exl3_dq.cuh 2-dword (b=LO, a=HI) +
+;        Packed FP16 MCG + v_dot2_f32_f16 (<=32 VGPRs)
+;   Clobbers v1, v12, v13, v14, v15, v22, v23, v31 (NEVER touches Buf A/B!).
+; ----------------------------------------------------------------------------
+.macro EXL3_TRELLIS_STEP8_PK dw_b, dw_a, xr0, xr1, xr2, xr3, s2_v, s_kbits, s_mult, s_mask, s_xor
+    v_alignbit_b32      v1,  \dw_a, \dw_b, \s2_v    ; lo32 = ((a<<32)|b) >> s2
+    v_lshrrev_b32       v12, \s2_v, \dw_a           ; hi32 = a >> s2
+    v_cvt_pkrtz_f16_f32 v31, \xr3, \xr2             ; lo=xr3, hi=xr2
+    v_cvt_pkrtz_f16_f32 v22, \xr1, \xr0             ; lo=xr1, hi=xr0
+    v_mov_b32           v13, 0
+
+    ; m=0 (r3, c1) & m=1 (r2, c1) -> v_dot2_f32_f16 into v17
+    v_alignbit_b32      v14, v12, v1, v13
+    v_and_b32           v14, 0xFFFF, v14
+    DECODE_EXL3_MCG_F16 v15, v14, \s_mult, \s_mask, \s_xor
+    v_add_nc_u32        v13, \s_kbits, v13
+
+    v_alignbit_b32      v14, v12, v1, v13
+    v_and_b32           v14, 0xFFFF, v14
+    DECODE_EXL3_MCG_F16 v23, v14, \s_mult, \s_mask, \s_xor
+    v_add_nc_u32        v13, \s_kbits, v13
+
+    v_pack_b32_f16      v15, v15, v23
+    v_dot2_f32_f16      v17, v15, v31, v17
+
+    ; m=2 (r1, c1) & m=3 (r0, c1) -> v_dot2_f32_f16 into v17
+    v_alignbit_b32      v14, v12, v1, v13
+    v_and_b32           v14, 0xFFFF, v14
+    DECODE_EXL3_MCG_F16 v15, v14, \s_mult, \s_mask, \s_xor
+    v_add_nc_u32        v13, \s_kbits, v13
+
+    v_alignbit_b32      v14, v12, v1, v13
+    v_and_b32           v14, 0xFFFF, v14
+    DECODE_EXL3_MCG_F16 v23, v14, \s_mult, \s_mask, \s_xor
+    v_add_nc_u32        v13, \s_kbits, v13
+
+    v_pack_b32_f16      v15, v15, v23
+    v_dot2_f32_f16      v17, v15, v22, v17
+
+    ; m=4 (r3, c0) & m=5 (r2, c0) -> v_dot2_f32_f16 into v16
+    v_alignbit_b32      v14, v12, v1, v13
+    v_and_b32           v14, 0xFFFF, v14
+    DECODE_EXL3_MCG_F16 v15, v14, \s_mult, \s_mask, \s_xor
+    v_add_nc_u32        v13, \s_kbits, v13
+
+    v_alignbit_b32      v14, v12, v1, v13
+    v_and_b32           v14, 0xFFFF, v14
+    DECODE_EXL3_MCG_F16 v23, v14, \s_mult, \s_mask, \s_xor
+    v_add_nc_u32        v13, \s_kbits, v13
+
+    v_pack_b32_f16      v15, v15, v23
+    v_dot2_f32_f16      v16, v15, v31, v16
+
+    ; m=6 (r1, c0) & m=7 (r0, c0) -> v_dot2_f32_f16 into v16
+    v_alignbit_b32      v14, v12, v1, v13
+    v_and_b32           v14, 0xFFFF, v14
+    DECODE_EXL3_MCG_F16 v15, v14, \s_mult, \s_mask, \s_xor
+    v_add_nc_u32        v13, \s_kbits, v13
+
+    v_alignbit_b32      v14, v12, v1, v13
+    v_and_b32           v14, 0xFFFF, v14
+    DECODE_EXL3_MCG_F16 v23, v14, \s_mult, \s_mask, \s_xor
+
+    v_pack_b32_f16      v15, v15, v23
+    v_dot2_f32_f16      v16, v15, v22, v16
+.endm
+
+
+; ============================================================================
+; 22. exl3_trellis_gemv_top8_pk
+;     Packed FP16 v_add_f16_e64 + v_dot2_f32_f16 Batched Top-8 EXL3 GEMV!
+;     IDENTICAL 12-dword ABI to exl3_trellis_gemv_top8 (drop-in replacement!).
+;     Grid: (N_tiles, 8, 1), Block: (32, 1, 1), VGPRs: 32, SGPRs: 32, LDS: 0 B
+; ============================================================================
+.globl exl3_trellis_gemv_top8_pk
+.p2align 8
+.type exl3_trellis_gemv_top8_pk,@function
+
+exl3_trellis_gemv_top8_pk:
+    s_cmp_lt_u32    s12, s9
+    s_cbranch_scc0  .Ltop8pk_exit
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Ltop8pk_exit
+
+    s_or_b32        s14, s2, s3
+    s_cmp_eq_u32    s14, 0
+    s_cbranch_scc1  .Ltop8pk_direct
+
+    s_lshl_b32      s14, s13, 2
+    s_load_dword    s14, s[2:3], s14
+    s_waitcnt       lgkmcnt(0)
+    s_branch        .Ltop8pk_load_ptr
+
+.Ltop8pk_direct:
+    s_mov_b32       s14, s13
+
+.Ltop8pk_load_ptr:
+    s_lshl_b32      s14, s14, 3
+    s_load_dwordx2  s[0:1], s[0:1], s14
+    s_waitcnt       lgkmcnt(0)
+
+    s_mul_i32       s14, s13, s11
+    s_lshl_b32      s14, s14, 2
+    s_add_u32       s4, s4, s14
+    s_addc_u32      s5, s5, 0
+
+    s_mul_i32       s14, s13, s9
+    s_lshl_b32      s14, s14, 6
+    s_add_u32       s6, s6, s14
+    s_addc_u32      s7, s7, 0
+
+    s_lshl_b32      s14, s10, 3                 ; tile_dwords
+    s_lshl_b32      s15, s10, 5                 ; tile_bytes
+    s_mul_i32       s20, s9, s15
+
+    s_mul_i32       s16, s12, s15
+    s_add_u32       s0, s0, s16
+    s_addc_u32      s1, s1, 0
+
+    EXL3_DQ_OFFSETS v4, v3, v2, v5, s10, s14
+
+    v_and_b32       v6, 3, v0
+    v_lshlrev_b32   v6, 3, v6
+    v_add_nc_u32    v8, 32, v6
+
+    s_mov_b32       s16, 0xCBAC1FED
+    s_mov_b32       s17, 0x8FFF8FFF
+    s_mov_b32       s18, 0x3B603B60
+
+    v_mov_b32       v16, 0
+    v_mov_b32       v17, 0
+
+    global_load_dword   v10,      v3, s[0:1] slc
+    global_load_dword   v11,      v4, s[0:1] slc
+    global_load_dwordx2 v[18:19], v6, s[4:5]
+    global_load_dwordx2 v[20:21], v8, s[4:5]
+
+    s_mov_b32       s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Ltop8pk_tail_A
+
+.Ltop8pk_pp:
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+
+    global_load_dword   v24,      v3, s[0:1] slc
+    global_load_dword   v25,      v4, s[0:1] slc
+    global_load_dwordx2 v[27:28], v6, s[4:5]
+    global_load_dwordx2 v[29:30], v8, s[4:5]
+
+    s_waitcnt       vmcnt(4)
+    EXL3_TRELLIS_STEP8_PK v10, v11, v18, v19, v20, v21, v2, s10, s16, s17, s18
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Ltop8pk_tail_B
+
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+
+    global_load_dword   v10,      v3, s[0:1] slc
+    global_load_dword   v11,      v4, s[0:1] slc
+    global_load_dwordx2 v[18:19], v6, s[4:5]
+    global_load_dwordx2 v[20:21], v8, s[4:5]
+
+    s_waitcnt       vmcnt(4)
+    EXL3_TRELLIS_STEP8_PK v24, v25, v27, v28, v29, v30, v2, s10, s16, s17, s18
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc1  .Ltop8pk_pp
+
+.Ltop8pk_tail_A:
+    s_waitcnt       vmcnt(0)
+    EXL3_TRELLIS_STEP8_PK v10, v11, v18, v19, v20, v21, v2, s10, s16, s17, s18
+    s_branch        .Ltop8pk_reduce
+
+.Ltop8pk_tail_B:
+    s_waitcnt       vmcnt(0)
+    EXL3_TRELLIS_STEP8_PK v24, v25, v27, v28, v29, v30, v2, s10, s16, s17, s18
+
+.Ltop8pk_reduce:
+    ds_swizzle_b32  v22, v16 offset:0x041F
+    ds_swizzle_b32  v23, v17 offset:0x041F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    ds_swizzle_b32  v22, v16 offset:0x081F
+    ds_swizzle_b32  v23, v17 offset:0x081F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    v_and_b32       v22, 3, v0
+    v_cmp_eq_u32    vcc_lo, 0, v22
+    s_and_saveexec_b32 s21, vcc_lo
+    s_cbranch_execz .Ltop8pk_exit
+
+    s_lshl_b32      s22, s12, 6
+    s_add_u32       s6, s6, s22
+    s_addc_u32      s7, s7, 0
+
+    v_lshrrev_b32   v22, 2, v0
+    v_lshlrev_b32   v22, 2, v22
+    v_add_nc_u32    v23, 32, v22
+
+    global_store_dword v22, v16, s[6:7]
+    global_store_dword v23, v17, s[6:7]
+
+.Ltop8pk_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 23. exl3_trellis_gemv_top8_v2
+;     Coalesced 1-dword/lane Tile Load -> 256 B LDS + Packed FP16 v_dot2_f32_f16!
+;     Eliminates 3x redundant unaligned global_load_ushort per K-tile:
+;       - 16/24/32 lanes load the ENTIRE 64B/96B/128B 16x16 tile in ONE
+;         128-byte coalesced global_load_dword ... slc!
+;       - Ping-pong 2 tiles in 256 B LDS (Buf A at 0..127, Buf B at 128..255)
+;         with 3 VMEM loads/K-tile (1 tile dword + 2 x_rot dwordx2 -> vmcnt(3))!
+;       - Drop-in ABI replacement for exl3_trellis_gemv_top8_pk (lds_bytes=512).
+;
+; User SGPRs (12): IDENTICAL to exl3_trellis_gemv_top8_pk!
+; Grid: (N_tiles, 8, 1), Block: (32, 1, 1), VGPRs: 32, SGPRs: 32, LDS: 512 B
+; ============================================================================
+.globl exl3_trellis_gemv_top8_v2
+.p2align 8
+.type exl3_trellis_gemv_top8_v2,@function
+
+exl3_trellis_gemv_top8_v2:
+    s_cmp_lt_u32    s12, s9
+    s_cbranch_scc0  .Lv2_exit
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Lv2_exit
+
+    s_or_b32        s14, s2, s3
+    s_cmp_eq_u32    s14, 0
+    s_cbranch_scc1  .Lv2_direct
+    s_lshl_b32      s14, s13, 2
+    s_load_dword    s14, s[2:3], s14
+    s_waitcnt       lgkmcnt(0)
+    s_branch        .Lv2_load_ptr
+.Lv2_direct:
+    s_mov_b32       s14, s13
+.Lv2_load_ptr:
+    s_lshl_b32      s14, s14, 3
+    s_load_dwordx2  s[0:1], s[0:1], s14
+    s_waitcnt       lgkmcnt(0)
+
+    s_mul_i32       s14, s13, s11
+    s_lshl_b32      s14, s14, 2
+    s_add_u32       s4, s4, s14
+    s_addc_u32      s5, s5, 0
+
+    s_mul_i32       s14, s13, s9
+    s_lshl_b32      s14, s14, 6
+    s_add_u32       s6, s6, s14
+    s_addc_u32      s7, s7, 0
+
+    ; tile_words = 16*k_bits, tile_bytes = 32*k_bits, tile_dwords = 8*k_bits (16,24,32)
+    s_lshl_b32      s14, s10, 4                 ; tile_words
+    s_lshl_b32      s15, s10, 5                 ; tile_bytes
+    s_mul_i32       s20, s9, s15                ; k_row_stride_bytes
+    s_lshl_b32      s21, s10, 3                 ; tile_dwords (16, 24, or 32)
+
+    s_mul_i32       s16, s12, s15
+    s_add_u32       s0, s0, s16
+    s_addc_u32      s1, s1, 0
+
+    ; Clamped coalesced dword byte offset per lane: min(lane, tile_dwords-1) * 4
+    s_sub_u32       s22, s21, 1
+    v_min_u32       v7, s22, v0
+    v_lshlrev_b32   v7, 2, v7                   ; safe coalesced load & LDS write off (0..124)
+
+    ; Per-lane official exl3_dq.cuh LDS dword read offsets: v3=i2*4 (b/LO), v4=i0*4 (a/HI), v2=s2
+    EXL3_DQ_OFFSETS v4, v3, v2, v5, s10, s21
+
+    ; x_rot dwordx2 offsets
+    v_and_b32       v6, 3, v0
+    v_lshlrev_b32   v6, 3, v6
+    v_add_nc_u32    v8, 32, v6
+
+    s_mov_b32       s16, 0xCBAC1FED
+    s_mov_b32       s17, 0x8FFF8FFF
+    s_mov_b32       s18, 0x3B603B60
+
+    v_mov_b32       v16, 0
+    v_mov_b32       v17, 0
+
+    ; Prefetch k_tile 0 -> Buf A (v9 = 1 coalesced dword, v[18:21] = x_rot) — ONLY 3 VMEM OPS!
+    global_load_dword   v9,       v7, s[0:1] slc
+    global_load_dwordx2 v[18:19], v6, s[4:5]
+    global_load_dwordx2 v[20:21], v8, s[4:5]
+
+    s_mov_b32       s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lv2_tail_A
+
+.Lv2_pp:
+    ; Issue next k_tile -> Buf B (v24 = 1 coalesced dword, v[27:30] = x_rot) — 3 VMEM OPS!
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+
+    global_load_dword   v24,      v7, s[0:1] slc
+    global_load_dwordx2 v[27:28], v6, s[4:5]
+    global_load_dwordx2 v[29:30], v8, s[4:5]
+
+    ; Drain Buf A (vmcnt(3)) -> write Buf A tile to LDS[0..127] -> read b,a -> STEP8_PK!
+    s_waitcnt       vmcnt(3)
+    ds_write_b32    v7, v9
+    s_waitcnt       lgkmcnt(0)
+    ds_read_b32     v10, v3
+    ds_read_b32     v11, v4
+    s_waitcnt       lgkmcnt(0)
+    EXL3_TRELLIS_STEP8_PK v10, v11, v18, v19, v20, v21, v2, s10, s16, s17, s18
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lv2_tail_B
+
+    ; Issue next k_tile -> Buf A (v9, v[18:21])
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+
+    global_load_dword   v9,       v7, s[0:1] slc
+    global_load_dwordx2 v[18:19], v6, s[4:5]
+    global_load_dwordx2 v[20:21], v8, s[4:5]
+
+    ; Drain Buf B (vmcnt(3)) -> write Buf B tile to LDS[128..255] -> read b,a -> STEP8_PK!
+    s_waitcnt       vmcnt(3)
+    ds_write_b32    v7, v24 offset:128
+    s_waitcnt       lgkmcnt(0)
+    ds_read_b32     v10, v3 offset:128
+    ds_read_b32     v11, v4 offset:128
+    s_waitcnt       lgkmcnt(0)
+    EXL3_TRELLIS_STEP8_PK v10, v11, v27, v28, v29, v30, v2, s10, s16, s17, s18
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc1  .Lv2_pp
+
+.Lv2_tail_A:
+    s_waitcnt       vmcnt(0)
+    ds_write_b32    v7, v9
+    s_waitcnt       lgkmcnt(0)
+    ds_read_b32     v10, v3
+    ds_read_b32     v11, v4
+    s_waitcnt       lgkmcnt(0)
+    EXL3_TRELLIS_STEP8_PK v10, v11, v18, v19, v20, v21, v2, s10, s16, s17, s18
+    s_branch        .Lv2_reduce
+
+.Lv2_tail_B:
+    s_waitcnt       vmcnt(0)
+    ds_write_b32    v7, v24 offset:128
+    s_waitcnt       lgkmcnt(0)
+    ds_read_b32     v10, v3 offset:128
+    ds_read_b32     v11, v4 offset:128
+    s_waitcnt       lgkmcnt(0)
+    EXL3_TRELLIS_STEP8_PK v10, v11, v27, v28, v29, v30, v2, s10, s16, s17, s18
+
+.Lv2_reduce:
+    ds_swizzle_b32  v22, v16 offset:0x041F
+    ds_swizzle_b32  v23, v17 offset:0x041F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    ds_swizzle_b32  v22, v16 offset:0x081F
+    ds_swizzle_b32  v23, v17 offset:0x081F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    v_and_b32       v22, 3, v0
+    v_cmp_eq_u32    vcc_lo, 0, v22
+    s_and_saveexec_b32 s23, vcc_lo
+    s_cbranch_execz .Lv2_exit
+
+    s_lshl_b32      s24, s12, 6
+    s_add_u32       s6, s6, s24
+    s_addc_u32      s7, s7, 0
+
+    v_lshrrev_b32   v22, 2, v0
+    v_lshlrev_b32   v22, 2, v22
+    v_add_nc_u32    v23, 32, v22
+
+    global_store_dword v22, v16, s[6:7]
+    global_store_dword v23, v17, s[6:7]
+
+.Lv2_exit:
+    s_endpgm
+
+
+; ----------------------------------------------------------------------------
+; Macro: DECODE_EXL3_MCG_F16_U24 — Full-rate RDNA 2 MCG decode (NO quarter-rate
+;        v_mul_lo_u32!): uses 2x full-rate v_mul_u32_u24 + v_lshl_add_u32!
+;        Exact: (cw * 0x1FED) + ((cw * 0xCBAC) << 16) == cw * 0xCBAC1FED (mod 2^32)
+; ----------------------------------------------------------------------------
+.macro DECODE_EXL3_MCG_F16_U24 dst, cw, tmp, s_lo16, s_hi16, s_mask, s_xor
+    v_mul_u32_u24   \tmp, \s_lo16, \cw          ; cw * 0x1FED (full-rate 1 cyc)
+    v_mul_u32_u24   \dst, \s_hi16, \cw          ; cw * 0xCBAC (full-rate 1 cyc)
+    v_lshl_add_u32  \dst, \dst, 16, \tmp        ; exact 32-bit cw * 0xCBAC1FED
+    v_and_b32       \dst, \s_mask, \dst
+    v_xor_b32       \dst, \s_xor, \dst
+    v_pk_add_f16    \dst, \dst, \dst op_sel:[0,1]
+.endm
+
+; ----------------------------------------------------------------------------
+; Macro: DECODE_EXL3_MCG_H2_U24 — ExLlamaV3 codebook.cuh decode_mcg_product_2
+;        + full-rate u24 mul: decodes (cw0, cw1) -> half2(d0, d1) directly via
+;        2x v_perm_b32 + 1x v_pk_add_f16!
+; ----------------------------------------------------------------------------
+.macro DECODE_EXL3_MCG_H2_U24 dst, cw0, cw1, t0, t1, s_lo16, s_hi16, s_mask, s_xor, s_plo, s_phi
+    v_mul_u32_u24   \t0,  \s_lo16, \cw0
+    v_mul_u32_u24   \dst, \s_hi16, \cw0
+    v_lshl_add_u32  \dst, \dst, 16, \t0
+    v_mul_u32_u24   \t0,  \s_lo16, \cw1
+    v_mul_u32_u24   \t1,  \s_hi16, \cw1
+    v_lshl_add_u32  \t1,  \t1, 16, \t0
+    v_and_b32       \dst, \s_mask, \dst
+    v_and_b32       \t1,  \s_mask, \t1
+    v_xor_b32       \dst, \s_xor,  \dst
+    v_xor_b32       \t1,  \s_xor,  \t1
+    v_perm_b32      \t0,  \t1, \dst, \s_plo
+    v_perm_b32      \dst, \t1, \dst, \s_phi
+    v_pk_add_f16    \dst, \t0, \dst
+.endm
+
+; ----------------------------------------------------------------------------
+; Macro: EXL3_STEP8_K2 — Official exl3_dq.cuh zero-LDS K=2 + decode_mcg_product_2
+; ----------------------------------------------------------------------------
+.macro EXL3_STEP8_K2 tdw, xr0, xr1, xr2, xr3
+    ds_bpermute_b32     v10, v3, \tdw           ; b = ptr[i2] (LO)
+    ds_bpermute_b32     v11, v4, \tdw           ; a = ptr[i0] (HI)
+    v_cvt_pkrtz_f16_f32 v31, \xr3, \xr2         ; lo=xr3, hi=xr2
+    v_cvt_pkrtz_f16_f32 v22, \xr1, \xr0         ; lo=xr1, hi=xr0
+    s_waitcnt           lgkmcnt(0)
+    v_alignbit_b32      v1, v11, v10, v2        ; lo32 = ((a<<32)|b) >> s2
+
+    ; m=0 (r3, c1) & m=1 (r2, c1) -> v17
+    v_and_b32           v14, 0xFFFF, v1
+    v_bfe_u32           v13, v1, 2, 16
+    DECODE_EXL3_MCG_H2_U24 v15, v14, v13, v10, v23, s16, s17, s18, s22, s25, s26
+    v_dot2_f32_f16      v17, v15, v31, v17
+
+    ; m=2 (r1, c1) & m=3 (r0, c1) -> v17
+    v_bfe_u32           v14, v1, 4, 16
+    v_bfe_u32           v13, v1, 6, 16
+    DECODE_EXL3_MCG_H2_U24 v15, v14, v13, v10, v23, s16, s17, s18, s22, s25, s26
+    v_dot2_f32_f16      v17, v15, v22, v17
+
+    ; m=4 (r3, c0) & m=5 (r2, c0) -> v16
+    v_bfe_u32           v14, v1, 8, 16
+    v_bfe_u32           v13, v1, 10, 16
+    DECODE_EXL3_MCG_H2_U24 v15, v14, v13, v10, v23, s16, s17, s18, s22, s25, s26
+    v_dot2_f32_f16      v16, v15, v31, v16
+
+    ; m=6 (r1, c0) & m=7 (r0, c0) -> v16
+    v_bfe_u32           v14, v1, 12, 16
+    v_bfe_u32           v13, v1, 14, 16
+    DECODE_EXL3_MCG_H2_U24 v15, v14, v13, v10, v23, s16, s17, s18, s22, s25, s26
+    v_dot2_f32_f16      v16, v15, v22, v16
+.endm
+
+; ----------------------------------------------------------------------------
+; Macro: EXL3_STEP8_K3 — Official exl3_dq.cuh zero-LDS K=3 + decode_mcg_product_2
+; ----------------------------------------------------------------------------
+.macro EXL3_STEP8_K3 tdw, xr0, xr1, xr2, xr3
+    ds_bpermute_b32     v10, v3, \tdw           ; b = ptr[i2] (LO)
+    ds_bpermute_b32     v11, v4, \tdw           ; a = ptr[i0] (HI)
+    v_cvt_pkrtz_f16_f32 v31, \xr3, \xr2
+    v_cvt_pkrtz_f16_f32 v22, \xr1, \xr0
+    s_waitcnt           lgkmcnt(0)
+    v_alignbit_b32      v1,  v11, v10, v2       ; lo32 = ((a<<32)|b) >> s2
+    v_lshrrev_b32       v12, v2,  v11           ; hi32 = a >> s2
+
+    ; m=0 (r3, c1) & m=1 (r2, c1) -> v17
+    v_and_b32           v14, 0xFFFF, v1
+    v_bfe_u32           v13, v1, 3, 16
+    DECODE_EXL3_MCG_H2_U24 v15, v14, v13, v10, v23, s16, s17, s18, s22, s25, s26
+    v_dot2_f32_f16      v17, v15, v31, v17
+
+    ; m=2 (r1, c1) & m=3 (r0, c1) -> v17
+    v_bfe_u32           v14, v1, 6, 16
+    v_bfe_u32           v13, v1, 9, 16
+    DECODE_EXL3_MCG_H2_U24 v15, v14, v13, v10, v23, s16, s17, s18, s22, s25, s26
+    v_dot2_f32_f16      v17, v15, v22, v17
+
+    ; m=4 (r3, c0) & m=5 (r2, c0) -> v16
+    v_bfe_u32           v14, v1, 12, 16
+    v_bfe_u32           v13, v1, 15, 16
+    DECODE_EXL3_MCG_H2_U24 v15, v14, v13, v10, v23, s16, s17, s18, s22, s25, s26
+    v_dot2_f32_f16      v16, v15, v31, v16
+
+    ; m=6 (r1, c0) & m=7 (r0, c0) -> v16 (crosses 32-bit boundary into v12)
+    v_alignbit_b32      v14, v12, v1, 18
+    v_and_b32           v14, 0xFFFF, v14
+    v_alignbit_b32      v13, v12, v1, 21
+    v_and_b32           v13, 0xFFFF, v13
+    DECODE_EXL3_MCG_H2_U24 v15, v14, v13, v10, v23, s16, s17, s18, s22, s25, s26
+    v_dot2_f32_f16      v16, v15, v22, v16
+.endm
+
+
+; ============================================================================
+; 24. exl3_trellis_gemv_top8_v3
+;     Zero-LDS ds_bpermute + Full-Rate u24 MCG + Compile-Time Unrolled K=2/K=3!
+;     - Specialized K=2 and K=3 loops eliminate dynamic bit-shift/masking.
+;     - Replaces quarter-rate v_mul_lo_u32 with full-rate 2x v_mul_u32_u24 +
+;       v_lshl_add_u32.
+;     - Coalesced 1-dword/lane global_load_dword slc -> ds_bpermute_b32 (0 LDS!).
+;     - Drop-in ABI replacement for exl3_trellis_gemv_top8_v2 (lds_bytes=0!).
+;
+; User SGPRs (12): IDENTICAL to exl3_trellis_gemv_top8_v2!
+; Grid: (N_tiles, 8, 1), Block: (32, 1, 1), VGPRs: 32, SGPRs: 32, LDS: 0 B
+; ============================================================================
+.globl exl3_trellis_gemv_top8_v3
+.p2align 8
+.type exl3_trellis_gemv_top8_v3,@function
+
+exl3_trellis_gemv_top8_v3:
+    s_cmp_lt_u32    s12, s9
+    s_cbranch_scc0  .Lv3_exit
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Lv3_exit
+
+    s_or_b32        s14, s2, s3
+    s_cmp_eq_u32    s14, 0
+    s_cbranch_scc1  .Lv3_direct
+    s_lshl_b32      s14, s13, 2
+    s_load_dword    s14, s[2:3], s14
+    s_waitcnt       lgkmcnt(0)
+    s_branch        .Lv3_load_ptr
+.Lv3_direct:
+    s_mov_b32       s14, s13
+.Lv3_load_ptr:
+    s_lshl_b32      s14, s14, 3
+    s_load_dwordx2  s[0:1], s[0:1], s14
+    s_waitcnt       lgkmcnt(0)
+
+    s_mul_i32       s14, s13, s11
+    s_lshl_b32      s14, s14, 2
+    s_add_u32       s4, s4, s14
+    s_addc_u32      s5, s5, 0
+
+    s_mul_i32       s14, s13, s9
+    s_lshl_b32      s14, s14, 6
+    s_add_u32       s6, s6, s14
+    s_addc_u32      s7, s7, 0
+
+    ; tile_bytes = 32*k_bits, tile_dwords = 8*k_bits (16 for K=2, 24 for K=3)
+    s_lshl_b32      s15, s10, 5                 ; tile_bytes
+    s_mul_i32       s20, s9, s15                ; k_row_stride_bytes
+    s_lshl_b32      s21, s10, 3                 ; tile_dwords (16 or 24)
+
+    s_mul_i32       s16, s12, s15
+    s_add_u32       s0, s0, s16
+    s_addc_u32      s1, s1, 0
+
+    ; Clamped coalesced dword byte offset per lane: min(lane, tile_dwords-1) * 4
+    s_sub_u32       s14, s21, 1
+    v_min_u32       v7, s14, v0
+    v_lshlrev_b32   v7, 2, v7
+
+    ; Official exl3_dq.cuh bpermute byte addresses: v3=i2*4 (b/LO), v4=i0*4 (a/HI), v2=s2
+    EXL3_DQ_OFFSETS v4, v3, v2, v5, s10, s21
+
+    ; x_rot dwordx2 offsets
+    v_and_b32       v6, 3, v0
+    v_lshlrev_b32   v6, 3, v6
+    v_add_nc_u32    v8, 32, v6
+
+    ; Full-rate u24 MCG + decode_mcg_product_2 permute constants in SGPRs
+    s_mov_b32       s16, 0x00001FED             ; low 16 bits of 0xCBAC1FED
+    s_mov_b32       s17, 0x0000CBAC             ; high 16 bits of 0xCBAC1FED
+    s_mov_b32       s18, 0x8FFF8FFF
+    s_mov_b32       s22, 0x3B603B60
+    s_mov_b32       s25, 0x05040100             ; perm lo16 pair
+    s_mov_b32       s26, 0x07060302             ; perm hi16 pair
+
+    v_mov_b32       v16, 0
+    v_mov_b32       v17, 0
+
+    ; Prefetch k_tile 0 -> Buf A (v9, v[18:21]) — 3 VMEM OPS!
+    global_load_dword   v9,       v7, s[0:1] slc
+    global_load_dwordx2 v[18:19], v6, s[4:5]
+    global_load_dwordx2 v[20:21], v8, s[4:5]
+
+    s_mov_b32       s19, 1
+    s_cmp_eq_u32    s10, 2
+    s_cbranch_scc1  .Lv3_k2_entry
+
+    ; ======================== SPECIALIZED K=3 LOOP ========================
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lv3_k3_tail_A
+.Lv3_k3_pp:
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    global_load_dword   v24,      v7, s[0:1] slc
+    global_load_dwordx2 v[27:28], v6, s[4:5]
+    global_load_dwordx2 v[29:30], v8, s[4:5]
+
+    s_waitcnt       vmcnt(3)
+    EXL3_STEP8_K3   v9, v18, v19, v20, v21
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lv3_k3_tail_B
+
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    global_load_dword   v9,       v7, s[0:1] slc
+    global_load_dwordx2 v[18:19], v6, s[4:5]
+    global_load_dwordx2 v[20:21], v8, s[4:5]
+
+    s_waitcnt       vmcnt(3)
+    EXL3_STEP8_K3   v24, v27, v28, v29, v30
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc1  .Lv3_k3_pp
+
+.Lv3_k3_tail_A:
+    s_waitcnt       vmcnt(0)
+    EXL3_STEP8_K3   v9, v18, v19, v20, v21
+    s_branch        .Lv3_reduce
+
+.Lv3_k3_tail_B:
+    s_waitcnt       vmcnt(0)
+    EXL3_STEP8_K3   v24, v27, v28, v29, v30
+    s_branch        .Lv3_reduce
+
+    ; ======================== SPECIALIZED K=2 LOOP ========================
+.Lv3_k2_entry:
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lv3_k2_tail_A
+.Lv3_k2_pp:
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    global_load_dword   v24,      v7, s[0:1] slc
+    global_load_dwordx2 v[27:28], v6, s[4:5]
+    global_load_dwordx2 v[29:30], v8, s[4:5]
+
+    s_waitcnt       vmcnt(3)
+    EXL3_STEP8_K2   v9, v18, v19, v20, v21
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lv3_k2_tail_B
+
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    global_load_dword   v9,       v7, s[0:1] slc
+    global_load_dwordx2 v[18:19], v6, s[4:5]
+    global_load_dwordx2 v[20:21], v8, s[4:5]
+
+    s_waitcnt       vmcnt(3)
+    EXL3_STEP8_K2   v24, v27, v28, v29, v30
+
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc1  .Lv3_k2_pp
+
+.Lv3_k2_tail_A:
+    s_waitcnt       vmcnt(0)
+    EXL3_STEP8_K2   v9, v18, v19, v20, v21
+    s_branch        .Lv3_reduce
+
+.Lv3_k2_tail_B:
+    s_waitcnt       vmcnt(0)
+    EXL3_STEP8_K2   v24, v27, v28, v29, v30
+
+.Lv3_reduce:
+    ds_swizzle_b32  v22, v16 offset:0x041F
+    ds_swizzle_b32  v23, v17 offset:0x041F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    ds_swizzle_b32  v22, v16 offset:0x081F
+    ds_swizzle_b32  v23, v17 offset:0x081F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v16, v16, v22
+    v_add_f32       v17, v17, v23
+
+    v_and_b32       v22, 3, v0
+    v_cmp_eq_u32    vcc_lo, 0, v22
+    s_and_saveexec_b32 s23, vcc_lo
+    s_cbranch_execz .Lv3_exit
+
+    s_lshl_b32      s24, s12, 6
+    s_add_u32       s6, s6, s24
+    s_addc_u32      s7, s7, 0
+
+    v_lshrrev_b32   v22, 2, v0
+    v_lshlrev_b32   v22, 2, v22
+    v_add_nc_u32    v23, 32, v22
+
+    global_store_dword v22, v16, s[6:7]
+    global_store_dword v23, v17, s[6:7]
+
+.Lv3_exit:
+    s_endpgm
