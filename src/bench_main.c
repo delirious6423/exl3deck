@@ -1120,7 +1120,8 @@ static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
         v_cpu[i] = bv;
     }
     for (size_t i = 0; i < (size_t)KVH * MAX_SEQ * 2u; ++i) {
-        sc_cpu[i] = 0.01f + fabsf(NEXT_F()) * 0.04f;
+        /* Realistic FP8 KV scales: max_abs / 448.0 (~0.001..0.005 for |K|,|V| <= 2.2) */
+        sc_cpu[i] = 0.001f + fabsf(NEXT_F()) * 0.004f;
     }
     for (size_t i = 0; i < (size_t)MAX_M * H * 1024u; ++i) {
         rb_cpu[i] = NEXT_F() * 0.5f;
@@ -1207,7 +1208,7 @@ static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
 
         /* Exact FP64 CPU reference */
         const uint16_t *out16 = (const uint16_t *)out_bo.cpu_ptr;
-        double max_err = 0.0, sum_sq = 0.0;
+        double max_err = 0.0, sum_sq = 0.0, ref_sq = 0.0;
         size_t n_tot = (size_t)M * H * D;
         uint32_t base_seq = seq_len - M;
         const double inv_sqrt_d = 1.0 / sqrt((double)D);
@@ -1273,14 +1274,16 @@ static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
                     double err = fabs(got - ref);
                     if (err > max_err) max_err = err;
                     sum_sq += err * err;
+                    ref_sq += ref * ref;
                 }
             }
         }
         double rmse = sqrt(sum_sq / (double)n_tot);
-        int pass = (max_err < 2e-3);
+        double rel_rms = (ref_sq > 0.0) ? sqrt(sum_sq / ref_sq) : 0.0;
+        int pass = (max_err < 2e-3 && rel_rms < 1e-3);
         if (!pass) rc = 1;
-        printf("[attn_rel] %-26s | %.3f ms | max_abs_err=%.6g rmse=%.6g [%s]\n",
-               cases[ci].name, ms, max_err, rmse, pass ? "PASS" : "FAIL");
+        printf("[attn_rel] %-26s | %.3f ms | max_abs=%.6g rmse=%.6g rel_rms=%.6g [%s]\n",
+               cases[ci].name, ms, max_err, rmse, rel_rms, pass ? "PASS" : "FAIL");
     }
 
     gfx_bo_free(&ib_bo); gfx_bo_free(&ex_bo); gfx_bo_free(&depth_bo); gfx_bo_free(&mask_bo);
