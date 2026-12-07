@@ -3034,25 +3034,65 @@ exl3_trellis_gemv_top8_v2:
     v_pack_b32_f16      v31, \xhi, \xhi op_sel:[1,1]
     s_waitcnt           lgkmcnt(0)
     s_setprio           PRIO_COMPUTE
-    v_alignbit_b32      v1, v11, v10, v2
+    v_alignbit_b32      v1,  v11, v10, v2
 
-    v_and_b32           v14, 0xFFFF, v1
-    MCG_DOT_U24         v17, v14, v31, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 2, 16
-    MCG_DOT_U24         v17, v14, v25, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 4, 16
-    MCG_DOT_U24         v17, v14, v23, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 6, 16
-    MCG_DOT_U24         v17, v14, v22, v10, v15, s16, s17, s18, s22
+    v_and_b32           v13, 0xFFFF, v1
+    v_bfe_u32           v29, v1, 2, 16
+    v_bfe_u32           v30, v1, 8, 16
+    v_bfe_u32           v32, v1, 10, 16
+    v_mul_u32_u24       v5, s16, v13
+    v_mul_u32_u24       v33, s16, v29
+    v_mul_u32_u24       v34, s16, v30
+    v_mul_u32_u24       v35, s16, v32
+    v_mul_u32_u24       v15, s17, v13
+    v_mul_u32_u24       v36, s17, v29
+    v_mul_u32_u24       v37, s17, v30
+    v_mul_u32_u24       v38, s17, v32
+    v_lshl_add_u32      v15, v15, 16, v5
+    v_lshl_add_u32      v36, v36, 16, v33
+    v_lshl_add_u32      v37, v37, 16, v34
+    v_lshl_add_u32      v38, v38, 16, v35
+    v_and_b32           v15, s18, v15
+    v_and_b32           v36, s18, v36
+    v_and_b32           v37, s18, v37
+    v_and_b32           v38, s18, v38
+    v_xor_b32           v15, s22, v15
+    v_xor_b32           v36, s22, v36
+    v_xor_b32           v37, s22, v37
+    v_xor_b32           v38, s22, v38
+    v_dot2_f32_f16      v17, v15, v31, v17
+    v_dot2_f32_f16      v16, v37, v31, v16
+    v_dot2_f32_f16      v17, v36, v25, v17
+    v_dot2_f32_f16      v16, v38, v25, v16
 
-    v_bfe_u32           v14, v1, 8, 16
-    MCG_DOT_U24         v16, v14, v31, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 10, 16
-    MCG_DOT_U24         v16, v14, v25, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 12, 16
-    MCG_DOT_U24         v16, v14, v23, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 14, 16
-    MCG_DOT_U24         v16, v14, v22, v10, v15, s16, s17, s18, s22
+    v_bfe_u32           v13, v1, 4, 16
+    v_bfe_u32           v29, v1, 6, 16
+    v_bfe_u32           v30, v1, 12, 16
+    v_bfe_u32           v32, v1, 14, 16
+    v_mul_u32_u24       v5, s16, v13
+    v_mul_u32_u24       v33, s16, v29
+    v_mul_u32_u24       v34, s16, v30
+    v_mul_u32_u24       v35, s16, v32
+    v_mul_u32_u24       v15, s17, v13
+    v_mul_u32_u24       v36, s17, v29
+    v_mul_u32_u24       v37, s17, v30
+    v_mul_u32_u24       v38, s17, v32
+    v_lshl_add_u32      v15, v15, 16, v5
+    v_lshl_add_u32      v36, v36, 16, v33
+    v_lshl_add_u32      v37, v37, 16, v34
+    v_lshl_add_u32      v38, v38, 16, v35
+    v_and_b32           v15, s18, v15
+    v_and_b32           v36, s18, v36
+    v_and_b32           v37, s18, v37
+    v_and_b32           v38, s18, v38
+    v_xor_b32           v15, s22, v15
+    v_xor_b32           v36, s22, v36
+    v_xor_b32           v37, s22, v37
+    v_xor_b32           v38, s22, v38
+    v_dot2_f32_f16      v17, v15, v23, v17
+    v_dot2_f32_f16      v16, v37, v23, v16
+    v_dot2_f32_f16      v17, v36, v22, v17
+    v_dot2_f32_f16      v16, v38, v22, v16
     s_setprio           0
 .endm
 
@@ -3067,25 +3107,65 @@ exl3_trellis_gemv_top8_v2:
     s_setprio           PRIO_COMPUTE
     v_alignbit_b32      v1,  v11, v10, v2
     v_lshrrev_b32       v12, v2,  v11
-
-    v_and_b32           v14, 0xFFFF, v1
-    MCG_DOT_U24         v17, v14, v31, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 3, 16
-    MCG_DOT_U24         v17, v14, v25, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 6, 16
-    MCG_DOT_U24         v17, v14, v23, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 9, 16
-    MCG_DOT_U24         v17, v14, v22, v10, v15, s16, s17, s18, s22
-
-    v_bfe_u32           v14, v1, 12, 16
-    MCG_DOT_U24         v16, v14, v31, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v1, 15, 16
-    MCG_DOT_U24         v16, v14, v25, v10, v15, s16, s17, s18, s22
     v_alignbit_b32      v12, v12, v1, 18
-    v_and_b32           v14, 0xFFFF, v12
-    MCG_DOT_U24         v16, v14, v23, v10, v15, s16, s17, s18, s22
-    v_bfe_u32           v14, v12, 3, 16
-    MCG_DOT_U24         v16, v14, v22, v10, v15, s16, s17, s18, s22
+
+    v_and_b32           v13, 0xFFFF, v1
+    v_bfe_u32           v29, v1, 3, 16
+    v_bfe_u32           v30, v1, 12, 16
+    v_bfe_u32           v32, v1, 15, 16
+    v_mul_u32_u24       v5, s16, v13
+    v_mul_u32_u24       v33, s16, v29
+    v_mul_u32_u24       v34, s16, v30
+    v_mul_u32_u24       v35, s16, v32
+    v_mul_u32_u24       v15, s17, v13
+    v_mul_u32_u24       v36, s17, v29
+    v_mul_u32_u24       v37, s17, v30
+    v_mul_u32_u24       v38, s17, v32
+    v_lshl_add_u32      v15, v15, 16, v5
+    v_lshl_add_u32      v36, v36, 16, v33
+    v_lshl_add_u32      v37, v37, 16, v34
+    v_lshl_add_u32      v38, v38, 16, v35
+    v_and_b32           v15, s18, v15
+    v_and_b32           v36, s18, v36
+    v_and_b32           v37, s18, v37
+    v_and_b32           v38, s18, v38
+    v_xor_b32           v15, s22, v15
+    v_xor_b32           v36, s22, v36
+    v_xor_b32           v37, s22, v37
+    v_xor_b32           v38, s22, v38
+    v_dot2_f32_f16      v17, v15, v31, v17
+    v_dot2_f32_f16      v16, v37, v31, v16
+    v_dot2_f32_f16      v17, v36, v25, v17
+    v_dot2_f32_f16      v16, v38, v25, v16
+
+    v_bfe_u32           v13, v1, 6, 16
+    v_bfe_u32           v29, v1, 9, 16
+    v_and_b32           v30, 0xFFFF, v12
+    v_bfe_u32           v32, v12, 3, 16
+    v_mul_u32_u24       v5, s16, v13
+    v_mul_u32_u24       v33, s16, v29
+    v_mul_u32_u24       v34, s16, v30
+    v_mul_u32_u24       v35, s16, v32
+    v_mul_u32_u24       v15, s17, v13
+    v_mul_u32_u24       v36, s17, v29
+    v_mul_u32_u24       v37, s17, v30
+    v_mul_u32_u24       v38, s17, v32
+    v_lshl_add_u32      v15, v15, 16, v5
+    v_lshl_add_u32      v36, v36, 16, v33
+    v_lshl_add_u32      v37, v37, 16, v34
+    v_lshl_add_u32      v38, v38, 16, v35
+    v_and_b32           v15, s18, v15
+    v_and_b32           v36, s18, v36
+    v_and_b32           v37, s18, v37
+    v_and_b32           v38, s18, v38
+    v_xor_b32           v15, s22, v15
+    v_xor_b32           v36, s22, v36
+    v_xor_b32           v37, s22, v37
+    v_xor_b32           v38, s22, v38
+    v_dot2_f32_f16      v17, v15, v23, v17
+    v_dot2_f32_f16      v16, v37, v23, v16
+    v_dot2_f32_f16      v17, v36, v22, v17
+    v_dot2_f32_f16      v16, v38, v22, v16
     s_setprio           0
 .endm
 
@@ -3097,7 +3177,7 @@ exl3_trellis_gemv_top8_v2:
 ;     - Zero-LDS RDNA 2 DPP16 quad reduction!
 ;
 ; User SGPRs (12): IDENTICAL to exl3_trellis_gemv_top8_v2!
-; Grid: (N_tiles, 8, 1), Block: (32, 1, 1), VGPRs: 32, SGPRs: 32, LDS: 0 B
+; Grid: (N_tiles, 8, 1), Block: (32, 1, 1), VGPRs: 40, SGPRs: 32, LDS: 0 B
 ; ============================================================================
 .globl exl3_trellis_gemv_top8_v3
 .p2align 8

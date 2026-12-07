@@ -144,7 +144,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8", 32, 32, 12, 0, &k->k_exl3_trellis_gemv_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_pk", 32, 32, 12, 0, &k->k_exl3_trellis_gemv_top8_pk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_v2", 32, 32, 12, 512, &k->k_exl3_trellis_gemv_top8_v2) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_v3", 32, 32, 12, 0, &k->k_exl3_trellis_gemv_top8_v3) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_v3", 40, 32, 12, 0, &k->k_exl3_trellis_gemv_top8_v3) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "bf16_gemv_f32", 32, 32, 11, 0, &k->k_bf16_gemv_f32) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "rmsnorm_bf16w_to_f16", 32, 32, 9, 0, &k->k_rmsnorm_bf16w_to_f16) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "cast_f32_to_f16", 32, 32, 5, 0, &k->k_cast_f32_to_f16) != 0) return -1;
