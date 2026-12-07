@@ -1380,41 +1380,56 @@ block_fp8_qkvg_4desc_4row_m:
     s_waitcnt       lgkmcnt(0)
 
     ; Select matching descriptor d[0..3]: (base_row - row_start) < row_count
-    s_sub_u32       s14, s12, s16
+    ; Top 2 bits of row_start encode per-descriptor x_slot (0..2) -> x_ptr += x_slot * M * K * 2 B
+    s_and_b32       s15, s16, 0x3FFFFFFF
+    s_sub_u32       s14, s12, s15
     s_cmp_lt_u32    s14, s17
     s_cbranch_scc0  .Lqkvg_chk1
+    s_lshr_b32      s15, s16, 30
     s_mov_b32       s13, 0
     s_mov_b32       s12, s14
     s_mov_b32       s9,  s17
     s_branch        .Lqkvg_found
 
 .Lqkvg_chk1:
-    s_sub_u32       s14, s12, s18
+    s_and_b32       s15, s18, 0x3FFFFFFF
+    s_sub_u32       s14, s12, s15
     s_cmp_lt_u32    s14, s19
     s_cbranch_scc0  .Lqkvg_chk2
+    s_lshr_b32      s15, s18, 30
     s_mov_b32       s13, 32
     s_mov_b32       s12, s14
     s_mov_b32       s9,  s19
     s_branch        .Lqkvg_found
 
 .Lqkvg_chk2:
-    s_sub_u32       s14, s12, s20
+    s_and_b32       s15, s20, 0x3FFFFFFF
+    s_sub_u32       s14, s12, s15
     s_cmp_lt_u32    s14, s21
     s_cbranch_scc0  .Lqkvg_chk3
+    s_lshr_b32      s15, s20, 30
     s_mov_b32       s13, 64
     s_mov_b32       s12, s14
     s_mov_b32       s9,  s21
     s_branch        .Lqkvg_found
 
 .Lqkvg_chk3:
-    s_sub_u32       s14, s12, s22
+    s_and_b32       s15, s22, 0x3FFFFFFF
+    s_sub_u32       s14, s12, s15
     s_cmp_lt_u32    s14, s23
     s_cbranch_scc0  .Lfp8m_exit
+    s_lshr_b32      s15, s22, 30
     s_mov_b32       s13, 96
     s_mov_b32       s12, s14
     s_mov_b32       s9,  s23
 
 .Lqkvg_found:
+    ; Advance x_f16_ptr (s[4:5]) by x_slot (s15) * M (s10) * K * 2 B
+    s_lshl_b32      s14, s8, 8              ; K * 2 B
+    s_mul_i32       s14, s14, s10           ; M * K * 2 B
+    s_mul_i32       s14, s14, s15           ; x_slot * M * K * 2 B
+    s_add_u32       s4,  s4,  s14
+    s_addc_u32      s5,  s5,  0
     ; Load selected 32-byte descriptor (w_va, scale_va, y_va, row_start, row_count)
     s_load_dwordx8  s[24:31], s[0:1], s13
     s_waitcnt       lgkmcnt(0)

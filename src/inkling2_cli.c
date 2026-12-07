@@ -245,7 +245,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_m",         32, 40,  7, 1024, &k->k_block_fp8_qkvg_fused_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_4row_m",    32, 48,  7, 1024, &k->k_block_fp8_qkvg_fused_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_h128_svh_swiglu_suh_m",     32, 40, 16,    0, &k->k_exl3_h128_svh_swiglu_suh_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "rmsnorm_bf16w_h128_f32_m",       28, 32, 12,    0, &k->k_rmsnorm_bf16w_h128_f32_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "rmsnorm_bf16w_h128_f32_m",       28, 32, 12,  128, &k->k_rmsnorm_bf16w_h128_f32_m) != 0) return -1;
 
     /* Mark every kernel that reads hardware tgid_y so RSRC2.TGID_Y_EN is ALWAYS active even when grid_y == 1 */
     k->k_flash_attn_swa_gqa_rel_splitk.needs_tgid_y = true;
