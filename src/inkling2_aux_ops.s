@@ -1484,10 +1484,13 @@ flash_attn_swa_gqa_rel:
     v_readfirstlane_b32 s32, v25
     v_readfirstlane_b32 s33, v27
 
+    v_cmp_neq_f32   vcc_lo, 1.0, v26
+    s_cbranch_vccz  .Lfar_skip_rs_\@
     v_mul_f32       v12, v12, v26
     v_mul_f32       v13, v13, v26
     v_mul_f32       v14, v14, v26
     v_mul_f32       v15, v15, v26
+.Lfar_skip_rs_\@:
 
     v_mul_f32       v24, \s_vsc, v24            ; p * v_scale
     s_waitcnt       lgkmcnt(0)                  ; ensure overlapped V LDS reads (v[20:23]) are ready!
@@ -1788,10 +1791,13 @@ dflash2_bidir_attn:
     v_readfirstlane_b32 s16, v25
     v_readfirstlane_b32 s17, v27
 
+    v_cmp_neq_f32   vcc_lo, 1.0, v26
+    s_cbranch_vccz  .Ldf2_skip_rs_\@
     v_mul_f32       v12, v12, v26
     v_mul_f32       v13, v13, v26
     v_mul_f32       v14, v14, v26
     v_mul_f32       v15, v15, v26
+.Ldf2_skip_rs_\@:
     v_fma_f32       v12, v24, \w0, v12
     v_fma_f32       v13, v24, \w1, v13
     v_fma_f32       v14, v24, \w2, v14
@@ -2858,10 +2864,13 @@ flash_attn_swa_gqa_rel_splitk:
     v_readfirstlane_b32 s32, v25
     v_readfirstlane_b32 s33, v27
 
+    v_cmp_neq_f32   vcc_lo, 1.0, v26
+    s_cbranch_vccz  .Lfask_skip_rs
     v_mul_f32       v12, v12, v26
     v_mul_f32       v13, v13, v26
     v_mul_f32       v14, v14, v26
     v_mul_f32       v15, v15, v26
+.Lfask_skip_rs:
 
     v_mul_f32       v24, s45, v24               ; p * v_scale
     v_fma_f32       v12, v24, v20, v12
@@ -4421,10 +4430,13 @@ message_gate_r64_1wg_m:
     v_fma_f32       \t1, \s_l, \t0, 1.0
     v_readfirstlane_b32 \s_m, \v_sc
     v_readfirstlane_b32 \s_l, \t1
+    v_cmp_neq_f32   vcc_lo, 1.0, \t0
+    s_cbranch_vccz  .Lfar3q_skip_rs_\lbl
     v_mul_f32       \o0, \o0, \t0
     v_mul_f32       \o1, \o1, \t0
     v_mul_f32       \o2, \o2, \t0
     v_mul_f32       \o3, \o3, \t0
+.Lfar3q_skip_rs_\lbl:
     v_fma_f32       \o0, \s_vsc, v28, \o0
     v_fma_f32       \o1, \s_vsc, v29, \o1
     v_fma_f32       \o2, \s_vsc, v30, \o2
@@ -4875,10 +4887,13 @@ flash_attn_swa_gqa_rel_3q_splitk:
     v_sub_f32       v27, \s_m, v26
     v_mul_f32       v27, s41, v27
     v_exp_f32       v27, v27                    ; alpha = exp2((m_ref - m_new) * log2(e))
+    v_cmp_neq_f32   vcc_lo, 1.0, v27
+    s_cbranch_vccz  .Lf3q2_skip_rs_\lbl
     v_mul_f32       \o0, \o0, v27
     v_mul_f32       \o1, \o1, v27
     v_mul_f32       \o2, \o2, v27
     v_mul_f32       \o3, \o3, v27
+.Lf3q2_skip_rs_\lbl:
     v_mul_f32       v27, \s_l, v27              ; l_old * alpha
     v_sub_f32       v24, \v_sc0, v26
     v_sub_f32       v25, \v_sc1, v26
@@ -6490,5 +6505,571 @@ moe_router_fused_bf16_top8:
     global_store_dwordx4 v5, v[20:23], s[10:11] offset:16
 
 .Lrfb_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 22. sconv4_bulk_copy_vec4 (Stage 2 v1.2b Task 6A)
+;     Descriptor-driven 16-byte (dwordx4) vectorized GPU bulk copy.
+;     Replaces CPU-side commit_sconv_branch with a single zero-sync GPU dispatch.
+;
+;     Descriptor layout (ik2_copy_desc_t, 32 bytes each):
+;       +0 : uint64_t dst_va     (16-byte aligned)
+;       +8 : uint64_t src_va     (16-byte aligned)
+;       +16: uint32_t num_vec4   (number of 16-byte vectors to copy)
+;       +20: uint32_t pad[3]
+;
+;     User SGPRs (4):
+;       s[0:1] = descs_ptr (ik2_copy_desc_t[num_descs])
+;       s2     = num_descs
+;       s3     = flags     (0 = default)
+;     System SGPR: s4 = tgid_x (0..num_descs-1)
+;     Launch: vgprs=16, sgprs=24, user_sgprs=4, lds_bytes=0, needs_tgid_y=false,
+;             grid=(num_descs, 1, 1), block=(64, 1, 1)
+; ============================================================================
+.globl sconv4_bulk_copy_vec4
+.p2align 8
+.type sconv4_bulk_copy_vec4,@function
+
+sconv4_bulk_copy_vec4:
+    s_cmp_lt_u32    s4, s2
+    s_cbranch_scc0  .Lsbc_exit
+
+    s_lshl_b32      s5, s4, 5                   ; tgid_x * 32 B
+    s_add_u32       s6, s0, s5
+    s_addc_u32      s7, s1, 0
+    s_load_dwordx4  s[8:11], s[6:7], 0x0        ; s[8:9]=dst_va, s[10:11]=src_va
+    s_load_dword    s12,     s[6:7], 0x10       ; s12=num_vec4
+    s_waitcnt       lgkmcnt(0)
+    s_cmp_eq_u32    s12, 0
+    s_cbranch_scc1  .Lsbc_exit
+
+    v_lshlrev_b32   v1, 4, v0                   ; tid * 16 B
+    s_and_b32       s13, s12, -64               ; n_main = num_vec4 & ~63
+    s_mov_b32       s14, 0
+    s_cmp_eq_u32    s13, 0
+    s_cbranch_scc1  .Lsbc_tail
+
+.Lsbc_main:
+    global_load_dwordx4 v[4:7], v1, s[10:11]
+    s_waitcnt       vmcnt(0)
+    global_store_dwordx4 v1, v[4:7], s[8:9]
+    s_add_u32       s10, s10, 1024
+    s_addc_u32      s11, s11, 0
+    s_add_u32       s8,  s8,  1024
+    s_addc_u32      s9,  s9,  0
+    s_add_u32       s14, s14, 64
+    s_cmp_lt_u32    s14, s13
+    s_cbranch_scc1  .Lsbc_main
+
+.Lsbc_tail:
+    s_sub_u32       s15, s12, s14               ; rem = 0..63
+    s_cmp_eq_u32    s15, 0
+    s_cbranch_scc1  .Lsbc_exit
+    v_cmp_gt_u32    vcc_lo, s15, v0             ; tid < rem
+    s_and_saveexec_b32 s16, vcc_lo
+    s_cbranch_execz .Lsbc_exit
+    global_load_dwordx4 v[4:7], v1, s[10:11]
+    s_waitcnt       vmcnt(0)
+    global_store_dwordx4 v1, v[4:7], s[8:9]
+
+.Lsbc_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 23. logits_topk_stats_m (Stage 2 v1.2b Task 6A)
+;     Exact GPU argmax, max_val, p1, sum_exp, and Top-K (K=1..16) ids + probs
+;     over FP32[M, V] logits in 1 WG/row (block=256) — eliminates CPU scans!
+;
+;     Output struct per row m (ik2_logit_stats_t, 144 bytes):
+;       +0  : uint32_t argmax_id
+;       +4  : float    max_val
+;       +8  : float    p1          (1.0f / sum_exp)
+;       +12 : float    sum_exp     (sum_i exp(logit[i] - max_val))
+;       +16 : uint32_t topk_ids[16]    (K..15 = 0xFFFFFFFFu)
+;       +80 : float    topk_probs[16]  (K..15 = 0.0f)
+;
+;     User SGPRs (7):
+;       s[0:1] = logits_ptr     (FP32[M, V])
+;       s[2:3] = out_stats_ptr  (ik2_logit_stats_t[M], 144 B/row)
+;       s4     = V              (vocab size, >= 1, e.g. 32768)
+;       s5     = M              (>= 1)
+;       s6     = K              (1..16; 0 or >16 clamped to 16)
+;     System SGPR: s7 = tgid_x (row m, 0..M-1)
+;     Launch: vgprs=32, sgprs=32, user_sgprs=7, lds_bytes=3072, needs_tgid_y=false,
+;             grid=(M, 1, 1), block=(256, 1, 1)
+; ============================================================================
+.globl logits_topk_stats_m
+.p2align 8
+.type logits_topk_stats_m,@function
+
+logits_topk_stats_m:
+    s_cmp_lt_u32    s7, s5
+    s_cbranch_scc0  .Llts_exit
+    s_cmp_eq_u32    s4, 0
+    s_cbranch_scc1  .Llts_exit
+
+    ; Clamp K (s6) to [1, 16] (0 => 16)
+    s_cmp_eq_u32    s6, 0
+    s_cselect_b32   s6, 16, s6
+    s_min_u32       s6, s6, 16
+
+    ; Advance logits_ptr += m * V * 4, out_stats_ptr += m * 144
+    s_mul_i32       s8, s7, s4
+    s_mul_hi_u32    s9, s7, s4
+    s_lshl_b64      s[8:9], s[8:9], 2
+    s_add_u32       s0, s0, s8
+    s_addc_u32      s1, s1, s9
+    s_mul_i32       s8, s7, 144
+    s_add_u32       s2, s2, s8
+    s_addc_u32      s3, s3, 0
+
+    v_and_b32       v1, 31, v0                  ; lane (0..31)
+    v_lshrrev_b32   v2, 5, v0                   ; wave (0..7)
+    v_lshlrev_b32   v3, 4, v0                   ; tid * 16 B (dwordx4 offset)
+
+    ; ------------------------------------------------------------------
+    ; Pass 1: Parallel max + argmax over V -> local Top-1 (v4=val, v5=idx)
+    ; ------------------------------------------------------------------
+    v_mov_b32       v4, 0xFF800000              ; -inf
+    v_mov_b32       v5, 0xFFFFFFFF              ; invalid idx
+    s_and_b32       s8, s4, -1024               ; v_main = V & ~1023
+    s_mov_b32       s9, 0                       ; i_base = 0
+    s_mov_b32       s10, s0
+    s_mov_b32       s11, s1
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Llts_p1_tail
+
+.Llts_p1_vec:
+    global_load_dwordx4 v[8:11], v3, s[10:11]
+    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v7, 2, v0                   ; tid * 4
+    v_add_nc_u32    v7, s9, v7                  ; i_base + tid * 4
+    .irp c, 0,1,2,3
+        v_cmp_gt_f32    vcc_lo, v[8+\c], v4
+        v_cndmask_b32   v4, v4, v[8+\c], vcc_lo
+        v_add_nc_u32    v12, \c, v7
+        v_cndmask_b32   v5, v5, v12, vcc_lo
+    .endr
+    s_add_u32       s10, s10, 4096
+    s_addc_u32      s11, s11, 0
+    s_add_u32       s9,  s9,  1024
+    s_cmp_lt_u32    s9,  s8
+    s_cbranch_scc1  .Llts_p1_vec
+
+.Llts_p1_tail:
+    s_cmp_lt_u32    s9, s4
+    s_cbranch_scc0  .Llts_p1_reduce
+.Llts_p1_tloop:
+    v_add_nc_u32    v7, s9, v0                  ; idx = i_base + tid
+    v_cmp_gt_u32    vcc_lo, s4, v7              ; idx < V
+    s_and_saveexec_b32 s18, vcc_lo
+    v_lshlrev_b32   v12, 2, v7
+    global_load_dword v8, v12, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_cmp_gt_f32    vcc_lo, v8, v4
+    v_cndmask_b32   v4, v4, v8, vcc_lo
+    v_cndmask_b32   v5, v5, v7, vcc_lo
+    s_or_b32        exec_lo, exec_lo, s18
+    s_add_u32       s9, s9, 256
+    s_cmp_lt_u32    s9, s4
+    s_cbranch_scc1  .Llts_p1_tloop
+
+.Llts_p1_reduce:
+    ; Save every thread's local Top-1 (v4, v5) to LDS[128 + tid*8]
+    v_lshlrev_b32   v12, 3, v0
+    v_add_nc_u32    v12, 128, v12
+    ds_write_b32    v12, v4
+    ds_write_b32    v12, v5 offset:4
+
+    ; Wave32 argmax reduction -> v13 (val), v14 (idx)
+    v_mov_b32       v13, v4
+    v_mov_b32       v14, v5
+    .irp swz, 0x041F, 0x081F, 0x101F, 0x201F
+        ds_swizzle_b32  v15, v13 offset:\swz
+        ds_swizzle_b32  v16, v14 offset:\swz
+        s_waitcnt       lgkmcnt(0)
+        v_cmp_gt_f32    vcc_lo, v15, v13
+        v_cmp_eq_f32    s18, v15, v13
+        v_cmp_lt_u32    s19, v16, v14
+        s_and_b32       s18, s18, s19
+        s_or_b32        vcc_lo, vcc_lo, s18
+        v_cndmask_b32   v13, v13, v15, vcc_lo
+        v_cndmask_b32   v14, v14, v16, vcc_lo
+    .endr
+    v_permlanex16_b32 v15, v13, 0, 0
+    v_permlanex16_b32 v16, v14, 0, 0
+    v_cmp_gt_f32    vcc_lo, v15, v13
+    v_cmp_eq_f32    s18, v15, v13
+    v_cmp_lt_u32    s19, v16, v14
+    s_and_b32       s18, s18, s19
+    s_or_b32        vcc_lo, vcc_lo, s18
+    v_cndmask_b32   v13, v13, v15, vcc_lo
+    v_cndmask_b32   v14, v14, v16, vcc_lo
+
+    ; Lane 0 of each wave writes wave max/argmax to LDS[wave * 8]
+    v_cmp_eq_u32    vcc_lo, 0, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_lshlrev_b32   v12, 3, v2
+    ds_write_b32    v12, v13
+    ds_write_b32    v12, v14 offset:4
+    s_or_b32        exec_lo, exec_lo, s18
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; ------------------------------------------------------------------
+    ; Pass 1.5 (Wave 0 only):
+    ;   1) Reduce 8 wave maxima -> LDS[64]=global_max, LDS[68]=global_argmax
+    ;   2) Run K parallel argmaxes over LDS[128..2175] (256 entries) to get
+    ;      guaranteed lower bound T_K -> LDS[72], and zero LDS[76]=overflow_cnt
+    ; ------------------------------------------------------------------
+    v_readfirstlane_b32 s18, v2                 ; wave_id
+    s_cmp_eq_u32    s18, 0
+    s_cbranch_scc0  .Llts_p15_done
+
+    ; Reduce 8 waves (lanes 0..7 load LDS[lane*8], lanes 8..31 use -inf)
+    v_mov_b32       v13, 0xFF800000
+    v_mov_b32       v14, 0xFFFFFFFF
+    v_cmp_gt_u32    vcc_lo, 8, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_lshlrev_b32   v12, 3, v1
+    ds_read_b32     v13, v12
+    ds_read_b32     v14, v12 offset:4
+    s_waitcnt       lgkmcnt(0)
+    s_or_b32        exec_lo, exec_lo, s18
+    .irp swz, 0x041F, 0x081F, 0x101F
+        ds_swizzle_b32  v15, v13 offset:\swz
+        ds_swizzle_b32  v16, v14 offset:\swz
+        s_waitcnt       lgkmcnt(0)
+        v_cmp_gt_f32    vcc_lo, v15, v13
+        v_cmp_eq_f32    s18, v15, v13
+        v_cmp_lt_u32    s19, v16, v14
+        s_and_b32       s18, s18, s19
+        s_or_b32        vcc_lo, vcc_lo, s18
+        v_cndmask_b32   v13, v13, v15, vcc_lo
+        v_cndmask_b32   v14, v14, v16, vcc_lo
+    .endr
+    v_cmp_eq_u32    vcc_lo, 0, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_mov_b32       v12, 64
+    ds_write_b32    v12, v13                    ; LDS[64] = global_max
+    ds_write_b32    v12, v14 offset:4           ; LDS[68] = global_argmax
+    v_mov_b32       v15, 0
+    ds_write_b32    v12, v15 offset:12          ; LDS[76] = overflow_cnt = 0
+    s_or_b32        exec_lo, exec_lo, s18
+
+    ; Find K-th largest among the 256 thread maxima in LDS[128..2175] -> T_K (LDS[72])
+    s_mov_b32       s17, 0                      ; k = 0..K-1
+.Llts_tk_loop:
+    v_mov_b32       v13, 0xFF800000             ; lane best val
+    v_mov_b32       v14, 0xFFFFFFFF             ; lane best idx
+    v_mov_b32       v17, 0xFFFFFFFF             ; lane best slot
+    s_mov_b32       s20, 0                      ; base = 0, 32, ..., 224
+.Llts_tk_scan:
+    v_add_nc_u32    v18, s20, v1                ; slot = base + lane
+    v_lshlrev_b32   v12, 3, v18
+    v_add_nc_u32    v12, 128, v12
+    ds_read_b32     v15, v12
+    ds_read_b32     v16, v12 offset:4
+    s_waitcnt       lgkmcnt(0)
+    v_cmp_gt_f32    vcc_lo, v15, v13
+    v_cmp_eq_f32    s18, v15, v13
+    v_cmp_lt_u32    s19, v16, v14
+    s_and_b32       s18, s18, s19
+    s_or_b32        vcc_lo, vcc_lo, s18
+    v_cndmask_b32   v13, v13, v15, vcc_lo
+    v_cndmask_b32   v14, v14, v16, vcc_lo
+    v_cndmask_b32   v17, v17, v18, vcc_lo
+    s_add_u32       s20, s20, 32
+    s_cmp_lt_u32    s20, 256
+    s_cbranch_scc1  .Llts_tk_scan
+
+    ; Wave32 argmax of (v13, v14, v17)
+    .irp swz, 0x041F, 0x081F, 0x101F, 0x201F
+        ds_swizzle_b32  v15, v13 offset:\swz
+        ds_swizzle_b32  v16, v14 offset:\swz
+        ds_swizzle_b32  v18, v17 offset:\swz
+        s_waitcnt       lgkmcnt(0)
+        v_cmp_gt_f32    vcc_lo, v15, v13
+        v_cmp_eq_f32    s18, v15, v13
+        v_cmp_lt_u32    s19, v16, v14
+        s_and_b32       s18, s18, s19
+        s_or_b32        vcc_lo, vcc_lo, s18
+        v_cndmask_b32   v13, v13, v15, vcc_lo
+        v_cndmask_b32   v14, v14, v16, vcc_lo
+        v_cndmask_b32   v17, v17, v18, vcc_lo
+    .endr
+    v_permlanex16_b32 v15, v13, 0, 0
+    v_permlanex16_b32 v16, v14, 0, 0
+    v_permlanex16_b32 v18, v17, 0, 0
+    v_cmp_gt_f32    vcc_lo, v15, v13
+    v_cmp_eq_f32    s18, v15, v13
+    v_cmp_lt_u32    s19, v16, v14
+    s_and_b32       s18, s18, s19
+    s_or_b32        vcc_lo, vcc_lo, s18
+    v_cndmask_b32   v13, v13, v15, vcc_lo
+    v_cndmask_b32   v14, v14, v16, vcc_lo
+    v_cndmask_b32   v17, v17, v18, vcc_lo
+
+    ; Lane 0 masks winning slot in LDS[128 + v17*8] to -inf and updates LDS[72]=T_K
+    v_cmp_eq_u32    vcc_lo, 0, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_lshlrev_b32   v12, 3, v17
+    v_add_nc_u32    v12, 128, v12
+    v_mov_b32       v15, 0xFF800000
+    ds_write_b32    v12, v15
+    v_mov_b32       v12, 72
+    ds_write_b32    v12, v13                    ; LDS[72] = T_K (updated each k, final is k=K-1)
+    s_or_b32        exec_lo, exec_lo, s18
+    s_waitcnt       lgkmcnt(0)
+
+    s_add_u32       s17, s17, 1
+    s_cmp_lt_u32    s17, s6
+    s_cbranch_scc1  .Llts_tk_loop
+
+.Llts_p15_done:
+    s_barrier
+
+    ; Restore all 256 threads' (v4, v5) into LDS[128 + tid*8] and load global_max (s13), T_K (s14)
+    v_lshlrev_b32   v12, 3, v0
+    v_add_nc_u32    v12, 128, v12
+    ds_write_b32    v12, v4
+    ds_write_b32    v12, v5 offset:4
+    v_mov_b32       v12, 64
+    ds_read_b32     v13, v12                    ; global_max
+    ds_read_b32     v14, v12 offset:8           ; T_K
+    s_waitcnt       lgkmcnt(0)
+    v_readfirstlane_b32 s13, v13                ; global_max
+    v_readfirstlane_b32 s14, v14                ; T_K
+    s_barrier
+
+    ; ------------------------------------------------------------------
+    ; Pass 2: sum_exp + exact overflow harvesting (x >= T_K && idx != v5)
+    ; ------------------------------------------------------------------
+    s_mov_b32       s12, 0x3FB8AA3B             ; log2(e)
+    v_mov_b32       v6, 0                       ; sum_exp
+    s_mov_b32       s9, 0
+    s_mov_b32       s10, s0
+    s_mov_b32       s11, s1
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Llts_p2_tail
+
+.Llts_p2_vec:
+    global_load_dwordx4 v[8:11], v3, s[10:11]
+    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v7, 2, v0
+    v_add_nc_u32    v7, s9, v7
+    .irp c, 0,1,2,3
+        v_sub_f32       v15, v[8+\c], s13
+        v_mul_f32       v15, s12, v15
+        v_exp_f32       v15, v15
+        v_add_f32       v6,  v6,  v15
+        ; Harvest if x >= T_K && idx != local_max_idx (v5)
+        v_add_nc_u32    v16, \c, v7
+        v_cmp_le_f32    vcc_lo, s14, v[8+\c]    ; T_K <= x
+        v_cmp_ne_u32    s18, v16, v5
+        s_and_b32       vcc_lo, vcc_lo, s18
+        s_cbranch_vccz  .Llts_p2_noov_\c
+        s_and_saveexec_b32 s19, vcc_lo
+        v_mov_b32       v17, 76
+        v_mov_b32       v18, 1
+        ds_add_rtn_u32  v19, v17, v18           ; old overflow_cnt
+        s_waitcnt       lgkmcnt(0)
+        v_cmp_gt_u32    vcc_lo, 64, v19         ; slot < 64
+        s_and_b32       exec_lo, exec_lo, vcc_lo
+        v_lshlrev_b32   v17, 3, v19
+        v_add_nc_u32    v17, 2176, v17
+        ds_write_b32    v17, v[8+\c]
+        ds_write_b32    v17, v16 offset:4
+        s_or_b32        exec_lo, exec_lo, s19
+.Llts_p2_noov_\c:
+    .endr
+    s_add_u32       s10, s10, 4096
+    s_addc_u32      s11, s11, 0
+    s_add_u32       s9,  s9,  1024
+    s_cmp_lt_u32    s9,  s8
+    s_cbranch_scc1  .Llts_p2_vec
+
+.Llts_p2_tail:
+    s_cmp_lt_u32    s9, s4
+    s_cbranch_scc0  .Llts_p2_reduce
+.Llts_p2_tloop:
+    v_add_nc_u32    v7, s9, v0
+    v_cmp_gt_u32    vcc_lo, s4, v7
+    s_and_saveexec_b32 s18, vcc_lo
+    v_lshlrev_b32   v12, 2, v7
+    global_load_dword v8, v12, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_sub_f32       v15, v8, s13
+    v_mul_f32       v15, s12, v15
+    v_exp_f32       v15, v15
+    v_add_f32       v6,  v6,  v15
+    v_cmp_le_f32    vcc_lo, s14, v8
+    v_cmp_ne_u32    s19, v7, v5
+    s_and_b32       vcc_lo, vcc_lo, s19
+    s_cbranch_vccz  .Llts_p2_tnoov
+    s_and_saveexec_b32 s20, vcc_lo
+    v_mov_b32       v17, 76
+    v_mov_b32       v18, 1
+    ds_add_rtn_u32  v19, v17, v18
+    s_waitcnt       lgkmcnt(0)
+    v_cmp_gt_u32    vcc_lo, 64, v19
+    s_and_b32       exec_lo, exec_lo, vcc_lo
+    v_lshlrev_b32   v17, 3, v19
+    v_add_nc_u32    v17, 2176, v17
+    ds_write_b32    v17, v8
+    ds_write_b32    v17, v7 offset:4
+    s_or_b32        exec_lo, exec_lo, s20
+.Llts_p2_tnoov:
+    s_or_b32        exec_lo, exec_lo, s18
+    s_add_u32       s9, s9, 256
+    s_cmp_lt_u32    s9, s4
+    s_cbranch_scc1  .Llts_p2_tloop
+
+.Llts_p2_reduce:
+    ; Reduce sum_exp across Wave32 -> LDS[wave * 4]
+    AUX_WAVE32_SUM  v6, v15
+    v_cmp_eq_u32    vcc_lo, 0, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_lshlrev_b32   v12, 2, v2
+    ds_write_b32    v12, v6
+    s_or_b32        exec_lo, exec_lo, s18
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; ------------------------------------------------------------------
+    ; Final Stage (Wave 0 only):
+    ;   1) Sum all 8 waves' sum_exp -> inv_sum_exp (s15)
+    ;   2) Write header { argmax_id, max_val, p1, sum_exp }
+    ;   3) Exact Top-K over 256 + min(overflow_cnt, 64) candidates in LDS!
+    ; ------------------------------------------------------------------
+    v_readfirstlane_b32 s18, v2
+    s_cmp_eq_u32    s18, 0
+    s_cbranch_scc0  .Llts_exit
+
+    v_mov_b32       v6, 0
+    v_cmp_gt_u32    vcc_lo, 8, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_lshlrev_b32   v12, 2, v1
+    ds_read_b32     v6, v12
+    s_waitcnt       lgkmcnt(0)
+    s_or_b32        exec_lo, exec_lo, s18
+    AUX_WAVE32_SUM  v6, v15                     ; v6 = total sum_exp (in all lanes!)
+    v_rcp_f32       v15, v6                     ; inv_sum_exp = p1
+    v_readfirstlane_b32 s15, v15                ; s15 = inv_sum_exp
+
+    ; Read global_argmax (LDS[68]) and overflow_cnt (LDS[76])
+    v_mov_b32       v12, 68
+    ds_read_b32     v16, v12                    ; global_argmax
+    ds_read_b32     v17, v12 offset:8           ; overflow_cnt
+    s_waitcnt       lgkmcnt(0)
+    v_readfirstlane_b32 s16, v17                ; overflow_cnt
+    s_min_u32       s16, s16, 64
+    s_add_u32       s16, s16, 256               ; total_cands (256..320)
+
+    ; Lane 0 writes header: [argmax_id, max_val, p1, sum_exp]
+    v_cmp_eq_u32    vcc_lo, 0, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_mov_b32       v8,  v16                    ; argmax_id
+    v_mov_b32       v9,  s13                    ; max_val
+    v_mov_b32       v10, s15                    ; p1 = 1.0 / sum_exp
+    v_mov_b32       v11, v6                     ; sum_exp
+    v_mov_b32       v12, 0
+    global_store_dwordx4 v12, v[8:11], s[2:3]
+    s_or_b32        exec_lo, exec_lo, s18
+
+    ; Exact Top-K extraction over LDS[128 .. 128 + total_cands*8]
+    s_mov_b32       s17, 0                      ; k = 0..K-1
+.Llts_fk_loop:
+    v_mov_b32       v13, 0xFF800000
+    v_mov_b32       v14, 0xFFFFFFFF
+    v_mov_b32       v17, 0xFFFFFFFF
+    s_mov_b32       s20, 0
+.Llts_fk_scan:
+    v_add_nc_u32    v18, s20, v1                ; slot
+    v_cmp_gt_u32    vcc_lo, s16, v18            ; slot < total_cands
+    s_and_saveexec_b32 s21, vcc_lo
+    v_lshlrev_b32   v12, 3, v18
+    v_add_nc_u32    v12, 128, v12
+    ds_read_b32     v15, v12
+    ds_read_b32     v16, v12 offset:4
+    s_waitcnt       lgkmcnt(0)
+    v_cmp_gt_f32    vcc_lo, v15, v13
+    v_cmp_eq_f32    s18, v15, v13
+    v_cmp_lt_u32    s19, v16, v14
+    s_and_b32       s18, s18, s19
+    s_or_b32        vcc_lo, vcc_lo, s18
+    v_cndmask_b32   v13, v13, v15, vcc_lo
+    v_cndmask_b32   v14, v14, v16, vcc_lo
+    v_cndmask_b32   v17, v17, v18, vcc_lo
+    s_or_b32        exec_lo, exec_lo, s21
+    s_add_u32       s20, s20, 32
+    s_cmp_lt_u32    s20, s16
+    s_cbranch_scc1  .Llts_fk_scan
+
+    .irp swz, 0x041F, 0x081F, 0x101F, 0x201F
+        ds_swizzle_b32  v15, v13 offset:\swz
+        ds_swizzle_b32  v16, v14 offset:\swz
+        ds_swizzle_b32  v18, v17 offset:\swz
+        s_waitcnt       lgkmcnt(0)
+        v_cmp_gt_f32    vcc_lo, v15, v13
+        v_cmp_eq_f32    s18, v15, v13
+        v_cmp_lt_u32    s19, v16, v14
+        s_and_b32       s18, s18, s19
+        s_or_b32        vcc_lo, vcc_lo, s18
+        v_cndmask_b32   v13, v13, v15, vcc_lo
+        v_cndmask_b32   v14, v14, v16, vcc_lo
+        v_cndmask_b32   v17, v17, v18, vcc_lo
+    .endr
+    v_permlanex16_b32 v15, v13, 0, 0
+    v_permlanex16_b32 v16, v14, 0, 0
+    v_permlanex16_b32 v18, v17, 0, 0
+    v_cmp_gt_f32    vcc_lo, v15, v13
+    v_cmp_eq_f32    s18, v15, v13
+    v_cmp_lt_u32    s19, v16, v14
+    s_and_b32       s18, s18, s19
+    s_or_b32        vcc_lo, vcc_lo, s18
+    v_cndmask_b32   v13, v13, v15, vcc_lo
+    v_cndmask_b32   v14, v14, v16, vcc_lo
+    v_cndmask_b32   v17, v17, v18, vcc_lo
+
+    ; Lane 0 masks winning slot in LDS, computes prob, and writes topk_ids[k] & topk_probs[k]
+    v_cmp_eq_u32    vcc_lo, 0, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_lshlrev_b32   v12, 3, v17
+    v_add_nc_u32    v12, 128, v12
+    v_mov_b32       v15, 0xFF800000
+    ds_write_b32    v12, v15
+    v_sub_f32       v15, v13, s13
+    v_mul_f32       v15, s12, v15
+    v_exp_f32       v15, v15
+    v_mul_f32       v15, s15, v15               ; prob = exp(val - max) / sum_exp
+    v_lshlrev_b32   v12, 2, s17                 ; k * 4 B
+    global_store_dword v12, v14, s[2:3] offset:16
+    global_store_dword v12, v15, s[2:3] offset:80
+    s_or_b32        exec_lo, exec_lo, s18
+    s_waitcnt       lgkmcnt(0)
+
+    s_add_u32       s17, s17, 1
+    s_cmp_lt_u32    s17, s6
+    s_cbranch_scc1  .Llts_fk_loop
+
+    ; Pad unused slots K..15 with 0xFFFFFFFFu and 0.0f
+    s_cmp_lt_u32    s6, 16
+    s_cbranch_scc0  .Llts_exit
+    v_cmp_eq_u32    vcc_lo, 0, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_mov_b32       v14, 0xFFFFFFFF
+    v_mov_b32       v15, 0
+.Llts_pad_loop:
+    v_lshlrev_b32   v12, 2, s17
+    global_store_dword v12, v14, s[2:3] offset:16
+    global_store_dword v12, v15, s[2:3] offset:80
+    s_add_u32       s17, s17, 1
+    s_cmp_lt_u32    s17, 16
+    s_cbranch_scc1  .Llts_pad_loop
+
+.Llts_exit:
     s_endpgm
     .space 512, 0

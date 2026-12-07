@@ -301,7 +301,29 @@ typedef struct {
     gfx_kernel_t k_exl3_trellis_gemm_grouped16_m;
     /* v1.2a Stage 1: Fused Atomic BF16+Top8 Router (-48 PM4 barriers/tok) */
     gfx_kernel_t k_moe_router_fused_bf16_top8;
+    /* v1.2b Stage 2: D2 2.5-bpw Draft LM Head */
+    gfx_kernel_t k_fp8_to_d2_requant;
+    gfx_kernel_t k_d2_gemm_m;
+    /* v1.2b Stage 2: GPU Logits Top-K Stats & Vectorized Sconv4 Bulk Copy */
+    gfx_kernel_t k_logits_topk_stats_m;
+    gfx_kernel_t k_sconv4_bulk_copy_vec4;
 } ik2_kernels_t;
+
+typedef struct {
+    uint32_t argmax_id;
+    float    max_val;
+    float    p1;
+    float    sum_exp;
+    uint32_t topk_ids[16];
+    float    topk_probs[16];
+} ik2_logits_stats_t; /* 144 bytes per row */
+
+typedef struct {
+    uint64_t dst_va;
+    uint64_t src_va;
+    uint32_t num_vec4;
+    uint32_t pad[3];
+} ik2_sconv_copy_desc_t; /* 32 bytes per descriptor */
 
 typedef struct {
     ik2_layer_weights_t phys_layers[IK2_NUM_PHYS_LAYERS];
@@ -317,6 +339,10 @@ typedef struct {
     uint64_t            lm_head_scale_va; /* F32[1571, 18] */
     uint64_t            shortlist_ids_va; /* Optional uint32[32768] df2-vocab-32k.u32 */
     uint32_t            shortlist_size;   /* 32768 when shortlist enabled, else 0 */
+    uint64_t            d2_lm_codes_va;   /* Optional D2 2-bit codes uint8[d2_lm_n, 2304/4] */
+    uint64_t            d2_lm_scales_va;  /* Optional D2 FP16 scales uint16[d2_lm_n, 2304/32] */
+    uint32_t            d2_lm_n;          /* Number of rows in D2 draft LM head */
+    bool                use_d2_draft;     /* true when --d2-draft 1 is active */
 
     /* Global Block Attention Residuals (F32 queries) */
     uint64_t            attn_res_attn_q_va[23]; /* [2304] or [3, 2304] for 4,10,16,22 */
@@ -376,6 +402,7 @@ typedef struct {
     uint64_t            loop_resid_va[2]; /* Cross-pass residual blocks */
     uint64_t            gate_tmp_va;      /* Rank-64 gate pre-activation [2304] */
     uint64_t            logits_out_va;    /* Final output logits FP32[vocab_size] */
+    uint64_t            logits_stats_va;  /* Optional ik2_logits_stats_t[M_logits] (144 B/row) */
 
     uint32_t            max_seq;
     uint32_t            vocab_size;

@@ -20,27 +20,39 @@ extern "C" {
 #define IK2_NGRAM_MAX_HIST   65536u
 #define IK2_NGRAM_TABLE_SIZE 131072u /* 1 << 17 */
 #define IK2_NGRAM_TABLE_MASK (IK2_NGRAM_TABLE_SIZE - 1u)
+#define IK2_NGRAM_MAX_BACK   256u
+#define IK2_NGRAM_CF_BUCKETS 3u      /* 0: <8, 1: 8..23, 2: >=24 */
 
 typedef struct {
-    uint32_t *tokens; /* [IK2_NGRAM_MAX_HIST] */
-    int32_t  *head5;  /* [IK2_NGRAM_TABLE_SIZE] */
-    int32_t  *prev5;  /* [IK2_NGRAM_MAX_HIST] */
-    int32_t  *head3;  /* [IK2_NGRAM_TABLE_SIZE] */
-    int32_t  *prev3;  /* [IK2_NGRAM_MAX_HIST] */
+    uint32_t *tokens;  /* [IK2_NGRAM_MAX_HIST] */
+    int32_t  *head12;  /* [IK2_NGRAM_TABLE_SIZE] 12-gram hash chain */
+    int32_t  *prev12;  /* [IK2_NGRAM_MAX_HIST] */
+    int32_t  *head3;   /* [IK2_NGRAM_TABLE_SIZE] 3-gram hash chain */
+    int32_t  *prev3;   /* [IK2_NGRAM_MAX_HIST] */
     uint32_t  len;
+    int32_t   cur_q;   /* continuation cursor into tokens[] (-1 if inactive) */
+    /* 3-bucket counterfactual EMA expected accepted tokens (<8, 8..23, >=24) */
+    float     cf_ema_acc[IK2_NGRAM_CF_BUCKETS];
+    uint32_t  cf_samples[IK2_NGRAM_CF_BUCKETS];
 } ik2_ngram_index_t;
 
 int      ik2_ngram_init(ik2_ngram_index_t *idx);
 void     ik2_ngram_free(ik2_ngram_index_t *idx);
 void     ik2_ngram_reset(ik2_ngram_index_t *idx);
 void     ik2_ngram_append(ik2_ngram_index_t *idx, uint32_t token_id);
+size_t   ik2_ngram_normalize_crlf(char *buf, size_t len);
+uint32_t ik2_ngram_bucket(uint32_t match_len);
+void     ik2_ngram_update_cf(ik2_ngram_index_t *idx, uint32_t bucket, uint32_t accepted);
+float    ik2_ngram_expected_acc(const ik2_ngram_index_t *idx, uint32_t bucket);
 
 /*
  * Lookup continuation tokens following [..., tokens[len-2], tokens[len-1], cur_tok].
- * Tries exact 5-gram first, then exact 3-gram (most recent match in context).
- * Writes up to max_draft tokens into out_draft and returns the count written (0 if no match).
- * If match_n_out != NULL, writes 5, 3, or 0.
+ * Checks cur_q continuation cursor first, then 12-gram chain, then 3-gram chain,
+ * extending backward up to 256 tokens to pick the longest match.
  */
+uint32_t ik2_ngram_lookup_cf(ik2_ngram_index_t *idx, uint32_t cur_tok,
+                             uint32_t max_draft, uint32_t *out_draft,
+                             uint32_t *match_len_out, uint32_t *bucket_out);
 uint32_t ik2_ngram_lookup(const ik2_ngram_index_t *idx, uint32_t cur_tok,
                           uint32_t max_draft, uint32_t *out_draft,
                           uint32_t *match_n_out);

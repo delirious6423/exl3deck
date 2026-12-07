@@ -14,7 +14,7 @@ ik2_mem_plan_t ik2_plan_memory(uint32_t max_ctx, bool use_dflash2, bool use_visi
 
     /* Static weights from grant-ai/Inkling-2-Mini-EXL3 (bytes) */
     size_t experts_and_dense = (size_t)(8.14 * 1e9 + 1.42 * 1e9 + 0.04 * 1e9); /* 9.60 GB */
-    size_t vision_b          = use_vision  ? (size_t)(0.18 * 1e9) : 0u;
+    size_t vision_b          = use_vision  ? (16ull * 1024ull * 1024ull) : 0u; /* streamed layer-by-layer <= 16 MiB staging */
     size_t dflash2_b         = use_dflash2 ? (size_t)(0.30 * 1e9) : 0u;
     p.weights_bytes = experts_and_dense + vision_b + dflash2_b;
 

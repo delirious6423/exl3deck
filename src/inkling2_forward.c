@@ -1619,6 +1619,18 @@ int ik2_emit_layer_moe_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
     return ib->overflow ? -ENOSPC : 0;
 }
 
+static void emit_logits_topk_stats_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                     uint64_t logits_va, uint64_t out_stats_va,
+                                     uint32_t V, uint32_t M, uint32_t K) {
+    if (!out_stats_va || !k->k_logits_topk_stats_m.code_bo.bo_handle || M == 0u || V == 0u) return;
+    uint32_t ud[7] = {
+        (uint32_t)(logits_va & 0xFFFFFFFFu),    (uint32_t)(logits_va >> 32),
+        (uint32_t)(out_stats_va & 0xFFFFFFFFu), (uint32_t)(out_stats_va >> 32),
+        V, M, K
+    };
+    pm4_dispatch_kernel_vmem(ib, &k->k_logits_topk_stats_m, M, 1, 1, 256, 1, 1, ud, 7);
+}
+
 int ik2_emit_unembed(pm4_ib_t *ib, const ik2_kernels_t *k,
                      const ik2_runtime_t *rt, bool use_shortlist) {
     /* 1. Optional Final Output AttnRes + Final RMSNorm (BF16[2304] -> FP16[2304]) */
@@ -1678,6 +1690,7 @@ int ik2_emit_unembed(pm4_ib_t *ib, const ik2_kernels_t *k,
     };
     pm4_dispatch_kernel(ib, &k->k_logit_softcap_f32,
                         (out_n + 31u) / 32u, 1, 1, 32, 1, 1, ud_cap, 4);
+    emit_logits_topk_stats_m(ib, k, rt->logits_out_va, rt->logits_stats_va, out_n, 1u, 16u);
 
     return ib->overflow ? -ENOSPC : 0;
 }
@@ -2578,7 +2591,18 @@ int ik2_emit_dflash2_unembed_blk(pm4_ib_t *ib, const ik2_kernels_t *k,
                         df_scratch_va + IK2_DF2_OFF_SEL_H, IK2_HIDDEN_DIM, 256u, m_cnt, false);
     }
 
-    if (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0) {
+    if (rt->use_d2_draft && rt->d2_lm_codes_va && rt->d2_lm_scales_va &&
+        rt->d2_lm_n == out_n && k->k_d2_gemm_m.code_bo.bo_handle && m_cnt >= 1u && m_cnt <= 8u) {
+        /* Task 8B: D2 2.5-bpw Draft LM Head (23.59 MB vs 75.5 MB = 3.2x smaller!) */
+        uint32_t ud_d2[11] = {
+            (uint32_t)(rt->d2_lm_codes_va & 0xFFFFFFFFu),  (uint32_t)(rt->d2_lm_codes_va >> 32),
+            (uint32_t)(rt->d2_lm_scales_va & 0xFFFFFFFFu), (uint32_t)(rt->d2_lm_scales_va >> 32),
+            (uint32_t)(x_norm16_va & 0xFFFFFFFFu),         (uint32_t)(x_norm16_va >> 32),
+            (uint32_t)(log_dst_va & 0xFFFFFFFFu),          (uint32_t)(log_dst_va >> 32),
+            IK2_HIDDEN_DIM / 32u, out_n, m_cnt
+        };
+        pm4_dispatch_kernel(ib, &k->k_d2_gemm_m, (out_n + 15u) / 16u, 1, 1, 128, 1, 1, ud_d2, 11);
+    } else if (use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0) {
         uint32_t ud_sl[13] = {
             (uint32_t)(rt->lm_head_fp8_va & 0xFFFFFFFFu),   (uint32_t)(rt->lm_head_fp8_va >> 32),
             (uint32_t)(rt->lm_head_scale_va & 0xFFFFFFFFu), (uint32_t)(rt->lm_head_scale_va >> 32),
@@ -2615,6 +2639,10 @@ int ik2_emit_dflash2_unembed_blk(pm4_ib_t *ib, const ik2_kernels_t *k,
         const gfx_kernel_t *k_cap = k->k_aux_logit_softcap_f32.code_bo.bo_handle
                                         ? &k->k_aux_logit_softcap_f32 : &k->k_logit_softcap_f32;
         pm4_dispatch_kernel(ib, k_cap, (out_n * m_cnt + 31u) / 32u, 1, 1, 32, 1, 1, ud_cap, 4);
+    }
+    if (rt->logits_stats_va) {
+        uint64_t stats_dst_va = rt->logits_stats_va + (has_sel ? sizeof(ik2_logits_stats_t) : 0ull);
+        emit_logits_topk_stats_m(ib, k, log_dst_va, stats_dst_va, out_n, m_cnt, 16u);
     }
     return ib->overflow ? -ENOSPC : 0;
 }
@@ -3908,6 +3936,7 @@ int ik2_emit_tree_unembed_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
     const gfx_kernel_t *k_cap = k->k_aux_logit_softcap_f32.code_bo.bo_handle
                                     ? &k->k_aux_logit_softcap_f32 : &k->k_logit_softcap_f32;
     pm4_dispatch_kernel(ib, k_cap, (out_n * M_lm + 31u) / 32u, 1, 1, 32, 1, 1, ud_cap, 4);
+    emit_logits_topk_stats_m(ib, k, log_dst_va, rt->logits_stats_va, out_n, M_lm, 16u);
     return ib->overflow ? -ENOSPC : 0;
 }
 

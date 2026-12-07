@@ -1,5 +1,6 @@
 /*
- * ngram_drafter.c — Zero-Cost 32K Prompt-Lookup 3-Gram / 5-Gram Hash Index Drafter
+ * ngram_drafter.c — 12-Gram / 3-Gram Prompt-Lookup Drafter with cur_q Continuation,
+ * 256-Token Longest Backward Match, CRLF->LF Normalization, and 3-Bucket Counterfactual Scoring
  */
 
 #include "ngram_drafter.h"
@@ -17,26 +18,62 @@ static inline uint32_t hash3(uint32_t a, uint32_t b, uint32_t c) {
     return (uint32_t)(h >> 32) & IK2_NGRAM_TABLE_MASK;
 }
 
-static inline uint32_t hash5(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) {
-    uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ull;
-    h ^= (uint64_t)b * 0xBF58476D1CE4E5B9ull;
-    h ^= (uint64_t)c * 0x94D049BB133111EBull;
-    h ^= (uint64_t)d * 0xD6E8FEB86659FD93ull;
-    h ^= (uint64_t)e * 0xA0761D6478BD642Full;
-    h ^= h >> 30;
-    h *= 0xBF58476D1CE4E5B9ull;
+static inline uint32_t hash12(const uint32_t *base, uint32_t last_tok) {
+    uint64_t h = 0x14650FB0739D0383ull;
+    for (uint32_t i = 0u; i < 11u; ++i) {
+        h ^= (uint64_t)base[i] + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h *= 0xBF58476D1CE4E5B9ull;
+    }
+    h ^= (uint64_t)last_tok + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    h ^= h >> 31;
+    h *= 0x94D049BB133111EBull;
     return (uint32_t)(h >> 32) & IK2_NGRAM_TABLE_MASK;
+}
+
+size_t ik2_ngram_normalize_crlf(char *buf, size_t len) {
+    if (!buf || len == 0u) return 0u;
+    size_t w = 0u;
+    for (size_t r = 0u; r < len; ++r) {
+        if (buf[r] == '\r' && (r + 1u < len) && buf[r + 1u] == '\n') continue;
+        buf[w++] = buf[r];
+    }
+    buf[w] = '\0';
+    return w;
+}
+
+uint32_t ik2_ngram_bucket(uint32_t match_len) {
+    if (match_len < 8u)  return 0u;
+    if (match_len < 24u) return 1u;
+    return 2u;
+}
+
+void ik2_ngram_update_cf(ik2_ngram_index_t *idx, uint32_t bucket, uint32_t accepted) {
+    if (!idx || bucket >= IK2_NGRAM_CF_BUCKETS) return;
+    const float alpha = 0.25f;
+    if (idx->cf_samples[bucket] == 0u) {
+        idx->cf_ema_acc[bucket] = (float)accepted;
+    } else {
+        idx->cf_ema_acc[bucket] = (1.0f - alpha) * idx->cf_ema_acc[bucket] + alpha * (float)accepted;
+    }
+    idx->cf_samples[bucket]++;
+}
+
+float ik2_ngram_expected_acc(const ik2_ngram_index_t *idx, uint32_t bucket) {
+    static const float priors[IK2_NGRAM_CF_BUCKETS] = { 1.5f, 4.5f, 10.0f };
+    if (!idx || bucket >= IK2_NGRAM_CF_BUCKETS) return 0.0f;
+    if (idx->cf_samples[bucket] < 2u) return priors[bucket];
+    return idx->cf_ema_acc[bucket];
 }
 
 int ik2_ngram_init(ik2_ngram_index_t *idx) {
     if (!idx) return -EINVAL;
     memset(idx, 0, sizeof(*idx));
     idx->tokens = (uint32_t *)malloc((size_t)IK2_NGRAM_MAX_HIST * sizeof(uint32_t));
-    idx->head5  = (int32_t  *)malloc((size_t)IK2_NGRAM_TABLE_SIZE * sizeof(int32_t));
-    idx->prev5  = (int32_t  *)malloc((size_t)IK2_NGRAM_MAX_HIST * sizeof(int32_t));
+    idx->head12 = (int32_t  *)malloc((size_t)IK2_NGRAM_TABLE_SIZE * sizeof(int32_t));
+    idx->prev12 = (int32_t  *)malloc((size_t)IK2_NGRAM_MAX_HIST * sizeof(int32_t));
     idx->head3  = (int32_t  *)malloc((size_t)IK2_NGRAM_TABLE_SIZE * sizeof(int32_t));
     idx->prev3  = (int32_t  *)malloc((size_t)IK2_NGRAM_MAX_HIST * sizeof(int32_t));
-    if (!idx->tokens || !idx->head5 || !idx->prev5 || !idx->head3 || !idx->prev3) {
+    if (!idx->tokens || !idx->head12 || !idx->prev12 || !idx->head3 || !idx->prev3) {
         ik2_ngram_free(idx);
         return -ENOMEM;
     }
@@ -47,90 +84,140 @@ int ik2_ngram_init(ik2_ngram_index_t *idx) {
 void ik2_ngram_free(ik2_ngram_index_t *idx) {
     if (!idx) return;
     free(idx->tokens);
-    free(idx->head5);
-    free(idx->prev5);
+    free(idx->head12);
+    free(idx->prev12);
     free(idx->head3);
     free(idx->prev3);
     memset(idx, 0, sizeof(*idx));
 }
 
 void ik2_ngram_reset(ik2_ngram_index_t *idx) {
-    if (!idx || !idx->head5) return;
-    memset(idx->head5, 0xFF, (size_t)IK2_NGRAM_TABLE_SIZE * sizeof(int32_t));
-    memset(idx->head3, 0xFF, (size_t)IK2_NGRAM_TABLE_SIZE * sizeof(int32_t));
+    if (!idx || !idx->head12) return;
+    memset(idx->head12, 0xFF, (size_t)IK2_NGRAM_TABLE_SIZE * sizeof(int32_t));
+    memset(idx->head3,  0xFF, (size_t)IK2_NGRAM_TABLE_SIZE * sizeof(int32_t));
     idx->len = 0u;
+    idx->cur_q = -1;
+    for (uint32_t b = 0u; b < IK2_NGRAM_CF_BUCKETS; ++b) {
+        idx->cf_ema_acc[b] = 0.0f;
+        idx->cf_samples[b] = 0u;
+    }
 }
 
 void ik2_ngram_append(ik2_ngram_index_t *idx, uint32_t token_id) {
     if (!idx || !idx->tokens || idx->len >= IK2_NGRAM_MAX_HIST) return;
     uint32_t pos = idx->len++;
     idx->tokens[pos] = token_id;
-    idx->prev3[pos] = -1;
-    idx->prev5[pos] = -1;
+    idx->prev3[pos]  = -1;
+    idx->prev12[pos] = -1;
     if (pos >= 2u) {
         uint32_t h3 = hash3(idx->tokens[pos - 2u], idx->tokens[pos - 1u], token_id);
         idx->prev3[pos] = idx->head3[h3];
-        idx->head3[h3] = (int32_t)pos;
+        idx->head3[h3]  = (int32_t)pos;
     }
-    if (pos >= 4u) {
-        uint32_t h5 = hash5(idx->tokens[pos - 4u], idx->tokens[pos - 3u],
-                            idx->tokens[pos - 2u], idx->tokens[pos - 1u], token_id);
-        idx->prev5[pos] = idx->head5[h5];
-        idx->head5[h5] = (int32_t)pos;
+    if (pos >= 11u) {
+        uint32_t h12 = hash12(idx->tokens + (pos - 11u), token_id);
+        idx->prev12[pos] = idx->head12[h12];
+        idx->head12[h12] = (int32_t)pos;
     }
 }
 
-uint32_t ik2_ngram_lookup(const ik2_ngram_index_t *idx, uint32_t cur_tok,
-                          uint32_t max_draft, uint32_t *out_draft,
-                          uint32_t *match_n_out) {
-    if (match_n_out) *match_n_out = 0u;
+static uint32_t extend_match_backward(const uint32_t *t, uint32_t len, uint32_t cand_pos, uint32_t cur_tok) {
+    if (cand_pos >= len || t[cand_pos] != cur_tok) return 0u;
+    uint32_t m = 1u;
+    uint32_t max_k = IK2_NGRAM_MAX_BACK;
+    if (cand_pos + 1u < max_k) max_k = cand_pos + 1u;
+    if (len + 1u < max_k)      max_k = len + 1u;
+    while (m < max_k && t[cand_pos - m] == t[len - m]) {
+        m++;
+    }
+    return m;
+}
+
+static uint32_t ngram_lookup_impl(const ik2_ngram_index_t *idx, uint32_t cur_tok,
+                                  uint32_t max_draft, uint32_t *out_draft,
+                                  uint32_t *match_len_out, int32_t *best_pos_out) {
+    if (match_len_out) *match_len_out = 0u;
+    if (best_pos_out)  *best_pos_out  = -1;
     if (!idx || !idx->tokens || !out_draft || max_draft == 0u || idx->len < 2u) return 0u;
 
     const uint32_t *t = idx->tokens;
     const uint32_t len = idx->len;
+    int32_t  best_pos = -1;
+    uint32_t best_ml  = 0u;
 
-    /* Priority 1: Exact 5-gram match (most recent occurrence with at least 1 following token) */
-    if (len >= 4u) {
-        uint32_t q0 = t[len - 4u], q1 = t[len - 3u], q2 = t[len - 2u], q3 = t[len - 1u], q4 = cur_tok;
-        uint32_t h5 = hash5(q0, q1, q2, q3, q4);
-        int32_t p = idx->head5[h5];
+    /* Priority 0: cur_q continuation cursor (O(1) verbatim span follow!) */
+    if (idx->cur_q >= 2 && (uint32_t)idx->cur_q + 1u < len && t[idx->cur_q] == cur_tok) {
+        uint32_t ml = extend_match_backward(t, len, (uint32_t)idx->cur_q, cur_tok);
+        if (ml >= 3u) {
+            best_pos = idx->cur_q;
+            best_ml  = ml;
+        }
+    }
+
+    /* Priority 1: Exact 12-gram hash chain (prefer longest backward match up to 256, tie-break most recent) */
+    if (len >= 11u && best_ml < IK2_NGRAM_MAX_BACK) {
+        uint32_t h12 = hash12(t + (len - 11u), cur_tok);
+        int32_t p = idx->head12[h12];
         int hops = 0;
-        while (p >= 4 && hops < 32) {
+        while (p >= 11 && hops < 32) {
             uint32_t up = (uint32_t)p;
-            if (up + 1u < len &&
-                t[up - 4u] == q0 && t[up - 3u] == q1 && t[up - 2u] == q2 &&
-                t[up - 1u] == q3 && t[up] == q4) {
-                uint32_t avail = len - (up + 1u);
-                uint32_t n = (avail < max_draft) ? avail : max_draft;
-                for (uint32_t i = 0; i < n; ++i) out_draft[i] = t[up + 1u + i];
-                if (match_n_out) *match_n_out = 5u;
-                return n;
+            if (up + 1u < len && t[up] == cur_tok) {
+                uint32_t ml = extend_match_backward(t, len, up, cur_tok);
+                if (ml >= 12u && ml > best_ml) {
+                    best_ml  = ml;
+                    best_pos = p;
+                    if (best_ml >= IK2_NGRAM_MAX_BACK) break;
+                }
             }
-            p = idx->prev5[up];
+            p = idx->prev12[up];
             hops++;
         }
     }
 
-    /* Priority 2: Exact 3-gram match (most recent occurrence with at least 1 following token) */
-    {
-        uint32_t q0 = t[len - 2u], q1 = t[len - 1u], q2 = cur_tok;
-        uint32_t h3 = hash3(q0, q1, q2);
+    /* Priority 2: Exact 3-gram hash chain (only if no >= 12-gram hit yet) */
+    if (best_ml < 12u) {
+        uint32_t h3 = hash3(t[len - 2u], t[len - 1u], cur_tok);
         int32_t p = idx->head3[h3];
         int hops = 0;
         while (p >= 2 && hops < 32) {
             uint32_t up = (uint32_t)p;
-            if (up + 1u < len &&
-                t[up - 2u] == q0 && t[up - 1u] == q1 && t[up] == q2) {
-                uint32_t avail = len - (up + 1u);
-                uint32_t n = (avail < max_draft) ? avail : max_draft;
-                for (uint32_t i = 0; i < n; ++i) out_draft[i] = t[up + 1u + i];
-                if (match_n_out) *match_n_out = 3u;
-                return n;
+            if (up + 1u < len && t[up] == cur_tok &&
+                t[up - 1u] == t[len - 1u] && t[up - 2u] == t[len - 2u]) {
+                uint32_t ml = extend_match_backward(t, len, up, cur_tok);
+                if (ml > best_ml) {
+                    best_ml  = ml;
+                    best_pos = p;
+                }
             }
             p = idx->prev3[up];
             hops++;
         }
     }
 
-    return 0u;
+    if (best_pos < 0 || best_ml < 3u) return 0u;
+    uint32_t up = (uint32_t)best_pos;
+    uint32_t avail = len - (up + 1u);
+    uint32_t n = (avail < max_draft) ? avail : max_draft;
+    for (uint32_t i = 0u; i < n; ++i) out_draft[i] = t[up + 1u + i];
+    if (match_len_out) *match_len_out = best_ml;
+    if (best_pos_out)  *best_pos_out  = best_pos;
+    return n;
+}
+
+uint32_t ik2_ngram_lookup_cf(ik2_ngram_index_t *idx, uint32_t cur_tok,
+                             uint32_t max_draft, uint32_t *out_draft,
+                             uint32_t *match_len_out, uint32_t *bucket_out) {
+    uint32_t ml = 0u;
+    int32_t bpos = -1;
+    uint32_t n = ngram_lookup_impl(idx, cur_tok, max_draft, out_draft, &ml, &bpos);
+    if (idx) idx->cur_q = (n > 0u && bpos >= 0) ? (bpos + (int32_t)n) : -1;
+    if (match_len_out) *match_len_out = ml;
+    if (bucket_out)    *bucket_out    = ik2_ngram_bucket(ml);
+    return n;
+}
+
+uint32_t ik2_ngram_lookup(const ik2_ngram_index_t *idx, uint32_t cur_tok,
+                          uint32_t max_draft, uint32_t *out_draft,
+                          uint32_t *match_n_out) {
+    return ngram_lookup_impl(idx, cur_tok, max_draft, out_draft, match_n_out, NULL);
 }
