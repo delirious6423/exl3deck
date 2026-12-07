@@ -423,6 +423,8 @@ typedef struct {
     uint32_t            vocab_size;
     uint32_t            mcg_mult;         /* 0xCBAC1FED */
     uint32_t            turbo_topk;       /* 8 = bit-exact default; 4..7 = optional turbo pruning */
+    uint32_t            expert_top_p_u8;  /* 0 = bit-exact OFF; 1..255 = dynamic top-p expert pruning (p = u8/256) */
+    uint32_t            loop_passes;      /* 0 or 3 = bit-exact 3 passes (48L); 1 or 2 = opt-in fast loop passes */
     bool                has_real_weights; /* true when real Inkling-2-Mini weights bound */
 } ik2_runtime_t;
 
@@ -553,6 +555,8 @@ typedef struct {
     bool     use_shortlist;
     bool     use_splitk_hi;
     uint32_t turbo_topk;
+    uint32_t expert_top_p_u8;
+    uint32_t loop_passes;
     pm4_ib_t ib;
     uint32_t off_embed_tok;
     uint32_t off_q_l2_pos[IK2_NUM_VIRT_LAYERS];
@@ -585,6 +589,8 @@ typedef struct {
     bool     greedy_argmax_only;
     int32_t  unembed_row;
     uint32_t turbo_topk;
+    uint32_t expert_top_p_u8;
+    uint32_t loop_passes;
     uint64_t tree_mask_va;
     uint64_t tree_depth_va;
     uint64_t tree_parent_va;

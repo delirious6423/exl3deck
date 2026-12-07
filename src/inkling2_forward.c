@@ -1254,6 +1254,7 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
         }
 
         uint32_t rtr_k_eff = (rt->turbo_topk >= 1u && rt->turbo_topk < IK2_TOP_K) ? rt->turbo_topk : 0u;
+        uint32_t rtr_cfg   = ((rt->expert_top_p_u8 & 0xFFu) << 20) | ((rtr_k_eff & 0xFu) << 16);
         if (k->k_moe_router_fused_bf16_top8.code_bo.bo_handle && rt->router_counter_va) {
             /* Task 3B: Fused BF16 GEMV + Top-8 Sigmoid+Bias Router (-48 full-chip PM4 barriers/tok!) */
             uint32_t ud_frt[16] = {
@@ -1264,7 +1265,7 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),     (uint32_t)(rt->router_idx_va >> 32),
                 (uint32_t)(rt->router_w_va & 0xFFFFFFFFu),       (uint32_t)(rt->router_w_va >> 32),
                 (uint32_t)(rt->router_counter_va & 0xFFFFFFFFu), (uint32_t)(rt->router_counter_va >> 32),
-                IK2_ROUTE_SCALE_BITS, (rtr_k_eff << 16) | (IK2_HIDDEN_DIM & 0xFFFFu)
+                IK2_ROUTE_SCALE_BITS, rtr_cfg | (IK2_HIDDEN_DIM & 0xFFFFu)
             };
             pm4_dispatch_kernel(ib, &k->k_moe_router_fused_bf16_top8, 64u, 1, 1, 32, 1, 1, ud_frt, 16);
         } else {
@@ -1282,7 +1283,7 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(lw->router_bias_va & 0xFFFFFFFFu),   (uint32_t)(lw->router_bias_va >> 32),
                 (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),    (uint32_t)(rt->router_idx_va >> 32),
                 (uint32_t)(rt->router_w_va & 0xFFFFFFFFu),      (uint32_t)(rt->router_w_va >> 32),
-                IK2_ROUTE_SCALE_BITS, (rtr_k_eff << 16) | 1u
+                IK2_ROUTE_SCALE_BITS, rtr_cfg | 1u
             };
             pm4_dispatch_kernel(ib, &k->k_moe_router_top8_sigmoid_bias, 1, 1, 1, 32, 1, 1, ud_rt, 10);
         }
@@ -1985,6 +1986,8 @@ int ik2_emit_full_token_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
     pm4_ib_attach_active_profiler(ib);
     if (ik2_emit_embed(ib, k, rt, token_id) != 0) return -ENOSPC;
     for (uint32_t vl = 0; vl < max_vlayers; ++vl) {
+        if (rt->loop_passes >= 1u && rt->loop_passes < 3u &&
+            vl >= (6u + 12u * rt->loop_passes) && vl < 42u) continue;
         if (ik2_emit_layer_pre_moe(ib, k, rt, vl, seq_pos) != 0) return -ENOSPC;
         if (ik2_emit_layer_moe_indirect(ib, k, rt, vl) != 0) return -ENOSPC;
     }
@@ -3037,10 +3040,10 @@ static int ik2_emit_dflash2_embed_prefix_blk(pm4_ib_t *ib, const ik2_kernels_t *
         /* Descriptors at IK2_DF2_OFF_MASK_DSC[m-1] copy MASK_EMB -> slot m (for m = 1..7) */
         uint64_t dsc_va = df_scratch_va + IK2_DF2_OFF_MASK_DSC + (uint64_t)(n_prefix - 1u) * sizeof(ik2_sconv_copy_desc_t);
         uint32_t n_mask = block_size - n_prefix;
-        uint32_t ud_cp[3] = {
-            (uint32_t)(dsc_va & 0xFFFFFFFFu), (uint32_t)(dsc_va >> 32), n_mask
+        uint32_t ud_cp[4] = {
+            (uint32_t)(dsc_va & 0xFFFFFFFFu), (uint32_t)(dsc_va >> 32), n_mask, 0u
         };
-        pm4_dispatch_kernel(ib, &k->k_sconv4_bulk_copy_vec4, n_mask, 1, 1, 32, 1, 1, ud_cp, 3);
+        pm4_dispatch_kernel(ib, &k->k_sconv4_bulk_copy_vec4, n_mask, 1, 1, 64, 1, 1, ud_cp, 4);
         for (uint32_t m = 0u; m < n_prefix; ++m) {
             uint64_t dst_va = x_blk_va + (uint64_t)m * IK2_HIDDEN_DIM * sizeof(float);
             uint32_t ud_h[8] = {
@@ -3791,6 +3794,13 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
         if (tap >= 0) {
             emit_gpu_copy_f32(ib, k, h_q_va, rt->dflash_taps_va + (uint64_t)tap * h_m_bytes, M * IK2_HIDDEN_DIM);
         }
+        /* Opt-in --prefill-passes/--loop-passes < 3: populate skipped DFlash2 taps cleanly from last loop layer */
+        if (rt->loop_passes == 2u && vlayer == 29u) {
+            emit_gpu_copy_f32(ib, k, h_q_va, rt->dflash_taps_va + 2ull * h_m_bytes, M * IK2_HIDDEN_DIM);
+        } else if (rt->loop_passes == 1u && vlayer == 17u) {
+            emit_gpu_copy_f32_ex(ib, k, h_q_va, rt->dflash_taps_va + 1ull * h_m_bytes, M * IK2_HIDDEN_DIM, false);
+            emit_gpu_copy_f32(ib, k, h_q_va, rt->dflash_taps_va + 2ull * h_m_bytes, M * IK2_HIDDEN_DIM);
+        }
     }
 
     /* 1b. Cross-pass MessageGate for core layers on passes 2 & 3 (zero-copy fused 3-way parallel for M<=8!) */
@@ -4255,12 +4265,13 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                         IK2_HIDDEN_DIM, IK2_NUM_EXPERTS, 0u, M, true);
 
     uint32_t rtr_k_eff = (rt->turbo_topk >= 1u && rt->turbo_topk < IK2_TOP_K) ? rt->turbo_topk : 0u;
+    uint32_t rtr_cfg   = ((rt->expert_top_p_u8 & 0xFFu) << 20) | ((rtr_k_eff & 0xFu) << 16);
     uint32_t ud_rt[10] = {
         (uint32_t)(rt->router_logits_va & 0xFFFFFFFFu), (uint32_t)(rt->router_logits_va >> 32),
         (uint32_t)(lw->router_bias_va & 0xFFFFFFFFu),   (uint32_t)(lw->router_bias_va >> 32),
         (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),    (uint32_t)(rt->router_idx_va >> 32),
         (uint32_t)(rt->router_w_va & 0xFFFFFFFFu),      (uint32_t)(rt->router_w_va >> 32),
-        IK2_ROUTE_SCALE_BITS, (rtr_k_eff << 16) | M
+        IK2_ROUTE_SCALE_BITS, rtr_cfg | M
     };
     pm4_dispatch_kernel(ib, &k->k_moe_router_top8_sigmoid_bias, M, 1, 1, 32, 1, 1, ud_rt, 10);
     return ib->overflow ? -ENOSPC : 0;
@@ -4861,6 +4872,10 @@ int ik2_build_decode_ib(pm4_ib_t *ib, const ik2_kernels_t *k,
     return ib->overflow ? -ENOSPC : 0;
 }
 
+static inline bool ik2_skip_vlayer_for_passes(uint32_t loop_passes, uint32_t vl) {
+    return (loop_passes >= 1u && loop_passes < 3u && vl >= (6u + 12u * loop_passes) && vl < 42u);
+}
+
 int ik2_build_retained_m1_ib(ik2_retained_m1_ib_t *ret, uint32_t *ib_backing, size_t ib_cap_dw,
                              const ik2_kernels_t *k, const ik2_runtime_t *rt,
                              uint32_t token_id, uint32_t seq_pos, uint32_t max_vlayers,
@@ -4895,6 +4910,7 @@ int ik2_build_retained_m1_ib(ik2_retained_m1_ib_t *ret, uint32_t *ib_backing, si
     }
 
     for (uint32_t vl = 0u; vl < max_vlayers; ++vl) {
+        if (ik2_skip_vlayer_for_passes(rt->loop_passes, vl)) continue;
         if (ik2_emit_layer_pre_moe_rec(&ret->ib, k, rt, vl, seq_pos, ret) != 0 ||
             ik2_emit_layer_moe_indirect(&ret->ib, k, rt, vl) != 0) {
             ret->valid = false;
@@ -4916,6 +4932,8 @@ int ik2_build_retained_m1_ib(ik2_retained_m1_ib_t *ret, uint32_t *ib_backing, si
     ret->use_shortlist      = use_shortlist;
     ret->use_splitk_hi      = ((seq_pos + 1u) >= 1536u);
     ret->turbo_topk         = rt->turbo_topk;
+    ret->expert_top_p_u8    = rt->expert_top_p_u8;
+    ret->loop_passes        = rt->loop_passes;
     ret->greedy_argmax_only = rt->greedy_argmax_only;
     ret->valid              = true;
     return 0;
@@ -4931,6 +4949,7 @@ void ik2_patch_retained_m1_ib(ik2_retained_m1_ib_t *ret, const ik2_runtime_t *rt
     uint32_t rel_len = (seq_len < 1024u) ? seq_len : 1024u;
     uint32_t rel_gy  = (rel_len + 31u) / 32u;
     for (uint32_t vl = 0u; vl < ret->max_vlayers; ++vl) {
+        if (ik2_skip_vlayer_for_passes(ret->loop_passes, vl)) continue;
         pm4_ib_patch_u32(&ret->ib, ret->off_q_l2_pos[vl], seq_pos);
         if (ret->has_rel[vl]) {
             pm4_ib_patch_u32(&ret->ib, ret->off_rel_pos[vl], seq_pos);
@@ -4972,6 +4991,7 @@ int ik2_build_retained_tree_ib(ik2_retained_tree_ib_t *ret, uint32_t *ib_backing
         return -ENOSPC;
     }
     for (uint32_t vl = 0u; vl < max_vlayers; ++vl) {
+        if (ik2_skip_vlayer_for_passes(rt->loop_passes, vl)) continue;
         uint64_t sc_va = sconv_save_base_va ? (sconv_save_base_va + (uint64_t)vl * sconv_save_vl_bytes) : 0ull;
         if (ik2_emit_tree_pre_moe_m_rec(&ret->ib, k, rt, vl, seq_pos, M,
                                         tree_mask_va, tree_depth_va, tree_parent_va,
@@ -4994,6 +5014,8 @@ int ik2_build_retained_tree_ib(ik2_retained_tree_ib_t *ret, uint32_t *ib_backing
     ret->greedy_argmax_only  = rt->greedy_argmax_only;
     ret->unembed_row         = unembed_row;
     ret->turbo_topk          = rt->turbo_topk;
+    ret->expert_top_p_u8     = rt->expert_top_p_u8;
+    ret->loop_passes         = rt->loop_passes;
     ret->tree_mask_va        = tree_mask_va;
     ret->tree_depth_va       = tree_depth_va;
     ret->tree_parent_va      = tree_parent_va;
@@ -5018,6 +5040,7 @@ void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t
     uint32_t rel_gy    = (rel_len + 31u) / 32u;
 
     for (uint32_t vl = 0u; vl < ret->max_vlayers; ++vl) {
+        if (ik2_skip_vlayer_for_passes(ret->loop_passes, vl)) continue;
         if (ret->used_qkvg[vl] && rt->qkvg_desc_cpu) {
             uint32_t pl = 0u, pass = 0u;
             ik2_virt_to_phys(vl, &pl, &pass);

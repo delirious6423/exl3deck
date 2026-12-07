@@ -503,6 +503,11 @@ static ik2_retained_m1_ib_t   g_retained_m1;
 static gfx_bo_t               g_retained_tree_bo[IK2_NUM_RETAINED_TREE];
 static ik2_retained_tree_ib_t g_retained_tree[IK2_NUM_RETAINED_TREE];
 static uint32_t               g_retained_tree_rr = 0u;
+static float                  g_loop_exit_eps = 0.0f;
+static uint64_t               g_loop_early_exits = 0ull;
+static uint64_t               g_loop_total_checks = 0ull;
+static const float           *g_x_act_cpu = NULL;
+static const float           *g_prev_pass_partial_cpu = NULL;
 
 static int run_token_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                           const ik2_kernels_t *kernels, ik2_runtime_t *rt,
@@ -528,6 +533,47 @@ static int run_token_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
         double ms = 0.0;
         if (ckpt->hybrid_uptr_experts == 0u) {
             size_t n_sub = append_all_hybrid_gtt_bos(ecache, base_resources, n_base_res);
+            if (g_loop_exit_eps > 0.0f && max_vlayers == IK2_NUM_VIRT_LAYERS &&
+                (rt->loop_passes == 0u || rt->loop_passes == 3u) &&
+                g_x_act_cpu != NULL && g_prev_pass_partial_cpu != NULL && !g_pm4_prof_active) {
+                /* Opt-in --loop-exit-eps: run vl 0..29 (pass 1+2), check relative residual delta, skip pass 3 if converged */
+                pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
+                if (ik2_emit_embed(&ib, kernels, rt, token_id) != 0) return -ENOSPC;
+                for (uint32_t vl = 0u; vl < 30u; ++vl) {
+                    if (ik2_emit_layer_pre_moe(&ib, kernels, rt, vl, seq_pos) != 0 ||
+                        ik2_emit_layer_moe_indirect(&ib, kernels, rt, vl) != 0) return -ENOSPC;
+                }
+                double ms1 = 0.0;
+                int r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms1);
+                if (r != 0) return r;
+                total_gpu_ms += ms1;
+                double diff_sq = 0.0, norm_sq = 0.0;
+                for (uint32_t d = 0u; d < IK2_HIDDEN_DIM; ++d) {
+                    double cur = (double)g_x_act_cpu[d];
+                    double prv = (double)g_prev_pass_partial_cpu[d];
+                    double df = cur - prv;
+                    diff_sq += df * df;
+                    norm_sq += cur * cur;
+                }
+                double rel_delta = sqrt(diff_sq) / (sqrt(norm_sq) + 1e-6);
+                g_loop_total_checks++;
+                bool early_exit = (rel_delta < (double)g_loop_exit_eps);
+                if (early_exit) g_loop_early_exits++;
+                pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
+                uint32_t vl_start = early_exit ? 42u : 30u;
+                for (uint32_t vl = vl_start; vl < max_vlayers; ++vl) {
+                    if (ik2_emit_layer_pre_moe(&ib, kernels, rt, vl, seq_pos) != 0 ||
+                        ik2_emit_layer_moe_indirect(&ib, kernels, rt, vl) != 0) return -ENOSPC;
+                }
+                if (compute_logits && ik2_emit_unembed(&ib, kernels, rt, use_shortlist) != 0) return -ENOSPC;
+                double ms2 = 0.0;
+                r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms2);
+                if (r != 0) return r;
+                total_gpu_ms += ms2;
+                if (wall_ms_out) *wall_ms_out = wall_ms() - t_wall0;
+                if (gpu_ms_out)  *gpu_ms_out  = total_gpu_ms;
+                return 0;
+            }
             if (g_pm4_prof_active) {
                 pm4_profiler_reset(&g_pm4_prof);
                 pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
@@ -546,6 +592,8 @@ static int run_token_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                                    g_retained_m1.use_shortlist == use_shortlist &&
                                    g_retained_m1.use_splitk_hi == want_splitk &&
                                    g_retained_m1.turbo_topk == rt->turbo_topk &&
+                                   g_retained_m1.expert_top_p_u8 == rt->expert_top_p_u8 &&
+                                   g_retained_m1.loop_passes == rt->loop_passes &&
                                    g_retained_m1.greedy_argmax_only == rt->greedy_argmax_only);
                 if (!can_replay) {
                     if (ik2_build_retained_m1_ib(&g_retained_m1, (uint32_t *)g_retained_ib_bo.cpu_ptr,
@@ -893,6 +941,8 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                         rtib->greedy_argmax_only == rt->greedy_argmax_only &&
                         rtib->unembed_row == unembed_row &&
                         rtib->turbo_topk == rt->turbo_topk &&
+                        rtib->expert_top_p_u8 == rt->expert_top_p_u8 &&
+                        rtib->loop_passes == rt->loop_passes &&
                         rtib->tree_mask_va == tree_mask_va &&
                         rtib->tree_depth_va == tree_depth_va &&
                         rtib->tree_parent_va == tree_parent_va &&
@@ -935,6 +985,8 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
             pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
             if (ik2_emit_tree_embed_m(&ib, kernels, rt, token_ids, M) != 0) return -ENOSPC;
             for (uint32_t vl = 0u; vl < max_vlayers; ++vl) {
+                if (rt->loop_passes >= 1u && rt->loop_passes < 3u &&
+                    vl >= (6u + 12u * rt->loop_passes) && vl < 42u) continue;
                 uint64_t sc_va = sconv_save_base_va ? (sconv_save_base_va + (uint64_t)vl * sconv_save_vl_bytes) : 0ull;
                 if (ik2_emit_tree_pre_moe_m(&ib, kernels, rt, vl, seq_pos, M,
                                             tree_mask_va, tree_depth_va, tree_parent_va,
@@ -2118,6 +2170,54 @@ static int run_test_spec_kernels(gfx_device_t *dev, const ik2_kernels_t *kernels
         gfx_bo_free(&ts_bo);  gfx_bo_free(&tv_bo); gfx_bo_free(&tk_bo); gfx_bo_free(&tq_bo);
     }
 
+    /* 4. Test moe_router_top8_sigmoid_bias with --expert-top-p (0 = exact 8, 205 = dynamic top-p ~0.80) */
+    if (rc == 0) {
+        gfx_bo_t rl_bo = {0}, ri_bo = {0}, rw_bo = {0};
+        if (gfx_bo_alloc(dev, 128u * 4u, false, &rl_bo) == 0 &&
+            gfx_bo_alloc(dev, 8u * 4u, false, &ri_bo) == 0 &&
+            gfx_bo_alloc(dev, 8u * 4u, false, &rw_bo) == 0) {
+            float *rl = (float *)rl_bo.cpu_ptr;
+            for (uint32_t e = 0u; e < 128u; ++e) rl[e] = -8.0f;
+            /* 3 dominant experts + 5 weak experts -> top-p 0.80 should prune weak tail to 0xFFFFFFFF! */
+            rl[10] = 4.0f; rl[25] = 3.5f; rl[77] = 3.0f;
+            rl[3] = -2.0f; rl[9] = -2.2f; rl[44] = -2.5f; rl[88] = -2.8f; rl[120] = -3.0f;
+            gfx_bo_t *res_r[4] = { &rl_bo, &ri_bo, &rw_bo, (gfx_bo_t *)&kernels->k_moe_router_top8_sigmoid_bias.code_bo };
+            /* First verify exact top_p_u8 = 0 -> 8 experts */
+            uint32_t ud_r0[10] = {
+                (uint32_t)(rl_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(rl_bo.gpu_va >> 32), 0u, 0u,
+                (uint32_t)(ri_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(ri_bo.gpu_va >> 32),
+                (uint32_t)(rw_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(rw_bo.gpu_va >> 32),
+                0x41000000u /* 8.0f route_scale */, 1u
+            };
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+            pm4_dispatch_kernel(&ib, &kernels->k_moe_router_top8_sigmoid_bias, 1u, 1u, 1u, 32u, 1u, 1u, ud_r0, 10);
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, res_r, 4, &ms) != 0) rc = -EIO;
+            const uint32_t *ri = (const uint32_t *)ri_bo.cpu_ptr;
+            const float    *rw = (const float *)rw_bo.cpu_ptr;
+            uint32_t cnt0 = 0u; float sum0 = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) { if (ri[k] != 0xFFFFFFFFu) cnt0++; sum0 += rw[k]; }
+            /* Now verify top_p_u8 = 205 (~0.80) -> keeps 3 dominant experts, prunes 5 weak experts, sum == 8.0 */
+            uint32_t ud_rp[10] = {
+                (uint32_t)(rl_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(rl_bo.gpu_va >> 32), 0u, 0u,
+                (uint32_t)(ri_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(ri_bo.gpu_va >> 32),
+                (uint32_t)(rw_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(rw_bo.gpu_va >> 32),
+                0x41000000u /* 8.0f route_scale */, (205u << 20) | 1u
+            };
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+            pm4_dispatch_kernel(&ib, &kernels->k_moe_router_top8_sigmoid_bias, 1u, 1u, 1u, 32u, 1u, 1u, ud_rp, 10);
+            if (rc == 0 && gfx_submit_and_wait(dev, &ib_bo, &ib, res_r, 4, &ms) != 0) rc = -EIO;
+            uint32_t cntp = 0u; float sump = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) { if (ri[k] != 0xFFFFFFFFu) cntp++; sump += rw[k]; }
+            bool ok_r = (rc == 0 && cnt0 == 8u && fabsf(sum0 - 8.0f) < 1e-3f &&
+                         cntp == 3u && ri[0] == 10u && ri[1] == 25u && ri[2] == 77u &&
+                         ri[3] == 0xFFFFFFFFu && fabsf(sump - 8.0f) < 1e-3f);
+            printf("[test-spec-kernels] moe_router_top8 (--expert-top-p): exact_k=%u(sum=%.3f) topp80_k=%u(sum=%.3f) (%s)\n",
+                   cnt0, sum0, cntp, sump, ok_r ? "PASS" : "FAIL");
+            if (!ok_r) rc = 1;
+        }
+        gfx_bo_free(&rw_bo); gfx_bo_free(&ri_bo); gfx_bo_free(&rl_bo);
+    }
+
 done:
     gfx_bo_free(&st_bo);
     gfx_bo_free(&log_bo);
@@ -2150,6 +2250,12 @@ int main(int argc, char **argv) {
     uint32_t spec_m = 8u;
     uint32_t ngram_m = 32u;
     uint32_t turbo_topk = 8u;
+    float    expert_top_p = 0.0f;  /* opt-in --expert-top-p <0..1> (0.0 = OFF exact) */
+    uint32_t prefill_passes = 3u;  /* opt-in --prefill-passes <1|2|3> (3 = exact) */
+    uint32_t loop_passes = 3u;     /* opt-in --loop-passes <1|2|3> (3 = exact) */
+    bool     loop_passes_explicit = false;
+    float    loop_exit_eps = 0.0f; /* opt-in --loop-exit-eps <e> (0.0 = OFF exact) */
+    float    spec_eps = 0.0f;      /* opt-in --spec-eps <e> (0.0 = OFF exact) */
     bool profile_pm4 = false;
     bool use_d2_draft = false;
     bool draft_use_shortlist = true;
@@ -2203,9 +2309,30 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) cfg.temperature = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--turbo-topk") == 0 && i + 1 < argc) {
             int k_in = atoi(argv[++i]);
-            if (k_in < 4) k_in = 4;
+            if (k_in < 2) k_in = 2;
             if (k_in > 8) k_in = 8;
             turbo_topk = (uint32_t)k_in;
+        } else if (strcmp(argv[i], "--expert-top-p") == 0 && i + 1 < argc) {
+            expert_top_p = (float)atof(argv[++i]);
+            if (expert_top_p < 0.0f) expert_top_p = 0.0f;
+            if (expert_top_p >= 1.0f) expert_top_p = 0.0f;
+        } else if (strcmp(argv[i], "--prefill-passes") == 0 && i + 1 < argc) {
+            int p_in = atoi(argv[++i]);
+            if (p_in < 1) p_in = 1;
+            if (p_in > 3) p_in = 3;
+            prefill_passes = (uint32_t)p_in;
+        } else if (strcmp(argv[i], "--loop-passes") == 0 && i + 1 < argc) {
+            int p_in = atoi(argv[++i]);
+            if (p_in < 1) p_in = 1;
+            if (p_in > 3) p_in = 3;
+            loop_passes = (uint32_t)p_in;
+            loop_passes_explicit = true;
+        } else if (strcmp(argv[i], "--loop-exit-eps") == 0 && i + 1 < argc) {
+            loop_exit_eps = (float)atof(argv[++i]);
+            if (loop_exit_eps < 0.0f) loop_exit_eps = 0.0f;
+        } else if (strcmp(argv[i], "--spec-eps") == 0 && i + 1 < argc) {
+            spec_eps = (float)atof(argv[++i]);
+            if (spec_eps < 0.0f) spec_eps = 0.0f;
         } else if (strcmp(argv[i], "--profile-pm4") == 0) {
             profile_pm4 = true;
         } else if (strcmp(argv[i], "--d2-draft") == 0 && i + 1 < argc) {
@@ -2783,6 +2910,20 @@ int main(int argc, char **argv) {
     rt.dflash_kv_va        = (df_kv_cap > 0u) ? (sb + off_df_kv) : 0ull;
     rt.dflash_kv_cap       = df_kv_cap;
     rt.turbo_topk          = turbo_topk;
+    rt.expert_top_p_u8     = (expert_top_p > 0.0f && expert_top_p < 1.0f)
+                                 ? (uint32_t)(expert_top_p * 256.0f + 0.5f) : 0u;
+    if (rt.expert_top_p_u8 > 255u) rt.expert_top_p_u8 = 255u;
+    if (!loop_passes_explicit && prefill_passes < 3u) loop_passes = prefill_passes;
+    rt.loop_passes         = prefill_passes;
+    g_loop_exit_eps        = loop_exit_eps;
+    g_loop_early_exits     = 0ull;
+    g_loop_total_checks    = 0ull;
+    g_x_act_cpu            = (const float *)((const uint8_t *)scratch_bo.cpu_ptr + off_x_act);
+    g_prev_pass_partial_cpu = (const float *)((const uint8_t *)scratch_bo.cpu_ptr + off_prev_pass_b + 2u * IK2_HIDDEN_DIM * sizeof(float));
+    if (rt.expert_top_p_u8 > 0u || prefill_passes < 3u || loop_passes < 3u || loop_exit_eps > 0.0f || spec_eps > 0.0f) {
+        printf("[inkling2] Opt-In Fast Modes: expert_top_p=%.2f | prefill_passes=%u | loop_passes=%u | loop_exit_eps=%.3f | spec_eps=%.3f\n",
+               expert_top_p, prefill_passes, loop_passes, loop_exit_eps, spec_eps);
+    }
     rt.dflash_kv_is_f16    = df_kv_f16;
     rt.ctrl_tmp_va         = sb + off_ctrl_tmp;
     rt.aux_scratch_va      = sb + off_aux_scratch;
@@ -3491,7 +3632,8 @@ int main(int argc, char **argv) {
     uint32_t cur_tok = (use_shortlist && ckpt.shortlist_ids_cpu && sampled < ckpt.shortlist_size)
                            ? ckpt.shortlist_ids_cpu[sampled] : sampled;
 
-    /* Enable 1-pass exact T==0 argmax + finiteness check (skips logit_softcap + Pass 2 re-read!) */
+    /* Switch loop_passes to decode setting (default 3 = exact) and enable 1-pass exact T==0 argmax */
+    rt.loop_passes = loop_passes;
     rt.greedy_argmax_only = (cfg.temperature <= 0.0f &&
                              kernels.k_logits_topk_stats_m.code_bo.bo_handle != NULL &&
                              rt.logits_stats_va != 0ull);
@@ -3982,6 +4124,32 @@ int main(int argc, char **argv) {
                             if (tree.parent[c] == (int8_t)cur_node && tree.node_tok[c] == next_tok) {
                                 match_child = (int)c;
                                 break;
+                            }
+                        }
+                        /* Opt-in --spec-eps <e> (default 0.0 = OFF exact): relaxed logit-margin acceptance */
+                        if (match_child < 0 && spec_eps > 0.0f) {
+                            const float *nlog = logits_cpu + (size_t)cur_node * (size_t)eff_vocab;
+                            float cap_max = 30.0f * tanhf(st->max_val * (1.0f / 30.0f));
+                            float best_c_cap = cap_max - spec_eps;
+                            for (uint32_t c = cur_node + 1u; c < M_t; ++c) {
+                                if (tree.parent[c] != (int8_t)cur_node) continue;
+                                uint32_t ctok = tree.node_tok[c];
+                                uint32_t col = eff_vocab;
+                                if (use_shortlist && ckpt.shortlist_ids_cpu) {
+                                    for (uint32_t si = 0u; si < ckpt.shortlist_size; ++si) {
+                                        if (ckpt.shortlist_ids_cpu[si] == ctok) { col = si; break; }
+                                    }
+                                } else if (ctok < eff_vocab) {
+                                    col = ctok;
+                                }
+                                if (col < eff_vocab) {
+                                    float c_cap = 30.0f * tanhf(nlog[col] * (1.0f / 30.0f));
+                                    if (c_cap >= best_c_cap) {
+                                        best_c_cap = c_cap;
+                                        match_child = (int)c;
+                                        next_tok = ctok;
+                                    }
+                                }
                             }
                         }
                     } else {

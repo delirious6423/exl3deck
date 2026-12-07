@@ -1078,8 +1078,12 @@ logit_softcap_f32:
 .type moe_router_top8_sigmoid_bias,@function
 
 moe_router_top8_sigmoid_bias:
-    ; P3 --turbo-topk: s9 = (K_eff << 16) | M; K_eff == 0 or >= 8 defaults to 8 (100% bit-exact!)
-    s_lshr_b32      s15, s9, 16                 ; K_eff (0 => 8)
+    ; P3 --turbo-topk & --expert-top-p: s9 = (top_p_u8 << 20) | (K_eff << 16) | M
+    ; top_p_u8 == 0 && (K_eff == 0 or >= 8) => 100% bit-exact Top-8!
+    s_lshr_b32      s18, s9, 20
+    s_and_b32       s18, s18, 0xFF              ; top_p_u8 (0 => OFF; s18 unclobbered by tie-break!)
+    s_lshr_b32      s15, s9, 16
+    s_and_b32       s15, s15, 0x0F              ; K_eff (0 => 8)
     s_and_b32       s9, s9, 0xFFFF              ; M
     s_cmp_eq_u32    s15, 0
     s_cselect_b32   s15, 8, s15
@@ -1201,6 +1205,29 @@ moe_router_top8_sigmoid_bias:
     v_add_f32       v4, v4, v5
     v_add_f32       v6, v6, v7
     v_add_f32       v4, v4, v6
+
+    ; Optional --expert-top-p dynamic confidence pruning (min 2..max K_eff experts; OFF when s18==0!)
+    s_cmp_eq_u32    s18, 0
+    s_cbranch_scc1  .Lrtb_norm
+    v_cvt_f32_u32   v5, s18
+    v_mul_f32       v5, 0x3B800000, v5          ; top_p_u8 / 256.0f
+    v_mul_f32       v5, v5, v4                  ; target = p * total_sum
+    v_add_f32       v6, v16, v17                ; cum = w0 + w1 (always keep min 2 experts)
+    v_mov_b32       v8, 0xFFFFFFFF
+    .irp k, 2,3,4,5,6,7
+        v_cmp_ge_f32    vcc_lo, v6, v5
+        s_cbranch_vccz  .Lrtb_tp_keep_\k
+        v_mov_b32       v[16+\k], 0
+        v_mov_b32       v7, (\k * 4)
+        global_store_dword v7, v8, s[4:5]
+        s_branch        .Lrtb_tp_dn_\k
+.Lrtb_tp_keep_\k:
+        v_add_f32       v6, v6, v[16+\k]
+.Lrtb_tp_dn_\k:
+    .endr
+    v_mov_b32       v4, v6                      ; surviving sum!
+
+.Lrtb_norm:
     v_add_f32       v4, 0x1E3CE508, v4          ; + 1e-20
     v_rcp_f32       v4, v4
     v_mul_f32       v4, s8, v4                  ; route_scale / (sum + 1e-20)
@@ -7080,8 +7107,11 @@ moe_router_fused_bf16_top8:
     s_cmp_lt_u32    s16, 64
     s_cbranch_scc0  .Lrfb_exit
 
-    ; Unpack K_eff (s17) and K (s18)
+    ; Unpack top_p_u8 (s37), K_eff (s17), and K (s18)
+    s_lshr_b32      s37, s15, 20
+    s_and_b32       s37, s37, 0xFF              ; top_p_u8 (0 => OFF)
     s_lshr_b32      s17, s15, 16
+    s_and_b32       s17, s17, 0x0F              ; K_eff (0 => 8)
     s_and_b32       s18, s15, 0xFFFF
     s_cmp_eq_u32    s17, 0
     s_cselect_b32   s17, 8, s17
@@ -7324,6 +7354,29 @@ moe_router_fused_bf16_top8:
     v_add_f32       v4, v4, v5
     v_add_f32       v6, v6, v7
     v_add_f32       v4, v4, v6
+
+    ; Optional --expert-top-p dynamic confidence pruning (min 2..max K_eff experts; OFF when s37==0!)
+    s_cmp_eq_u32    s37, 0
+    s_cbranch_scc1  .Lrfb_norm
+    v_cvt_f32_u32   v5, s37
+    v_mul_f32       v5, 0x3B800000, v5          ; top_p_u8 / 256.0f
+    v_mul_f32       v5, v5, v4                  ; target = p * total_sum
+    v_add_f32       v6, v16, v17                ; cum = w0 + w1 (always keep min 2 experts)
+    v_mov_b32       v8, 0xFFFFFFFF
+    .irp k, 2,3,4,5,6,7
+        v_cmp_ge_f32    vcc_lo, v6, v5
+        s_cbranch_vccz  .Lrfb_tp_keep_\k
+        v_mov_b32       v[16+\k], 0
+        v_mov_b32       v7, (\k * 4)
+        global_store_dword v7, v8, s[8:9]
+        s_branch        .Lrfb_tp_dn_\k
+.Lrfb_tp_keep_\k:
+        v_add_f32       v6, v6, v[16+\k]
+.Lrfb_tp_dn_\k:
+    .endr
+    v_mov_b32       v4, v6                      ; surviving sum!
+
+.Lrfb_norm:
     v_add_f32       v4, 0x1E3CE508, v4          ; + 1e-20
     v_rcp_f32       v4, v4
     v_mul_f32       v4, s14, v4                 ; route_scale / (sum + 1e-20)
