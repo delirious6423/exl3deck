@@ -1914,7 +1914,7 @@ int main(int argc, char **argv) {
                           : 1u;
     uint32_t M_alloc = M_spec;
     if (want_batched_prefill && n_prompt >= 2) {
-        uint32_t pm = (n_prompt >= 64) ? 64u : ((n_prompt >= 32) ? 32u : ((n_prompt >= 16) ? 16u : (uint32_t)n_prompt));
+        uint32_t pm = (n_prompt >= 128) ? 128u : ((n_prompt >= 64) ? 64u : ((n_prompt >= 32) ? 32u : ((n_prompt >= 16) ? 16u : (uint32_t)n_prompt)));
         if (M_alloc < pm) M_alloc = pm;
     }
     uint32_t vocab_sz = rt.vocab_size ? rt.vocab_size : 201024u;
@@ -2674,7 +2674,7 @@ int main(int argc, char **argv) {
         if (rem_p > rem_ctx) rem_p = rem_ctx;
 
         if (use_batched_prefill && rem_p >= 2u) {
-            uint32_t chunk_max = (tree_max_m <= 64u) ? tree_max_m : 64u;
+            uint32_t chunk_max = (M_alloc <= 128u) ? M_alloc : 128u;
             uint32_t chunk_m = (rem_p < chunk_max) ? rem_p : chunk_max;
             double step_ms = 0.0;
             bool is_final_prefill_chunk = ((pi + (int)chunk_m) >= n_prompt) || ((seq_pos + chunk_m) >= cfg.max_ctx);
@@ -2692,7 +2692,7 @@ int main(int argc, char **argv) {
             }
             prefill_ms += step_ms;
 
-            uint32_t lin_slots[64];
+            uint32_t lin_slots[256];
             for (uint32_t m = 0; m < chunk_m; ++m) lin_slots[m] = m;
             if (spec_adaptive) {
                 for (uint32_t m = 0; m < chunk_m; ++m) ik2_ngram_append(&ngram, prompt_ids[pi + (int)m]);
