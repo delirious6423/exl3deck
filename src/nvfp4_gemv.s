@@ -823,14 +823,14 @@ nvfp4_gemm_m:
     ; Token 4 (x[4] in v[28:31]; x[5] in flight in v[20:23])
     s_cmp_gt_u32    s11, 6
     s_cbranch_scc0  .Lnvm_m5_penult
+    s_cmp_gt_u32    s11, 7
+    s_cbranch_scc0  .Lnvm_m6_fast
     s_add_u32       s37, s37, s32
-    buffer_load_dwordx4 v[24:27], v3, s[24:27], s37 offen   ; x[6]
+    buffer_load_dwordx4 v[24:27], v3, s[24:27], s37 offen   ; x[6] (M==8)
     s_waitcnt       vmcnt(2)
     NVFP4M_DOT4_TOK v36, v44, v52, v60, v28, v29, v30, v31
 
     ; Token 5 (x[5] in v[20:23]; x[6] in flight in v[24:27])
-    s_cmp_gt_u32    s11, 7
-    s_cbranch_scc0  .Lnvm_m6_penult
     s_add_u32       s37, s37, s32
     buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen   ; x[7]
     s_waitcnt       vmcnt(2)
@@ -928,11 +928,30 @@ nvfp4_gemm_m:
     NVFP4M_DOT4_TOK v37, v45, v53, v61, v20, v21, v22, v23
     s_branch        .Lnvm_pref_after
 
-.Lnvm_m6_penult:
+.Lnvm_m6_fast:
+    s_waitcnt       vmcnt(1)
+    NVFP4M_DOT4_TOK v36, v44, v52, v60, v28, v29, v30, v31
+    s_add_u32       s37, s37, s32
+    buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
     s_waitcnt       vmcnt(1)
     NVFP4M_DOT4_TOK v37, v45, v53, v61, v20, v21, v22, v23
+    s_cmp_eq_u32    s35, 0
+    s_cbranch_scc1  .Lnvm_m6_np
+    buffer_load_dword v24, v1, s[16:19], s14 offen
+    buffer_load_dword v25, v1, s[16:19], s15 offen
+    buffer_load_dword v26, v1, s[16:19], s28 offen
+    buffer_load_dword v27, v1, s[16:19], s29 offen
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen
+    s_waitcnt       vmcnt(8)
+    NVFP4M_DOT4_TOK v38, v46, v54, v62, v28, v29, v30, v31
+    s_branch        .Lnvm_k_next
+.Lnvm_m6_np:
     s_waitcnt       vmcnt(0)
-    NVFP4M_DOT4_TOK v38, v46, v54, v62, v24, v25, v26, v27
+    NVFP4M_DOT4_TOK v38, v46, v54, v62, v28, v29, v30, v31
+    s_branch        .Lnvm_reduce
 
 .Lnvm_pref_after:
     s_cmp_eq_u32    s35, 0

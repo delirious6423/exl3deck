@@ -36,9 +36,22 @@ extern "C" {
 /* PM4 Type-3 opcodes */
 #define PKT3_NOP                              0x10u
 #define PKT3_DISPATCH_DIRECT                  0x15u
+#define PKT3_COND_EXEC                        0x22u
+#define PKT3_COPY_DATA                        0x40u
 #define PKT3_EVENT_WRITE                      0x46u
 #define PKT3_ACQUIRE_MEM                      0x58u
 #define PKT3_SET_SH_REG                       0x76u
+
+/* COPY_DATA flags: GPU 64-bit timestamp (src=9) -> TC/GL2 memory (dst=5), 64-bit (count=1) */
+#define COPY_DATA_TIMESTAMP_TO_MEMORY_64      (9u | (5u << 8) | (1u << 16))
+
+/* GFX10 COMPUTE_RESOURCE_LIMITS wave distribution bits */
+#define S_00B854_SIMD_DEST_CNTL(x)            (((uint32_t)(x) & 1u) << 22)
+#define S_00B854_FORCE_SIMD_DIST(x)           (((uint32_t)(x) & 1u) << 23)
+
+/* GFX10 code BO tail padding: 384 bytes of s_code_end (0xbf9f0000) */
+#define GFX10_CODE_END_PADDING_BYTES          384u
+#define GFX10_S_CODE_END_INSN                 0xbf9f0000u
 
 #define PM4_TYPE3_HEADER(op, count_minus_1) \
     ((3u << 30) | (((uint32_t)(count_minus_1) & 0x3FFFu) << 16) | (((uint32_t)(op) & 0xFFu) << 8) | (1u << 1))
@@ -89,12 +102,30 @@ typedef struct {
     uint32_t  family_id;
     uint32_t  chip_external_rev;
     uint32_t  cu_active_number;
+    uint32_t  gpu_counter_freq_khz;
     bool      kfd_available;
     void     *cached_bo_list;
     void    **cached_bo_handles;
     size_t    cached_bo_count;
     uint64_t  cached_bo_gen;
 } gfx_device_t;
+
+/* Hardware PM4 timestamp profiler (--profile-pm4) */
+#define PM4_PROF_EV_IB_START      0u
+#define PM4_PROF_EV_DISPATCH_END  1u
+#define PM4_PROF_EV_FLUSH_END     2u
+#define PM4_PROF_EV_BARRIER_END   3u
+#define PM4_PROF_EV_IB_END        4u
+
+typedef struct {
+    gfx_bo_t     ts_bo;            /* GTT BO holding uint64_t timestamps[max_events] */
+    uint8_t     *ev_types;         /* CPU array[max_events]: PM4_PROF_EV_* */
+    const char **ev_tags;          /* Optional CPU array[max_events] */
+    uint32_t     max_events;
+    uint32_t     num_events;
+    uint32_t     counter_freq_khz;
+    bool         enabled;
+} pm4_profiler_t;
 
 typedef struct {
     uint32_t *dwords;
@@ -105,9 +136,13 @@ typedef struct {
     uint64_t  last_entry_va;
     uint32_t  last_rsrc1;
     uint32_t  last_rsrc2;
+    uint32_t  last_res_limits;
     uint32_t  last_bx;
     uint32_t  last_by;
     uint32_t  last_bz;
+    uint32_t  last_user_data_offset;
+    uint32_t  last_dispatch_offset;
+    pm4_profiler_t *prof;
 } pm4_ib_t;
 
 typedef struct {
@@ -127,6 +162,15 @@ bool gfx_probe_kfd(void);
 int  gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out);
 int  gfx_bo_import_userptr(gfx_device_t *dev, void *cpu_ptr, size_t size, gfx_bo_t *out);
 void gfx_bo_free(gfx_bo_t *bo);
+int64_t gfx_bo_active_count(void);
+
+int  pm4_profiler_init(gfx_device_t *dev, pm4_profiler_t *prof, uint32_t max_events);
+void pm4_profiler_free(pm4_profiler_t *prof);
+void pm4_profiler_reset(pm4_profiler_t *prof);
+void pm4_ib_attach_profiler(pm4_ib_t *ib, pm4_profiler_t *prof);
+void pm4_emit_timestamp(pm4_ib_t *ib, uint64_t dst_gpu_va);
+void pm4_profiler_record(pm4_ib_t *ib, uint8_t ev_type, const char *tag);
+void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label);
 
 int  gfx_kernel_load_bin(gfx_device_t *dev, const char *bin_path,
                          uint32_t vgprs, uint32_t sgprs,
@@ -142,15 +186,45 @@ void gfx_kernel_free(gfx_kernel_t *k);
 void pm4_ib_init(pm4_ib_t *ib, uint32_t *backing, size_t cap_dwords);
 void pm4_set_sh_reg(pm4_ib_t *ib, uint32_t reg_offset, const uint32_t *vals, uint32_t n);
 void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib);
+void pm4_cs_partial_flush_vmem(pm4_ib_t *ib);
 void pm4_cs_full_flush_and_acquire(pm4_ib_t *ib);
+void pm4_emit_cond_exec(pm4_ib_t *ib, uint64_t cond_gpu_va, uint32_t exec_count_dwords);
+size_t pm4_emit_cond_exec_begin(pm4_ib_t *ib, uint64_t cond_gpu_va);
+void pm4_emit_cond_exec_end(pm4_ib_t *ib, size_t count_dw_offset);
 void pm4_dispatch_kernel(pm4_ib_t *ib, const gfx_kernel_t *k,
                          uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                          uint32_t block_x, uint32_t block_y, uint32_t block_z,
                          const uint32_t *user_data, uint32_t num_user_dwords);
+void pm4_dispatch_kernel_vmem(pm4_ib_t *ib, const gfx_kernel_t *k,
+                              uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                              uint32_t block_x, uint32_t block_y, uint32_t block_z,
+                              const uint32_t *user_data, uint32_t num_user_dwords);
 void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
                                    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                                    uint32_t block_x, uint32_t block_y, uint32_t block_z,
                                    const uint32_t *user_data, uint32_t num_user_dwords);
+
+/* Retained-IB Replay slot-patch helpers (Task 5A) */
+static inline uint32_t pm4_ib_last_user_data_dw(const pm4_ib_t *ib) {
+    return ib->last_user_data_offset;
+}
+static inline uint32_t pm4_ib_last_dispatch_dw(const pm4_ib_t *ib) {
+    return ib->last_dispatch_offset;
+}
+static inline void pm4_ib_patch_u32(pm4_ib_t *ib, uint32_t dw_offset, uint32_t val) {
+    if (ib && ib->dwords && dw_offset < ib->count) {
+        ib->dwords[dw_offset] = val;
+    }
+}
+static inline void pm4_ib_patch_u64(pm4_ib_t *ib, uint32_t dw_offset, uint64_t val) {
+    if (ib && ib->dwords && (size_t)dw_offset + 1u < ib->count) {
+        ib->dwords[dw_offset]      = (uint32_t)(val & 0xFFFFFFFFu);
+        ib->dwords[dw_offset + 1u] = (uint32_t)(val >> 32);
+    }
+}
+static inline void pm4_ib_invalidate_state_cache(pm4_ib_t *ib) {
+    if (ib) ib->state_init = false;
+}
 
 int  gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
                          gfx_bo_t **resources, size_t num_resources,

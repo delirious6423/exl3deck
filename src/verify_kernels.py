@@ -304,6 +304,85 @@ def audit_lds_file(s_path):
     return findings
 
 
+def audit_cost_lint(s_files):
+    """
+    Static cost_lint for RDNA 2 inner loops:
+    Finds backward-branched loops inside .globl functions and reports:
+      - conservative `s_waitcnt vmcnt(0)` inside loops with VMEM loads (potential stall / unpipelined wait)
+      - low pending-VMEM depth (1 VMEM load drained immediately by vmcnt(0) in loop body)
+    Non-fatal advisory lint warnings.
+    """
+    warnings = []
+    label_def_re = re.compile(r"^(\.[A-Za-z0-9_]+):")
+    branch_re = re.compile(r"^\s*s_(?:c)?branch\w*\s+(\.[A-Za-z0-9_]+)")
+    vmem_load_re = re.compile(r"^\s*(?:global_load_|buffer_load_|flat_load_)\w+")
+    vmcnt0_re = re.compile(r"^\s*s_waitcnt\b.*\bvmcnt\(0\)")
+    vmcnt_nz_re = re.compile(r"^\s*s_waitcnt\b.*\bvmcnt\(([1-9]\d*)\)")
+
+    for sp in s_files:
+        base = os.path.basename(sp)
+        with open(sp, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+
+        cur_fn = None
+        labels_in_fn = {}
+        loops = []
+        for idx, raw in enumerate(lines):
+            code = raw.split(";", 1)[0].strip()
+            if not code:
+                continue
+            m_g = re.match(r"\.globl\s+(\S+)", code)
+            if m_g:
+                cur_fn = m_g.group(1)
+                labels_in_fn = {}
+                continue
+            if cur_fn is None:
+                continue
+            m_l = label_def_re.match(code)
+            if m_l:
+                labels_in_fn[m_l.group(1)] = idx
+                continue
+            m_b = branch_re.match(code)
+            if m_b and m_b.group(1) in labels_in_fn:
+                start_idx = labels_in_fn[m_b.group(1)]
+                if idx - start_idx <= 400:
+                    loops.append((cur_fn, m_b.group(1), start_idx, idx))
+
+        seen_loops = set()
+        for fn, lbl, s_i, e_i in loops:
+            key = (fn, lbl)
+            if key in seen_loops:
+                continue
+            seen_loops.add(key)
+            n_loads = 0
+            n_vm0 = 0
+            n_vmnz = 0
+            max_depth = 0
+            cur_depth = 0
+            first_vm0_line = None
+            for i in range(s_i, e_i + 1):
+                c = lines[i].split(";", 1)[0].strip()
+                if not c:
+                    continue
+                if vmem_load_re.match(c):
+                    n_loads += 1
+                    cur_depth += 1
+                    if cur_depth > max_depth:
+                        max_depth = cur_depth
+                elif vmcnt0_re.match(c):
+                    n_vm0 += 1
+                    if first_vm0_line is None:
+                        first_vm0_line = i + 1
+                    cur_depth = 0
+                elif vmcnt_nz_re.match(c):
+                    n_vmnz += 1
+                    cur_depth = min(cur_depth, int(vmcnt_nz_re.match(c).group(1)))
+            if n_loads >= 1 and n_vm0 >= 1 and n_vmnz == 0:
+                kind = "low-depth vmcnt(0)" if max_depth <= 1 else "unpipelined vmcnt(0)"
+                warnings.append((base, first_vm0_line, fn, lbl, kind, n_loads, max_depth))
+    return warnings
+
+
 def main():
     s_files = sorted(glob.glob(os.path.join(SRC_DIR, "*.s")))
     elf_files = sorted(glob.glob(os.path.join(SRC_DIR, "*.elf")))
@@ -412,6 +491,17 @@ def main():
             )
         if len(all_lds) > 25:
             print(f"      ... ({len(all_lds) - 25} more sites)")
+
+    # 4. Static cost_lint (inner-loop vmcnt(0) & VMEM depth advisory)
+    cost_warns = audit_cost_lint(s_files)
+    print(f"  [4] Static cost_lint (inner-loop vmcnt(0) / VMEM depth): {len(cost_warns)} advisory site(s)")
+    for base, lineno, fn, lbl, kind, n_loads, max_depth in cost_warns[:10]:
+        print(
+            f"      - {base}:{lineno} ({fn} {lbl}): {kind} "
+            f"(vmem_loads={n_loads}, max_pending={max_depth})"
+        )
+    if len(cost_warns) > 10:
+        print(f"      ... ({len(cost_warns) - 10} more sites)")
 
     if hard_errors:
         print("\n[verify-kernels] FAILED with hard errors:")

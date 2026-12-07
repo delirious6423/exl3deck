@@ -22,6 +22,22 @@
 #include <libdrm/amdgpu_drm.h>
 
 static uint64_t g_bo_free_gen = 1;
+static int64_t  g_bo_active_count = 0;
+
+int64_t gfx_bo_active_count(void) {
+    return __atomic_load_n(&g_bo_active_count, __ATOMIC_RELAXED);
+}
+
+static void pad_code_tail(void *cpu_ptr, size_t code_sz) {
+    size_t start = (code_sz + 3u) & ~(size_t)3u;
+    if (start > code_sz) {
+        memset((uint8_t *)cpu_ptr + code_sz, 0, start - code_sz);
+    }
+    uint32_t *p = (uint32_t *)((uint8_t *)cpu_ptr + start);
+    for (size_t i = 0; i < GFX10_CODE_END_PADDING_BYTES / 4u; ++i) {
+        p[i] = GFX10_S_CODE_END_INSN;
+    }
+}
 
 static double now_ms(void) {
     struct timespec ts;
@@ -88,6 +104,7 @@ int gfx_device_open(gfx_device_t *dev, const char *render_node) {
         dev->family_id = info.family_id;
         dev->chip_external_rev = info.chip_external_rev;
         dev->cu_active_number = info.cu_active_number;
+        dev->gpu_counter_freq_khz = info.gpu_counter_freq;
     }
     dev->kfd_available = gfx_probe_kfd();
 
@@ -214,6 +231,7 @@ int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out)
     out->kms_handle = kms_h;
     out->drm_fd = dev->drm_fd;
     out->is_userptr = false;
+    __atomic_fetch_add(&g_bo_active_count, 1, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -274,6 +292,7 @@ int gfx_bo_import_userptr(gfx_device_t *dev, void *cpu_ptr, size_t size, gfx_bo_
     out->kms_handle = up.handle;
     out->drm_fd = dev->drm_fd;
     out->is_userptr = true;
+    __atomic_fetch_add(&g_bo_active_count, 1, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -291,6 +310,7 @@ void gfx_bo_free(gfx_bo_t *bo) {
             if (bo->va_handle) amdgpu_va_range_free((amdgpu_va_handle)bo->va_handle);
             struct drm_gem_close cl = { .handle = bo->kms_handle };
             (void)drmIoctl(bo->drm_fd, DRM_IOCTL_GEM_CLOSE, &cl);
+            __atomic_fetch_sub(&g_bo_active_count, 1, __ATOMIC_RELAXED);
         }
         memset(bo, 0, sizeof(*bo));
         return;
@@ -300,6 +320,7 @@ void gfx_bo_free(gfx_bo_t *bo) {
     amdgpu_bo_va_op((amdgpu_bo_handle)bo->bo_handle, 0, bo->size, bo->gpu_va, 0, AMDGPU_VA_OP_UNMAP);
     amdgpu_va_range_free((amdgpu_va_handle)bo->va_handle);
     amdgpu_bo_free((amdgpu_bo_handle)bo->bo_handle);
+    __atomic_fetch_sub(&g_bo_active_count, 1, __ATOMIC_RELAXED);
     memset(bo, 0, sizeof(*bo));
 }
 
@@ -321,17 +342,20 @@ int gfx_kernel_load_bin(gfx_device_t *dev, const char *bin_path,
         return -1;
     }
 
-    int r = gfx_bo_alloc(dev, (size_t)sz, true, &out->code_bo);
+    size_t code_sz = (size_t)sz;
+    size_t padded_sz = ((code_sz + 3u) & ~(size_t)3u) + GFX10_CODE_END_PADDING_BYTES;
+    int r = gfx_bo_alloc(dev, padded_sz, true, &out->code_bo);
     if (r) {
         fclose(f);
         return r;
     }
-    if (fread(out->code_bo.cpu_ptr, 1, (size_t)sz, f) != (size_t)sz) {
+    if (fread(out->code_bo.cpu_ptr, 1, code_sz, f) != code_sz) {
         fclose(f);
         gfx_bo_free(&out->code_bo);
         return -1;
     }
     fclose(f);
+    pad_code_tail(out->code_bo.cpu_ptr, code_sz);
 
     out->code_offset = 0;
     out->vgprs = vgprs;
@@ -448,12 +472,15 @@ int gfx_kernel_load_elf(gfx_device_t *dev, const char *elf_path,
         return -ENOENT;
     }
 
-    int r = gfx_bo_alloc(dev, (size_t)text_sh->sh_size, true, &out->code_bo);
+    size_t text_sz = (size_t)text_sh->sh_size;
+    size_t padded_sz = ((text_sz + 3u) & ~(size_t)3u) + GFX10_CODE_END_PADDING_BYTES;
+    int r = gfx_bo_alloc(dev, padded_sz, true, &out->code_bo);
     if (r != 0) {
         free(buf);
         return r;
     }
-    memcpy(out->code_bo.cpu_ptr, buf + text_sh->sh_offset, (size_t)text_sh->sh_size);
+    memcpy(out->code_bo.cpu_ptr, buf + text_sh->sh_offset, text_sz);
+    pad_code_tail(out->code_bo.cpu_ptr, text_sz);
     free(buf);
 
     out->code_offset = sym_offset;
@@ -478,9 +505,13 @@ void pm4_ib_init(pm4_ib_t *ib, uint32_t *backing, size_t cap_dwords) {
     ib->last_entry_va = 0;
     ib->last_rsrc1 = 0;
     ib->last_rsrc2 = 0;
+    ib->last_res_limits = 0;
     ib->last_bx = 0;
     ib->last_by = 0;
     ib->last_bz = 0;
+    ib->last_user_data_offset = 0;
+    ib->last_dispatch_offset = 0;
+    ib->prof = NULL;
 }
 
 static inline void pm4_emit(pm4_ib_t *ib, uint32_t v) {
@@ -491,6 +522,111 @@ static inline void pm4_emit(pm4_ib_t *ib, uint32_t v) {
     }
 }
 
+int pm4_profiler_init(gfx_device_t *dev, pm4_profiler_t *prof, uint32_t max_events) {
+    memset(prof, 0, sizeof(*prof));
+    if (max_events == 0) max_events = 16384u;
+    int r = gfx_bo_alloc(dev, (size_t)max_events * sizeof(uint64_t), false, &prof->ts_bo);
+    if (r) return r;
+    memset(prof->ts_bo.cpu_ptr, 0, (size_t)max_events * sizeof(uint64_t));
+    prof->ev_types = (uint8_t *)calloc(max_events, sizeof(uint8_t));
+    prof->ev_tags = (const char **)calloc(max_events, sizeof(const char *));
+    if (!prof->ev_types || !prof->ev_tags) {
+        free(prof->ev_types);
+        free(prof->ev_tags);
+        gfx_bo_free(&prof->ts_bo);
+        memset(prof, 0, sizeof(*prof));
+        return -ENOMEM;
+    }
+    prof->max_events = max_events;
+    prof->num_events = 0;
+    prof->counter_freq_khz = dev->gpu_counter_freq_khz ? dev->gpu_counter_freq_khz : 25000u;
+    prof->enabled = true;
+    return 0;
+}
+
+void pm4_profiler_free(pm4_profiler_t *prof) {
+    if (!prof) return;
+    free(prof->ev_types);
+    free(prof->ev_tags);
+    gfx_bo_free(&prof->ts_bo);
+    memset(prof, 0, sizeof(*prof));
+}
+
+void pm4_profiler_reset(pm4_profiler_t *prof) {
+    if (!prof) return;
+    prof->num_events = 0;
+}
+
+void pm4_emit_timestamp(pm4_ib_t *ib, uint64_t dst_gpu_va) {
+    pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_COPY_DATA, 4));
+    pm4_emit(ib, COPY_DATA_TIMESTAMP_TO_MEMORY_64);
+    pm4_emit(ib, 0u);
+    pm4_emit(ib, 0u);
+    pm4_emit(ib, (uint32_t)(dst_gpu_va & 0xFFFFFFFFu));
+    pm4_emit(ib, (uint32_t)(dst_gpu_va >> 32));
+}
+
+void pm4_profiler_record(pm4_ib_t *ib, uint8_t ev_type, const char *tag) {
+    if (!ib || !ib->prof || !ib->prof->enabled) return;
+    pm4_profiler_t *p = ib->prof;
+    if (p->num_events >= p->max_events) return;
+    uint32_t idx = p->num_events++;
+    p->ev_types[idx] = ev_type;
+    p->ev_tags[idx] = tag;
+    pm4_emit_timestamp(ib, p->ts_bo.gpu_va + (uint64_t)idx * 8ull);
+}
+
+void pm4_ib_attach_profiler(pm4_ib_t *ib, pm4_profiler_t *prof) {
+    if (!ib) return;
+    ib->prof = prof;
+    if (prof && prof->enabled && ib->count == 0) {
+        pm4_profiler_record(ib, PM4_PROF_EV_IB_START, "ib_start");
+    }
+}
+
+void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label) {
+    if (!prof || !prof->ts_bo.cpu_ptr || prof->num_events < 2u) return;
+    const uint64_t *ts = (const uint64_t *)prof->ts_bo.cpu_ptr;
+    double ticks_per_ms = (double)(prof->counter_freq_khz ? prof->counter_freq_khz : 25000u);
+    uint64_t total_ticks = (ts[prof->num_events - 1u] >= ts[0]) ? (ts[prof->num_events - 1u] - ts[0]) : 0ull;
+    uint64_t busy_ticks = 0, barrier_ticks = 0, cp_gap_ticks = 0;
+    uint32_t n_dispatches = 0, n_barriers = 0;
+
+    for (uint32_t i = 1u; i < prof->num_events; ++i) {
+        uint64_t dt = (ts[i] >= ts[i - 1u]) ? (ts[i] - ts[i - 1u]) : 0ull;
+        uint8_t ev = prof->ev_types[i];
+        if (ev == PM4_PROF_EV_DISPATCH_END) {
+            n_dispatches++;
+            cp_gap_ticks += dt;
+        } else if (ev == PM4_PROF_EV_FLUSH_END) {
+            busy_ticks += dt;
+        } else if (ev == PM4_PROF_EV_BARRIER_END) {
+            n_barriers++;
+            barrier_ticks += dt;
+        } else {
+            cp_gap_ticks += dt;
+        }
+    }
+    double total_ms   = (double)total_ticks   / ticks_per_ms;
+    double busy_ms    = (double)busy_ticks    / ticks_per_ms;
+    double barrier_ms = (double)barrier_ticks / ticks_per_ms;
+    double gap_ms     = (double)cp_gap_ticks  / ticks_per_ms;
+    double pct_busy   = (total_ms > 0.0) ? (100.0 * busy_ms    / total_ms) : 0.0;
+    double pct_bar    = (total_ms > 0.0) ? (100.0 * barrier_ms / total_ms) : 0.0;
+    double pct_gap    = (total_ms > 0.0) ? (100.0 * gap_ms     / total_ms) : 0.0;
+
+    fprintf(stderr,
+            "[profile-pm4%s%s] total=%.3f ms (freq=%.1f MHz, %u dispatches, %u barriers, %u events)\n"
+            "  GPU busy (dispatch->flush) : %7.3f ms (%5.1f%%)\n"
+            "  GCR barrier (flush->acq)   : %7.3f ms (%5.1f%%, avg %.2f us/bar)\n"
+            "  CP/dispatch gap            : %7.3f ms (%5.1f%%, avg %.2f us/disp)\n",
+            label ? " " : "", label ? label : "",
+            total_ms, ticks_per_ms * 1e-3, n_dispatches, n_barriers, prof->num_events,
+            busy_ms, pct_busy,
+            barrier_ms, pct_bar, n_barriers ? (barrier_ms * 1e3 / (double)n_barriers) : 0.0,
+            gap_ms, pct_gap, n_dispatches ? (gap_ms * 1e3 / (double)n_dispatches) : 0.0);
+}
+
 void pm4_set_sh_reg(pm4_ib_t *ib, uint32_t reg_offset, const uint32_t *vals, uint32_t n) {
     pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_SET_SH_REG, n));
     pm4_emit(ib, reg_offset - 0x2C00u);
@@ -499,17 +635,13 @@ void pm4_set_sh_reg(pm4_ib_t *ib, uint32_t reg_offset, const uint32_t *vals, uin
     }
 }
 
-void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib) {
-    /* 1. Wait for all compute waves to retire before invalidating L0/L1 */
+static void pm4_cs_flush_and_acquire_gcr(pm4_ib_t *ib, uint32_t gcr_cntl) {
+    /* 1. Wait for all compute waves to retire before invalidating caches */
     pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0));
     pm4_emit(ib, (0x07u) | (4u << 8)); /* EVENT_TYPE=CS_PARTIAL_FLUSH, EVENT_INDEX=4 */
+    pm4_profiler_record(ib, PM4_PROF_EV_FLUSH_END, NULL);
 
-    /*
-     * 2. Lightweight GFX10 compute-to-compute ACQUIRE_MEM:
-     *    On RDNA 2 (gfx1033), GL2 is unified and coherent across all 8 CUs,
-     *    and vector L0 (GLV) / L1 (GL1) are write-through to GL2.
-     *    Only invalidate GL1, GLV, GLK (0x0380) — keep GL2 and I-cache (GLI) hot!
-     */
+    /* 2. GFX10 ACQUIRE_MEM with caller-specified GCR_CNTL */
     pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6));
     pm4_emit(ib, 0x00000000u);   /* CP_COHER_CNTL */
     pm4_emit(ib, 0xFFFFFFFFu);   /* CP_COHER_SIZE */
@@ -517,23 +649,59 @@ void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib) {
     pm4_emit(ib, 0x00000000u);   /* CP_COHER_BASE */
     pm4_emit(ib, 0x00000000u);   /* CP_COHER_BASE_HI */
     pm4_emit(ib, 0x0000000Au);   /* POLL_INTERVAL */
-    pm4_emit(ib, 0x00000380u);   /* GCR_CNTL: GL1_INV|GLV_INV|GLK_INV (no GL2_WB/INV, no GLI_INV) */
+    pm4_emit(ib, gcr_cntl);
+    pm4_profiler_record(ib, PM4_PROF_EV_BARRIER_END, NULL);
+}
+
+void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib) {
+    /*
+     * Lightweight GFX10 compute-to-compute ACQUIRE_MEM:
+     * Only invalidate GL1, GLV, GLK (0x0380) — keep GL2 and I-cache (GLI) hot!
+     */
+    pm4_cs_flush_and_acquire_gcr(ib, 0x00000380u);
+}
+
+void pm4_cs_partial_flush_vmem(pm4_ib_t *ib) {
+    /*
+     * VMEM-only GFX10 compute-to-compute ACQUIRE_MEM (Task 4A):
+     * Only invalidate GL1 | GLV (0x0300) — preserves scalar GLK cache as well as GL2 & GLI!
+     * Safe whenever the next dispatch reads producer outputs via VMEM (global_load/buffer_load) only.
+     */
+    pm4_cs_flush_and_acquire_gcr(ib, 0x00000300u);
 }
 
 void pm4_cs_full_flush_and_acquire(pm4_ib_t *ib) {
-    /* 1. Wait for all compute waves to retire before flushing caches */
-    pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0));
-    pm4_emit(ib, (0x07u) | (4u << 8)); /* EVENT_TYPE=CS_PARTIAL_FLUSH, EVENT_INDEX=4 */
+    /* Full GFX10 ACQUIRE_MEM: writeback + invalidate GL2, GL1, GLV, GLK, GLM, GLI (for CPU readback) */
+    pm4_cs_flush_and_acquire_gcr(ib, 0x0000C3F1u);
+}
 
-    /* 2. Full GFX10 ACQUIRE_MEM: writeback + invalidate GL2, GL1, GLV, GLK, GLM, GLI (for CPU readback) */
-    pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6));
-    pm4_emit(ib, 0x00000000u);   /* CP_COHER_CNTL */
-    pm4_emit(ib, 0xFFFFFFFFu);   /* CP_COHER_SIZE */
-    pm4_emit(ib, 0x00FFFFFFu);   /* CP_COHER_SIZE_HI */
-    pm4_emit(ib, 0x00000000u);   /* CP_COHER_BASE */
-    pm4_emit(ib, 0x00000000u);   /* CP_COHER_BASE_HI */
-    pm4_emit(ib, 0x0000000Au);   /* POLL_INTERVAL */
-    pm4_emit(ib, 0x0000C3F1u);   /* GCR_CNTL: GL2_WB|GL2_INV|GL1_INV|GLV_INV|GLK_INV|GLK_WB|GLM_INV|GLM_WB|GLI_INV */
+void pm4_emit_cond_exec(pm4_ib_t *ib, uint64_t cond_gpu_va, uint32_t exec_count_dwords) {
+    pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_COND_EXEC, 3));
+    pm4_emit(ib, (uint32_t)(cond_gpu_va & 0xFFFFFFFFu));
+    pm4_emit(ib, (uint32_t)(cond_gpu_va >> 32));
+    pm4_emit(ib, 0u);
+    pm4_emit(ib, exec_count_dwords);
+}
+
+size_t pm4_emit_cond_exec_begin(pm4_ib_t *ib, uint64_t cond_gpu_va) {
+    pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_COND_EXEC, 3));
+    pm4_emit(ib, (uint32_t)(cond_gpu_va & 0xFFFFFFFFu));
+    pm4_emit(ib, (uint32_t)(cond_gpu_va >> 32));
+    pm4_emit(ib, 0u);
+    size_t count_dw_offset = ib->count;
+    pm4_emit(ib, 0u);
+    /* Reset cached SH state so conditional block never relies on skipped writes */
+    ib->state_init = false;
+    return count_dw_offset;
+}
+
+void pm4_emit_cond_exec_end(pm4_ib_t *ib, size_t count_dw_offset) {
+    if (!ib || ib->overflow) return;
+    if (count_dw_offset < ib->count) {
+        ib->dwords[count_dw_offset] = (uint32_t)(ib->count - (count_dw_offset + 1u));
+    }
+    /* Reset cached SH state after conditional block since it may have been skipped */
+    ib->state_init = false;
 }
 
 void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
@@ -551,14 +719,20 @@ void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
     uint32_t rsrc1 = RSRC1_GFX1033(k->vgprs, k->sgprs);
     uint32_t rsrc2 = RSRC2_GFX1033(k->user_sgprs, k->lds_bytes, 1u, (grid_y > 1u || k->needs_tgid_y), (grid_z > 1u), tidig_cnt);
 
+    uint32_t res_limits = (block_x >= 128u) ? S_00B854_SIMD_DEST_CNTL(1)
+                        : ((block_x == 32u) ? S_00B854_FORCE_SIMD_DIST(1) : 0u);
+
     /* One-time IB prologue for constant registers */
     if (!ib->state_init) {
         uint32_t start_xyz[3] = { 0u, 0u, 0u };
         pm4_set_sh_reg(ib, R_00B810_COMPUTE_START_X, start_xyz, 3);
-        uint32_t res_limits = 0u;
-        pm4_set_sh_reg(ib, R_00B854_COMPUTE_RESOURCE_LIMITS, &res_limits, 1);
         uint32_t rsrc3 = 0u;
         pm4_set_sh_reg(ib, R_00B8A0_COMPUTE_PGM_RSRC3, &rsrc3, 1);
+    }
+
+    if (!ib->state_init || res_limits != ib->last_res_limits) {
+        pm4_set_sh_reg(ib, R_00B854_COMPUTE_RESOURCE_LIMITS, &res_limits, 1);
+        ib->last_res_limits = res_limits;
     }
 
     if (!ib->state_init || entry_va != ib->last_entry_va) {
@@ -587,7 +761,10 @@ void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
     ib->state_init = true;
 
     if (num_user_dwords > 0 && user_data) {
+        ib->last_user_data_offset = (uint32_t)(ib->count + 2u); /* points to user_data[0] */
         pm4_set_sh_reg(ib, R_00B900_COMPUTE_USER_DATA_0, user_data, num_user_dwords);
+    } else {
+        ib->last_user_data_offset = 0u;
     }
 
     uint32_t initiator = S_00B800_COMPUTE_SHADER_EN(1) |
@@ -595,10 +772,12 @@ void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
                          S_00B800_ORDER_MODE(1) |
                          S_00B800_CS_W32_EN(1);
     pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_DISPATCH_DIRECT, 3));
+    ib->last_dispatch_offset = (uint32_t)ib->count; /* points to grid_x */
     pm4_emit(ib, grid_x);
     pm4_emit(ib, grid_y);
     pm4_emit(ib, grid_z);
     pm4_emit(ib, initiator);
+    pm4_profiler_record(ib, PM4_PROF_EV_DISPATCH_END, NULL);
 }
 
 void pm4_dispatch_kernel(pm4_ib_t *ib, const gfx_kernel_t *k,
@@ -609,6 +788,16 @@ void pm4_dispatch_kernel(pm4_ib_t *ib, const gfx_kernel_t *k,
                                   block_x, block_y, block_z,
                                   user_data, num_user_dwords);
     pm4_cs_partial_flush_and_acquire(ib);
+}
+
+void pm4_dispatch_kernel_vmem(pm4_ib_t *ib, const gfx_kernel_t *k,
+                              uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                              uint32_t block_x, uint32_t block_y, uint32_t block_z,
+                              const uint32_t *user_data, uint32_t num_user_dwords) {
+    pm4_dispatch_kernel_nobarrier(ib, k, grid_x, grid_y, grid_z,
+                                  block_x, block_y, block_z,
+                                  user_data, num_user_dwords);
+    pm4_cs_partial_flush_vmem(ib);
 }
 
 int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
@@ -645,7 +834,10 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         submit_count = ib->count + 10u;
     }
 
-    size_t total_bos = num_resources + 1;
+    const gfx_bo_t *prof_bo = (ib->prof && ib->prof->enabled && ib->prof->ts_bo.bo_handle)
+                                  ? &ib->prof->ts_bo : NULL;
+    size_t extra_prof_bo = prof_bo ? 1u : 0u;
+    size_t total_bos = num_resources + 1u + extra_prof_bo;
     bool has_userptr = ib_bo->is_userptr;
     for (size_t i = 0; i < num_resources && !has_userptr; ++i) {
         if (resources[i]->is_userptr) has_userptr = true;
@@ -660,6 +852,10 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         for (size_t i = 0; i < num_resources; ++i) {
             entries[i + 1].bo_handle = resources[i]->kms_handle;
             entries[i + 1].bo_priority = 0;
+        }
+        if (prof_bo) {
+            entries[num_resources + 1u].bo_handle = prof_bo->kms_handle;
+            entries[num_resources + 1u].bo_priority = 0;
         }
 
         struct drm_amdgpu_cs_chunk_ib ib_chunk_data;
@@ -731,6 +927,9 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
                 break;
             }
         }
+        if (cache_hit && prof_bo && dev->cached_bo_handles[num_resources + 1u] != prof_bo->bo_handle) {
+            cache_hit = false;
+        }
     }
 
     if (cache_hit) {
@@ -741,6 +940,9 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         handles[0] = (amdgpu_bo_handle)ib_bo->bo_handle;
         for (size_t i = 0; i < num_resources; ++i) {
             handles[i + 1] = (amdgpu_bo_handle)resources[i]->bo_handle;
+        }
+        if (prof_bo) {
+            handles[num_resources + 1u] = (amdgpu_bo_handle)prof_bo->bo_handle;
         }
         int r = amdgpu_bo_list_create((amdgpu_device_handle)dev->dev_handle,
                                       (uint32_t)total_bos, handles, NULL, &bo_list);

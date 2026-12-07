@@ -6205,4 +6205,290 @@ flash_attn_swa_gqa_rel_3q_prefill:
 
 .Lfpf_exit:
     s_endpgm
+
+
+; ============================================================================
+; 21. moe_router_fused_bf16_top8 (Stage 1 v1.2a Task 3A)
+;     Fuses bf16_gemv_f32 (128 x K) + moe_router_top8_sigmoid_bias into ONE
+;     dispatch via cross-WG GL2 atomic last-WG handoff — eliminates 48 full-chip
+;     PM4 barriers/tok on M=1 decode!
+;
+;     User SGPRs (16):
+;       s[0:1]   = w_bf16_ptr       (BF16[128, K])
+;       s[2:3]   = x_f32_ptr        (FP32[K])
+;       s[4:5]   = bias_ptr         (FP32[128], may be 0)
+;       s[6:7]   = logits_tmp_ptr   (FP32[128], GTT scratch)
+;       s[8:9]   = out_idx_ptr      (U32[8])
+;       s[10:11] = out_w_ptr        (FP32[8])
+;       s[12:13] = counter_ptr      (U32[1], 4B aligned, init 0; auto-reset to 0)
+;       s14      = route_scale_bits (FP32 8.0 = 0x41000000)
+;       s15      = (K_eff << 16) | (K & 0xFFFF)  (K_eff==0 or >=8 => 8; K mult of 32)
+;     System SGPR: s16 = tgid_x (0..63; 2 rows/WG = 128 experts, 4 waves/SIMD32)
+;     Launch: vgprs=32, sgprs=40, user_sgprs=16, lds_bytes=1024, needs_tgid_y=false,
+;             grid=(64, 1, 1), block=(32, 1, 1)
+; ============================================================================
+.globl moe_router_fused_bf16_top8
+.p2align 8
+.type moe_router_fused_bf16_top8,@function
+
+moe_router_fused_bf16_top8:
+    s_cmp_lt_u32    s16, 64
+    s_cbranch_scc0  .Lrfb_exit
+
+    ; Unpack K_eff (s17) and K (s18)
+    s_lshr_b32      s17, s15, 16
+    s_and_b32       s18, s15, 0xFFFF
+    s_cmp_eq_u32    s17, 0
+    s_cselect_b32   s17, 8, s17
+    s_min_u32       s17, s17, 8
+
+    s_lshl_b32      s19, s18, 1                 ; row_stride_bytes = K * 2
+    s_mov_b32       s20, 0xFFFF0000             ; BF16 hi-half mask
+    s_and_b32       s22, s18, -256              ; k_main = K & ~255
+
+    ; Base row = tgid_x * 2 -> w0_ptr (s[24:25]), w1_ptr (s[26:27])
+    s_lshl_b32      s32, s16, 1                 ; row_idx = tgid_x * 2
+    s_mul_i32       s24, s32, s19
+    s_mul_hi_u32    s25, s32, s19
+    s_add_u32       s24, s0, s24
+    s_addc_u32      s25, s1, s25
+    s_add_u32       s26, s24, s19               ; w1_ptr = w0_ptr + K * 2
+    s_addc_u32      s27, s25, 0
+    s_mov_b32       s28, s2                     ; x_cur_ptr
+    s_mov_b32       s29, s3
+
+    ; Lane byte offsets for 256-elem vectorized loop
+    v_lshlrev_b32   v1, 4, v0                   ; lane * 16 B (8 BF16)
+    v_lshlrev_b32   v2, 5, v0                   ; lane * 32 B (first 4 FP32)
+    v_add_nc_u32    v3, 16, v2                  ; lane * 32 + 16 B (next 4 FP32)
+
+    v_mov_b32       v4, 0                       ; acc0
+    v_mov_b32       v5, 0                       ; acc1
+    s_mov_b32       s23, 0                      ; k_cur = 0
+    s_cmp_eq_u32    s22, 0
+    s_cbranch_scc1  .Lrfb_tail_chk
+
+.Lrfb_k256_loop:
+    ; Load x (8 FP32) once + w0 (8 BF16) + w1 (8 BF16) -> 4 dwordx4 in flight!
+    global_load_dwordx4 v[8:11],  v2, s[28:29]
+    global_load_dwordx4 v[12:15], v3, s[28:29]
+    global_load_dwordx4 v[16:19], v1, s[24:25]
+    global_load_dwordx4 v[20:23], v1, s[26:27]
+    s_add_u32       s24, s24, 512
+    s_addc_u32      s25, s25, 0
+    s_add_u32       s26, s26, 512
+    s_addc_u32      s27, s27, 0
+    s_add_u32       s28, s28, 1024
+    s_addc_u32      s29, s29, 0
+
+    ; Wait for x + w0 (leaving w1 in flight during row-0 FMAs)
+    s_waitcnt       vmcnt(1)
+    v_lshlrev_b32   v6, 16, v16
+    v_and_b32       v7, s20, v16
+    v_fma_f32       v4, v6, v8,  v4
+    v_fma_f32       v4, v7, v9,  v4
+    v_lshlrev_b32   v6, 16, v17
+    v_and_b32       v7, s20, v17
+    v_fma_f32       v4, v6, v10, v4
+    v_fma_f32       v4, v7, v11, v4
+    v_lshlrev_b32   v6, 16, v18
+    v_and_b32       v7, s20, v18
+    v_fma_f32       v4, v6, v12, v4
+    v_fma_f32       v4, v7, v13, v4
+    v_lshlrev_b32   v6, 16, v19
+    v_and_b32       v7, s20, v19
+    v_fma_f32       v4, v6, v14, v4
+    v_fma_f32       v4, v7, v15, v4
+
+    ; Now w1 is ready
+    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v6, 16, v20
+    v_and_b32       v7, s20, v20
+    v_fma_f32       v5, v6, v8,  v5
+    v_fma_f32       v5, v7, v9,  v5
+    v_lshlrev_b32   v6, 16, v21
+    v_and_b32       v7, s20, v21
+    v_fma_f32       v5, v6, v10, v5
+    v_fma_f32       v5, v7, v11, v5
+    v_lshlrev_b32   v6, 16, v22
+    v_and_b32       v7, s20, v22
+    v_fma_f32       v5, v6, v12, v5
+    v_fma_f32       v5, v7, v13, v5
+    v_lshlrev_b32   v6, 16, v23
+    v_and_b32       v7, s20, v23
+    v_fma_f32       v5, v6, v14, v5
+    v_fma_f32       v5, v7, v15, v5
+
+    s_add_u32       s23, s23, 256
+    s_cmp_lt_u32    s23, s22
+    s_cbranch_scc1  .Lrfb_k256_loop
+
+.Lrfb_tail_chk:
+    s_cmp_lt_u32    s23, s18
+    s_cbranch_scc0  .Lrfb_reduce
+    v_lshlrev_b32   v16, 1, v0                  ; lane * 2 B (1 BF16)
+    v_lshlrev_b32   v17, 2, v0                  ; lane * 4 B (1 FP32)
+.Lrfb_k32_loop:
+    global_load_dword  v8,  v17, s[28:29]
+    global_load_ushort v9,  v16, s[24:25]
+    global_load_ushort v10, v16, s[26:27]
+    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v9,  16, v9
+    v_lshlrev_b32   v10, 16, v10
+    v_fma_f32       v4, v9,  v8, v4
+    v_fma_f32       v5, v10, v8, v5
+    s_add_u32       s24, s24, 64
+    s_addc_u32      s25, s25, 0
+    s_add_u32       s26, s26, 64
+    s_addc_u32      s27, s27, 0
+    s_add_u32       s28, s28, 128
+    s_addc_u32      s29, s29, 0
+    s_add_u32       s23, s23, 32
+    s_cmp_lt_u32    s23, s18
+    s_cbranch_scc1  .Lrfb_k32_loop
+
+.Lrfb_reduce:
+    AUX_WAVE32_SUM  v4, v6
+    AUX_WAVE32_SUM  v5, v6
+
+    ; Lane 0 stores both logits with glc (write-through L0/L1 straight to GL2!)
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s33, vcc_lo
+    v_lshlrev_b32   v6, 2, s32                  ; row_idx * 4 B
+    global_store_dword v6, v4, s[6:7] glc
+    global_store_dword v6, v5, s[6:7] offset:4 glc
+    s_or_b32        exec_lo, exec_lo, s33
+
+    ; Phase 2: Ensure both logit stores are visible in GL2 before atomic handoff!
+    s_waitcnt_vscnt null, 0
+
+    ; Lane 0 increments *counter_ptr; last WG (old == 63) resets counter & runs Top-8!
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s33, vcc_lo
+    v_mov_b32       v6, 0
+    v_mov_b32       v7, 1
+    global_atomic_add v8, v6, v7, s[12:13] glc
+    s_waitcnt       vmcnt(0)
+    v_readfirstlane_b32 s34, v8                 ; old counter (0..63)
+    s_or_b32        exec_lo, exec_lo, s33
+
+    s_cmp_eq_u32    s34, 63
+    s_cbranch_scc0  .Lrfb_exit
+
+    ; Last WG: atomically subtract 64 from *counter_ptr (resets to 0 for next vlayer)
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s33, vcc_lo
+    v_mov_b32       v6, 0
+    v_mov_b32       v7, 64
+    global_atomic_sub v6, v7, s[12:13]
+    s_or_b32        exec_lo, exec_lo, s33
+
+    ; Phase 3: Wave32 sigmoid + bias + exact register Top-8 + --turbo-topk + normalize
+    ; Load all 128 logits directly from GL2 (glc dlc bypasses stale L0/L1 lines!)
+    v_lshlrev_b32   v2, 2, v0                   ; lane * 4 (base expert idx; v1 already = lane * 16 B)
+    global_load_dwordx4 v[4:7], v1, s[6:7] glc dlc
+    s_or_b32        s33, s4, s5                 ; has_bias?
+    s_cmp_eq_u32    s33, 0
+    s_cbranch_scc1  .Lrfb_no_bias
+    global_load_dwordx4 v[8:11], v1, s[4:5]
+    s_waitcnt       vmcnt(0)
+    s_branch        .Lrfb_sig
+.Lrfb_no_bias:
+    v_mov_b32       v8,  0
+    v_mov_b32       v9,  0
+    v_mov_b32       v10, 0
+    v_mov_b32       v11, 0
+    s_waitcnt       vmcnt(0)
+
+.Lrfb_sig:
+    .irp k, 0,1,2,3
+        v_mul_f32   v[4+\k], 0xBFB8AA3B, v[4+\k]
+        v_exp_f32   v[4+\k], v[4+\k]
+        v_add_f32   v[4+\k], 1.0, v[4+\k]
+        v_rcp_f32   v[4+\k], v[4+\k]
+        v_add_f32   v[8+\k], v[4+\k], v[8+\k]
+    .endr
+    ds_write_b128   v1, v[4:7]                  ; LDS[0..511] = raw scores
+    s_waitcnt       lgkmcnt(0)
+
+    .irp k, 0,1,2,3,4,5,6,7
+        v_mov_b32       v12, v8
+        v_mov_b32       v13, v2
+        .irp s, 1,2,3
+            v_cmp_gt_f32    vcc_lo, v[8+\s], v12
+            v_cndmask_b32   v12, v12, v[8+\s], vcc_lo
+            v_add_nc_u32    v3, \s, v2
+            v_cndmask_b32   v13, v13, v3, vcc_lo
+        .endr
+        .irp swz, 0x041F, 0x081F, 0x101F, 0x201F
+            ds_swizzle_b32  v14, v12 offset:\swz
+            ds_swizzle_b32  v15, v13 offset:\swz
+            s_waitcnt       lgkmcnt(0)
+            v_cmp_gt_f32    vcc_lo, v14, v12
+            v_cmp_eq_f32    s35, v14, v12
+            v_cmp_lt_u32    s36, v15, v13
+            s_and_b32       s35, s35, s36
+            s_or_b32        vcc_lo, vcc_lo, s35
+            v_cndmask_b32   v12, v12, v14, vcc_lo
+            v_cndmask_b32   v13, v13, v15, vcc_lo
+        .endr
+        v_permlanex16_b32 v14, v12, 0, 0
+        v_permlanex16_b32 v15, v13, 0, 0
+        v_cmp_gt_f32    vcc_lo, v14, v12
+        v_cmp_eq_f32    s35, v14, v12
+        v_cmp_lt_u32    s36, v15, v13
+        s_and_b32       s35, s35, s36
+        s_or_b32        vcc_lo, vcc_lo, s35
+        v_cndmask_b32   v12, v12, v14, vcc_lo
+        v_cndmask_b32   v13, v13, v15, vcc_lo
+
+        v_mov_b32       v5, 0xFF800000
+        .irp s, 0,1,2,3
+            v_add_nc_u32    v6, \s, v2
+            v_cmp_eq_u32    vcc_lo, v6, v13
+            v_cndmask_b32   v[8+\s], v[8+\s], v5, vcc_lo
+        .endr
+
+        v_cmp_eq_u32    vcc_lo, 0, v0
+        s_and_saveexec_b32 s33, vcc_lo
+        s_cmp_lt_u32    \k, s17
+        s_cbranch_scc0  .Lrfb_prune_\k
+        v_lshlrev_b32   v6, 2, v13
+        ds_read_b32     v[16+\k], v6
+        v_mov_b32       v7, (\k * 4)
+        global_store_dword v7, v13, s[8:9]
+        s_branch        .Lrfb_kdn_\k
+.Lrfb_prune_\k:
+        v_mov_b32       v[16+\k], 0
+        v_mov_b32       v6, 0xFFFFFFFF
+        v_mov_b32       v7, (\k * 4)
+        global_store_dword v7, v6, s[8:9]
+.Lrfb_kdn_\k:
+        s_or_b32        exec_lo, exec_lo, s33
+    .endr
+
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s33, vcc_lo
+    s_cbranch_execz .Lrfb_exit
+    s_waitcnt       lgkmcnt(0)
+
+    v_add_f32       v4, v16, v17
+    v_add_f32       v5, v18, v19
+    v_add_f32       v6, v20, v21
+    v_add_f32       v7, v22, v23
+    v_add_f32       v4, v4, v5
+    v_add_f32       v6, v6, v7
+    v_add_f32       v4, v4, v6
+    v_add_f32       v4, 0x1E3CE508, v4          ; + 1e-20
+    v_rcp_f32       v4, v4
+    v_mul_f32       v4, s14, v4                 ; route_scale / (sum + 1e-20)
+    .irp k, 0,1,2,3,4,5,6,7
+        v_mul_f32   v[16+\k], v[16+\k], v4
+    .endr
+    v_mov_b32       v5, 0
+    global_store_dwordx4 v5, v[16:19], s[10:11]
+    global_store_dwordx4 v5, v[20:23], s[10:11] offset:16
+
+.Lrfb_exit:
+    s_endpgm
     .space 512, 0

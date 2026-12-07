@@ -235,6 +235,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "sconv4_static_res_m",            24, 32, 10,    0, &k->k_sconv4_static_res_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_tree_splitk", 40, 72, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_prefill",     40, 64, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_prefill) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "moe_router_fused_bf16_top8",            32, 40, 16, 1024, &k->k_moe_router_fused_bf16_top8) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_fused_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_m",         32, 40,  7, 1024, &k->k_block_fp8_qkvg_fused_m) != 0) return -1;
@@ -291,6 +292,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
 }
 
 static void free_all_kernels(ik2_kernels_t *k) {
+    gfx_kernel_free(&k->k_moe_router_fused_bf16_top8);
     gfx_kernel_free(&k->k_exl3_trellis_gemm_grouped16_m);
     gfx_kernel_free(&k->k_moe_group_route_128_m);
     gfx_kernel_free(&k->k_nvfp4_gate_up_swiglu_f16_m);
@@ -466,6 +468,11 @@ static size_t append_all_hybrid_gtt_bos(ik2_expert_cache_t *ecache,
     return n;
 }
 
+static pm4_profiler_t        g_pm4_prof;
+static bool                  g_pm4_prof_active = false;
+static gfx_bo_t              g_retained_ib_bo;
+static ik2_retained_m1_ib_t  g_retained_m1;
+
 static int run_token_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                           const ik2_kernels_t *kernels, ik2_runtime_t *rt,
                           ik2_checkpoint_t *ckpt, ik2_expert_cache_t *ecache,
@@ -489,14 +496,47 @@ static int run_token_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
     if (ckpt->hybrid_resident && rt->phys_layers[0].gate_trellis_ptrs_va != 0) {
         double ms = 0.0;
         if (ckpt->hybrid_uptr_experts == 0u) {
-            pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
-            if (ik2_emit_full_token_indirect(&ib, kernels, rt, token_id, seq_pos,
-                                             max_vlayers, compute_logits, use_shortlist) != 0) {
-                return -ENOSPC;
-            }
             size_t n_sub = append_all_hybrid_gtt_bos(ecache, base_resources, n_base_res);
-            int r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms);
-            if (r != 0) return r;
+            if (g_pm4_prof_active) {
+                pm4_profiler_reset(&g_pm4_prof);
+                pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
+                pm4_ib_attach_profiler(&ib, &g_pm4_prof);
+                if (ik2_emit_full_token_indirect(&ib, kernels, rt, token_id, seq_pos,
+                                                 max_vlayers, compute_logits, use_shortlist) != 0) {
+                    return -ENOSPC;
+                }
+                int r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms);
+                if (r != 0) return r;
+            } else if (g_retained_ib_bo.cpu_ptr != NULL && rt->attn_rel_extra_cpu != NULL) {
+                bool want_splitk = ((seq_pos + 1u) >= 1536u);
+                bool can_replay = (g_retained_m1.valid &&
+                                   g_retained_m1.max_vlayers == max_vlayers &&
+                                   g_retained_m1.compute_logits == compute_logits &&
+                                   g_retained_m1.use_shortlist == use_shortlist &&
+                                   g_retained_m1.use_splitk_hi == want_splitk &&
+                                   g_retained_m1.turbo_topk == rt->turbo_topk);
+                if (!can_replay) {
+                    if (ik2_build_retained_m1_ib(&g_retained_m1, (uint32_t *)g_retained_ib_bo.cpu_ptr,
+                                                 g_retained_ib_bo.size / 4u, kernels, rt,
+                                                 token_id, seq_pos, max_vlayers,
+                                                 compute_logits, use_shortlist) != 0) {
+                        return -ENOSPC;
+                    }
+                } else {
+                    ik2_patch_retained_m1_ib(&g_retained_m1, rt, token_id, seq_pos);
+                }
+                int r = gfx_submit_and_wait(dev, &g_retained_ib_bo, &g_retained_m1.ib,
+                                            base_resources, n_sub, &ms);
+                if (r != 0) return r;
+            } else {
+                pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
+                if (ik2_emit_full_token_indirect(&ib, kernels, rt, token_id, seq_pos,
+                                                 max_vlayers, compute_logits, use_shortlist) != 0) {
+                    return -ENOSPC;
+                }
+                int r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms);
+                if (r != 0) return r;
+            }
             total_gpu_ms += ms;
             if (wall_ms_out) *wall_ms_out = wall_ms() - t_wall0;
             if (gpu_ms_out)  *gpu_ms_out  = total_gpu_ms;
@@ -1334,6 +1374,7 @@ int main(int argc, char **argv) {
     uint32_t spec_m = 8u;
     uint32_t ngram_m = 32u;
     uint32_t turbo_topk = 8u;
+    bool profile_pm4 = false;
     bool use_shortlist = false;
     bool use_userptr = false;
     bool hybrid_resident = true;
@@ -1382,6 +1423,8 @@ int main(int argc, char **argv) {
             if (k_in < 4) k_in = 4;
             if (k_in > 8) k_in = 8;
             turbo_topk = (uint32_t)k_in;
+        } else if (strcmp(argv[i], "--profile-pm4") == 0) {
+            profile_pm4 = true;
         }
     }
     if (use_userptr && !hybrid_resident_explicit) {
@@ -1546,13 +1589,19 @@ int main(int argc, char **argv) {
            (double)(ckpt.used_bytes + ckpt.expert_total_bytes) / (1024.0 * 1024.0 * 1024.0),
            ckpt.shortlist_size, t_load1 - t_load0);
 
-    /* Allocate Gaussian LUT + 8 MiB PM4 IB (2,097,152 dwords -> fits all 48 vlayers up to M=64/128 in 1 submit!) */
+    /* Allocate Gaussian LUT + 8 MiB PM4 IB + 2 MiB Retained M=1 Replay IB + optional HW profiler */
     gfx_bo_t lut_bo = {0}, ib_bo = {0};
+    memset(&g_retained_ib_bo, 0, sizeof(g_retained_ib_bo));
+    memset(&g_retained_m1, 0, sizeof(g_retained_m1));
+    memset(&g_pm4_prof, 0, sizeof(g_pm4_prof));
+    g_pm4_prof_active = false;
     if (gfx_bo_alloc(&dev, sizeof(lut), false, &lut_bo) != 0 ||
-        gfx_bo_alloc(&dev, 2097152u * sizeof(uint32_t), false, &ib_bo) != 0) {
+        gfx_bo_alloc(&dev, 2097152u * sizeof(uint32_t), false, &ib_bo) != 0 ||
+        gfx_bo_alloc(&dev, 524288u * sizeof(uint32_t), false, &g_retained_ib_bo) != 0) {
         fprintf(stderr, "[inkling2] Failed to allocate LUT/IB GPU BOs\n");
         free(prompt_ids);
         free(prompt_file_buf);
+        gfx_bo_free(&g_retained_ib_bo);
         gfx_bo_free(&ib_bo);
         gfx_bo_free(&lut_bo);
         ik2_checkpoint_free(&ckpt);
@@ -1560,6 +1609,13 @@ int main(int argc, char **argv) {
         free_all_kernels(&kernels);
         gfx_device_close(&dev);
         return 1;
+    }
+    if (profile_pm4) {
+        if (pm4_profiler_init(&dev, &g_pm4_prof, 16384u) == 0) {
+            g_pm4_prof_active = true;
+        } else {
+            fprintf(stderr, "[inkling2] Warning: --profile-pm4 failed to allocate timestamp BO\n");
+        }
     }
     memcpy(lut_bo.cpu_ptr, lut, sizeof(lut));
     rt.gauss_lut_va = lut_bo.gpu_va;
@@ -1572,6 +1628,8 @@ int main(int argc, char **argv) {
         r = ik2_build_decode_ib(&ib, &kernels, &rt, 0u);
         printf("[inkling2] Built 48-visit PM4 decode IB: %zu dwords (overflow=%d, rc=%d)\n",
                ib.count, (int)ib.overflow, r);
+        pm4_profiler_free(&g_pm4_prof);
+        gfx_bo_free(&g_retained_ib_bo);
         gfx_bo_free(&ib_bo);
         gfx_bo_free(&lut_bo);
         ik2_checkpoint_free(&ckpt);
@@ -1651,6 +1709,7 @@ int main(int argc, char **argv) {
     size_t off_ctrl_tmp    = scratch_off; scratch_off += align256(M_alloc * 4608u * sizeof(float));
     size_t off_aux_scratch = scratch_off; scratch_off += align256(M_alloc * 1024u);
     size_t off_moe_gmeta   = scratch_off; scratch_off += align256((size_t)M_alloc * IK2_TOP_K * 64u);
+    size_t off_rtr_cnt     = scratch_off; scratch_off += 256u;
     size_t off_sconv_all   = scratch_off;
     size_t sconv_vl_bytes  = align256(3u * IK2_HIDDEN_DIM * sizeof(float)) * 2u +
                              align256(3u * 1024u * sizeof(float)) * 2u;
@@ -1855,6 +1914,7 @@ int main(int argc, char **argv) {
     rt.ctrl_tmp_va         = sb + off_ctrl_tmp;
     rt.aux_scratch_va      = sb + off_aux_scratch;
     rt.moe_group_meta_va   = sb + off_moe_gmeta;
+    rt.router_counter_va   = sb + off_rtr_cnt;
     rt.logits_out_va       = sb + off_logits_out;
     for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
         uint64_t vl_sb = sb + off_sconv_all + (uint64_t)vl * sconv_vl_bytes;
@@ -2021,6 +2081,7 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_nvfp4_gate_up_swiglu_f16_m.code_bo;
     resources[n_res++] = &kernels.k_moe_group_route_128_m.code_bo;
     resources[n_res++] = &kernels.k_exl3_trellis_gemm_grouped16_m.code_bo;
+    resources[n_res++] = &kernels.k_moe_router_fused_bf16_top8.code_bo;
 
     if (n_prompt <= 0) {
         prompt_ids[0] = has_tok ? tok.bos_id : 1u;
@@ -2798,6 +2859,11 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
+    if (g_pm4_prof_active && g_pm4_prof.num_events > 0u) {
+        pm4_profiler_print_summary(&g_pm4_prof, "inkling2");
+    }
+    pm4_profiler_free(&g_pm4_prof);
+    g_pm4_prof_active = false;
     ik2_ngram_free(&ngram);
     free(prompt_ids);
     free(prompt_file_buf);
@@ -2806,11 +2872,20 @@ cleanup:
     ik2_expert_cache_free(&ecache);
     gfx_bo_free(&scratch_bo);
     gfx_bo_free(&kv_bo);
+    gfx_bo_free(&g_retained_ib_bo);
     gfx_bo_free(&ib_bo);
     gfx_bo_free(&lut_bo);
     ik2_checkpoint_free(&ckpt);
     if (has_tok) bpe_free(&tok);
     free_all_kernels(&kernels);
     gfx_device_close(&dev);
+    {
+        int64_t leaked_bos = gfx_bo_active_count();
+        if (leaked_bos != 0) {
+            fprintf(stderr, "[inkling2] WARNING: GPU BO leak detected at exit: active=%lld\n",
+                    (long long)leaked_bos);
+            if (r == 0) r = 3;
+        }
+    }
     return r;
 }

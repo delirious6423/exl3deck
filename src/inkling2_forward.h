@@ -299,6 +299,8 @@ typedef struct {
     /* v1.2 P2 M=32..128 Streaming Linear Prefill Grouped-MoE */
     gfx_kernel_t k_moe_group_route_128_m;
     gfx_kernel_t k_exl3_trellis_gemm_grouped16_m;
+    /* v1.2a Stage 1: Fused Atomic BF16+Top8 Router (-48 PM4 barriers/tok) */
+    gfx_kernel_t k_moe_router_fused_bf16_top8;
 } ik2_kernels_t;
 
 typedef struct {
@@ -343,6 +345,7 @@ typedef struct {
     uint64_t            ctrl_tmp_va;            /* FP32[M, 4608] controller scratch */
     uint64_t            aux_scratch_va;         /* FP32[M, 256] parallel message_gate z[M,64] / attn_res scores[M,16,8] */
     uint64_t            moe_group_meta_va;      /* M*8*64 B grouped-MoE route metadata */
+    uint64_t            router_counter_va;      /* U32[1] zero-init atomic counter for moe_router_fused_bf16_top8 */
 
     /* Activation & scratch GPU VAs */
     uint64_t            gauss_lut_va;     /* FP32[256] Gaussian codebook LUT */
@@ -490,6 +493,34 @@ int  ik2_emit_dflash2_ctx_append_batch(pm4_ib_t *ib, const ik2_kernels_t *k,
                                        uint64_t df_scratch_va, uint32_t base_ctx_pos,
                                        const uint32_t *tap_slots, uint32_t n_slots,
                                        uint32_t tap_M);
+
+/* v1.2a Task 5B: Retained-IB Replay with Slot Patching for steady-state M=1 48-vlayer decode */
+typedef struct {
+    bool     valid;
+    uint32_t max_vlayers;
+    bool     compute_logits;
+    bool     use_shortlist;
+    bool     use_splitk_hi;
+    uint32_t turbo_topk;
+    pm4_ib_t ib;
+    uint32_t off_embed_tok;
+    uint32_t off_q_l2_pos[IK2_NUM_VIRT_LAYERS];
+    uint32_t off_rel_pos[IK2_NUM_VIRT_LAYERS];
+    uint32_t off_rel_gy[IK2_NUM_VIRT_LAYERS];
+    uint32_t off_kv_pos[IK2_NUM_VIRT_LAYERS];
+    uint8_t  has_rel[IK2_NUM_VIRT_LAYERS];
+    uint8_t  is_full[IK2_NUM_VIRT_LAYERS];
+    uint32_t kv_cap[IK2_NUM_VIRT_LAYERS];
+    bool     used_fused_rel;
+    bool     used_fused_kv;
+} ik2_retained_m1_ib_t;
+
+int  ik2_build_retained_m1_ib(ik2_retained_m1_ib_t *ret, uint32_t *ib_backing, size_t ib_cap_dw,
+                              const ik2_kernels_t *k, const ik2_runtime_t *rt,
+                              uint32_t token_id, uint32_t seq_pos, uint32_t max_vlayers,
+                              bool compute_logits, bool use_shortlist);
+void ik2_patch_retained_m1_ib(ik2_retained_m1_ib_t *ret, const ik2_runtime_t *rt,
+                              uint32_t token_id, uint32_t seq_pos);
 
 #ifdef __cplusplus
 }

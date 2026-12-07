@@ -44,6 +44,13 @@ void pm4_dispatch_kernel(pm4_ib_t *ib, const gfx_kernel_t *k,
     }
 }
 
+void pm4_dispatch_kernel_vmem(pm4_ib_t *ib, const gfx_kernel_t *k,
+                              uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                              uint32_t block_x, uint32_t block_y, uint32_t block_z,
+                              const uint32_t *user_data, uint32_t num_user_dwords) {
+    pm4_dispatch_kernel(ib, k, grid_x, grid_y, grid_z, block_x, block_y, block_z, user_data, num_user_dwords);
+}
+
 void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
                                    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                                    uint32_t block_x, uint32_t block_y, uint32_t block_z,
@@ -54,6 +61,10 @@ void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
 void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib) {
     if (ib->count + 10u <= ib->capacity) ib->count += 10u;
     else ib->overflow = true;
+}
+
+void pm4_cs_partial_flush_vmem(pm4_ib_t *ib) {
+    pm4_cs_partial_flush_and_acquire(ib);
 }
 
 int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out) {
