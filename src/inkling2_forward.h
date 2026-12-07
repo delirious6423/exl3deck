@@ -232,6 +232,7 @@ typedef struct {
     gfx_kernel_t k_moe_group_route_m;
     gfx_kernel_t k_exl3_trellis_gemm_grouped_m;
     gfx_kernel_t k_bf16_gemm_f32_m;
+    gfx_kernel_t k_bf16_gemm_tiled_m;
 
     /* Phase 8 LDS-tiled M=16/32 compute-roof kernels */
     gfx_kernel_t k_exl3_trellis_gemm_top8_tiled;

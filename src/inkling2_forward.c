@@ -589,6 +589,21 @@ static void emit_bf16_gemm_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
                                 uint64_t w_va, uint64_t x_va, uint64_t bias_va, uint64_t y_va,
                                 uint32_t K, uint32_t N, uint32_t has_bias, uint32_t M, bool barrier) {
     if (M == 0u) return;
+    if (M >= 32u && N >= 64u && K >= 16u && (K & 15u) == 0u && k->k_bf16_gemm_tiled_m.code_bo.bo_handle) {
+        /* Wave 3 4-wave 64x64x16 double-buffered LDS v_dot2 BF16 GEMM (64x less X DRAM!) */
+        uint32_t ud[12] = {
+            (uint32_t)(w_va & 0xFFFFFFFFu),    (uint32_t)(w_va >> 32),
+            (uint32_t)(x_va & 0xFFFFFFFFu),    (uint32_t)(x_va >> 32),
+            (uint32_t)(bias_va & 0xFFFFFFFFu), (uint32_t)(bias_va >> 32),
+            (uint32_t)(y_va & 0xFFFFFFFFu),    (uint32_t)(y_va >> 32),
+            K, N, has_bias, M
+        };
+        uint32_t gx = (N + 63u) / 64u;
+        uint32_t gy = (M + 63u) / 64u;
+        if (barrier) pm4_dispatch_kernel(ib, &k->k_bf16_gemm_tiled_m, gx, gy, 1, 128, 1, 1, ud, 12);
+        else         pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemm_tiled_m, gx, gy, 1, 128, 1, 1, ud, 12);
+        return;
+    }
     if (M >= 2u && k->k_bf16_gemm_f32_m.code_bo.bo_handle) {
         /* Uncapped M bf16_gemm_f32_m: 16-token register reuse, 1 single dispatch for any M! */
         uint32_t n_mchunks = (M + 15u) / 16u;
@@ -4238,7 +4253,7 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
     } else if (is_tree_attn && k->k_flash_attn_swa_gqa_rel_3q_tree.code_bo.bo_handle) {
         pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_tree, IK2_KV_HEADS, M, 1, 32, 1, 1, ud_ar, 16);
     } else if (!is_tree_attn && M >= 4u && k->k_flash_attn_swa_gqa_rel_3q_prefill.code_bo.bo_handle) {
-        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_prefill, IK2_KV_HEADS, (M + 7u) / 8u, 1, 256, 1, 1, ud_ar, 16);
+        pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_prefill, IK2_KV_HEADS, (M + 7u) / 8u, 1, 192, 1, 1, ud_ar, 16);
     } else if (!is_tree_attn && k->k_flash_attn_swa_gqa_rel_3q.code_bo.bo_handle) {
         pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q, IK2_KV_HEADS, M, 1, 32, 1, 1, ud_ar, 16);
     } else {

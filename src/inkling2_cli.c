@@ -177,6 +177,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "moe_group_route_m", 32, 32, 5, 1024, &k->k_moe_group_route_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_grouped_m", 56, 48, 11, 0, &k->k_exl3_trellis_gemm_grouped_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "bf16_gemm_f32_m", 40, 32, 12, 0, &k->k_bf16_gemm_f32_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "bf16_gemm_tiled_m", 64, 48, 12, 8192, &k->k_bf16_gemm_tiled_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "l2clip_kv_append_fp8_m", 32, 32, 15, 0, &k->k_l2clip_kv_append_fp8_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_group_route_128_m",  32, 32,  6, 1536, &k->k_moe_group_route_128_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_grouped16_m", 96, 64, 11, 0, &k->k_exl3_trellis_gemm_grouped16_m) != 0) return -1;
@@ -248,7 +249,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "l2clip_rel_bias_proj_m",         28, 48, 12,    0, &k->k_l2clip_rel_bias_proj_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_static_res_m",            24, 32, 10,    0, &k->k_sconv4_static_res_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_tree_splitk", 40, 80, 16, 5632, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_prefill",     40, 72, 16, 5632, &k->k_flash_attn_swa_gqa_rel_3q_prefill) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_prefill",     64, 48, 16, 7680, &k->k_flash_attn_swa_gqa_rel_3q_prefill) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_router_fused_bf16_top8",            32, 40, 16, 1024, &k->k_moe_router_fused_bf16_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "logits_topk_stats_m",                   32, 32,  7, 3072, &k->k_logits_topk_stats_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_bulk_copy_vec4",                 16, 24,  4,    0, &k->k_sconv4_bulk_copy_vec4) != 0) return -1;
@@ -267,6 +268,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_l2clip_rel_bias_proj_m.needs_tgid_y         = true;
     k->k_flash_attn_swa_gqa_rel_3q_tree_splitk.needs_tgid_y = true;
     k->k_flash_attn_swa_gqa_rel_3q_prefill.needs_tgid_y     = true;
+    k->k_bf16_gemm_tiled_m.needs_tgid_y                     = true;
     k->k_l2clip_kv_append_fp8_m.needs_tgid_y                = true;
     k->k_exl3_trellis_gemm_grouped16_m.needs_tgid_y         = true;
     k->k_fp8_to_d2_requant.needs_tgid_y                     = true;
@@ -399,6 +401,7 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_block_fp8_shortlist_lut_tiled);
     gfx_kernel_free(&k->k_block_fp8_gemm_lut_tiled);
     gfx_kernel_free(&k->k_exl3_trellis_gemm_top8_tiled);
+    gfx_kernel_free(&k->k_bf16_gemm_tiled_m);
     gfx_kernel_free(&k->k_bf16_gemm_f32_m);
     gfx_kernel_free(&k->k_exl3_trellis_gemm_grouped_m);
     gfx_kernel_free(&k->k_moe_group_route_m);
@@ -3058,6 +3061,7 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_moe_group_route_m.code_bo;
     resources[n_res++] = &kernels.k_exl3_trellis_gemm_grouped_m.code_bo;
     resources[n_res++] = &kernels.k_bf16_gemm_f32_m.code_bo;
+    resources[n_res++] = &kernels.k_bf16_gemm_tiled_m.code_bo;
     resources[n_res++] = &kernels.k_exl3_trellis_gemm_top8_tiled.code_bo;
     resources[n_res++] = &kernels.k_block_fp8_gemm_lut_tiled.code_bo;
     resources[n_res++] = &kernels.k_block_fp8_shortlist_lut_tiled.code_bo;

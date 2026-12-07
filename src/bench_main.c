@@ -2167,7 +2167,7 @@ static float fp16_to_f32_cpu(uint16_t h) {
 
 static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
     gfx_kernel_t k_prefill, k_tsk, k_merge;
-    if (gfx_kernel_load_elf(dev, aux_elf, "flash_attn_swa_gqa_rel_3q_prefill",     40, 72, 16, 5632, &k_prefill) != 0 ||
+    if (gfx_kernel_load_elf(dev, aux_elf, "flash_attn_swa_gqa_rel_3q_prefill",     64, 48, 16, 7680, &k_prefill) != 0 ||
         gfx_kernel_load_elf(dev, aux_elf, "flash_attn_swa_gqa_rel_3q_tree_splitk", 40, 80, 16, 5632, &k_tsk) != 0 ||
         gfx_kernel_load_elf(dev, aux_elf, "flash_attn_rel_merge_splitk",           24, 32, 11,    0, &k_merge) != 0) {
         return 1;
@@ -2175,7 +2175,7 @@ static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
     k_prefill.needs_tgid_y = true;
     k_tsk.needs_tgid_y     = true;
 
-    const uint32_t H = 24u, KVH = 8u, D = 128u, MAX_M = 16u, MAX_SEQ = 256u, S_SPLITS = 8u;
+    const uint32_t H = 24u, KVH = 8u, D = 128u, MAX_M = 16u, MAX_SEQ = 1152u, S_SPLITS = 8u;
     gfx_bo_t q_bo, k_bo, v_bo, sc_bo, rb_bo, sink_bo, gate_bo, out_bo, pout_bo, pml_bo, mask_bo, depth_bo, ex_bo, ib_bo;
     if (gfx_bo_alloc(dev, (size_t)MAX_M * H * D * 4u, false, &q_bo) != 0 ||
         gfx_bo_alloc(dev, (size_t)KVH * MAX_SEQ * D, false, &k_bo) != 0 ||
@@ -2234,15 +2234,17 @@ static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
     memcpy(mask_bo.cpu_ptr, masks, sizeof(masks));
     memcpy(depth_bo.cpu_ptr, depths, sizeof(depths));
 
-    struct { const char *name; int is_tree; uint32_t M, seq_len, window, kv_cap; } cases[4] = {
-        { "prefill_swa_wrap_M13",    0, 13u, 150u, 64u,  64u },
-        { "prefill_full_M16",        0, 16u, 150u,  0u, 256u },
-        { "tree_splitk_swa_wrap_M13",1, 13u, 150u, 64u,  64u },
-        { "tree_splitk_full_M13",    1, 13u, 150u,  0u, 256u },
+    struct { const char *name; int is_tree; uint32_t M, seq_len, window, kv_cap; } cases[6] = {
+        { "prefill_swa_wrap_M13",    0, 13u,  150u, 64u,   64u },
+        { "prefill_full_M16",        0, 16u,  150u,  0u,  256u },
+        { "prefill_full_rb1024_M13", 0, 13u, 1100u,  0u, 1152u },
+        { "prefill_short_M13",       0, 13u,   15u, 64u,   64u },
+        { "tree_splitk_swa_wrap_M13",1, 13u,  150u, 64u,   64u },
+        { "tree_splitk_full_M13",    1, 13u,  150u,  0u,  256u },
     };
 
     int rc = 0;
-    for (int ci = 0; ci < 4; ++ci) {
+    for (int ci = 0; ci < 6; ++ci) {
         uint32_t M = cases[ci].M, seq_len = cases[ci].seq_len, win = cases[ci].window, cap = cases[ci].kv_cap;
         uint32_t *ex = (uint32_t *)ex_bo.cpu_ptr;
         memset(ex, 0, 64u);
@@ -2275,7 +2277,7 @@ static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
                 (uint32_t)(out_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(out_bo.gpu_va >> 32),
                 (uint32_t)(ex_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(ex_bo.gpu_va >> 32)
             };
-            pm4_dispatch_kernel(&ib, &k_prefill, KVH, (M + 7u) / 8u, 1, 256, 1, 1, ud, 16);
+            pm4_dispatch_kernel(&ib, &k_prefill, KVH, (M + 7u) / 8u, 1, 192, 1, 1, ud, 16);
             gfx_bo_t *res[] = { &k_prefill.code_bo, &q_bo, &k_bo, &v_bo, &sc_bo, &rb_bo, &sink_bo, &gate_bo, &out_bo, &ex_bo };
             if (gfx_submit_and_wait(dev, &ib_bo, &ib, res, 10, &ms) != 0) { rc = 1; break; }
         } else {
@@ -2319,8 +2321,8 @@ static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
                 const float *qh = q_cpu + (size_t)flat_q * D;
                 const float *rbh = rb_cpu + (size_t)flat_q * 1024u;
                 double m_max = (double)sink_cpu[flat_q];
-                double scores[512];
-                uint32_t slots[512];
+                double scores[1200];
+                uint32_t slots[1200];
                 uint32_t n_tok = 0;
                 /* Prefix [start_pos .. base_seq) */
                 for (uint32_t t = start_pos; t < base_seq; ++t) {
@@ -2521,6 +2523,129 @@ static int run_rel_bias_test(gfx_device_t *dev, const char *aux_elf) {
 
     gfx_bo_free(&ib_bo);
     gfx_kernel_free(&k_rb);
+    return rc;
+}
+
+static int run_bf16_tiled_test(gfx_device_t *dev, const char *spec_elf) {
+    gfx_kernel_t k_tiled, k_old;
+    if (gfx_kernel_load_elf(dev, spec_elf, "bf16_gemm_tiled_m", 64, 48, 12, 8192, &k_tiled) != 0 ||
+        gfx_kernel_load_elf(dev, spec_elf, "bf16_gemm_f32_m",   40, 32, 12,    0, &k_old) != 0) {
+        return 1;
+    }
+    k_tiled.needs_tgid_y = true;
+
+    struct {
+        const char *name;
+        uint32_t M, K, N, has_bias;
+    } cases[5] = {
+        { "edge_M17_K2304_N37_bias",  17u, 2304u,   37u, 1u },
+        { "sink_M150_K2304_N24_bias",150u, 2304u,   24u, 1u },
+        { "router_M512_K2304_N128",  512u, 2304u,  128u, 1u },
+        { "mg_down_M512_K4608_N64",  512u, 4608u,   64u, 0u },
+        { "mg_up_M512_K64_N2304",    512u,   64u, 2304u, 0u },
+    };
+
+    gfx_bo_t ib_bo;
+    if (gfx_bo_alloc(dev, 65536, false, &ib_bo) != 0) {
+        gfx_kernel_free(&k_old); gfx_kernel_free(&k_tiled);
+        return 1;
+    }
+
+    int rc = 0;
+    for (int ci = 0; ci < 5; ++ci) {
+        uint32_t M = cases[ci].M, K = cases[ci].K, N = cases[ci].N, hb = cases[ci].has_bias;
+        gfx_bo_t w_bo, x_bo, b_bo, y_bo, y_old_bo;
+        if (gfx_bo_alloc(dev, (size_t)N * K * 2u, false, &w_bo) != 0 ||
+            gfx_bo_alloc(dev, (size_t)M * K * 4u, false, &x_bo) != 0 ||
+            gfx_bo_alloc(dev, (size_t)N * 4u, false, &b_bo) != 0 ||
+            gfx_bo_alloc(dev, (size_t)M * N * 4u, false, &y_bo) != 0 ||
+            gfx_bo_alloc(dev, (size_t)M * N * 4u, false, &y_old_bo) != 0) {
+            rc = 1; break;
+        }
+        uint16_t *wp = (uint16_t *)w_bo.cpu_ptr;
+        float *xp = (float *)x_bo.cpu_ptr;
+        float *bp = (float *)b_bo.cpu_ptr;
+        for (size_t i = 0; i < (size_t)N * K; ++i) wp[i] = f32_to_bf16(0.35f * sinf((float)(i % 4099u) * 0.037f + (float)(i / 4099u) * 0.11f));
+        for (size_t i = 0; i < (size_t)M * K; ++i) xp[i] = 0.75f * cosf((float)(i % 3571u) * 0.029f - (float)(i / 3571u) * 0.07f);
+        for (uint32_t n = 0; n < N; ++n) bp[n] = 0.2f * sinf((float)n * 0.31f);
+        memset(y_bo.cpu_ptr, 0, y_bo.size);
+        memset(y_old_bo.cpu_ptr, 0, y_old_bo.size);
+
+        uint32_t ud_new[12] = {
+            (uint32_t)(w_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(w_bo.gpu_va >> 32),
+            (uint32_t)(x_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(x_bo.gpu_va >> 32),
+            (uint32_t)(b_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(b_bo.gpu_va >> 32),
+            (uint32_t)(y_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(y_bo.gpu_va >> 32),
+            K, N, hb, M
+        };
+        gfx_bo_t *res_new[5] = { &k_tiled.code_bo, &w_bo, &x_bo, &b_bo, &y_bo };
+        double ms_new = 0.0;
+        int r = 0;
+        for (int it = 0; it < 3; ++it) {
+            pm4_ib_t ib;
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+            pm4_dispatch_kernel(&ib, &k_tiled, (N + 63u) / 64u, (M + 63u) / 64u, 1, 128, 1, 1, ud_new, 12);
+            r = gfx_submit_and_wait(dev, &ib_bo, &ib, res_new, 5, &ms_new);
+            if (r != 0) break;
+        }
+
+        /* Run old bf16_gemm_f32_m for direct A/B timing + exact FP32 reference! */
+        uint32_t ud_old[12] = {
+            (uint32_t)(w_bo.gpu_va & 0xFFFFFFFFu),     (uint32_t)(w_bo.gpu_va >> 32),
+            (uint32_t)(x_bo.gpu_va & 0xFFFFFFFFu),     (uint32_t)(x_bo.gpu_va >> 32),
+            (uint32_t)(b_bo.gpu_va & 0xFFFFFFFFu),     (uint32_t)(b_bo.gpu_va >> 32),
+            (uint32_t)(y_old_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(y_old_bo.gpu_va >> 32),
+            K, N, hb, M
+        };
+        gfx_bo_t *res_old[5] = { &k_old.code_bo, &w_bo, &x_bo, &b_bo, &y_old_bo };
+        double ms_old = 0.0;
+        for (int it = 0; it < 3; ++it) {
+            pm4_ib_t ib;
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+            pm4_dispatch_kernel(&ib, &k_old, N * ((M + 15u) / 16u), 1, 1, 32, 1, 1, ud_old, 12);
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, res_old, 5, &ms_old) != 0) r = 1;
+        }
+
+        /* Compare tiled vs exact C double reference (on small shapes or sampled rows + full vs old FP32!) */
+        const float *yn = (const float *)y_bo.cpu_ptr;
+        const float *yo = (const float *)y_old_bo.cpu_ptr;
+        double max_abs = 0.0, sum_sq = 0.0, ref_sq = 0.0;
+        for (size_t i = 0; i < (size_t)M * N; ++i) {
+            double d = fabs((double)yn[i] - (double)yo[i]);
+            if (d > max_abs) max_abs = d;
+            sum_sq += d * d;
+            ref_sq += (double)yo[i] * (double)yo[i];
+        }
+        /* Also spot-check 8 rows against pure C double CPU GEMM! */
+        double cpu_max = 0.0, cpu_sq = 0.0, cpu_ref = 0.0;
+        uint32_t m_step = (M > 8u) ? (M / 8u) : 1u;
+        for (uint32_t m = 0; m < M; m += m_step) {
+            for (uint32_t n = 0; n < N; ++n) {
+                double acc = hb ? (double)bp[n] : 0.0;
+                const uint16_t *wr = wp + (size_t)n * K;
+                const float *xr = xp + (size_t)m * K;
+                for (uint32_t k = 0; k < K; ++k) acc += (double)bf16_to_f32(wr[k]) * (double)xr[k];
+                double d = fabs((double)yn[(size_t)m * N + n] - acc);
+                if (d > cpu_max) cpu_max = d;
+                cpu_sq += d * d;
+                cpu_ref += acc * acc;
+            }
+        }
+        double rel_rms = (ref_sq > 0.0) ? sqrt(sum_sq / ref_sq) : 0.0;
+        double cpu_rel = (cpu_ref > 0.0) ? sqrt(cpu_sq / cpu_ref) : 0.0;
+        double gflops = 2.0 * (double)M * (double)K * (double)N / 1e9;
+        double tf_new = (ms_new > 0.0) ? (gflops / (ms_new * 1e-3)) / 1e3 : 0.0;
+        double sp = (ms_new > 0.0) ? (ms_old / ms_new) : 0.0;
+        int pass = (r == 0 && rel_rms < 1e-3 && cpu_rel < 1e-3);
+        if (!pass) rc = 1;
+        printf("[bf16_tiled] %-24s | old=%6.3fms new=%6.3fms (%5.2fx, %.3f TF) | rel_rms=%.3e cpu_rel=%.3e cpu_max=%.3e [%s]\n",
+               cases[ci].name, ms_old, ms_new, sp, tf_new, rel_rms, cpu_rel, cpu_max, pass ? "PASS" : "FAIL");
+        gfx_bo_free(&y_old_bo); gfx_bo_free(&y_bo); gfx_bo_free(&b_bo); gfx_bo_free(&x_bo); gfx_bo_free(&w_bo);
+    }
+
+    gfx_bo_free(&ib_bo);
+    gfx_kernel_free(&k_old);
+    gfx_kernel_free(&k_tiled);
     return rc;
 }
 
@@ -3411,6 +3536,8 @@ int main(int argc, char **argv) {
         rc = run_lut2_test(&dev, argv[2], argc >= 4 ? argv[3] : NULL);
     } else if (strcmp(argv[1], "dense_nvfp4") == 0) {
         rc = run_dense_nvfp4_test(&dev, argv[2], argc >= 4 ? argv[3] : NULL);
+    } else if (strcmp(argv[1], "bf16_tiled") == 0) {
+        rc = run_bf16_tiled_test(&dev, argv[2]);
     } else {
         fprintf(stderr, "Unknown mode: %s\n", argv[1]);
     }
