@@ -1724,10 +1724,13 @@ int ik2_emit_layer_moe_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
                                   rt->router_idx_va, IK2_HIDDEN_DIM, h128_pre, 0u, true);
         }
 
-        /* 2. Batched gate_proj + up_proj EXL3 (or opt-in LUT3) GEMV concurrently */
+        /* 2. Batched gate_proj + up_proj EXL3 (or opt-in LUT3 / LUT2) GEMV concurrently */
         const gfx_kernel_t *k_gu = (lw->lut3_gate_up && use_xrot_f16 &&
                                     k->k_exl3_lut3_gemv_top8.code_bo.bo_handle)
-                                       ? &k->k_exl3_lut3_gemv_top8 : k_top8;
+                                       ? &k->k_exl3_lut3_gemv_top8
+                                       : ((lw->lut2_gate_up && use_xrot_f16 &&
+                                           k->k_exl3_lut2_gemv_top8.code_bo.bo_handle)
+                                              ? &k->k_exl3_lut2_gemv_top8 : k_top8);
         emit_exl3_trellis_top8(ib, k_gu,
                                lw->gate_trellis_ptrs_va, rt->router_idx_va,
                                xrot_g_va, rt->ffn_gate_va,
@@ -4392,6 +4395,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
     bool any_lut3 = (lw->lut3_gate_up || lw->lut3_down);
     bool use_hybrid_pk16 = (use_grouped16_moe &&
                             (!any_lut3 || k->k_exl3_lut3_gemm_pk16.code_bo.bo_handle != NULL) &&
+                            (!lw->lut2_gate_up || k->k_exl3_lut2_gemm_pk16.code_bo.bo_handle != NULL) &&
                             k->k_exl3_trellis_gemm_top8_pk16max.code_bo.bo_handle != NULL);
     uint32_t grp16_max = 0u, hyb_max_big = 0u;
     if (use_hybrid_pk16) {
@@ -4450,20 +4454,24 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                             IK2_HIDDEN_DIM / 128u, M * IK2_TOP_K, 1, 32, 1, 1, ud_hu, 11);
     }
 
-    /* Phase 2: EXL3 (or opt-in LUT3) gate_proj + up_proj (4-wave block=128 grouped + hybrid 64-tok coop pk16!) */
+    /* Phase 2: EXL3 (or opt-in LUT3 / LUT2) gate_proj + up_proj (4-wave block=128 grouped + hybrid 64-tok coop pk16!) */
     bool use_lut3_gu = (lw->lut3_gate_up && use_xrot_f16 &&
                         k->k_exl3_lut3_gemm_grouped16_m.code_bo.bo_handle != NULL &&
                         k->k_exl3_lut3_gemv_top8.code_bo.bo_handle != NULL);
+    bool use_lut2_gu = (!use_lut3_gu && lw->lut2_gate_up && use_xrot_f16 &&
+                        k->k_exl3_lut2_gemm_grouped16_m.code_bo.bo_handle != NULL &&
+                        k->k_exl3_lut2_gemv_top8.code_bo.bo_handle != NULL);
     uint32_t kb_gu = use_xrot_f16 ? (lw->k_bits_gate_up | 0x80000000u) : lw->k_bits_gate_up;
     if (use_grouped16_moe || use_grouped_moe) {
         const gfx_kernel_t *k_grp = use_lut3_gu ? &k->k_exl3_lut3_gemm_grouped16_m
-                                                : (use_grouped16_moe ? &k->k_exl3_trellis_gemm_grouped16_m
-                                                                     : &k->k_exl3_trellis_gemm_grouped_m);
+                                                : (use_lut2_gu ? &k->k_exl3_lut2_gemm_grouped16_m
+                                                               : (use_grouped16_moe ? &k->k_exl3_trellis_gemm_grouped16_m
+                                                                                    : &k->k_exl3_trellis_gemm_grouped_m));
         uint32_t gy_grp = use_grouped16_moe ? grp16_max : (M * IK2_TOP_K);
         uint32_t n_tiles = IK2_EXPERT_INTER_DIM / 16u;
         uint32_t gx_grp  = (n_tiles + 3u) / 4u;
         uint32_t kb_grp  = use_shared_gu ? (kb_gu | 0x40000000u) : kb_gu;
-        uint32_t kb_gu_grp = (use_lut3_gu && !use_grouped16_moe) ? (kb_grp | 0x20000000u) : kb_grp;
+        uint32_t kb_gu_grp = ((use_lut3_gu || use_lut2_gu) && !use_grouped16_moe) ? (kb_grp | 0x20000000u) : kb_grp;
         uint64_t xrot_up_va_eff = use_shared_gu
                                       ? (rt->x_rot_va + (uint64_t)M * (uint64_t)IK2_HIDDEN_DIM * sizeof(uint16_t))
                                       : rt->x_rot_up_va;
@@ -4477,7 +4485,8 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_g, 11);
         if (use_hybrid_pk16) {
             const gfx_kernel_t *k_big = use_lut3_gu ? &k->k_exl3_lut3_gemm_pk16
-                                                    : &k->k_exl3_trellis_gemm_top8_pk16max;
+                                                    : (use_lut2_gu ? &k->k_exl3_lut2_gemm_pk16
+                                                                   : &k->k_exl3_trellis_gemm_top8_pk16max);
             uint64_t big_va = rt->moe_group_meta_va + 16384ull;
             uint32_t ud_gb[13] = {
                 (uint32_t)(lw->gate_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->gate_trellis_ptrs_va >> 32),
@@ -4498,7 +4507,8 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         };
         if (use_hybrid_pk16) {
             const gfx_kernel_t *k_big = use_lut3_gu ? &k->k_exl3_lut3_gemm_pk16
-                                                    : &k->k_exl3_trellis_gemm_top8_pk16max;
+                                                    : (use_lut2_gu ? &k->k_exl3_lut2_gemm_pk16
+                                                                   : &k->k_exl3_trellis_gemm_top8_pk16max);
             pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_u, 11);
             uint64_t big_va = rt->moe_group_meta_va + 16384ull;
             uint32_t ud_ub[13] = {
@@ -4514,8 +4524,9 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             pm4_dispatch_kernel(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_u, 11);
         }
     } else {
-        const gfx_kernel_t *k_gu = use_lut3_gu ? &k->k_exl3_lut3_gemv_top8 : k_top8;
-        bool is_v3 = (k_top8 == &k->k_exl3_trellis_gemv_top8_v3 || use_lut3_gu);
+        const gfx_kernel_t *k_gu = use_lut3_gu ? &k->k_exl3_lut3_gemv_top8
+                                               : (use_lut2_gu ? &k->k_exl3_lut2_gemv_top8 : k_top8);
+        bool is_v3 = (k_top8 == &k->k_exl3_trellis_gemv_top8_v3 || use_lut3_gu || use_lut2_gu);
         uint64_t xrot_tok_stride = use_xrot_f16 ? (rot_stride / 2ull) : rot_stride;
         uint32_t kb_gu_eff = use_shared_gu ? (kb_gu | 0x40000000u) : kb_gu;
         uint32_t xrot_str  = use_shared_gu ? 0u : IK2_HIDDEN_DIM;

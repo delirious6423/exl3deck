@@ -4706,3 +4706,750 @@ exl3_lut3_gemm_grouped16_m:
 
 .Llg16_exit:
     s_endpgm
+
+
+; ============================================================================
+; 17. LUT2 4D-16pos VQ Shared LDS Initializer Macro (2048 B LDS!)
+;     Populates LDS[0..2047] with 256 signed fp16x4 weight quads (8 B/entry):
+;       idx = (s3<<7) | (s2<<6) | (s1<<5) | (s0<<4) | c  (c in 0..15)
+;       lds[idx*8 + 0] = cb_lo[c] ^ (s0 << 15) ^ (s1 << 31)
+;       lds[idx*8 + 4] = cb_hi[c] ^ (s2 << 15) ^ (s3 << 31)
+;     Requires: block_x == 128 (4 waves), v0 = flat tid (0..127), lds >= 2048 B.
+;     All 4 waves MUST enter uniformly (runs two s_barriers).
+;     Clobbers: v4..v7, v20..v25, s14.
+; ============================================================================
+.macro LUT2_INIT_LDS_256
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s14, vcc_lo
+    v_mov_b32       v20, 0
+    v_mov_b32       v4, 0x37BD37B0              ; [0] lo
+    v_mov_b32       v5, 0x368436DE              ; [0] hi
+    v_mov_b32       v6, 0x38A13E0C              ; [1] lo
+    v_mov_b32       v7, 0x3805391C              ; [1] hi
+    ds_write_b128   v20, v[4:7] offset:0
+    v_mov_b32       v4, 0x3ECA383A              ; [2] lo
+    v_mov_b32       v5, 0x38133792              ; [2] hi
+    v_mov_b32       v6, 0x405D3EA4              ; [3] lo
+    v_mov_b32       v7, 0x39973837              ; [3] hi
+    ds_write_b128   v20, v[4:7] offset:16
+    v_mov_b32       v4, 0x3888382A              ; [4] lo
+    v_mov_b32       v5, 0x37703DFA              ; [4] hi
+    v_mov_b32       v6, 0x39EF3C48              ; [5] lo
+    v_mov_b32       v7, 0x396F4170              ; [5] hi
+    ds_write_b128   v20, v[4:7] offset:32
+    v_mov_b32       v4, 0x416638B6              ; [6] lo
+    v_mov_b32       v5, 0x39603E24              ; [6] hi
+    v_mov_b32       v6, 0x3D833EE3              ; [7] lo
+    v_mov_b32       v7, 0x374F3EFE              ; [7] hi
+    ds_write_b128   v20, v[4:7] offset:48
+    v_mov_b32       v4, 0x3829381D              ; [8] lo
+    v_mov_b32       v5, 0x3DC7381B              ; [8] hi
+    v_mov_b32       v6, 0x39423F1F              ; [9] lo
+    v_mov_b32       v7, 0x3F293937              ; [9] hi
+    ds_write_b128   v20, v[4:7] offset:64
+    v_mov_b32       v4, 0x40113978              ; [10] lo
+    v_mov_b32       v5, 0x4004384B              ; [10] hi
+    v_mov_b32       v6, 0x3A8341A4              ; [11] lo
+    v_mov_b32       v7, 0x3AFE3AE3              ; [11] hi
+    ds_write_b128   v20, v[4:7] offset:80
+    v_mov_b32       v4, 0x379938E4              ; [12] lo
+    v_mov_b32       v5, 0x3E8C3FFD              ; [12] hi
+    v_mov_b32       v6, 0x390939D3              ; [13] lo
+    v_mov_b32       v7, 0x41893AB5              ; [13] hi
+    ds_write_b128   v20, v[4:7] offset:96
+    v_mov_b32       v4, 0x3D9537A6              ; [14] lo
+    v_mov_b32       v5, 0x3CB23CF1              ; [14] hi
+    v_mov_b32       v6, 0x3ED43DAC              ; [15] lo
+    v_mov_b32       v7, 0x3F9C3FAA              ; [15] hi
+    ds_write_b128   v20, v[4:7] offset:112
+    s_or_b32        exec_lo, exec_lo, s14
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; All 128 threads expand 16 positive quads -> 256 signed quads in 2 passes (idx=v0 & v0+128)
+    ; Pass 1 (idx = v0 + 128, s3=1) written BEFORE Pass 0 (idx = v0) so LDS[0..127] stays intact!
+    v_and_b32       v20, 15, v0
+    v_lshlrev_b32   v20, 3, v20                 ; (tid & 15) * 8 B
+    ds_read_b64     v[4:5], v20                 ; base positive (lo, hi)
+    v_lshrrev_b32   v21, 4, v0                  ; s_bits = tid >> 4 (0..7, s3=0)
+    v_and_b32       v22, 1, v21
+    v_lshlrev_b32   v22, 15, v22                ; s0 << 15
+    v_and_b32       v23, 2, v21
+    v_lshlrev_b32   v23, 30, v23                ; s1 << 31
+    v_or_b32        v22, v22, v23               ; xor_lo
+    v_and_b32       v23, 4, v21
+    v_lshlrev_b32   v23, 13, v23                ; s2 << 15 (s3=0)
+    v_or_b32        v24, 0x80000000, v23        ; xor_hi for s3=1 (idx = tid + 128)
+    v_lshlrev_b32   v25, 3, v0                  ; tid * 8 B
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+    v_xor_b32       v6, v4, v22                 ; lo (same for both)
+    v_xor_b32       v7, v5, v24                 ; hi (s3=1)
+    ds_write_b64    v25, v[6:7] offset:1024     ; idx = tid + 128
+    v_xor_b32       v7, v5, v23                 ; hi (s3=0)
+    ds_write_b64    v25, v[6:7] offset:0        ; idx = tid (0..127)
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+.endm
+
+
+; ============================================================================
+; 18. exl3_k2_repack_lut2_inplace — On-GPU In-Place K=2 EXL3 -> 2.0-bpw LUT2
+;     Repacks every 64-byte 16x16 K=2 tile IN-PLACE (+0 B RAM!) into 32 lanes
+;     x 16 bits (2x 8-bit 4D-16pos quad indices along K per lane).
+;
+; User SGPR ABI (4):
+;   s[0:1] = trellis_ptrs_va (uint64_t[num_experts] in writable GTT!)
+;   s2     = n_tiles_total   (K_tiles * N_tiles)
+;   s3     = num_experts     (e.g. 128)
+; System SGPRs: s4 = tgid_x (tile_idx), s5 = tgid_y (expert_id)
+; Grid: (n_tiles_total, num_experts, 1), Block: (32, 1, 1), VGPRs: 32, SGPRs: 32, LDS: 1408 B
+; ============================================================================
+.globl exl3_k2_repack_lut2_inplace
+.p2align 8
+.type exl3_k2_repack_lut2_inplace,@function
+
+exl3_k2_repack_lut2_inplace:
+    s_cmp_lt_u32    s4, s2
+    s_cbranch_scc0  .Lrp2_exit
+    s_cmp_lt_u32    s5, s3
+    s_cbranch_scc0  .Lrp2_exit
+
+    s_lshl_b32      s8, s5, 3
+    s_load_dwordx2  s[6:7], s[0:1], s8
+    s_waitcnt       lgkmcnt(0)
+    s_or_b32        s8, s6, s7
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Lrp2_exit
+
+    ; tile_va = base + tile_idx * 64 (64-bit)
+    s_mov_b32       s8, 64
+    s_mul_i32       s9,  s4, s8
+    s_mul_hi_u32    s10, s4, s8
+    s_add_u32       s6,  s6, s9
+    s_addc_u32      s7,  s7, s10
+
+    ; Step A: Read 16 original K=2 dwords into LDS[0..63] (lanes 0..15)
+    v_lshlrev_b32   v1, 2, v0
+    v_cmp_lt_u32    vcc_lo, v0, 16
+    s_and_saveexec_b32 s11, vcc_lo
+    global_load_dword v4, v1, s[6:7]
+    s_waitcnt       vmcnt(0)
+    ds_write_b32    v1, v4
+    s_or_b32        exec_lo, exec_lo, s11
+    s_waitcnt       lgkmcnt(0)
+
+    ; Step B: Decode 256 EXL3 K=2 weights -> LDS[128..1151] as w_f32[16][16]
+    ; Exact K=2 indices (words=16): b0=16*t+498, b2=16*t+528 -> i0=(b0>>5)&15, i2=((b2-1)>>5)&15
+    v_lshlrev_b32   v5, 4, v0                   ; 16 * t
+    v_add_nc_u32    v6, 498, v5
+    v_lshrrev_b32   v6, 5, v6
+    v_and_b32       v6, 15, v6
+    v_lshlrev_b32   v6, 2, v6                   ; i0 * 4
+
+    v_add_nc_u32    v7, 527, v5
+    v_lshrrev_b32   v7, 5, v7
+    v_and_b32       v7, 15, v7
+    v_lshlrev_b32   v7, 2, v7                   ; i2 * 4
+
+    v_add_nc_u32    v8, 528, v5
+    v_sub_nc_u32    v8, 0, v8
+    v_and_b32       v8, 31, v8                  ; s2 = (-b2) & 31
+
+    ds_read_b32     v10, v7
+    ds_read_b32     v11, v6
+    s_waitcnt       lgkmcnt(0)
+    v_alignbit_b32  v9, v11, v10, v8            ; lo32 holds all 8 K=2 codewords!
+
+    v_and_b32       v2, 3, v0
+    v_lshlrev_b32   v2, 1, v2
+    v_lshrrev_b32   v3, 2, v0
+    v_lshlrev_b32   v3, 2, v3
+
+    s_mov_b32       s16, 0x00001FED
+    s_mov_b32       s17, 0x0000CBAC
+    s_mov_b32       s18, 0x8FFF8FFF
+    s_mov_b32       s19, 0x3B603B60
+
+    v_and_b32       v13, 0xFFFF, v9
+    LUT3_REPACK_DECODE_STORE v13, 9, 8
+    v_bfe_u32       v13, v9, 2, 16
+    LUT3_REPACK_DECODE_STORE v13, 8, 8
+    v_bfe_u32       v13, v9, 4, 16
+    LUT3_REPACK_DECODE_STORE v13, 1, 8
+    v_bfe_u32       v13, v9, 6, 16
+    LUT3_REPACK_DECODE_STORE v13, 0, 8
+    v_bfe_u32       v13, v9, 8, 16
+    LUT3_REPACK_DECODE_STORE v13, 9, 0
+    v_bfe_u32       v13, v9, 10, 16
+    LUT3_REPACK_DECODE_STORE v13, 8, 0
+    v_bfe_u32       v13, v9, 12, 16
+    LUT3_REPACK_DECODE_STORE v13, 1, 0
+    v_bfe_u32       v13, v9, 14, 16
+    LUT3_REPACK_DECODE_STORE v13, 0, 0
+    s_waitcnt       lgkmcnt(0)
+
+    ; Step C: Write 16 positive-orthant 4D FP32 centroids into LDS[1152..1407] (256 B!)
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s11, vcc_lo
+    v_mov_b32       v20, 1152
+    v_mov_b32       v4, 0x3EF60000
+    v_mov_b32       v5, 0x3EF7A000
+    v_mov_b32       v6, 0x3EDBC000
+    v_mov_b32       v7, 0x3ED08000
+    ds_write_b128   v20, v[4:7] offset:0
+    v_mov_b32       v4, 0x3FC18000
+    v_mov_b32       v5, 0x3F142000
+    v_mov_b32       v6, 0x3F238000
+    v_mov_b32       v7, 0x3F00A000
+    ds_write_b128   v20, v[4:7] offset:16
+    v_mov_b32       v4, 0x3F074000
+    v_mov_b32       v5, 0x3FD94000
+    v_mov_b32       v6, 0x3EF24000
+    v_mov_b32       v7, 0x3F026000
+    ds_write_b128   v20, v[4:7] offset:32
+    v_mov_b32       v4, 0x3FD48000
+    v_mov_b32       v5, 0x400BA000
+    v_mov_b32       v6, 0x3F06E000
+    v_mov_b32       v7, 0x3F32E000
+    ds_write_b128   v20, v[4:7] offset:48
+    v_mov_b32       v4, 0x3F054000
+    v_mov_b32       v5, 0x3F110000
+    v_mov_b32       v6, 0x3FBF4000
+    v_mov_b32       v7, 0x3EEE0000
+    ds_write_b128   v20, v[4:7] offset:64
+    v_mov_b32       v4, 0x3F890000
+    v_mov_b32       v5, 0x3F3DE000
+    v_mov_b32       v6, 0x402E0000
+    v_mov_b32       v7, 0x3F2DE000
+    ds_write_b128   v20, v[4:7] offset:80
+    v_mov_b32       v4, 0x3F16C000
+    v_mov_b32       v5, 0x402CC000
+    v_mov_b32       v6, 0x3FC48000
+    v_mov_b32       v7, 0x3F2C0000
+    ds_write_b128   v20, v[4:7] offset:96
+    v_mov_b32       v4, 0x3FDC6000
+    v_mov_b32       v5, 0x3FB06000
+    v_mov_b32       v6, 0x3FDFC000
+    v_mov_b32       v7, 0x3EE9E000
+    ds_write_b128   v20, v[4:7] offset:112
+    v_mov_b32       v4, 0x3F03A000
+    v_mov_b32       v5, 0x3F052000
+    v_mov_b32       v6, 0x3F036000
+    v_mov_b32       v7, 0x3FB8E000
+    ds_write_b128   v20, v[4:7] offset:128
+    v_mov_b32       v4, 0x3FE3E000
+    v_mov_b32       v5, 0x3F284000
+    v_mov_b32       v6, 0x3F26E000
+    v_mov_b32       v7, 0x3FE52000
+    ds_write_b128   v20, v[4:7] offset:144
+    v_mov_b32       v4, 0x3F2F0000
+    v_mov_b32       v5, 0x40022000
+    v_mov_b32       v6, 0x3F096000
+    v_mov_b32       v7, 0x40008000
+    ds_write_b128   v20, v[4:7] offset:160
+    v_mov_b32       v4, 0x40348000
+    v_mov_b32       v5, 0x3F506000
+    v_mov_b32       v6, 0x3F5C6000
+    v_mov_b32       v7, 0x3F5FC000
+    ds_write_b128   v20, v[4:7] offset:176
+    v_mov_b32       v4, 0x3F1C8000
+    v_mov_b32       v5, 0x3EF32000
+    v_mov_b32       v6, 0x3FFFA000
+    v_mov_b32       v7, 0x3FD18000
+    ds_write_b128   v20, v[4:7] offset:192
+    v_mov_b32       v4, 0x3F3A6000
+    v_mov_b32       v5, 0x3F212000
+    v_mov_b32       v6, 0x3F56A000
+    v_mov_b32       v7, 0x40312000
+    ds_write_b128   v20, v[4:7] offset:208
+    v_mov_b32       v4, 0x3EF4C000
+    v_mov_b32       v5, 0x3FB2A000
+    v_mov_b32       v6, 0x3F9E2000
+    v_mov_b32       v7, 0x3F964000
+    ds_write_b128   v20, v[4:7] offset:224
+    v_mov_b32       v4, 0x3FB58000
+    v_mov_b32       v5, 0x3FDA8000
+    v_mov_b32       v6, 0x3FF54000
+    v_mov_b32       v7, 0x3FF38000
+    ds_write_b128   v20, v[4:7] offset:240
+    s_or_b32        exec_lo, exec_lo, s11
+    s_waitcnt       lgkmcnt(0)
+
+    ; Step D: Lane t -> cn = t & 15, kh = t >> 4; quantize 2 K-quads -> uint16 v20 = idx0 | (idx1 << 8)
+    v_and_b32       v2, 15, v0
+    v_lshrrev_b32   v3, 4, v0
+    v_lshlrev_b32   v3, 9, v3                   ; kh * 512 B
+    v_lshlrev_b32   v2, 2, v2
+    v_add_nc_u32    v2, v2, v3
+
+    v_mov_b32       v20, 0
+    s_mov_b32       s12, 0                      ; q_shift = 0, 8
+.Lrp2_quad_loop:
+    ds_read_b32     v4, v2 offset:128           ; w0
+    ds_read_b32     v5, v2 offset:192           ; w1
+    ds_read_b32     v6, v2 offset:256           ; w2
+    ds_read_b32     v7, v2 offset:320           ; w3
+    s_waitcnt       lgkmcnt(0)
+
+    v_lshrrev_b32   v8,  31, v4
+    v_lshlrev_b32   v8,  4,  v8
+    v_lshrrev_b32   v9,  31, v5
+    v_lshlrev_b32   v9,  5,  v9
+    v_or_b32        v21, v8, v9
+    v_lshrrev_b32   v8,  31, v6
+    v_lshlrev_b32   v8,  6,  v8
+    v_or_b32        v21, v21, v8
+    v_lshrrev_b32   v9,  31, v7
+    v_lshlrev_b32   v9,  7,  v9
+    v_or_b32        v21, v21, v9                ; sign_bits in [4..7]
+
+    v_and_b32       v4, 0x7FFFFFFF, v4
+    v_and_b32       v5, 0x7FFFFFFF, v5
+    v_and_b32       v6, 0x7FFFFFFF, v6
+    v_and_b32       v7, 0x7FFFFFFF, v7
+
+    v_mov_b32       v22, 0x7F7FFFFF
+    v_mov_b32       v23, 0
+    s_mov_b32       s13, 0
+.Lrp2_cb_loop:
+    s_lshl_b32      s14, s13, 4                 ; ci * 16 B
+    s_add_u32       s14, s14, 1152
+    v_mov_b32       v8, s14
+    ds_read_b128    v[12:15], v8
+    s_waitcnt       lgkmcnt(0)
+    v_sub_f32       v12, v4, v12
+    v_sub_f32       v13, v5, v13
+    v_sub_f32       v14, v6, v14
+    v_sub_f32       v15, v7, v15
+    v_mul_f32       v12, v12, v12
+    v_fma_f32       v12, v13, v13, v12
+    v_fma_f32       v12, v14, v14, v12
+    v_fma_f32       v12, v15, v15, v12
+    v_cmp_lt_f32    vcc_lo, v12, v22
+    v_cndmask_b32   v22, v22, v12, vcc_lo
+    v_mov_b32       v9, s13
+    v_cndmask_b32   v23, v23, v9, vcc_lo
+    s_add_u32       s13, s13, 1
+    s_cmp_lt_u32    s13, 16
+    s_cbranch_scc1  .Lrp2_cb_loop
+
+    v_or_b32        v23, v23, v21               ; 8-bit idx
+    v_lshlrev_b32   v23, s12, v23
+    v_or_b32        v20, v20, v23
+
+    v_add_nc_u32    v2, 256, v2                 ; +4 rows * 64 B
+    s_add_u32       s12, s12, 8
+    s_cmp_lt_u32    s12, 16
+    s_cbranch_scc1  .Lrp2_quad_loop
+
+    ; Step E: Store 64 B coalesced IN-PLACE (2 B / lane, ZERO repack LDS needed!)
+    v_lshlrev_b32   v1, 1, v0
+    global_store_short v1, v20, s[6:7]
+
+.Lrp2_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 19. exl3_lut2_gemv_top8 — Ultra-Fast M=1 2.0-bpw 4D-16pos VQ Top-8 MoE GEMV
+;     4-wave WG (block=128), 2048 B LDS 256-entry fp16x4 LUT, 3-slot depth-2
+;     ring + slc, ONLY 8 VALU cycles/tile (7.1x fewer VALU ops than K=2 MCG!).
+;     IDENTICAL 12-SGPR ABI to exl3_trellis_gemv_top8_v3 (bit30 shared x_rot).
+; Grid: ((N_tiles+3)/4, 8, 1), Block: (128, 1, 1), VGPRs: 32, SGPRs: 40, LDS: 2048 B
+; ============================================================================
+.globl exl3_lut2_gemv_top8
+.p2align 8
+.type exl3_lut2_gemv_top8,@function
+
+.macro LUT2_ISSUE_LOAD w_dst, x_dst
+    global_load_ushort  \w_dst, v1, s[16:17] slc
+    global_load_dwordx4 \x_dst, v3, s[18:19]
+    s_add_u32           s16, s16, s24
+    s_addc_u32          s17, s17, 0
+    s_add_u32           s18, s18, 32
+    s_addc_u32          s19, s19, 0
+.endm
+
+.macro LUT2_STEP w_reg, x0, x1, x2, x3
+    v_and_b32           v20, 0xFF, \w_reg
+    v_lshlrev_b32       v20, 3, v20
+    v_bfe_u32           v21, \w_reg, 8, 8
+    v_lshlrev_b32       v21, 3, v21
+    ds_read_b64         v[22:23], v20
+    ds_read_b64         v[24:25], v21
+    s_waitcnt           lgkmcnt(0)
+    v_dot2_f32_f16      v4, v22, \x0, v4
+    v_dot2_f32_f16      v4, v23, \x1, v4
+    v_dot2_f32_f16      v4, v24, \x2, v4
+    v_dot2_f32_f16      v4, v25, \x3, v4
+.endm
+
+exl3_lut2_gemv_top8:
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Llut2v_exit
+
+    s_lshl_b32      s14, s13, 2
+    s_load_dword    s15, s[2:3], s14
+    s_waitcnt       lgkmcnt(0)
+    s_cmp_eq_u32    s15, 0xFFFFFFFF
+    s_cbranch_scc1  .Llut2v_exit
+
+    LUT2_INIT_LDS_256
+
+    v_lshrrev_b32   v20, 5, v0
+    v_readfirstlane_b32 s20, v20
+    v_and_b32       v0, 31, v0
+
+    s_lshl_b32      s21, s12, 2
+    s_add_u32       s21, s21, s20
+    s_cmp_lt_u32    s21, s9
+    s_cbranch_scc0  .Llut2v_exit
+
+    s_lshl_b32      s15, s15, 3
+    s_load_dwordx2  s[16:17], s[0:1], s15
+    s_waitcnt       lgkmcnt(0)
+    s_lshl_b32      s22, s21, 6                 ; nt * 64 B
+    s_add_u32       s16, s16, s22
+    s_addc_u32      s17, s17, 0
+    s_lshl_b32      s24, s9, 6                  ; stride_k = N_tiles * 64 B
+
+    s_mov_b64       s[18:19], s[4:5]
+    s_bitcmp1_b32   s10, 30
+    s_cbranch_scc1  .Llut2v_x_shared
+    s_mul_i32       s22, s13, s11
+    s_lshl_b32      s22, s22, 1
+    s_add_u32       s18, s18, s22
+    s_addc_u32      s19, s19, 0
+.Llut2v_x_shared:
+
+    s_lshl_b32      s22, s9, 4
+    s_mul_i32       s22, s13, s22
+    s_lshl_b32      s23, s21, 4
+    s_add_u32       s22, s22, s23
+    s_lshl_b32      s22, s22, 2
+    s_add_u32       s6,  s6,  s22
+    s_addc_u32      s7,  s7,  0
+
+    v_lshlrev_b32   v1, 1, v0                   ; lane * 2 B
+    v_lshrrev_b32   v3, 4, v0
+    v_lshlrev_b32   v3, 4, v3                   ; kh * 16 B
+    v_mov_b32       v4, 0
+
+    s_cmp_lt_u32    s8, 3
+    s_cbranch_scc1  .Llut2v_small_k
+
+    LUT2_ISSUE_LOAD v5, v[8:11]
+    LUT2_ISSUE_LOAD v6, v[12:15]
+    LUT2_ISSUE_LOAD v7, v[16:19]
+    s_sub_u32       s25, s8, 3
+
+    s_cmp_lt_u32    s25, 3
+    s_cbranch_scc1  .Llut2v_rem
+.Llut2v_ring3:
+    s_waitcnt       vmcnt(4)
+    LUT2_STEP       v5, v8,  v9,  v10, v11
+    LUT2_ISSUE_LOAD v5, v[8:11]
+
+    s_waitcnt       vmcnt(4)
+    LUT2_STEP       v6, v12, v13, v14, v15
+    LUT2_ISSUE_LOAD v6, v[12:15]
+
+    s_waitcnt       vmcnt(4)
+    LUT2_STEP       v7, v16, v17, v18, v19
+    LUT2_ISSUE_LOAD v7, v[16:19]
+
+    s_sub_u32       s25, s25, 3
+    s_cmp_ge_u32    s25, 3
+    s_cbranch_scc1  .Llut2v_ring3
+
+.Llut2v_rem:
+    s_cmp_eq_u32    s25, 0
+    s_cbranch_scc1  .Llut2v_drain012
+    s_waitcnt       vmcnt(4)
+    LUT2_STEP       v5, v8,  v9,  v10, v11
+    LUT2_ISSUE_LOAD v5, v[8:11]
+    s_cmp_eq_u32    s25, 1
+    s_cbranch_scc1  .Llut2v_drain120
+    s_waitcnt       vmcnt(4)
+    LUT2_STEP       v6, v12, v13, v14, v15
+    LUT2_ISSUE_LOAD v6, v[12:15]
+    s_waitcnt       vmcnt(4)
+    LUT2_STEP       v7, v16, v17, v18, v19
+    s_waitcnt       vmcnt(2)
+    LUT2_STEP       v5, v8,  v9,  v10, v11
+    s_waitcnt       vmcnt(0)
+    LUT2_STEP       v6, v12, v13, v14, v15
+    s_branch        .Llut2v_epilogue
+
+.Llut2v_drain120:
+    s_waitcnt       vmcnt(4)
+    LUT2_STEP       v6, v12, v13, v14, v15
+    s_waitcnt       vmcnt(2)
+    LUT2_STEP       v7, v16, v17, v18, v19
+    s_waitcnt       vmcnt(0)
+    LUT2_STEP       v5, v8,  v9,  v10, v11
+    s_branch        .Llut2v_epilogue
+
+.Llut2v_drain012:
+    s_waitcnt       vmcnt(4)
+    LUT2_STEP       v5, v8,  v9,  v10, v11
+    s_waitcnt       vmcnt(2)
+    LUT2_STEP       v6, v12, v13, v14, v15
+    s_waitcnt       vmcnt(0)
+    LUT2_STEP       v7, v16, v17, v18, v19
+    s_branch        .Llut2v_epilogue
+
+.Llut2v_small_k:
+    s_mov_b32       s25, s8
+.Llut2v_sk_loop:
+    LUT2_ISSUE_LOAD v5, v[8:11]
+    s_waitcnt       vmcnt(0)
+    LUT2_STEP       v5, v8, v9, v10, v11
+    s_sub_u32       s25, s25, 1
+    s_cmp_gt_u32    s25, 0
+    s_cbranch_scc1  .Llut2v_sk_loop
+
+.Llut2v_epilogue:
+    s_mov_b32       s26, 0x76543210
+    s_mov_b32       s27, 0xFEDCBA98
+    v_permlanex16_b32 v20, v4, s26, s27
+    v_add_f32       v4, v4, v20
+    v_lshlrev_b32   v21, 2, v0
+    v_cmp_lt_u32    vcc_lo, v0, 16
+    s_and_saveexec_b32 s14, vcc_lo
+    global_store_dword v21, v4, s[6:7]
+    s_or_b32        exec_lo, exec_lo, s14
+
+.Llut2v_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 20. exl3_lut2_gemm_grouped16_m — Grouped MoE 2.0-bpw LUT2 GEMM (M=2..512)
+;     IDENTICAL 11-SGPR ABI to exl3_lut3_gemm_grouped16_m (bit29=64B, bit30=dense_x)
+; Grid: ((N_tiles+3)/4, max_groups, 1), Block: (128, 1, 1), VGPRs: 52, SGPRs: 56, LDS: 2048 B
+; ============================================================================
+.globl exl3_lut2_gemm_grouped16_m
+.p2align 8
+.type exl3_lut2_gemm_grouped16_m,@function
+
+.macro LUT2_G16_DECODE w_reg
+    v_and_b32       v20, 0xFF, \w_reg
+    v_lshlrev_b32   v20, 3, v20
+    v_bfe_u32       v21, \w_reg, 8, 8
+    v_lshlrev_b32   v21, 3, v21
+    ds_read_b64     v[8:9],   v20
+    ds_read_b64     v[10:11], v21
+.endm
+
+.macro LUT2_G16_PAIR m0, s0, a0, m1, s1, a1
+    s_cmp_lt_u32    \m0, s15
+    s_cbranch_scc0  .Llg2_knext
+    LUT3_G16_XLOAD  v[12:15], \s0
+    s_cmp_lt_u32    \m1, s15
+    s_cbranch_scc0  .Llg2_s1_\m0
+    LUT3_G16_XLOAD  v[16:19], \s1
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    LUT3_G16_DOT    \a0, v12, v13, v14, v15
+    s_waitcnt       vmcnt(0)
+    LUT3_G16_DOT    \a1, v16, v17, v18, v19
+    s_branch        .Llg2_p_\m0
+.Llg2_s1_\m0:
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    LUT3_G16_DOT    \a0, v12, v13, v14, v15
+    s_branch        .Llg2_knext
+.Llg2_p_\m0:
+.endm
+
+.macro LUT2_G16_STORE m_idx, ts_sgpr, acc_v
+    s_cmp_lt_u32    \m_idx, s15
+    s_cbranch_scc0  .Llg2_exit
+    v_permlanex16_b32 v20, \acc_v, s26, s27
+    v_add_f32       v20, \acc_v, v20
+    s_mul_i32       s28, \ts_sgpr, s29
+    s_add_u32       s28, s28, s30
+    s_add_u32       s22, s6, s28
+    s_addc_u32      s23, s7, 0
+    v_cmp_lt_u32    vcc_lo, v0, 16
+    s_and_saveexec_b32 s14, vcc_lo
+    global_store_dword v21, v20, s[22:23]
+    s_or_b32        exec_lo, exec_lo, s14
+.endm
+
+exl3_lut2_gemm_grouped16_m:
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Llg2_exit
+
+    s_lshl_b32      s13, s12, 7
+    s_bitcmp1_b32   s10, 29
+    s_cbranch_scc0  .Llg2_s128
+    s_lshl_b32      s13, s12, 6
+.Llg2_s128:
+    s_load_dwordx2  s[14:15], s[2:3], s13
+    s_waitcnt       lgkmcnt(0)
+    s_cmp_eq_u32    s15, 0
+    s_cbranch_scc1  .Llg2_exit
+
+    LUT2_INIT_LDS_256
+
+    v_lshrrev_b32   v20, 5, v0
+    v_readfirstlane_b32 s20, v20
+    v_and_b32       v0, 31, v0
+
+    s_lshl_b32      s11, s11, 2
+    s_add_u32       s11, s11, s20
+    s_cmp_lt_u32    s11, s9
+    s_cbranch_scc0  .Llg2_exit
+
+    s_load_dword    s14, s[2:3], s13
+    s_add_u32       s24, s13, 16
+    s_load_dwordx4  s[32:35], s[2:3], s24
+    s_add_u32       s24, s13, 32
+    s_load_dwordx4  s[36:39], s[2:3], s24
+    s_bitcmp1_b32   s10, 29
+    s_cbranch_scc1  .Llg2_ts_wait
+    s_add_u32       s24, s13, 48
+    s_load_dwordx4  s[40:43], s[2:3], s24
+    s_add_u32       s24, s13, 64
+    s_load_dwordx4  s[44:47], s[2:3], s24
+.Llg2_ts_wait:
+    s_waitcnt       lgkmcnt(0)
+
+    s_lshl_b32      s14, s14, 3
+    s_load_dwordx2  s[16:17], s[0:1], s14
+    s_waitcnt       lgkmcnt(0)
+    s_lshl_b32      s22, s11, 6                 ; nt * 64 B
+    s_add_u32       s16, s16, s22
+    s_addc_u32      s17, s17, 0
+
+    s_lshl_b32      s22, s8, 5                  ; K_bytes (FP16)
+    s_bitcmp1_b32   s10, 30
+    s_cbranch_scc0  .Llg2_xmul
+    s_lshr_b32      s32, s32, 3
+    s_lshr_b32      s33, s33, 3
+    s_lshr_b32      s34, s34, 3
+    s_lshr_b32      s35, s35, 3
+    s_lshr_b32      s36, s36, 3
+    s_lshr_b32      s37, s37, 3
+    s_lshr_b32      s38, s38, 3
+    s_lshr_b32      s39, s39, 3
+    s_lshr_b32      s40, s40, 3
+    s_lshr_b32      s41, s41, 3
+    s_lshr_b32      s42, s42, 3
+    s_lshr_b32      s43, s43, 3
+    s_lshr_b32      s44, s44, 3
+    s_lshr_b32      s45, s45, 3
+    s_lshr_b32      s46, s46, 3
+    s_lshr_b32      s47, s47, 3
+.Llg2_xmul:
+    s_mul_i32       s32, s32, s22
+    s_mul_i32       s33, s33, s22
+    s_mul_i32       s34, s34, s22
+    s_mul_i32       s35, s35, s22
+    s_mul_i32       s36, s36, s22
+    s_mul_i32       s37, s37, s22
+    s_mul_i32       s38, s38, s22
+    s_mul_i32       s39, s39, s22
+    s_mul_i32       s40, s40, s22
+    s_mul_i32       s41, s41, s22
+    s_mul_i32       s42, s42, s22
+    s_mul_i32       s43, s43, s22
+    s_mul_i32       s44, s44, s22
+    s_mul_i32       s45, s45, s22
+    s_mul_i32       s46, s46, s22
+    s_mul_i32       s47, s47, s22
+
+    v_lshlrev_b32   v1, 1, v0                   ; lane * 2 B
+    v_lshrrev_b32   v3, 4, v0
+    v_lshlrev_b32   v3, 4, v3                   ; kh * 16 B
+
+    v_mov_b32       v32, 0
+    v_mov_b32       v33, 0
+    v_mov_b32       v34, 0
+    v_mov_b32       v35, 0
+    v_mov_b32       v36, 0
+    v_mov_b32       v37, 0
+    v_mov_b32       v38, 0
+    v_mov_b32       v39, 0
+    v_mov_b32       v40, 0
+    v_mov_b32       v41, 0
+    v_mov_b32       v42, 0
+    v_mov_b32       v43, 0
+    v_mov_b32       v44, 0
+    v_mov_b32       v45, 0
+    v_mov_b32       v46, 0
+    v_mov_b32       v47, 0
+
+    s_lshl_b32      s24, s9, 6                  ; stride_k = N_tiles * 64 B
+    s_mov_b32       s25, 0
+    s_mov_b32       s26, s8
+
+    global_load_ushort v4, v1, s[16:17] slc
+    s_add_u32       s16, s16, s24
+    s_addc_u32      s17, s17, 0
+    s_waitcnt       vmcnt(0)
+
+.Llg2_kloop:
+    LUT2_G16_DECODE v4
+    s_cmp_gt_u32    s26, 1
+    s_cbranch_scc0  .Llg2_no_pf
+    global_load_ushort v5, v1, s[16:17] slc
+    s_add_u32       s16, s16, s24
+    s_addc_u32      s17, s17, 0
+.Llg2_no_pf:
+
+    LUT2_G16_PAIR  0, s32, v32,  1, s33, v33
+    LUT2_G16_PAIR  2, s34, v34,  3, s35, v35
+    LUT2_G16_PAIR  4, s36, v36,  5, s37, v37
+    LUT2_G16_PAIR  6, s38, v38,  7, s39, v39
+    LUT2_G16_PAIR  8, s40, v40,  9, s41, v41
+    LUT2_G16_PAIR 10, s42, v42, 11, s43, v43
+    LUT2_G16_PAIR 12, s44, v44, 13, s45, v45
+    LUT2_G16_PAIR 14, s46, v46, 15, s47, v47
+
+.Llg2_knext:
+    v_mov_b32       v4, v5
+    s_add_u32       s25, s25, 32
+    s_sub_u32       s26, s26, 1
+    s_cmp_gt_u32    s26, 0
+    s_cbranch_scc1  .Llg2_kloop
+
+    s_add_u32       s24, s13, 16
+    s_load_dwordx4  s[32:35], s[2:3], s24
+    s_add_u32       s24, s13, 32
+    s_load_dwordx4  s[36:39], s[2:3], s24
+    s_bitcmp1_b32   s10, 29
+    s_cbranch_scc1  .Llg2_ts2_wait
+    s_add_u32       s24, s13, 48
+    s_load_dwordx4  s[40:43], s[2:3], s24
+    s_add_u32       s24, s13, 64
+    s_load_dwordx4  s[44:47], s[2:3], s24
+.Llg2_ts2_wait:
+    s_waitcnt       lgkmcnt(0)
+
+    s_mov_b32       s26, 0x76543210
+    s_mov_b32       s27, 0xFEDCBA98
+    s_lshl_b32      s29, s9, 6
+    s_lshl_b32      s30, s11, 6
+    v_lshlrev_b32   v21, 2, v0
+
+    LUT2_G16_STORE  0, s32, v32
+    LUT2_G16_STORE  1, s33, v33
+    LUT2_G16_STORE  2, s34, v34
+    LUT2_G16_STORE  3, s35, v35
+    LUT2_G16_STORE  4, s36, v36
+    LUT2_G16_STORE  5, s37, v37
+    LUT2_G16_STORE  6, s38, v38
+    LUT2_G16_STORE  7, s39, v39
+    LUT2_G16_STORE  8, s40, v40
+    LUT2_G16_STORE  9, s41, v41
+    LUT2_G16_STORE 10, s42, v42
+    LUT2_G16_STORE 11, s43, v43
+    LUT2_G16_STORE 12, s44, v44
+    LUT2_G16_STORE 13, s45, v45
+    LUT2_G16_STORE 14, s46, v46
+    LUT2_G16_STORE 15, s47, v47
+
+.Llg2_exit:
+    s_endpgm
