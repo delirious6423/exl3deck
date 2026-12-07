@@ -153,6 +153,7 @@ typedef struct {
     uint32_t  user_sgprs;
     uint32_t  lds_bytes;
     bool      needs_tgid_y;
+    char      name[64];   /* ELF symbol, used as PM4 profiler tag */
 } gfx_kernel_t;
 
 int  gfx_device_open(gfx_device_t *dev, const char *render_node);

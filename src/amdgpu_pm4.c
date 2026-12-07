@@ -362,6 +362,7 @@ int gfx_kernel_load_bin(gfx_device_t *dev, const char *bin_path,
     out->sgprs = sgprs;
     out->user_sgprs = user_sgprs;
     out->lds_bytes = lds_bytes;
+    snprintf(out->name, sizeof(out->name), "%s", bin_path);
     return 0;
 }
 
@@ -488,6 +489,7 @@ int gfx_kernel_load_elf(gfx_device_t *dev, const char *elf_path,
     out->sgprs = sgprs;
     out->user_sgprs = user_sgprs;
     out->lds_bytes = lds_bytes;
+    snprintf(out->name, sizeof(out->name), "%s", sym_name);
     return 0;
 }
 
@@ -584,6 +586,21 @@ void pm4_ib_attach_profiler(pm4_ib_t *ib, pm4_profiler_t *prof) {
     }
 }
 
+#define PM4_PROF_MAX_KERNELS 192
+struct pm4_prof_kstat {
+    const char *name;
+    uint32_t    count;
+    uint64_t    ticks;
+};
+
+static int pm4_prof_kstat_cmp(const void *a, const void *b) {
+    const struct pm4_prof_kstat *ka = (const struct pm4_prof_kstat *)a;
+    const struct pm4_prof_kstat *kb = (const struct pm4_prof_kstat *)b;
+    if (ka->ticks < kb->ticks) return 1;
+    if (ka->ticks > kb->ticks) return -1;
+    return 0;
+}
+
 void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label) {
     if (!prof || !prof->ts_bo.cpu_ptr || prof->num_events < 2u) return;
     const uint64_t *ts = (const uint64_t *)prof->ts_bo.cpu_ptr;
@@ -591,13 +608,40 @@ void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label) {
     uint64_t total_ticks = (ts[prof->num_events - 1u] >= ts[0]) ? (ts[prof->num_events - 1u] - ts[0]) : 0ull;
     uint64_t busy_ticks = 0, barrier_ticks = 0, cp_gap_ticks = 0;
     uint32_t n_dispatches = 0, n_barriers = 0;
+    struct pm4_prof_kstat kstats[PM4_PROF_MAX_KERNELS];
+    uint32_t n_kstats = 0;
+    const char *last_tag = "unknown";
 
+    const bool dump = getenv("PM4_PROF_DUMP") != NULL;
+
+    memset(kstats, 0, sizeof(kstats));
     for (uint32_t i = 1u; i < prof->num_events; ++i) {
         uint64_t dt = (ts[i] >= ts[i - 1u]) ? (ts[i] - ts[i - 1u]) : 0ull;
         uint8_t ev = prof->ev_types[i];
+        if (dump) {
+            static const char *ev_names[] = { "ib_start", "dispatch", "flush", "barrier", "ib_end" };
+            fprintf(stderr, "  ev %4u %-9s %8.3f us  %-42s\n", i,
+                    ev < 5u ? ev_names[ev] : "?", (double)dt / ticks_per_ms * 1e3,
+                    (prof->ev_tags[i] && prof->ev_tags[i][0]) ? prof->ev_tags[i] : "-");
+        }
         if (ev == PM4_PROF_EV_DISPATCH_END) {
             n_dispatches++;
             cp_gap_ticks += dt;
+            last_tag = (prof->ev_tags[i] && prof->ev_tags[i][0]) ? prof->ev_tags[i] : "unknown";
+            /* COPY_DATA timestamps retire after the dispatch completes, so the
+             * delta since the previous event is this kernel's GPU time. */
+            uint32_t j = 0;
+            for (; j < n_kstats; ++j) {
+                if (kstats[j].name == last_tag) break;
+            }
+            if (j == n_kstats && n_kstats < PM4_PROF_MAX_KERNELS) {
+                kstats[j].name = last_tag;
+                n_kstats++;
+            }
+            if (j < PM4_PROF_MAX_KERNELS) {
+                kstats[j].count++;
+                kstats[j].ticks += dt;
+            }
         } else if (ev == PM4_PROF_EV_FLUSH_END) {
             busy_ticks += dt;
         } else if (ev == PM4_PROF_EV_BARRIER_END) {
@@ -625,6 +669,21 @@ void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label) {
             busy_ms, pct_busy,
             barrier_ms, pct_bar, n_barriers ? (barrier_ms * 1e3 / (double)n_barriers) : 0.0,
             gap_ms, pct_gap, n_dispatches ? (gap_ms * 1e3 / (double)n_dispatches) : 0.0);
+
+    if (n_kstats > 1u) {
+        qsort(kstats, n_kstats, sizeof(kstats[0]), pm4_prof_kstat_cmp);
+        uint32_t n_show = n_kstats < 32u ? n_kstats : 32u;
+        fprintf(stderr, "  Per-kernel GPU time (prev-event->dispatch timestamp, top %u of %u):\n",
+                n_show, n_kstats);
+        for (uint32_t i = 0; i < n_show; ++i) {
+            double ms = (double)kstats[i].ticks / ticks_per_ms;
+            fprintf(stderr, "    %-42s %7.3f ms  %5.1f%%  (%u disp, avg %6.2f us)\n",
+                    kstats[i].name, ms,
+                    (total_ms > 0.0) ? (100.0 * ms / total_ms) : 0.0,
+                    kstats[i].count,
+                    kstats[i].count ? (ms * 1e3 / (double)kstats[i].count) : 0.0);
+        }
+    }
 }
 
 void pm4_set_sh_reg(pm4_ib_t *ib, uint32_t reg_offset, const uint32_t *vals, uint32_t n) {
@@ -777,7 +836,7 @@ void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
     pm4_emit(ib, grid_y);
     pm4_emit(ib, grid_z);
     pm4_emit(ib, initiator);
-    pm4_profiler_record(ib, PM4_PROF_EV_DISPATCH_END, NULL);
+    pm4_profiler_record(ib, PM4_PROF_EV_DISPATCH_END, k->name[0] ? k->name : NULL);
 }
 
 void pm4_dispatch_kernel(pm4_ib_t *ib, const gfx_kernel_t *k,
