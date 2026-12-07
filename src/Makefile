@@ -30,11 +30,11 @@ pm4_bench: amdgpu_pm4.c bench_main.c amdgpu_pm4.h
 test_loader: safetensors_loader.c test_loader.c safetensors_loader.h
 	$(CC) $(CFLAGS) safetensors_loader.c test_loader.c -o $@
 
-test_e2e_runtime: bpe_tokenizer.c bpe_tokenizer.h checkpoint_loader.c checkpoint_loader.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h test_e2e_runtime.c
-	$(CC) $(CFLAGS) bpe_tokenizer.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c test_e2e_runtime.c -o $@ -lm -pthread
+test_e2e_runtime: bpe_tokenizer.c bpe_tokenizer.h checkpoint_loader.c checkpoint_loader.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h test_e2e_runtime.c
+	$(CC) $(CFLAGS) bpe_tokenizer.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c prefix_cache.c test_e2e_runtime.c -o $@ -lm -pthread
 
-inkling2_cli: amdgpu_pm4.c amdgpu_pm4.h bpe_tokenizer.c bpe_tokenizer.h checkpoint_loader.c checkpoint_loader.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h inkling2_cli.c
-	$(CC) $(CFLAGS) amdgpu_pm4.c bpe_tokenizer.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c inkling2_cli.c -o $@ $(LDFLAGS)
+inkling2_cli: amdgpu_pm4.c amdgpu_pm4.h bpe_tokenizer.c bpe_tokenizer.h checkpoint_loader.c checkpoint_loader.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h inkling2_cli.c
+	$(CC) $(CFLAGS) amdgpu_pm4.c bpe_tokenizer.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c prefix_cache.c inkling2_cli.c -o $@ $(LDFLAGS)
 
 kernels: $(KERNELS)
 

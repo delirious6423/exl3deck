@@ -131,6 +131,7 @@
     ds_read_b128    v[4:7],   v1 offset:(\w_off + 0)
     ds_read_b128    v[8:11],  v2 offset:(\x_off + 0)
     .irp q, 0,1,2,3,4,5,6,7
+        v_xor_b32       v1, 32, v1
         ds_read_b128    v[64:67], v1 offset:(\w_off + (2 * \q + 1) * 256)
         ds_read_b128    v[68:71], v2 offset:(\x_off + (2 * \q + 1) * 256)
         s_waitcnt       lgkmcnt(2)
@@ -143,10 +144,12 @@
             .else
                 v_xor_b32 v2, 112, v2
             .endif
+            v_xor_b32       v1, 96, v1
             ds_read_b128    v[4:7],   v1 offset:(\w_off + (2 * \q + 2) * 256)
             ds_read_b128    v[8:11],  v2 offset:(\x_off + (2 * \q + 2) * 256)
             s_waitcnt       lgkmcnt(2)
         .else
+            v_xor_b32       v1, 96, v1
             v_xor_b32       v2, 112, v2
             s_waitcnt       lgkmcnt(0)
         .endif
@@ -160,6 +163,7 @@
     ds_read_b128    v[8:11],  v2 offset:(\x_off + 0)
     ds_read_b128    v[12:15], v2 offset:(\x_off + 16)
     .irp q, 0,1,2,3,4,5,6,7
+        v_xor_b32       v1, 32, v1
         ds_read_b128    v[64:67], v1 offset:(\w_off + (2 * \q + 1) * 256)
         .if (\q & 1) == 0
             ds_read_b128 v[68:71], v2 offset:(\x_off + (2 * \q + 1) * 256 + 0)
@@ -176,6 +180,7 @@
             .elseif \q == 3
                 v_xor_b32 v2, 96, v2
             .endif
+            v_xor_b32       v1, 96, v1
             ds_read_b128    v[4:7],   v1 offset:(\w_off + (2 * \q + 2) * 256)
             .if ((\q + 1) & 1) == 0
                 ds_read_b128 v[8:11],  v2 offset:(\x_off + (2 * \q + 2) * 256 + 0)
@@ -186,6 +191,7 @@
             .endif
             s_waitcnt       lgkmcnt(3)
         .else
+            v_xor_b32       v1, 96, v1
             v_xor_b32       v2, 96, v2
             s_waitcnt       lgkmcnt(0)
         .endif
@@ -210,6 +216,40 @@
             s_waitcnt       lgkmcnt(0)
         .endif
         PK16_DOT2_4X4   64, 68
+    .endr
+.endm
+
+; Software-pipelined 16-K-pair (512x v_dot2_f32_f16) for 1-kp/lane 0-conflict X swizzle (c ^ (kp & 7))!
+.macro PK16_PIPE16_DOT2_X1SWZ w_off, x_off
+    ds_read_b128    v[4:7],   v1 offset:(\w_off + 0)
+    ds_read_b128    v[8:11],  v2 offset:(\x_off + 0)
+    ds_read_b128    v[12:15], v2 offset:(\x_off + 16)
+    .irp q, 0,1,2,3,4,5,6,7
+        v_xor_b32       v1, 32, v1
+        ds_read_b128    v[64:67], v1 offset:(\w_off + (2 * \q + 1) * 256)
+        ds_read_b128    v[68:71], v2 offset:(\x_off + (2 * \q + 1) * 256 + 16)
+        ds_read_b128    v[72:75], v2 offset:(\x_off + (2 * \q + 1) * 256 + 0)
+        s_waitcnt       lgkmcnt(3)
+        PK16_DOT2_4X8   4, 8
+        .if \q < 7
+            .if (\q == 0) || (\q == 2) || (\q == 4) || (\q == 6)
+                v_xor_b32 v2, 32, v2
+            .elseif (\q == 1) || (\q == 5)
+                v_xor_b32 v2, 96, v2
+            .else
+                v_xor_b32 v2, 96, v2
+            .endif
+            v_xor_b32       v1, 96, v1
+            ds_read_b128    v[4:7],   v1 offset:(\w_off + (2 * \q + 2) * 256)
+            ds_read_b128    v[8:11],  v2 offset:(\x_off + (2 * \q + 2) * 256 + 0)
+            ds_read_b128    v[12:15], v2 offset:(\x_off + (2 * \q + 2) * 256 + 16)
+            s_waitcnt       lgkmcnt(3)
+        .else
+            v_xor_b32       v1, 96, v1
+            v_xor_b32       v2, 96, v2
+            s_waitcnt       lgkmcnt(0)
+        .endif
+        PK16_DOT2_4X8   64, 68
     .endr
 .endm
 
@@ -640,9 +680,14 @@ block_fp8_shortlist_pk16max:
 
     v_and_b32       v16, 7, v0
     v_lshrrev_b32   v19, 3, v0
-    v_lshlrev_b32   v22, 2, v19
+    v_lshrrev_b32   v22, 2, v19
+    v_xor_b32       v22, v22, v16
+    v_lshlrev_b32   v22, 4, v22
+    v_and_b32       v24, 3, v19
+    v_lshlrev_b32   v24, 2, v24
     v_lshlrev_b32   v3,  9, v16
     v_add_nc_u32    v3,  v3, v22
+    v_add_nc_u32    v3,  v3, v24
     v_lshlrev_b32   v17, 2, v16
 
     s_lshl_b32      s16, s10, 7
@@ -692,10 +737,15 @@ block_fp8_shortlist_pk16max:
         .endif
     .endr
     s_waitcnt       vmcnt(0)
-    .irp p, 0,1,2,3
-        ds_write_b32 v3, v[8+2*\p] offset:(5120 + 64 * \p)
-        ds_write_b32 v3, v[9+2*\p] offset:(5376 + 64 * \p)
-    .endr
+    v_xor_b32       v66, 64, v3
+    ds_write_b32    v3,  v8  offset:5120
+    ds_write_b32    v3,  v9  offset:5376
+    ds_write_b32    v66, v10 offset:5120
+    ds_write_b32    v66, v11 offset:5376
+    ds_write_b32    v3,  v12 offset:5248
+    ds_write_b32    v3,  v13 offset:5504
+    ds_write_b32    v66, v14 offset:5248
+    ds_write_b32    v66, v15 offset:5504
 
     .irp p, 0,1,2,3
         v_lshlrev_b32   v24, 2, v19
@@ -747,14 +797,25 @@ block_fp8_shortlist_pk16max:
         v_cvt_f16_f32   v23, v23
         v_pack_b32_f16  v20, v20, v21
         v_pack_b32_f16  v21, v22, v23
-        ds_write_b32    v3, v20 offset:(1024 + 64 * \p)
-        ds_write_b32    v3, v21 offset:(1280 + 64 * \p)
+        .if \p == 0
+            ds_write_b32 v3,  v20 offset:1024
+            ds_write_b32 v3,  v21 offset:1280
+        .elseif \p == 1
+            ds_write_b32 v66, v20 offset:1024
+            ds_write_b32 v66, v21 offset:1280
+        .elseif \p == 2
+            ds_write_b32 v3,  v20 offset:1152
+            ds_write_b32 v3,  v21 offset:1408
+        .else
+            ds_write_b32 v66, v20 offset:1152
+            ds_write_b32 v66, v21 offset:1408
+        .endif
     .endr
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
     s_setprio       PRIO_COMPUTE
-    PK16_PIPE16_DOT2 1024, 5120
+    PK16_PIPE16_DOT2_SWZ 1024, 5120
     s_setprio       0
 
     s_xor_b32       s30, s30, 8192
@@ -845,12 +906,14 @@ block_fp8_shortlist_pk16max:
     v_and_b32       v14, 0xFFFF, v9
     v_bfe_u32       v13, v9, 2, 16
     PK16_MCG_H2_U24 v15, v14, v13, v10, v8
-    ds_write_b32    v24, v15 offset:(\w_base + 1056)
+    v_xor_b32       v13, 32, v24
+    ds_write_b32    v13, v15 offset:(\w_base + 1024)
 
     v_bfe_u32       v14, v9, 4, 16
     v_bfe_u32       v13, v9, 6, 16
     PK16_MCG_H2_U24 v15, v14, v13, v10, v8
-    ds_write_b32    v24, v15 offset:(\w_base + 32)
+    v_xor_b32       v13, 32, v24
+    ds_write_b32    v13, v15 offset:(\w_base + 0)
 
     v_bfe_u32       v14, v9, 8, 16
     v_bfe_u32       v13, v9, 10, 16
@@ -873,12 +936,14 @@ block_fp8_shortlist_pk16max:
     v_and_b32       v14, 0xFFFF, v9
     v_bfe_u32       v13, v9, 3, 16
     PK16_MCG_H2_U24 v15, v14, v13, v10, v8
-    ds_write_b32    v24, v15 offset:(\w_base + 1056)
+    v_xor_b32       v13, 32, v24
+    ds_write_b32    v13, v15 offset:(\w_base + 1024)
 
     v_bfe_u32       v14, v9, 6, 16
     v_bfe_u32       v13, v9, 9, 16
     PK16_MCG_H2_U24 v15, v14, v13, v10, v8
-    ds_write_b32    v24, v15 offset:(\w_base + 32)
+    v_xor_b32       v13, 32, v24
+    ds_write_b32    v13, v15 offset:(\w_base + 0)
 
     v_bfe_u32       v14, v9, 12, 16
     v_bfe_u32       v13, v9, 15, 16
@@ -978,12 +1043,14 @@ exl3_trellis_gemm_top8_pk16max:
     v_lshlrev_b32   v22, 2, v22
 
     v_and_b32       v24, 3, v25
+    v_lshlrev_b32   v27, 5, v24
     v_lshlrev_b32   v24, 8, v24
     v_lshrrev_b32   v26, 2, v25
     v_lshlrev_b32   v26, 2, v26
-    v_add_nc_u32    v24, v24, v26
     s_lshl_b32      s38, s36, 6
-    v_add_nc_u32    v24, s38, v24
+    v_add_nc_u32    v26, s38, v26
+    v_xor_b32       v26, v26, v27
+    v_add_nc_u32    v24, v24, v26
 
     v_and_b32       v1, 15, v0
     v_lshlrev_b32   v1, 4, v1
@@ -992,9 +1059,14 @@ exl3_trellis_gemm_top8_pk16max:
 
     v_and_b32       v26, 7, v0
     v_lshrrev_b32   v27, 3, v0
+    v_lshrrev_b32   v30, 2, v27
+    v_xor_b32       v30, v30, v26
+    v_lshlrev_b32   v30, 4, v30
+    v_and_b32       v31, 3, v27
+    v_lshlrev_b32   v31, 2, v31
     v_lshlrev_b32   v3,  8, v26
-    v_lshlrev_b32   v30, 2, v27
     v_add_nc_u32    v3,  v3, v30
+    v_add_nc_u32    v3,  v3, v31
 
     s_mul_i32       s15, s34, s11
     s_lshl_b32      s15, s15, 2
@@ -1049,10 +1121,11 @@ exl3_trellis_gemm_top8_pk16max:
     v_cvt_pkrtz_f16_f32 v5, v7,  v6
     v_cvt_pkrtz_f16_f32 v6, v9,  v8
     v_cvt_pkrtz_f16_f32 v7, v11, v10
-    ds_write_b32    v3, v4 offset:4096
-    ds_write_b32    v3, v5 offset:4160
-    ds_write_b32    v3, v6 offset:4224
-    ds_write_b32    v3, v7 offset:4288
+    v_xor_b32       v66, 64, v3
+    ds_write_b32    v3,  v4 offset:4096
+    ds_write_b32    v66, v5 offset:4096
+    ds_write_b32    v3,  v6 offset:4224
+    ds_write_b32    v66, v7 offset:4224
 
     ; Load X(k_tile1) (+64 B) branchlessly while decoding W(k_tile0)!
     v_add_nc_u32    v14, 64, v28
@@ -1081,16 +1154,17 @@ exl3_trellis_gemm_top8_pk16max:
     v_cvt_pkrtz_f16_f32 v5, v67, v66
     v_cvt_pkrtz_f16_f32 v6, v69, v68
     v_cvt_pkrtz_f16_f32 v7, v71, v70
-    ds_write_b32    v3, v4 offset:6144
-    ds_write_b32    v3, v5 offset:6208
-    ds_write_b32    v3, v6 offset:6272
-    ds_write_b32    v3, v7 offset:6336
+    v_xor_b32       v66, 64, v3
+    ds_write_b32    v3,  v4 offset:6144
+    ds_write_b32    v66, v5 offset:6144
+    ds_write_b32    v3,  v6 offset:6272
+    ds_write_b32    v66, v7 offset:6272
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
     ; 512 SOFTWARE-PIPELINED v_dot2_f32_f16 PER BARRIER!!
     s_setprio       PRIO_COMPUTE
-    PK16_PIPE16_DOT2 0, 4096
+    PK16_PIPE16_DOT2_X1SWZ 0, 4096
     s_setprio       0
 
     s_xor_b32       s39, s39, 8192
@@ -1222,12 +1296,14 @@ exl3_trellis_gemm_top8_pk16max:
 
     ; W LDS write addr v24 = ((lane&3)<<8) + ((lane>>2)<<2) + (wave_id<<6)
     v_and_b32       v24, 3, v25
+    v_lshlrev_b32   v27, 5, v24
     v_lshlrev_b32   v24, 8, v24
     v_lshrrev_b32   v26, 2, v25
     v_lshlrev_b32   v26, 2, v26
-    v_add_nc_u32    v24, v24, v26
     s_lshl_b32      s38, s36, 6
-    v_add_nc_u32    v24, s38, v24
+    v_add_nc_u32    v26, s38, v26
+    v_xor_b32       v26, v26, v27
+    v_add_nc_u32    v24, v24, v26
 
     ; LDS read addrs: v1 = (v0&15)*16; v2 = (v0>>4)*(16 if count<=32 else 32)
     v_and_b32       v1, 15, v0

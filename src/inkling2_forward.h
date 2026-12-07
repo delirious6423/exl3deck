@@ -444,6 +444,10 @@ typedef struct {
     uint32_t            expert_top_p_u8;  /* 0 = bit-exact OFF; 1..255 = dynamic top-p expert pruning (p = u8/256) */
     uint32_t            loop_passes;      /* 0 or 3 = bit-exact 3 passes (48L); 1 or 2 = opt-in fast loop passes */
     bool                has_real_weights; /* true when real Inkling-2-Mini weights bound */
+    uint32_t            tree_extra_bank_off; /* byte offset in attn_rel_extra for M>=2 tree/linear verify (0 = shared) */
+    uint32_t            tree_qkvg_bank_off;  /* byte offset in qkvg_desc for M>=2 tree/linear verify (0 = shared) */
+    uint32_t            tree_qkvg_bank_cap;  /* # of 48*128 B QKVG banks available for chunked M=9..32 (0 = M<=8) */
+    uint32_t            tree_splitk_max_m;   /* max M supported by attn_partial_out/ml for tree_splitk (0 -> 16) */
 } ik2_runtime_t;
 
 void ik2_virt_to_phys(uint32_t vlayer, uint32_t *phys_layer_out, uint32_t *pass_out);
@@ -629,6 +633,7 @@ typedef struct {
     uint64_t qkvg_k_dst[IK2_NUM_VIRT_LAYERS];
     uint64_t qkvg_v_dst[IK2_NUM_VIRT_LAYERS];
     bool     used_fused_kv;
+    bool     has_nv4_qkvg;
 } ik2_retained_tree_ib_t;
 
 int  ik2_build_retained_tree_ib(ik2_retained_tree_ib_t *ret, uint32_t *ib_backing, size_t ib_cap_dw,

@@ -6696,31 +6696,38 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
 
 ; Phase 2 (split 0 only): intra-batch / draft-tree ancestors / self.
 .Lftsk_tree:
-    ; tree_mask[m] -> s49 (default: all ancestors + self = (1 << (m + 1)) - 1)
+    ; 64-bit tree_mask[m] -> s[76:77] (uint16_t[M] for M<=16, uint64_t[M] for M=17..64)
     s_or_b32        s38, s60, s61
     s_cmp_eq_u32    s38, 0
     s_cbranch_scc0  .Lftsk_ld_mask
-    s_mov_b32       s49, 2
-    s_lshl_b32      s49, s49, s26
-    s_sub_u32       s49, s49, 1
+    s_mov_b64       s[76:77], 2
+    s_lshl_b64      s[76:77], s[76:77], s26
+    s_sub_u32       s76, s76, 1
+    s_subb_u32      s77, s77, 0
     s_branch        .Lftsk_mask_ok
 .Lftsk_ld_mask:
+    s_cmp_gt_u32    s25, 16
+    s_cbranch_scc1  .Lftsk_ld_mask64
     s_lshl_b32      s38, s26, 1
     s_and_b32       s39, s38, 0xFFFFFFFC
-    s_load_dword    s49, s[60:61], s39
+    s_load_dword    s76, s[60:61], s39
     s_waitcnt       lgkmcnt(0)
     s_and_b32       s38, s26, 1
     s_lshl_b32      s38, s38, 4
-    s_lshr_b32      s49, s49, s38
-    s_and_b32       s49, s49, 0xFFFF
+    s_lshr_b32      s76, s76, s38
+    s_and_b32       s76, s76, 0xFFFF
+    s_mov_b32       s77, 0
+    s_branch        .Lftsk_mask_ok
+.Lftsk_ld_mask64:
+    s_lshl_b32      s38, s26, 3
+    s_load_dwordx2  s[76:77], s[60:61], s38
+    s_waitcnt       lgkmcnt(0)
 .Lftsk_mask_ok:
     AUX_MOD_U32     s68, s66, s24, s38, v35, v36, ftsk_bm
     s_mov_b32       s75, 0                      ; j = 0..M-1
 .Lftsk_tree_loop:
-    s_lshr_b32      s38, s49, s75
-    s_and_b32       s38, s38, 1
-    s_cmp_eq_u32    s38, 0
-    s_cbranch_scc1  .Lftsk_tree_next
+    s_bitcmp1_b64   s[76:77], s75
+    s_cbranch_scc0  .Lftsk_tree_next
 
     ; depth[j] -> s73
     s_or_b32        s38, s62, s63
@@ -8070,6 +8077,7 @@ logits_topk_stats_m:
     ds_write_b32    v12, v14 offset:4           ; LDS[68] = global_argmax
     v_mov_b32       v15, 0
     ds_write_b32    v12, v15 offset:12          ; LDS[76] = overflow_cnt = 0
+    ds_write_b32    v12, v17 offset:16          ; LDS[80] = non_finite_mask
     s_or_b32        exec_lo, exec_lo, s18
 
     ; Find K-th largest among the 256 thread maxima in LDS[128..2175] -> T_K (LDS[72])
@@ -8272,22 +8280,27 @@ logits_topk_stats_m:
     v_rcp_f32       v15, v6                     ; inv_sum_exp = p1
     v_readfirstlane_b32 s15, v15                ; s15 = inv_sum_exp
 
-    ; Read global_argmax (LDS[68]) and overflow_cnt (LDS[76])
+    ; Read global_argmax (LDS[68]), overflow_cnt (LDS[76]), and non_finite_mask (LDS[80])
     v_mov_b32       v12, 68
     ds_read_b32     v16, v12                    ; global_argmax
     ds_read_b32     v17, v12 offset:8           ; overflow_cnt
+    ds_read_b32     v19, v12 offset:12          ; non_finite_mask
     s_waitcnt       lgkmcnt(0)
     v_readfirstlane_b32 s16, v17                ; overflow_cnt
+    s_cmp_gt_u32    s16, 64
+    s_cselect_b32   s22, 1, 0                   ; s22 = 1 iff 64-slot Top-K overflowed
     s_min_u32       s16, s16, 64
     s_add_u32       s16, s16, 256               ; total_cands (256..320)
 
-    ; Lane 0 writes header: [argmax_id, max_val, p1, sum_exp]
+    ; Lane 0 writes header: [argmax_id, max_val, p1, sum_exp (NaN if any non-finite logit!)]
     v_cmp_eq_u32    vcc_lo, 0, v1
     s_and_saveexec_b32 s18, vcc_lo
+    v_cmp_ne_u32    vcc_lo, 0, v19
     v_mov_b32       v8,  v16                    ; argmax_id
     v_mov_b32       v9,  s13                    ; max_val
     v_mov_b32       v10, s15                    ; p1 = 1.0 / sum_exp
-    v_mov_b32       v11, v6                     ; sum_exp
+    v_mov_b32       v15, 0x7FC00000             ; NaN
+    v_cndmask_b32   v11, v6, v15, vcc_lo        ; poison sum_exp if any +-Inf or NaN
     v_mov_b32       v12, 0
     global_store_dwordx4 v12, v[8:11], s[2:3]
     s_or_b32        exec_lo, exec_lo, s18
@@ -8368,6 +8381,16 @@ logits_topk_stats_m:
     s_cmp_lt_u32    s17, s6
     s_cbranch_scc1  .Llts_fk_loop
 
+    ; If 64-slot overflow buffer saturated, mark topk_ids[15] = UINT32_MAX so CPU fast-path falls back!
+    s_cmp_eq_u32    s22, 0
+    s_cbranch_scc1  .Llts_pad_chk
+    v_cmp_eq_u32    vcc_lo, 0, v1
+    s_and_saveexec_b32 s18, vcc_lo
+    v_mov_b32       v12, 0
+    v_mov_b32       v14, 0xFFFFFFFF
+    global_store_dword v12, v14, s[2:3] offset:76
+    s_or_b32        exec_lo, exec_lo, s18
+.Llts_pad_chk:
     ; Pad unused slots K..15 with 0xFFFFFFFFu and 0.0f
     s_cmp_lt_u32    s6, 16
     s_cbranch_scc0  .Llts_exit

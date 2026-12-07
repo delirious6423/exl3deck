@@ -1367,9 +1367,15 @@ block_fp8_qkvg_4desc_4row_m:
     s_cmp_lt_u32    s12, s5
     s_cbranch_scc0  .Lfp8m_exit
 
-    ; Stage K_blocks (s8), M (s10), x_f16_ptr (s[4:5]) for .Lfp8m_body
+    ; Stage K_blocks (s8), M_chunk (s10 = s6[15:0]), optional M_slot_stride (s24 = s6[31:16])
+    s_lshr_b32      s24, s6, 16
+    s_and_b32       s10, s6, 0xFFFF
+    s_cmp_eq_u32    s10, 0
+    s_cbranch_scc1  .Lfp8m_exit
+    s_cmp_eq_u32    s24, 0
+    s_cselect_b32   s24, s10, s24
+    s_min_u32       s10, s10, 8
     s_mov_b32       s8,  s4
-    s_mov_b32       s10, s6
     s_mov_b64       s[4:5], s[2:3]
 
     ; Load all 4 descriptors' (row_start, row_count) in parallel from K-cache
@@ -1424,10 +1430,10 @@ block_fp8_qkvg_4desc_4row_m:
     s_mov_b32       s9,  s23
 
 .Lqkvg_found:
-    ; Advance x_f16_ptr (s[4:5]) by x_slot (s15) * M (s10) * K * 2 B
+    ; Advance x_f16_ptr (s[4:5]) by x_slot (s15) * M_slot_stride (s24) * K * 2 B
     s_lshl_b32      s14, s8, 8              ; K * 2 B
-    s_mul_i32       s14, s14, s10           ; M * K * 2 B
-    s_mul_i32       s14, s14, s15           ; x_slot * M * K * 2 B
+    s_mul_i32       s14, s14, s24           ; M_slot * K * 2 B
+    s_mul_i32       s14, s14, s15           ; x_slot * M_slot * K * 2 B
     s_add_u32       s4,  s4,  s14
     s_addc_u32      s5,  s5,  0
     ; Load selected 32-byte descriptor (w_va, scale_va, y_va, row_start, row_count)

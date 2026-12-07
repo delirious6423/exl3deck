@@ -212,7 +212,12 @@ block_fp8_gemm_roof:
     ;   v18 = (ld_k * 256) + (ld_i * 4)  (X_tile write base: kp0 = 2*ld_k -> *128 = ld_k*256!)
     v_and_b32       v20, 7, v0                  ; ld_k (0..7)
     v_lshrrev_b32   v21, 3, v0                  ; ld_i (0..7)
-    v_lshlrev_b32   v22, 2, v21                 ; ld_i * 4
+    v_lshrrev_b32   v22, 2, v21                 ; w = ld_i >> 2 (0..1)
+    v_xor_b32       v22, v22, v20               ; w ^ ld_k (0..7)
+    v_lshlrev_b32   v22, 4, v22                 ; << 4
+    v_and_b32       v23, 3, v21                 ; ld_i & 3
+    v_lshlrev_b32   v23, 2, v23                 ; << 2
+    v_add_nc_u32    v22, v22, v23
     v_lshlrev_b32   v3,  9, v20                 ; ld_k * 512
     v_add_nc_u32    v3,  v3, v22
     v_lshlrev_b32   v18, 8, v20                 ; ld_k * 256
@@ -316,28 +321,57 @@ block_fp8_gemm_roof:
 
     s_waitcnt       vmcnt(0) lgkmcnt(0)
 
-    ; 3. Write transposed X_tile[16 k-pairs × 32 tokens] to LDS[5120..7167]
+    ; 3. Write 0-bank-conflict XOR-swizzled X_tile[16 kp × 32 tok] to LDS[5120..7167]
     ds_write_b32    v18, v12 offset:5120
     ds_write_b32    v18, v13 offset:5248
-    ds_write_b32    v18, v14 offset:5152
-    ds_write_b32    v18, v15 offset:5280
-    ds_write_b32    v18, v20 offset:5184
-    ds_write_b32    v18, v21 offset:5312
-    ds_write_b32    v18, v22 offset:5216
-    ds_write_b32    v18, v23 offset:5344
+    v_xor_b32       v24, 32, v18
+    ds_write_b32    v24, v14 offset:5120
+    ds_write_b32    v24, v15 offset:5248
+    v_xor_b32       v25, 64, v18
+    ds_write_b32    v25, v20 offset:5120
+    ds_write_b32    v25, v21 offset:5248
+    v_xor_b32       v26, 96, v18
+    ds_write_b32    v26, v22 offset:5120
+    ds_write_b32    v26, v23 offset:5248
 
-    ; 4. Decode 8 passes of 4 FP8 weights -> pre-scale by s28 -> write W_tile LDS[1024..5119]
-    .irp p, 0,1,2,3,4,5,6,7
-        ROOF_DEC4_W64 v[4+\p], s28, v3, (1024 + 32 * \p)
-    .endr
+    ; 4. Decode 8 passes of 4 FP8 weights -> 0-conflict XOR-swizzled W_tile LDS[1024..5119]
+    ROOF_DEC4_W64   v4,  s28, v3,  1024
+    v_xor_b32       v27, 32, v3
+    ROOF_DEC4_W64   v5,  s28, v27, 1024
+    v_xor_b32       v27, 64, v3
+    ROOF_DEC4_W64   v6,  s28, v27, 1024
+    v_xor_b32       v27, 96, v3
+    ROOF_DEC4_W64   v7,  s28, v27, 1024
+    ROOF_DEC4_W64   v8,  s28, v3,  1152
+    v_xor_b32       v27, 32, v3
+    ROOF_DEC4_W64   v9,  s28, v27, 1152
+    v_xor_b32       v27, 64, v3
+    ROOF_DEC4_W64   v10, s28, v27, 1152
+    v_xor_b32       v27, 96, v3
+    ROOF_DEC4_W64   v11, s28, v27, 1152
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
-    ; 5. PURE COMPUTE ROOF: 16 K-pairs × 32 v_dot2_f32_f16 = 512 BACK-TO-BACK v_dot2_f32_f16!!
+    ; 5. PURE COMPUTE ROOF: 16 K-pairs × 32 v_dot2_f32_f16 (0 bank conflicts!)
     .irp kp, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        ds_read_b128    v[4:7],   v1 offset:(1024 + \kp * 256)
-        ds_read_b128    v[8:11],  v2 offset:(5120 + \kp * 128)
-        ds_read_b128    v[12:15], v2 offset:(5120 + \kp * 128 + 16)
+        .if ((\kp >> 1) == 0)
+            ds_read_b128 v[4:7], v1 offset:(1024 + \kp * 256)
+        .else
+            v_xor_b32    v24, ((\kp >> 1) * 16), v1
+            ds_read_b128 v[4:7], v24 offset:(1024 + \kp * 256)
+        .endif
+        .if (((\kp >> 1) & 6) == 0)
+            v_mov_b32    v25, v2
+        .else
+            v_xor_b32    v25, (((\kp >> 1) & 6) * 16), v2
+        .endif
+        .if (((\kp >> 1) & 1) == 0)
+            ds_read_b128 v[8:11],  v25 offset:(5120 + \kp * 128 + 0)
+            ds_read_b128 v[12:15], v25 offset:(5120 + \kp * 128 + 16)
+        .else
+            ds_read_b128 v[8:11],  v25 offset:(5120 + \kp * 128 + 16)
+            ds_read_b128 v[12:15], v25 offset:(5120 + \kp * 128 + 0)
+        .endif
         s_waitcnt       lgkmcnt(0)
         ROOF_OUTER_4X8
     .endr
@@ -466,10 +500,15 @@ block_fp8_shortlist_roof:
 
     v_and_b32       v16, 7, v0                  ; ld_k (0..7)
     v_lshrrev_b32   v19, 3, v0                  ; ld_i (0..7)
-    v_lshlrev_b32   v22, 2, v19                 ; ld_i * 4
-    v_lshlrev_b32   v3,  9, v16                 ; ld_k * 512 + ld_i * 4
+    v_lshrrev_b32   v22, 2, v19                 ; w = ld_i >> 2 (0..1)
+    v_xor_b32       v22, v22, v16               ; w ^ ld_k (0..7)
+    v_lshlrev_b32   v22, 4, v22
+    v_and_b32       v23, 3, v19                 ; ld_i & 3
+    v_lshlrev_b32   v23, 2, v23
+    v_add_nc_u32    v22, v22, v23
+    v_lshlrev_b32   v3,  9, v16
     v_add_nc_u32    v3,  v3, v22
-    v_lshlrev_b32   v18, 8, v16                 ; ld_k * 256 + ld_i * 4
+    v_lshlrev_b32   v18, 8, v16
     v_add_nc_u32    v18, v18, v22
     v_lshlrev_b32   v17, 2, v16                 ; ld_k * 4 B (W intra-subtile offset)
 
@@ -535,12 +574,15 @@ block_fp8_shortlist_roof:
     s_waitcnt       vmcnt(0)
     ds_write_b32    v18, v12 offset:5120
     ds_write_b32    v18, v13 offset:5248
-    ds_write_b32    v18, v14 offset:5152
-    ds_write_b32    v18, v15 offset:5280
-    ds_write_b32    v18, v20 offset:5184
-    ds_write_b32    v18, v21 offset:5312
-    ds_write_b32    v18, v22 offset:5216
-    ds_write_b32    v18, v23 offset:5344
+    v_xor_b32       v24, 32, v18
+    ds_write_b32    v24, v14 offset:5120
+    ds_write_b32    v24, v15 offset:5248
+    v_xor_b32       v25, 64, v18
+    ds_write_b32    v25, v20 offset:5120
+    ds_write_b32    v25, v21 offset:5248
+    v_xor_b32       v26, 96, v18
+    ds_write_b32    v26, v22 offset:5120
+    ds_write_b32    v26, v23 offset:5248
 
     ; Load & decode 8 passes of 8 indirect vocab rows (coalesced 8 lanes/row!)
     .irp p, 0,1,2,3,4,5,6,7
@@ -569,16 +611,36 @@ block_fp8_shortlist_roof:
         global_load_dword v27, v26, s[2:3]
         s_or_b32        exec_lo, exec_lo, s29
         s_waitcnt       vmcnt(0)
-        ROOF_DEC4_W64   v4, v27, v3, (1024 + 32 * \p)
+        .if ((\p & 3) == 0)
+            ROOF_DEC4_W64 v4, v27, v3, (1024 + ((\p & 4) * 32))
+        .else
+            v_xor_b32     v16, ((\p & 3) * 32), v3
+            ROOF_DEC4_W64 v4, v27, v16, (1024 + ((\p & 4) * 32))
+        .endif
     .endr
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
-    ; 512 BACK-TO-BACK v_dot2_f32_f16!
+    ; 512 BACK-TO-BACK v_dot2_f32_f16 (0 bank conflicts!)
     .irp kp, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        ds_read_b128    v[4:7],   v1 offset:(1024 + \kp * 256)
-        ds_read_b128    v[8:11],  v2 offset:(5120 + \kp * 128)
-        ds_read_b128    v[12:15], v2 offset:(5120 + \kp * 128 + 16)
+        .if ((\kp >> 1) == 0)
+            ds_read_b128 v[4:7], v1 offset:(1024 + \kp * 256)
+        .else
+            v_xor_b32    v24, ((\kp >> 1) * 16), v1
+            ds_read_b128 v[4:7], v24 offset:(1024 + \kp * 256)
+        .endif
+        .if (((\kp >> 1) & 6) == 0)
+            v_mov_b32    v25, v2
+        .else
+            v_xor_b32    v25, (((\kp >> 1) & 6) * 16), v2
+        .endif
+        .if (((\kp >> 1) & 1) == 0)
+            ds_read_b128 v[8:11],  v25 offset:(5120 + \kp * 128 + 0)
+            ds_read_b128 v[12:15], v25 offset:(5120 + \kp * 128 + 16)
+        .else
+            ds_read_b128 v[8:11],  v25 offset:(5120 + \kp * 128 + 16)
+            ds_read_b128 v[12:15], v25 offset:(5120 + \kp * 128 + 0)
+        .endif
         s_waitcnt       lgkmcnt(0)
         ROOF_OUTER_4X8
     .endr
@@ -662,7 +724,8 @@ block_fp8_shortlist_roof:
     v_and_b32       v14, 0xFFFF, v14
     ROOF_MCG_F16_U24 v8,  v14, v13, s16, s17, s18, s22
     v_pack_b32_f16  v15, v15, v8
-    ds_write_b32    v24, v15 offset:(1056 + \r_off)
+    v_xor_b32       v14, (32 + \r_off), v24
+    ds_write_b32    v14, v15 offset:1024
 
     v_alignbit_b32  v14, v12, v9, s27
     v_and_b32       v14, 0xFFFF, v14
@@ -671,7 +734,8 @@ block_fp8_shortlist_roof:
     v_and_b32       v14, 0xFFFF, v14
     ROOF_MCG_F16_U24 v8,  v14, v13, s16, s17, s18, s22
     v_pack_b32_f16  v15, v15, v8
-    ds_write_b32    v24, v15 offset:(32 + \r_off)
+    v_xor_b32       v14, (32 + \r_off), v24
+    ds_write_b32    v14, v15 offset:0
 
     v_alignbit_b32  v14, v12, v9, s29
     v_and_b32       v14, 0xFFFF, v14
@@ -680,7 +744,12 @@ block_fp8_shortlist_roof:
     v_and_b32       v14, 0xFFFF, v14
     ROOF_MCG_F16_U24 v8,  v14, v13, s16, s17, s18, s22
     v_pack_b32_f16  v15, v15, v8
-    ds_write_b32    v24, v15 offset:(1024 + \r_off)
+    .if \r_off == 0
+        ds_write_b32 v24, v15 offset:1024
+    .else
+        v_xor_b32    v14, \r_off, v24
+        ds_write_b32 v14, v15 offset:1024
+    .endif
 
     v_alignbit_b32  v14, v12, v9, s31
     v_and_b32       v14, 0xFFFF, v14
@@ -689,7 +758,12 @@ block_fp8_shortlist_roof:
     v_and_b32       v14, 0xFFFF, v14
     ROOF_MCG_F16_U24 v8,  v14, v13, s16, s17, s18, s22
     v_pack_b32_f16  v15, v15, v8
-    ds_write_b32    v24, v15 offset:(\r_off)
+    .if \r_off == 0
+        ds_write_b32 v24, v15 offset:0
+    .else
+        v_xor_b32    v14, \r_off, v24
+        ds_write_b32 v14, v15 offset:0
+    .endif
 .endm
 
 .globl exl3_trellis_gemm_top8_roof
@@ -778,14 +852,16 @@ exl3_trellis_gemm_top8_roof:
     v_lshlrev_b32   v21, 2, v21
     v_lshlrev_b32   v22, 2, v22
 
-    ; W_tile LDS write offset: v24 = (lane & 3)*256 + (lane >> 2)*4 + wave_id*128
+    ; 0-bank-conflict W_tile LDS write offset: v24 = (lane&3)*256 + (((wave_id*128) + (lane>>2)*4) ^ ((lane&3)*32))
     v_and_b32       v24, 3, v25
+    v_lshlrev_b32   v27, 5, v24
     v_lshlrev_b32   v24, 8, v24
     v_lshrrev_b32   v26, 2, v25
     v_lshlrev_b32   v26, 2, v26
-    v_add_nc_u32    v24, v24, v26
     s_lshl_b32      s38, s36, 7                 ; wave_id * 128 B
-    v_add_nc_u32    v24, s38, v24
+    v_add_nc_u32    v26, s38, v26
+    v_xor_b32       v26, v26, v27
+    v_add_nc_u32    v24, v24, v26
 
     ; Compute LDS read offsets: v1 = (tid & 15)*16, v2 = (tid >> 4)*32
     v_and_b32       v1, 15, v0
@@ -797,11 +873,16 @@ exl3_trellis_gemm_top8_roof:
     ;   ld_k = tid & 7 (0..7 -> 2 FP32 = global_load_dwordx2 -> 1 f16vec2 kp = ld_k!)
     ;   ld_m = tid >> 3 (0..7)
     ;   v3 = ld_k * 128 + ld_m * 4 (X_tile write base at offset 2048!)
-    v_and_b32       v26, 7, v0                  ; ld_k (0..7)
+    v_and_b32       v26, 7, v0                  ; ld_k = kp (0..7)
     v_lshrrev_b32   v27, 3, v0                  ; ld_m (0..7)
-    v_lshlrev_b32   v3,  7, v26                 ; ld_k * 128
-    v_lshlrev_b32   v30, 2, v27                 ; ld_m * 4
+    v_lshrrev_b32   v30, 2, v27                 ; w (0..1)
+    v_xor_b32       v30, v30, v26               ; w ^ kp (0..7)
+    v_lshlrev_b32   v30, 4, v30
+    v_and_b32       v31, 3, v27
+    v_lshlrev_b32   v31, 2, v31
+    v_lshlrev_b32   v3,  7, v26                 ; kp * 128
     v_add_nc_u32    v3,  v3, v30
+    v_add_nc_u32    v3,  v3, v31
 
     ; Base 64-bit x_ptr in v[28:29] for (slot, m_base + ld_m, k = ld_k * 2)
     s_mul_i32       s15, s34, s11
@@ -862,10 +943,13 @@ exl3_trellis_gemm_top8_roof:
     v_cvt_pkrtz_f16_f32 v5, v7,  v6
     v_cvt_pkrtz_f16_f32 v6, v9,  v8
     v_cvt_pkrtz_f16_f32 v7, v11, v10
-    ds_write_b32    v3, v4 offset:2048
-    ds_write_b32    v3, v5 offset:2080
-    ds_write_b32    v3, v6 offset:2112
-    ds_write_b32    v3, v7 offset:2144
+    ds_write_b32    v3,  v4 offset:2048
+    v_xor_b32       v14, 32, v3
+    ds_write_b32    v14, v5 offset:2048
+    v_xor_b32       v14, 64, v3
+    ds_write_b32    v14, v6 offset:2048
+    v_xor_b32       v14, 96, v3
+    ds_write_b32    v14, v7 offset:2048
 
     ; 2. Cooperative 2-wave decode of 4 EXL3 tiles (2 tiles/wave -> 2 KB W_tile)
     ROOF_EXL3_TILE64 0, 1, 0
@@ -873,11 +957,26 @@ exl3_trellis_gemm_top8_roof:
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
-    ; 3. PURE COMPUTE ROOF: 8 K-pairs × 32 v_dot2_f32_f16 = 256 BACK-TO-BACK v_dot2_f32_f16!
+    ; 3. PURE COMPUTE ROOF: 8 K-pairs × 32 v_dot2_f32_f16 (0 X bank conflicts!)
     .irp kp, 0,1,2,3,4,5,6,7
-        ds_read_b128    v[4:7],   v1 offset:(\kp * 256)
-        ds_read_b128    v[8:11],  v2 offset:(2048 + \kp * 128)
-        ds_read_b128    v[12:15], v2 offset:(2048 + \kp * 128 + 16)
+        .if ((\kp & 3) == 0)
+            ds_read_b128 v[4:7], v1 offset:(\kp * 256)
+        .else
+            v_xor_b32    v15, ((\kp & 3) * 32), v1
+            ds_read_b128 v[4:7], v15 offset:(\kp * 256)
+        .endif
+        .if ((\kp & 6) == 0)
+            v_mov_b32   v14, v2
+        .else
+            v_xor_b32   v14, ((\kp & 6) * 16), v2
+        .endif
+        .if ((\kp & 1) == 0)
+            ds_read_b128 v[8:11],  v14 offset:(2048 + \kp * 128 + 0)
+            ds_read_b128 v[12:15], v14 offset:(2048 + \kp * 128 + 16)
+        .else
+            ds_read_b128 v[8:11],  v14 offset:(2048 + \kp * 128 + 16)
+            ds_read_b128 v[12:15], v14 offset:(2048 + \kp * 128 + 0)
+        .endif
         s_waitcnt       lgkmcnt(0)
         ROOF_OUTER_4X8
     .endr

@@ -1539,10 +1539,16 @@ nvfp4_qkvg_4desc_4row_m:
     s_cmp_lt_u32    s13, s5
     s_cbranch_scc0  .Lnvm_exit
 
-    ; Stage K_groups (s8), global_scale (s10), M (s11), fp16_out=0 (s43), x_f16_ptr (s[4:5])
+    ; Stage K_groups (s8), global_scale (s10), M_chunk (s11 = s6[15:0]), M_slot_stride (s24)
+    s_lshr_b32      s24, s6, 16
+    s_and_b32       s11, s6, 0xFFFF
+    s_cmp_eq_u32    s11, 0
+    s_cbranch_scc1  .Lnvm_exit
+    s_cmp_eq_u32    s24, 0
+    s_cselect_b32   s24, s11, s24
+    s_min_u32       s11, s11, 8
     s_mov_b32       s8,  s4
     s_mov_b32       s10, s7
-    s_mov_b32       s11, s6
     s_mov_b32       s43, 0
     s_mov_b64       s[4:5], s[2:3]
 
@@ -1596,10 +1602,10 @@ nvfp4_qkvg_4desc_4row_m:
     s_mov_b32       s9,  s23
 
 .Lnvq_found:
-    ; Advance x_f16_ptr (s[4:5]) by x_slot (s15) * M (s11) * (K_groups * 32 B)
+    ; Advance x_f16_ptr (s[4:5]) by x_slot (s15) * M_slot_stride (s24) * (K_groups * 32 B)
     s_lshl_b32      s14, s8, 5              ; K * 2 B
-    s_mul_i32       s14, s14, s11           ; M * K * 2 B
-    s_mul_i32       s14, s14, s15           ; x_slot * M * K * 2 B
+    s_mul_i32       s14, s14, s24           ; M_slot * K * 2 B
+    s_mul_i32       s14, s14, s15           ; x_slot * M_slot * K * 2 B
     s_add_u32       s4,  s4,  s14
     s_addc_u32      s5,  s5,  0
     s_load_dwordx8  s[24:31], s[0:1], s12

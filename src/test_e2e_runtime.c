@@ -15,6 +15,7 @@
 #include "inkling2_engine.h"
 #include "inkling2_forward.h"
 #include "ngram_drafter.h"
+#include "prefix_cache.h"
 
 #include <assert.h>
 #include <math.h>
@@ -291,6 +292,184 @@ int main(int argc, char **argv) {
         free(buf_b);
         printf("[e2e] Retained-Tree-IB dword-for-dword patch PASS (M=8 linear + M=16 tree, %zu dwords)\n",
                ret_a.ib.count);
+    }
+
+
+    /* 7. Online Ukkonen Suffix Automaton >64-collision 4-gram recall + workspace seed + 2-branch grafting */
+    {
+        ik2_ngram_index_t sam;
+        assert(ik2_ngram_init(&sam) == 0);
+        uint32_t seed_seq[8] = { 901, 902, 903, 904, 905, 906, 907, 908 };
+        ik2_ngram_seed_tokens(&sam, seed_seq, 8u);
+        /* Append target 4-gram [777, 500, 501, 502] -> [800..814] */
+        uint32_t hdr[4] = { 777, 500, 501, 502 };
+        for (int i = 0; i < 4; ++i) ik2_ngram_append(&sam, hdr[i]);
+        for (uint32_t t = 800; t < 815; ++t) ik2_ngram_append(&sam, t);
+        /* Append 200 colliding 3-gram blocks [1000+b, 500, 501, 502] -> [2000+b] (>64 collisions!) */
+        for (uint32_t b = 0; b < 200u; ++b) {
+            ik2_ngram_append(&sam, 1000u + b);
+            ik2_ngram_append(&sam, 500u);
+            ik2_ngram_append(&sam, 501u);
+            ik2_ngram_append(&sam, 502u);
+            ik2_ngram_append(&sam, 2000u + b);
+        }
+        /* Sentinel boundary check: [908, 777] must NOT falsely cross seed boundary */
+        ik2_ngram_append(&sam, 777u);
+        ik2_ngram_append(&sam, 500u);
+        ik2_ngram_append(&sam, 501u);
+        uint32_t d15[16] = {0};
+        uint32_t mlen = 0, bkt = 0;
+        uint32_t nd_sam = ik2_ngram_lookup_cf(&sam, 502u, 15u, d15, &mlen, &bkt);
+        assert(nd_sam == 15u && mlen >= 4u);
+        for (uint32_t t = 0; t < 15u; ++t) assert(d15[t] == 800u + t);
+
+        /* Multi-branch lookup on [500, 501, 502] with distinct context [9999, 500, 501] + 502 */
+        ik2_ngram_append(&sam, 9999u);
+        ik2_ngram_append(&sam, 500u);
+        ik2_ngram_append(&sam, 501u);
+        ik2_ngram_branch_t br[2];
+        uint32_t nbr = ik2_ngram_lookup_branches(&sam, 502u, 4u, 2u, br);
+        assert(nbr == 2u && br[0].tokens[0] != br[1].tokens[0]);
+        ik2_ngram_free(&sam);
+        printf("[e2e] Online Suffix Automaton PASS (>200-collision 15/15 recall + seed + 2-branch)\n");
+    }
+
+    /* 8. Content-Addressed Block-Merkle 48-Virtual-Layer Prefix Cache round-trip */
+    {
+        uint32_t pfx_toks[140];
+        for (uint32_t i = 0; i < 140u; ++i) pfx_toks[i] = 10u + (i * 7u);
+        size_t kv_each = 8u * 256u * 128u;
+        size_t sc_each = 8u * 256u * 8u;
+        uint8_t *kv_buf = (uint8_t *)calloc(IK2_NUM_VIRT_LAYERS, 2u * kv_each + sc_each);
+        uint8_t *sconv_buf = (uint8_t *)calloc(IK2_NUM_VIRT_LAYERS, (6u * IK2_HIDDEN_DIM + 6u * 1024u) * sizeof(float));
+        assert(kv_buf && sconv_buf);
+        for (size_t i = 0; i < IK2_NUM_VIRT_LAYERS * (2u * kv_each + sc_each); ++i) kv_buf[i] = (uint8_t)(i * 37u + 5u);
+        for (size_t i = 0; i < IK2_NUM_VIRT_LAYERS * (6u * IK2_HIDDEN_DIM + 6u * 1024u) * sizeof(float); ++i) sconv_buf[i] = (uint8_t)(i * 19u + 3u);
+
+        ik2_prefix_binding_t pb;
+        memset(&pb, 0, sizeof(pb));
+        pb.model_fingerprint = 0xABCDEF0123456789ull;
+        pb.loop_passes = 3u;
+        for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            uint8_t *kb = kv_buf + (size_t)vl * (2u * kv_each + sc_each);
+            uint8_t *sb_vl = sconv_buf + (size_t)vl * (6u * IK2_HIDDEN_DIM + 6u * 1024u) * sizeof(float);
+            pb.vl[vl].is_full_attn = ((vl % 6u) == 5u);
+            pb.vl[vl].kv_cap = 256u;
+            pb.vl[vl].k_cache = kb;
+            pb.vl[vl].v_cache = kb + kv_each;
+            pb.vl[vl].kv_scale = kb + 2u * kv_each;
+            pb.vl[vl].attn_sconv = sb_vl;
+            pb.vl[vl].mlp_sconv  = sb_vl + 3u * IK2_HIDDEN_DIM * sizeof(float);
+            pb.vl[vl].k_sconv    = sb_vl + 6u * IK2_HIDDEN_DIM * sizeof(float);
+            pb.vl[vl].v_sconv    = sb_vl + (6u * IK2_HIDDEN_DIM + 3u * 1024u) * sizeof(float);
+        }
+        assert(ik2_prefix_cache_save("test_pfx_cache_tmp", &pb, pfx_toks, 128u) == 0);
+        uint8_t saved_sc[256];
+        memcpy(saved_sc, sconv_buf, sizeof(saved_sc));
+        memset(kv_buf, 0, IK2_NUM_VIRT_LAYERS * (2u * kv_each + sc_each));
+        memset(sconv_buf, 0, IK2_NUM_VIRT_LAYERS * (6u * IK2_HIDDEN_DIM + 6u * 1024u) * sizeof(float));
+
+        /* Query with 140 tokens sharing first 128 tokens -> must hit 128-token Merkle block boundary! */
+        pfx_toks[135] ^= 0x55AAu;
+        uint32_t restored = 0u;
+        assert(ik2_prefix_cache_lookup_and_restore("test_pfx_cache_tmp", &pb, pfx_toks, 140u, &restored) == 0);
+        assert(restored == 128u);
+        assert(memcmp(saved_sc, sconv_buf, sizeof(saved_sc)) == 0);
+        free(kv_buf);
+        free(sconv_buf);
+        printf("[e2e] Block-Merkle 48-vlayer Prefix Cache PASS (partial 128/140 Merkle block hit)\n");
+    }
+
+    /* 9. Isolated M=1 Retained-IB + M=32 Chunked-QKVG & 64-node Split-K Retained-Tree-IB coexistence */
+    {
+        ik2_kernels_t tk;
+        memset(&tk, 0, sizeof(tk));
+        gfx_kernel_t *all_tk = (gfx_kernel_t *)&tk;
+        for (size_t ki = 0; ki < sizeof(tk) / sizeof(gfx_kernel_t); ++ki) {
+            all_tk[ki].code_bo.bo_handle = (void *)(uintptr_t)(0x100u + ki);
+        }
+
+        uint8_t *extra_iso = (uint8_t *)calloc(2u, IK2_NUM_VIRT_LAYERS * 64u);
+        uint8_t *qkvg_iso  = (uint8_t *)calloc(5u, IK2_NUM_VIRT_LAYERS * 128u);
+        uint8_t *extra_ref = (uint8_t *)calloc(2u, IK2_NUM_VIRT_LAYERS * 64u);
+        uint8_t *qkvg_ref  = (uint8_t *)calloc(5u, IK2_NUM_VIRT_LAYERS * 128u);
+        ik2_runtime_t trt = rt;
+        trt.vocab_size = 201088u;
+        trt.max_seq = 4096u;
+        trt.greedy_argmax_only = true;
+        trt.logits_stats_va = 0x50000000ull;
+        trt.attn_rel_extra_va = 0x60000000ull;
+        trt.qkvg_desc_va = 0x61000000ull;
+        trt.attn_partial_out_va = 0x62000000ull;
+        trt.attn_partial_ml_va  = 0x63000000ull;
+        trt.x_rot_va = 0x64000000ull;
+        trt.tree_extra_bank_off = IK2_NUM_VIRT_LAYERS * 64u;
+        trt.tree_qkvg_bank_off  = IK2_NUM_VIRT_LAYERS * 128u;
+        trt.tree_qkvg_bank_cap  = 4u;
+        trt.tree_splitk_max_m   = 64u;
+        for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+            trt.phys_layers[pl].is_full_attn = ((pl % 6u) == 5u);
+            trt.phys_layers[pl].wr_fp8_va = 0x70000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].rel_logits_proj_va = 0x71000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].wq_fp8_va = 0x72000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].wk_fp8_va = 0x73000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].wv_fp8_va = 0x74000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].gate_attn_fp8_va = 0x75000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].k_sconv_w_va = 0x76000000ull + pl * 0x1000ull;
+            trt.phys_layers[pl].v_sconv_w_va = 0x77000000ull + pl * 0x1000ull;
+        }
+        for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            trt.virt_state[vl].kv_cap = ((vl % 6u) == 5u) ? 4096u : 1024u;
+        }
+        trt.attn_rel_extra_cpu = extra_iso;
+        trt.qkvg_desc_cpu      = qkvg_iso;
+
+        uint32_t *m1_buf = (uint32_t *)calloc(262144u, sizeof(uint32_t));
+        uint32_t *t32_a  = (uint32_t *)calloc(262144u, sizeof(uint32_t));
+        uint32_t *t32_b  = (uint32_t *)calloc(262144u, sizeof(uint32_t));
+        ik2_retained_m1_ib_t ret_m1;
+        assert(ik2_build_retained_m1_ib(&ret_m1, m1_buf, 262144u, &tk, &trt, 42u, 256u, 48u, true, false) == 0);
+
+        uint8_t m1_extra_snap[IK2_NUM_VIRT_LAYERS * 64u];
+        uint8_t m1_qkvg_snap[IK2_NUM_VIRT_LAYERS * 128u];
+        memcpy(m1_extra_snap, extra_iso, sizeof(m1_extra_snap));
+        memcpy(m1_qkvg_snap,  qkvg_iso,  sizeof(m1_qkvg_snap));
+
+        uint32_t t32_toks0[32], t32_toks1[32];
+        uint16_t t32_dep0[32],  t32_dep1[32];
+        for (uint32_t i = 0; i < 32u; ++i) {
+            t32_toks0[i] = 100u + i; t32_toks1[i] = 900u + i;
+            t32_dep0[i] = (uint16_t)(i / 2u); t32_dep1[i] = (uint16_t)(i / 3u);
+        }
+        ik2_retained_tree_ib_t ret32_a, ret32_b;
+        assert(ik2_build_retained_tree_ib(&ret32_a, t32_a, 262144u, &tk, &trt, t32_toks0, 32u, 256u,
+                                          48u, false, -1, 0x90000300ull, 0x90000020ull, 0x900000A0ull,
+                                          t32_dep0, 0x80000000ull, 131072u) == 0);
+        assert(ret32_a.tree_splitk_mode == 1u);
+        ik2_patch_retained_tree_ib(&ret32_a, &trt, t32_toks1, 512u, t32_dep1);
+
+        /* Bank 0 (M=1 descriptors) MUST remain 100% bit-untouched after M=32 build & patch! */
+        assert(memcmp(m1_extra_snap, extra_iso, sizeof(m1_extra_snap)) == 0);
+        assert(memcmp(m1_qkvg_snap,  qkvg_iso,  sizeof(m1_qkvg_snap)) == 0);
+
+        /* Patched M=32 tree IB + isolated banks MUST match fresh M=32 build dword-for-dword! */
+        trt.attn_rel_extra_cpu = extra_ref;
+        trt.qkvg_desc_cpu      = qkvg_ref;
+        assert(ik2_build_retained_tree_ib(&ret32_b, t32_b, 262144u, &tk, &trt, t32_toks1, 32u, 512u,
+                                          48u, false, -1, 0x90000300ull, 0x90000020ull, 0x900000A0ull,
+                                          t32_dep1, 0x80000000ull, 131072u) == 0);
+        assert(ret32_a.ib.count == ret32_b.ib.count);
+        assert(memcmp(t32_a, t32_b, ret32_a.ib.count * sizeof(uint32_t)) == 0);
+        assert(memcmp(extra_iso + IK2_NUM_VIRT_LAYERS * 64u,
+                      extra_ref + IK2_NUM_VIRT_LAYERS * 64u,
+                      IK2_NUM_VIRT_LAYERS * 64u) == 0);
+        assert(memcmp(qkvg_iso + IK2_NUM_VIRT_LAYERS * 128u,
+                      qkvg_ref + IK2_NUM_VIRT_LAYERS * 128u,
+                      4u * IK2_NUM_VIRT_LAYERS * 128u) == 0);
+
+        free(m1_buf); free(t32_a); free(t32_b);
+        free(extra_iso); free(qkvg_iso); free(extra_ref); free(qkvg_ref);
+        printf("[e2e] M=1 <-> M=32 Isolated Retained-IB + Split-K + Chunked-QKVG PASS\n");
     }
 
     ik2_checkpoint_free(&ckpt);

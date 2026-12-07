@@ -57,51 +57,79 @@
     .endr
 .endm
 
-; Software-pipelined 16-K-pair (512x v_dot2_f32_f16) compute loop!
-; Double-buffers LDS reads between Buf A (v[4:15]) and Buf B (v[64:75]) -> ZERO lgkmcnt stalls!
-; W_tile stride = 256 B/kp, X_tile stride = 256 B/kp (64 tokens × 4 B!)
+; Software-pipelined 16-K-pair (512x v_dot2_f32_f16) 0-bank-conflict XOR-swizzled compute loop!
 .macro ULTRA_PIPE16_64X64 w_off, x_off
-    ; Prologue: load kp = 0 into Buf A (v[4:15])
     ds_read_b128    v[4:7],   v1 offset:(\w_off + 0)
     ds_read_b128    v[8:11],  v2 offset:(\x_off + 0)
     ds_read_b128    v[12:15], v2 offset:(\x_off + 16)
-    .irp kp, 0,2,4,6,8,10,12,14
-        ; Prefetch kp+1 into Buf B (v[64:75]) while waiting for Buf A (lgkmcnt(3)!)
-        ds_read_b128    v[64:67], v1 offset:(\w_off + (\kp + 1) * 256)
-        ds_read_b128    v[68:71], v2 offset:(\x_off + (\kp + 1) * 256)
-        ds_read_b128    v[72:75], v2 offset:(\x_off + (\kp + 1) * 256 + 16)
+    .irp q, 0,1,2,3,4,5,6,7
+        ds_read_b128    v[64:67], v1 offset:(\w_off + (2 * \q + 1) * 256)
+        .if (\q & 1) == 0
+            ds_read_b128 v[68:71], v2 offset:(\x_off + (2 * \q + 1) * 256 + 0)
+            ds_read_b128 v[72:75], v2 offset:(\x_off + (2 * \q + 1) * 256 + 16)
+        .else
+            ds_read_b128 v[68:71], v2 offset:(\x_off + (2 * \q + 1) * 256 + 16)
+            ds_read_b128 v[72:75], v2 offset:(\x_off + (2 * \q + 1) * 256 + 0)
+        .endif
         s_waitcnt       lgkmcnt(3)
         ULTRA_OUTER_4X8 4, 8
-        .if \kp < 14
-            ; Prefetch kp+2 into Buf A (v[4:15]) while waiting for Buf B (lgkmcnt(3)!)
-            ds_read_b128    v[4:7],   v1 offset:(\w_off + (\kp + 2) * 256)
-            ds_read_b128    v[8:11],  v2 offset:(\x_off + (\kp + 2) * 256)
-            ds_read_b128    v[12:15], v2 offset:(\x_off + (\kp + 2) * 256 + 16)
+        .if \q < 7
+            .if (\q == 0) || (\q == 2) || (\q == 4) || (\q == 6)
+                v_xor_b32 v1, 16, v1
+            .elseif (\q == 1) || (\q == 5)
+                v_xor_b32 v1, 48, v1
+                v_xor_b32 v2, 32, v2
+            .else
+                v_xor_b32 v1, 112, v1
+                v_xor_b32 v2, 96, v2
+            .endif
+            ds_read_b128    v[4:7],   v1 offset:(\w_off + (2 * \q + 2) * 256)
+            .if ((\q + 1) & 1) == 0
+                ds_read_b128 v[8:11],  v2 offset:(\x_off + (2 * \q + 2) * 256 + 0)
+                ds_read_b128 v[12:15], v2 offset:(\x_off + (2 * \q + 2) * 256 + 16)
+            .else
+                ds_read_b128 v[8:11],  v2 offset:(\x_off + (2 * \q + 2) * 256 + 16)
+                ds_read_b128 v[12:15], v2 offset:(\x_off + (2 * \q + 2) * 256 + 0)
+            .endif
             s_waitcnt       lgkmcnt(3)
         .else
+            v_xor_b32       v1, 112, v1
+            v_xor_b32       v2, 96, v2
             s_waitcnt       lgkmcnt(0)
         .endif
         ULTRA_OUTER_4X8 64, 68
     .endr
 .endm
 
-; Software-pipelined 8-K-pair (256x v_dot2_f32_f16) compute loop for EXL3!
+; Software-pipelined 8-K-pair (256x v_dot2_f32_f16) 0-bank-conflict EXL3 compute loop!
+;   W chunk swizzle: c_n ^ ((kp & 3) << 1) -> v1 ^ ((kp & 3) << 5)
+;   X chunk swizzle: c_m ^ kp              -> v2 ^ ((kp >> 1) << 5), odd kp swaps +0/+16
 .macro ULTRA_PIPE8_64X64 w_off, x_off
     ds_read_b128    v[4:7],   v1 offset:(\w_off + 0)
     ds_read_b128    v[8:11],  v2 offset:(\x_off + 0)
     ds_read_b128    v[12:15], v2 offset:(\x_off + 16)
-    .irp kp, 0,2,4,6
-        ds_read_b128    v[64:67], v1 offset:(\w_off + (\kp + 1) * 256)
-        ds_read_b128    v[68:71], v2 offset:(\x_off + (\kp + 1) * 256)
-        ds_read_b128    v[72:75], v2 offset:(\x_off + (\kp + 1) * 256 + 16)
+    .irp q, 0,1,2,3
+        v_xor_b32       v77, 32, v1
+        ds_read_b128    v[64:67], v77 offset:(\w_off + (2 * \q + 1) * 256)
+        ds_read_b128    v[68:71], v2  offset:(\x_off + (2 * \q + 1) * 256 + 16)
+        ds_read_b128    v[72:75], v2  offset:(\x_off + (2 * \q + 1) * 256 + 0)
         s_waitcnt       lgkmcnt(3)
         ULTRA_OUTER_4X8 4, 8
-        .if \kp < 6
-            ds_read_b128    v[4:7],   v1 offset:(\w_off + (\kp + 2) * 256)
-            ds_read_b128    v[8:11],  v2 offset:(\x_off + (\kp + 2) * 256)
-            ds_read_b128    v[12:15], v2 offset:(\x_off + (\kp + 2) * 256 + 16)
+        .if \q < 3
+            .if (\q == 0) || (\q == 2)
+                v_xor_b32 v1, 64, v1
+                v_xor_b32 v2, 32, v2
+            .else
+                v_xor_b32 v1, 64, v1
+                v_xor_b32 v2, 96, v2
+            .endif
+            ds_read_b128    v[4:7],   v1 offset:(\w_off + (2 * \q + 2) * 256)
+            ds_read_b128    v[8:11],  v2 offset:(\x_off + (2 * \q + 2) * 256 + 0)
+            ds_read_b128    v[12:15], v2 offset:(\x_off + (2 * \q + 2) * 256 + 16)
             s_waitcnt       lgkmcnt(3)
         .else
+            v_xor_b32       v1, 64, v1
+            v_xor_b32       v2, 96, v2
             s_waitcnt       lgkmcnt(0)
         .endif
         ULTRA_OUTER_4X8 64, 68
@@ -220,9 +248,14 @@ block_fp8_gemm_ultra:
     ;   v3 = ld_k * 512 + ld_i * 4 (BOTH W_tile & X_tile have 256 B/kp stride!)
     v_and_b32       v20, 7, v0
     v_lshrrev_b32   v19, 3, v0                  ; ld_i (0..15)
-    v_lshlrev_b32   v22, 2, v19                 ; ld_i * 4
+    v_lshrrev_b32   v22, 2, v19
+    v_xor_b32       v22, v22, v20
+    v_lshlrev_b32   v22, 4, v22
+    v_and_b32       v24, 3, v19
+    v_lshlrev_b32   v24, 2, v24
     v_lshlrev_b32   v3,  9, v20                 ; ld_k * 512
     v_add_nc_u32    v3,  v3, v22
+    v_add_nc_u32    v3,  v3, v24
 
     s_lshl_b32      s16, s8, 7                  ; K_dim
     s_lshl_b32      s17, s16, 4                 ; 16 * K_dim B (W 16-row pass stride)
@@ -307,16 +340,22 @@ block_fp8_gemm_ultra:
 
     s_waitcnt       vmcnt(0) lgkmcnt(0)
 
-    ; 3. Write transposed X_tile[16 k-pairs × 64 tokens] to LDS[5120..9215] (+ buf)
-    .irp p, 0,1,2,3
-        ds_write_b32 v3, v[8+2*\p] offset:(5120 + 64 * \p)
-        ds_write_b32 v3, v[9+2*\p] offset:(5376 + 64 * \p)
-    .endr
+    ; 3. Write transposed 0-bank-conflict XOR-swizzled X_tile to LDS[5120..9215] (+ buf)
+    v_xor_b32       v66, 64, v3
+    ds_write_b32    v3,  v8  offset:5120
+    ds_write_b32    v3,  v9  offset:5376
+    ds_write_b32    v66, v10 offset:5120
+    ds_write_b32    v66, v11 offset:5376
+    ds_write_b32    v3,  v12 offset:5248
+    ds_write_b32    v3,  v13 offset:5504
+    ds_write_b32    v66, v14 offset:5248
+    ds_write_b32    v66, v15 offset:5504
 
-    ; 4. Decode ONLY 4 passes of 4 FP8 weights -> W_tile LDS[1024..5119] (+ buf)
-    .irp p, 0,1,2,3
-        ULTRA_DEC4_W64 v[4+\p], s28, v3, (1024 + 64 * \p)
-    .endr
+    ; 4. Decode ONLY 4 passes of 4 FP8 weights -> 0-conflict W_tile LDS[1024..5119] (+ buf)
+    ULTRA_DEC4_W64  v4, s28, v3,  1024
+    ULTRA_DEC4_W64  v5, s28, v66, 1024
+    ULTRA_DEC4_W64  v6, s28, v3,  1152
+    ULTRA_DEC4_W64  v7, s28, v66, 1152
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
@@ -465,9 +504,14 @@ block_fp8_shortlist_ultra:
 
     v_and_b32       v16, 7, v0
     v_lshrrev_b32   v19, 3, v0                  ; ld_i (0..15)
-    v_lshlrev_b32   v22, 2, v19
+    v_lshrrev_b32   v22, 2, v19
+    v_xor_b32       v22, v22, v16
+    v_lshlrev_b32   v22, 4, v22
+    v_and_b32       v24, 3, v19
+    v_lshlrev_b32   v24, 2, v24
     v_lshlrev_b32   v3,  9, v16
     v_add_nc_u32    v3,  v3, v22
+    v_add_nc_u32    v3,  v3, v24
     v_lshlrev_b32   v17, 2, v16                 ; ld_k * 4 B
 
     s_lshl_b32      s16, s10, 7                 ; K_dim
@@ -518,10 +562,15 @@ block_fp8_shortlist_ultra:
         .endif
     .endr
     s_waitcnt       vmcnt(0)
-    .irp p, 0,1,2,3
-        ds_write_b32 v3, v[8+2*\p] offset:(5120 + 64 * \p)
-        ds_write_b32 v3, v[9+2*\p] offset:(5376 + 64 * \p)
-    .endr
+    v_xor_b32       v66, 64, v3
+    ds_write_b32    v3,  v8  offset:5120
+    ds_write_b32    v3,  v9  offset:5376
+    ds_write_b32    v66, v10 offset:5120
+    ds_write_b32    v66, v11 offset:5376
+    ds_write_b32    v3,  v12 offset:5248
+    ds_write_b32    v3,  v13 offset:5504
+    ds_write_b32    v66, v14 offset:5248
+    ds_write_b32    v66, v15 offset:5504
 
     ; Coalesced indirect W load & decode (ONLY 4 passes/wave!)
     .irp p, 0,1,2,3
@@ -550,7 +599,15 @@ block_fp8_shortlist_ultra:
         global_load_dword v27, v26, s[2:3]
         s_or_b32        exec_lo, exec_lo, s29
         s_waitcnt       vmcnt(0)
-        ULTRA_DEC4_W64  v4, v27, v3, (1024 + 64 * \p)
+        .if \p == 0
+            ULTRA_DEC4_W64 v4, v27, v3,  1024
+        .elseif \p == 1
+            ULTRA_DEC4_W64 v4, v27, v66, 1024
+        .elseif \p == 2
+            ULTRA_DEC4_W64 v4, v27, v3,  1152
+        .else
+            ULTRA_DEC4_W64 v4, v27, v66, 1152
+        .endif
     .endr
     s_waitcnt       lgkmcnt(0)
     s_barrier
@@ -702,14 +759,20 @@ exl3_trellis_gemm_top8_ultra:
     v_lshlrev_b32   v21, 2, v21
     v_lshlrev_b32   v22, 2, v22
 
-    ; W_tile LDS write offset: v24 = (lane & 3)*256 + (lane >> 2)*4 + wave_id*64
-    v_and_b32       v24, 3, v25
-    v_lshlrev_b32   v24, 8, v24
-    v_lshrrev_b32   v26, 2, v25
-    v_lshlrev_b32   v26, 2, v26
+    ; 0-bank-conflict W_tile LDS write offset: c_n_phys = (w*4 + (grp>>2)) ^ ((lane&3)<<1)
+    v_and_b32       v24, 3, v25                 ; c_col (0..3)
+    v_lshrrev_b32   v26, 4, v25                 ; g2 = (lane >> 2) >> 2 (0..1)
+    s_lshl_b32      s38, s36, 2                 ; w * 4
+    v_add_nc_u32    v26, s38, v26               ; c_n = w * 4 + g2
+    v_lshlrev_b32   v27, 1, v24                 ; c_col << 1
+    v_xor_b32       v26, v26, v27               ; c_n_phys
+    v_lshlrev_b32   v26, 4, v26                 ; c_n_phys * 16 B
+    v_lshrrev_b32   v27, 2, v25
+    v_and_b32       v27, 3, v27                 ; g10 (0..3)
+    v_lshlrev_b32   v27, 2, v27
+    v_lshlrev_b32   v24, 8, v24                 ; c_col * 256 B
     v_add_nc_u32    v24, v24, v26
-    s_lshl_b32      s38, s36, 6                 ; wave_id * 64 B!
-    v_add_nc_u32    v24, s38, v24
+    v_add_nc_u32    v24, v24, v27
 
     ; Compute LDS read offsets: v1 = (tid & 15)*16, v2 = (tid >> 4)*32
     v_and_b32       v1, 15, v0
@@ -722,9 +785,14 @@ exl3_trellis_gemm_top8_ultra:
     ;   v3 = ld_k * 256 + ld_m * 4 (X_tile stride = 256 B/kp!)
     v_and_b32       v26, 7, v0
     v_lshrrev_b32   v27, 3, v0
+    v_lshrrev_b32   v30, 2, v27
+    v_xor_b32       v30, v30, v26
+    v_lshlrev_b32   v30, 4, v30
+    v_and_b32       v31, 3, v27
+    v_lshlrev_b32   v31, 2, v31
     v_lshlrev_b32   v3,  8, v26
-    v_lshlrev_b32   v30, 2, v27
     v_add_nc_u32    v3,  v3, v30
+    v_add_nc_u32    v3,  v3, v31
 
     s_mul_i32       s15, s34, s11
     s_lshl_b32      s15, s15, 2
@@ -784,10 +852,11 @@ exl3_trellis_gemm_top8_ultra:
     v_cvt_pkrtz_f16_f32 v5, v7,  v6
     v_cvt_pkrtz_f16_f32 v6, v9,  v8
     v_cvt_pkrtz_f16_f32 v7, v11, v10
-    ds_write_b32    v3, v4 offset:2048
-    ds_write_b32    v3, v5 offset:2112
-    ds_write_b32    v3, v6 offset:2176
-    ds_write_b32    v3, v7 offset:2240
+    v_xor_b32       v66, 64, v3
+    ds_write_b32    v3,  v4 offset:2048
+    ds_write_b32    v66, v5 offset:2048
+    ds_write_b32    v3,  v6 offset:2176
+    ds_write_b32    v66, v7 offset:2176
 
     ; 2. Cooperative 4-wave EXL3 decode (ONLY 1 tile/wave -> 2x less MCG decode!)
     ds_bpermute_b32 v10, v21, v76
@@ -802,7 +871,8 @@ exl3_trellis_gemm_top8_ultra:
     v_and_b32       v14, 0xFFFF, v14
     ULTRA_MCG_F16_U24 v8,  v14, v13, s16, s17, s18, s22
     v_pack_b32_f16  v15, v15, v8
-    ds_write_b32    v24, v15 offset:1056
+    v_xor_b32       v67, 32, v24
+    ds_write_b32    v67, v15 offset:1024
 
     v_alignbit_b32  v14, v12, v9, s27
     v_and_b32       v14, 0xFFFF, v14
@@ -811,7 +881,7 @@ exl3_trellis_gemm_top8_ultra:
     v_and_b32       v14, 0xFFFF, v14
     ULTRA_MCG_F16_U24 v8,  v14, v13, s16, s17, s18, s22
     v_pack_b32_f16  v15, v15, v8
-    ds_write_b32    v24, v15 offset:32
+    ds_write_b32    v67, v15 offset:0
 
     v_alignbit_b32  v14, v12, v9, s29
     v_and_b32       v14, 0xFFFF, v14
