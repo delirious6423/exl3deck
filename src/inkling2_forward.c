@@ -4107,7 +4107,8 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                               k->k_moe_group_route_128_m.code_bo.bo_handle != NULL &&
                               k->k_exl3_trellis_gemm_grouped16_m.code_bo.bo_handle != NULL);
     bool any_lut3 = (lw->lut3_gate_up || lw->lut3_down);
-    bool use_hybrid_pk16 = (use_grouped16_moe && !any_lut3 &&
+    bool use_hybrid_pk16 = (use_grouped16_moe &&
+                            (!any_lut3 || k->k_exl3_lut3_gemm_pk16.code_bo.bo_handle != NULL) &&
                             k->k_exl3_trellis_gemm_top8_pk16max.code_bo.bo_handle != NULL);
     uint32_t grp16_max = 0u, hyb_max_big = 0u;
     if (use_hybrid_pk16) {
@@ -4192,6 +4193,8 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         };
         pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_g, 11);
         if (use_hybrid_pk16) {
+            const gfx_kernel_t *k_big = use_lut3_gu ? &k->k_exl3_lut3_gemm_pk16
+                                                    : &k->k_exl3_trellis_gemm_top8_pk16max;
             uint64_t big_va = rt->moe_group_meta_va + 16384ull;
             uint32_t ud_gb[13] = {
                 (uint32_t)(lw->gate_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->gate_trellis_ptrs_va >> 32),
@@ -4200,7 +4203,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),          (uint32_t)(rt->ffn_gate_va >> 32),
                 IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp | 0x20000000u, 0u, hyb_max_big
             };
-            pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_trellis_gemm_top8_pk16max,
+            pm4_dispatch_kernel_nobarrier(ib, k_big,
                                           n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_gb, 13);
         }
         uint32_t ud_u[11] = {
@@ -4211,6 +4214,8 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             IK2_HIDDEN_DIM / 16u, n_tiles, kb_gu_grp
         };
         if (use_hybrid_pk16) {
+            const gfx_kernel_t *k_big = use_lut3_gu ? &k->k_exl3_lut3_gemm_pk16
+                                                    : &k->k_exl3_trellis_gemm_top8_pk16max;
             pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_u, 11);
             uint64_t big_va = rt->moe_group_meta_va + 16384ull;
             uint32_t ud_ub[13] = {
@@ -4220,7 +4225,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),            (uint32_t)(rt->ffn_up_va >> 32),
                 IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp | 0x20000000u, 0u, hyb_max_big
             };
-            pm4_dispatch_kernel(ib, &k->k_exl3_trellis_gemm_top8_pk16max,
+            pm4_dispatch_kernel(ib, k_big,
                                 n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_ub, 13);
         } else {
             pm4_dispatch_kernel(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_u, 11);
@@ -4312,6 +4317,8 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             IK2_EXPERT_INTER_DIM / 16u, n_tiles, kb_dn_grp
         };
         if (use_hybrid_pk16) {
+            const gfx_kernel_t *k_big = use_lut3_dn ? &k->k_exl3_lut3_gemm_pk16
+                                                    : &k->k_exl3_trellis_gemm_top8_pk16max;
             pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_d, 11);
             uint64_t big_va = rt->moe_group_meta_va + 16384ull;
             uint32_t ud_db[13] = {
@@ -4321,7 +4328,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(rt->exp_out8_va & 0xFFFFFFFFu),          (uint32_t)(rt->exp_out8_va >> 32),
                 IK2_EXPERT_INTER_DIM / 16u, n_tiles, kb_dn | 0x20000000u, 0u, hyb_max_big
             };
-            pm4_dispatch_kernel(ib, &k->k_exl3_trellis_gemm_top8_pk16max,
+            pm4_dispatch_kernel(ib, k_big,
                                 n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_db, 13);
         } else {
             pm4_dispatch_kernel(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_d, 11);

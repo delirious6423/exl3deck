@@ -318,6 +318,7 @@ typedef struct {
     gfx_kernel_t k_exl3_k3_repack_lut3_inplace;
     gfx_kernel_t k_exl3_lut3_gemv_top8;
     gfx_kernel_t k_exl3_lut3_gemm_grouped16_m;
+    gfx_kernel_t k_exl3_lut3_gemm_pk16;
 } ik2_kernels_t;
 
 typedef struct {

@@ -2526,7 +2526,7 @@ static int run_rel_bias_test(gfx_device_t *dev, const char *aux_elf) {
 
 
 /* Standalone GPU unit + microbench test for opt-in --fast-moe-lut (3.0-bpw 2D-16pos Pair-LUT) */
-static int run_lut3_test(gfx_device_t *dev, const char *dec_elf) {
+static int run_lut3_test(gfx_device_t *dev, const char *dec_elf, const char *pk16_elf) {
     static const uint32_t cb_fp16x2[16] = {
         0x338A3417u, 0x3B1F32BCu, 0x3E3C34B6u, 0x40BA357Eu,
         0x32223B9Fu, 0x38D13913u, 0x3CC63A2Du, 0x3FDA3BF5u,
@@ -2724,6 +2724,67 @@ static int run_lut3_test(gfx_device_t *dev, const char *dec_elf) {
                    is64 ? "64B" : "128B_b30", K, N, ms_g, max_g, okg ? "[PASS]" : "[FAIL]");
             if (!okg) rc = 2;
         }
+
+        /* Step 1d: exl3_lut3_gemm_pk16 (cooperative 64x(32|64): count=24 4x4+b30 & count=56 4x8!) */
+        if (pk16_elf) {
+            gfx_kernel_t k_lpk;
+            if (gfx_kernel_load_elf(dev, pk16_elf, "exl3_lut3_gemm_pk16", 80, 48, 13, 8448, &k_lpk) != 0) return 1;
+            k_lpk.needs_tgid_y = true;
+            gfx_bo_t bm_bo;
+            if (gfx_bo_alloc(dev, 4u * 512u, false, &bm_bo) != 0) return 1;
+            const uint32_t cnts[2] = { 24u, 56u };
+            for (int ti = 0; ti < 2; ++ti) {
+                bool b30 = (ti == 0);
+                uint32_t cnt = cnts[ti];
+                memset(bm_bo.cpu_ptr, 0, 4u * 512u);
+                memset(ym_bo.cpu_ptr, 0, 128u * N * sizeof(float));
+                uint32_t *bm = (uint32_t *)bm_bo.cpu_ptr;
+                /* Group 0: eid=3, count=cnt; Group 1: eid=5, count=cnt (offset ts by 64) */
+                for (uint32_t g = 0; g < 2u; ++g) {
+                    uint32_t *gm = bm + g * 128u;
+                    gm[0] = (g == 0u) ? 3u : 5u;
+                    gm[1] = cnt;
+                    for (uint32_t j = 0; j < cnt; ++j) gm[4u + j] = g * 64u + j;
+                }
+                uint32_t fl = 3u | 0xA0000000u | (b30 ? 0x40000000u : 0u);
+                uint32_t ud_p[13] = {
+                    (uint32_t)(ptrs_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(ptrs_bo.gpu_va >> 32),
+                    (uint32_t)(bm_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(bm_bo.gpu_va >> 32),
+                    (uint32_t)(xm_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(xm_bo.gpu_va >> 32),
+                    (uint32_t)(ym_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(ym_bo.gpu_va >> 32),
+                    Kt, Nt, fl, 0u, 3u
+                };
+                pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                pm4_dispatch_kernel(&ib, &k_lpk, Nt / 4u, 3u, 1, 128, 1, 1, ud_p, 13);
+                gfx_bo_t *res_p[6] = { &k_lpk.code_bo, &w_bo, &ptrs_bo, &bm_bo, &xm_bo, &ym_bo };
+                double ms_p = 0.0;
+                int r_p = gfx_submit_and_wait(dev, &ib_bo, &ib, res_p, 6, &ms_p);
+                const float *ymp = (const float *)ym_bo.cpu_ptr;
+                double max_p = 0.0;
+                for (uint32_t g = 0; g < 2u; ++g) {
+                    uint32_t *gm = bm + g * 128u;
+                    uint32_t e = gm[0];
+                    for (uint32_t j = 0; j < cnt; ++j) {
+                        uint32_t ts = gm[4u + j];
+                        uint32_t xidx = b30 ? (ts >> 3) : ts;
+                        for (uint32_t n = 0; n < N; ++n) {
+                            double ref = 0.0;
+                            for (uint32_t k = 0; k < K; ++k) {
+                                ref += (double)f16_to_f32(xmp[xidx * K + k]) * w_lut3[((size_t)e * K + k) * N + n];
+                            }
+                            double d = fabs((double)ymp[ts * N + n] - ref);
+                            if (d > max_p) max_p = d;
+                        }
+                    }
+                }
+                bool okp = (r_p == 0 && max_p < 5e-3);
+                printf("[lut3:pk16_c%u%s] K=%u N=%u | %.3f ms | max_abs_err=%.4g %s\n",
+                       cnt, b30 ? "_b30" : "", K, N, ms_p, max_p, okp ? "[PASS]" : "[FAIL]");
+                if (!okp) rc = 2;
+            }
+            gfx_bo_free(&bm_bo);
+            gfx_kernel_free(&k_lpk);
+        }
         free(w_exl3); free(w_lut3);
         gfx_bo_free(&ym_bo); gfx_bo_free(&xm_bo); gfx_bo_free(&meta_bo);
         gfx_bo_free(&y_bo); gfx_bo_free(&x_bo); gfx_bo_free(&ridx_bo); gfx_bo_free(&ptrs_bo); gfx_bo_free(&w_bo);
@@ -2827,7 +2888,7 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[1], "rel_bias") == 0) {
         rc = run_rel_bias_test(&dev, argv[2]);
     } else if (strcmp(argv[1], "lut3_test") == 0) {
-        rc = run_lut3_test(&dev, argv[2]);
+        rc = run_lut3_test(&dev, argv[2], argc >= 4 ? argv[3] : NULL);
     } else {
         fprintf(stderr, "Unknown mode: %s\n", argv[1]);
     }

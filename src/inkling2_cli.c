@@ -199,6 +199,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemm_pk16",           80, 48, 11, 17408, &k->k_block_fp8_gemm_pk16) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_shortlist_pk16",      80, 48, 13, 17920, &k->k_block_fp8_shortlist_pk16) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_3q_pk16",   128, 64, 16,  4608, &k->k_flash_attn_swa_gqa_3q_pk16) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_lut3_gemm_pk16",           80, 48, 13,  8448, &k->k_exl3_lut3_gemm_pk16) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_pk16_max.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_top8_pk16max",  80, 48, 13, 16384, &k->k_exl3_trellis_gemm_top8_pk16max) != 0) return -1;
@@ -300,11 +301,13 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_exl3_k3_repack_lut3_inplace.needs_tgid_y    = true;
     k->k_exl3_lut3_gemv_top8.needs_tgid_y            = true;
     k->k_exl3_lut3_gemm_grouped16_m.needs_tgid_y     = true;
+    k->k_exl3_lut3_gemm_pk16.needs_tgid_y            = true;
 
     return 0;
 }
 
 static void free_all_kernels(ik2_kernels_t *k) {
+    gfx_kernel_free(&k->k_exl3_lut3_gemm_pk16);
     gfx_kernel_free(&k->k_exl3_lut3_gemm_grouped16_m);
     gfx_kernel_free(&k->k_exl3_lut3_gemv_top8);
     gfx_kernel_free(&k->k_exl3_k3_repack_lut3_inplace);
@@ -2682,6 +2685,7 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_exl3_k3_repack_lut3_inplace.code_bo;
     resources[n_res++] = &kernels.k_exl3_lut3_gemv_top8.code_bo;
     resources[n_res++] = &kernels.k_exl3_lut3_gemm_grouped16_m.code_bo;
+    resources[n_res++] = &kernels.k_exl3_lut3_gemm_pk16.code_bo;
 
     /* Task 8B + Phase 2A: Lossless Decoupled Draft LM Head (D2 2.5-bpw 32K shortlist = 23.59 MiB) + Cached MASK Emb */
     gfx_bo_t d2_bo = {0};
