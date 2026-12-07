@@ -2391,6 +2391,139 @@ static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
     return rc;
 }
 
+static int run_rel_bias_test(gfx_device_t *dev, const char *aux_elf) {
+    gfx_kernel_t k_rb;
+    if (gfx_kernel_load_elf(dev, aux_elf, "l2clip_rel_bias_proj_m", 28, 48, 12, 0, &k_rb) != 0) {
+        return 1;
+    }
+    k_rb.needs_tgid_y = true;
+
+    struct {
+        const char *name;
+        uint32_t M;
+        uint32_t rel_len;
+        uint32_t pos0;
+        uint32_t flags;
+    } cases[4] = {
+        { "M=1  rel=64   flags=1",     1u,   64u,     0u, 1u },
+        { "M=13 rel=1024 flags=5",    13u, 1024u, 10000u, 5u },
+        { "M=8  rel=100  flags=0",     8u,  100u,    50u, 0u },
+        { "M=128 rel=1024 flags=1",  128u, 1024u,  1920u, 1u },
+    };
+
+    gfx_bo_t ib_bo;
+    if (gfx_bo_alloc(dev, 65536, false, &ib_bo) != 0) {
+        gfx_kernel_free(&k_rb);
+        return 1;
+    }
+
+    int rc = 0;
+    for (int ci = 0; ci < 4; ++ci) {
+        uint32_t M = cases[ci].M;
+        uint32_t rel_len = cases[ci].rel_len;
+        uint32_t pos0 = cases[ci].pos0;
+        uint32_t flags = cases[ci].flags;
+        size_t n_q = (size_t)M * 24u * 16u;
+        size_t n_out = (size_t)M * 24u * rel_len;
+
+        gfx_bo_t q_bo, sc_bo, pr_bo, out_bo;
+        if (gfx_bo_alloc(dev, n_q * sizeof(float), false, &q_bo) != 0 ||
+            gfx_bo_alloc(dev, 24u * 16u * sizeof(uint16_t), false, &sc_bo) != 0 ||
+            gfx_bo_alloc(dev, 16u * rel_len * sizeof(uint16_t), false, &pr_bo) != 0 ||
+            gfx_bo_alloc(dev, n_out * sizeof(float), false, &out_bo) != 0) {
+            rc = 1;
+            break;
+        }
+
+        float *q_cpu = (float *)q_bo.cpu_ptr;
+        uint16_t *sc_cpu = (uint16_t *)sc_bo.cpu_ptr;
+        uint16_t *pr_cpu = (uint16_t *)pr_bo.cpu_ptr;
+        memset(out_bo.cpu_ptr, 0, n_out * sizeof(float));
+
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t h = 0; h < 24u; ++h) {
+                float amp = (h & 1u) ? 0.55f : 3.2f; /* test both unclipped (<8) and clipped (>8) */
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    size_t idx = ((size_t)m * 24u + h) * 16u + k;
+                    q_cpu[idx] = amp * sinf((float)(idx * 17u + 3u) * 0.13f);
+                }
+            }
+        }
+        for (uint32_t i = 0; i < 24u * 16u; ++i) {
+            sc_cpu[i] = f32_to_bf16(0.8f + 0.6f * cosf((float)i * 0.19f));
+        }
+        for (uint32_t i = 0; i < 16u * rel_len; ++i) {
+            pr_cpu[i] = f32_to_bf16(0.25f * sinf((float)i * 0.071f) + 0.12f * cosf((float)i * 0.037f));
+        }
+
+        uint32_t ud[12] = {
+            (uint32_t)(q_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(q_bo.gpu_va >> 32),
+            (uint32_t)(sc_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(sc_bo.gpu_va >> 32),
+            (uint32_t)(pr_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(pr_bo.gpu_va >> 32),
+            (uint32_t)(out_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(out_bo.gpu_va >> 32),
+            M, rel_len, pos0, flags
+        };
+        uint32_t gx = (24u * M + 31u) / 32u;
+        uint32_t gy = (rel_len + 31u) / 32u;
+        gfx_bo_t *res[5] = { &k_rb.code_bo, &q_bo, &sc_bo, &pr_bo, &out_bo };
+        double ms = 0.0;
+        int r = 0;
+        for (int it = 0; it < (M >= 64u ? 2 : 1); ++it) {
+            pm4_ib_t ib;
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+            pm4_dispatch_kernel(&ib, &k_rb, gx, gy, 1, 128, 1, 1, ud, 12);
+            r = gfx_submit_and_wait(dev, &ib_bo, &ib, res, 5, &ms);
+            if (r != 0) break;
+        }
+
+        const float *out_cpu = (const float *)out_bo.cpu_ptr;
+        double max_abs = 0.0, sum_sq = 0.0, ref_sq = 0.0;
+        for (uint32_t m = 0; m < M; ++m) {
+            double log_sc = 1.0;
+            if (flags & 4u) {
+                double ratio = (double)(pos0 + m + 1u) / 8192.0;
+                if (ratio < 1.0) ratio = 1.0;
+                log_sc = 1.0 + 0.1 * log(ratio);
+            }
+            for (uint32_t h = 0; h < 24u; ++h) {
+                double qv[16], ss = 0.0;
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    double v = (double)q_cpu[((size_t)m * 24u + h) * 16u + k];
+                    if (flags & 1u) v *= (double)bf16_to_f32(sc_cpu[h * 16u + k]);
+                    qv[k] = v;
+                    ss += v * v;
+                }
+                double clip = 8.0 / (sqrt(ss) + 1e-6);
+                if (clip > 1.0) clip = 1.0;
+                double mult = clip * log_sc;
+                for (uint32_t k = 0; k < 16u; ++k) qv[k] *= mult;
+                const float *oh = out_cpu + ((size_t)m * 24u + h) * rel_len;
+                for (uint32_t d = 0; d < rel_len; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < 16u; ++k) {
+                        acc += qv[k] * (double)bf16_to_f32(pr_cpu[(size_t)k * rel_len + d]);
+                    }
+                    double err = fabs((double)oh[d] - acc);
+                    if (err > max_abs) max_abs = err;
+                    sum_sq += err * err;
+                    ref_sq += acc * acc;
+                }
+            }
+        }
+        double rel_rms = (ref_sq > 0.0) ? sqrt(sum_sq / ref_sq) : 0.0;
+        int pass = (r == 0 && max_abs < 1e-4 && rel_rms < 1e-5);
+        if (!pass) rc = 1;
+        printf("[rel_bias] %-24s | %.3f ms | max_abs=%.4g rel_rms=%.4g [%s]\n",
+               cases[ci].name, ms, max_abs, rel_rms, pass ? "PASS" : "FAIL");
+
+        gfx_bo_free(&out_bo); gfx_bo_free(&pr_bo); gfx_bo_free(&sc_bo); gfx_bo_free(&q_bo);
+    }
+
+    gfx_bo_free(&ib_bo);
+    gfx_kernel_free(&k_rb);
+    return rc;
+}
+
 
 int main(int argc, char **argv) {
     if (argc < 3) {
@@ -2440,6 +2573,8 @@ int main(int argc, char **argv) {
         rc = run_prefill_unit(&dev, argv[2], argv[3]);
     } else if (strcmp(argv[1], "attn_rel") == 0) {
         rc = run_attn_rel_test(&dev, argv[2]);
+    } else if (strcmp(argv[1], "rel_bias") == 0) {
+        rc = run_rel_bias_test(&dev, argv[2]);
     } else {
         fprintf(stderr, "Unknown mode: %s\n", argv[1]);
     }

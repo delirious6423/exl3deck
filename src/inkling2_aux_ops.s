@@ -5647,8 +5647,13 @@ qwen3_qknorm_rope_f16_m:
 
 ; ============================================================================
 ; 30. l2clip_rel_bias_proj_m
-;     P1 Micro-Fusion: Fuses l2_clip_logscale_m(R, D=16, thresh=8.0) directly
-;     into rel_bias_proj_m! Eliminates 48 dispatches + 48 barriers per token!
+;     4-Wave 8-Row/Wave Ping-Pong Fused L2Clip(8.0) + LogScale + RelBias Proj:
+;       - 4 waves/WG (block=128) x 8 rows/wave = 32 rows (mh0..mh0+31) x 32 cols/WG!
+;       - 32x fewer WGs (3,072 vs 98,304 @ M=128), 8x weight reuse in registers +
+;         4x L1D reuse across WG = 32x total reuse of 32 KB BF16[16, 1024] proj!
+;       - Ping-pong 4x4 VMEM overlap (zero mid-loop vmcnt(0) stalls!), 1x div &
+;         log_scale per 8 rows (24*M is always a multiple of 8).
+;       - Keeps EXACT grid_y = (rel_len + 31) / 32 (Retained-IB compatible!).
 ;
 ;     User SGPRs (12):
 ;       s[0:1] = rel_q_ptr  (FP32[M, 24, 16], read-only!)
@@ -5659,121 +5664,175 @@ qwen3_qknorm_rope_f16_m:
 ;       s9     = rel_extent (1024)
 ;       s10    = pos0       (starting position for m=0)
 ;       s11    = flags      (1=has_scale, 4=log_scale)
-;     System SGPRs: s12 = tgid_x (flat mh = m*24 + h), s13 = tgid_y (d_tile 0..31)
+;     System SGPRs: s12 = tgid_x (0..(24*M+31)/32 - 1), s13 = tgid_y (d_tile 0..31)
 ;     Launch: vgprs=28, sgprs=48, user_sgprs=12, lds_bytes=0, needs_tgid_y=true,
-;             grid=(24 * M, (rel_extent + 31) / 32, 1), block=(32, 1, 1)
+;             grid=((24 * M + 31) / 32, (rel_extent + 31) / 32, 1), block=(128, 1, 1)
 ; ============================================================================
+.macro CRB_COMPUTE4 vbase, k0
+    .irp kk, 0,1,2,3
+        v_lshlrev_b32   v[\vbase+\kk], 16, v[\vbase+\kk]
+        .irp r, 0,1,2,3,4,5,6,7
+            v_readlane_b32 s[16+\r], v[20+\r], (\k0 + \kk)
+        .endr
+        .irp r, 0,1,2,3,4,5,6,7
+            v_fma_f32   v[12+\r], s[16+\r], v[\vbase+\kk], v[12+\r]
+        .endr
+    .endr
+.endm
+
 .globl l2clip_rel_bias_proj_m
 .p2align 8
 .type l2clip_rel_bias_proj_m,@function
 
 l2clip_rel_bias_proj_m:
+    ; Split thread id (0..127) -> wave_id (s34 in 0..3) & lane (v0 in 0..31)
+    v_lshrrev_b32   v2, 5, v0
+    v_readfirstlane_b32 s34, v2
+    v_and_b32       v0, 31, v0
+
+    ; mh_base = (tgid_x * 4 + wave_id) * 8; since 24*M is a multiple of 8, all 8 rows share token m!
+    s_lshl_b32      s32, s12, 2
+    s_add_u32       s32, s32, s34
+    s_lshl_b32      s32, s32, 3                 ; mh_base
+    s_mul_i32       s33, s8, 24                 ; total_mh = 24 * M
+    s_cmp_lt_u32    s32, s33
+    s_cbranch_scc0  .Lcrb_exit
+
+    ; Decompose mh_base -> m (s34), h0 (s35 in {0, 8, 16})
+    s_cmp_le_u32    s8, 1
+    s_cbranch_scc0  .Lcrb_div
+    s_mov_b32       s34, 0
+    s_mov_b32       s35, s32
+    s_branch        .Lcrb_dec
+.Lcrb_div:
+    s_mov_b32       s36, 24
+    AUX_DIV_U32     s34, s32, s36, s37, v2, v3, crb_div
+    s_mul_i32       s37, s34, 24
+    s_sub_u32       s35, s32, s37
+.Lcrb_dec:
+
+    ; Compute shared log_scale (s36) once for all 8 rows of token m
+    s_mov_b32       s36, 0x3F800000             ; 1.0f
+    s_bitcmp1_b32   s11, 2
+    s_cbranch_scc0  .Lcrb_nolog
+    s_add_u32       s37, s10, s34
+    s_add_u32       s37, s37, 1
+    v_cvt_f32_u32   v2, s37
+    v_mul_f32       v2, 0x39000000, v2          ; * (1 / 8192)
+    v_max_f32       v2, 1.0, v2
+    v_log_f32       v2, v2
+    v_mul_f32       v2, 0x3F317218, v2          ; * ln(2)
+    v_fma_f32       v2, 0x3DCCCCCD, v2, 1.0     ; 1.0 + 0.1 * ln(...)
+    v_readfirstlane_b32 s36, v2
+.Lcrb_nolog:
+
+    ; Step 1: Load 8 rows of rel_q[mh_base+0..7, 0..15] into v[20:27] (+ scale into v[12:19])
+    .irp r, 0,1,2,3,4,5,6,7
+        v_mov_b32   v[20+\r], 0
+    .endr
+    s_lshl_b32      s37, s32, 6                 ; mh_base * 64 B
+    s_add_u32       s0, s0, s37
+    s_addc_u32      s1, s1, 0
+    s_lshl_b32      s37, s35, 5                 ; h0 * 32 B
+    s_add_u32       s2, s2, s37
+    s_addc_u32      s3, s3, 0
+
+    v_cmp_gt_u32    vcc_lo, 16, v0
+    s_and_saveexec_b32 s37, vcc_lo
+    v_lshlrev_b32   v2, 2, v0                   ; lane * 4 B
+    .irp r, 0,1,2,3,4,5,6,7
+        global_load_dword v[20+\r], v2, s[0:1] offset:(\r * 64)
+    .endr
+    s_bitcmp1_b32   s11, 0
+    s_cbranch_scc0  .Lcrb_ns
+    v_lshlrev_b32   v3, 1, v0                   ; lane * 2 B
+    .irp r, 0,1,2,3,4,5,6,7
+        global_load_ushort v[12+\r], v3, s[2:3] offset:(\r * 32)
+    .endr
+    s_waitcnt       vmcnt(0)
+    .irp r, 0,1,2,3,4,5,6,7
+        v_lshlrev_b32 v[12+\r], 16, v[12+\r]
+        v_mul_f32     v[20+\r], v[20+\r], v[12+\r]
+    .endr
+    s_branch        .Lcrb_sq
+.Lcrb_ns:
+    s_waitcnt       vmcnt(0)
+.Lcrb_sq:
+    s_or_b32        exec_lo, exec_lo, s37
+
+    ; L2Clip(8.0) * log_sc for all 8 rows in parallel (lanes 16..31 hold 0.0f)
+    .irp r, 0,1,2,3,4,5,6,7
+        v_mul_f32       v2, v[20+\r], v[20+\r]
+        AUX_WAVE32_SUM  v2, v3
+        v_sqrt_f32      v2, v2
+        v_add_f32       v2, 0x358637BD, v2      ; + 1e-6
+        v_rcp_f32       v2, v2
+        v_mul_f32       v2, 0x41000000, v2      ; 8.0 / (norm + 1e-6)
+        v_min_f32       v2, 1.0, v2
+        v_mul_f32       v2, s36, v2             ; * log_sc
+        v_mul_f32       v[20+\r], v[20+\r], v2
+    .endr
+
+    ; Step 2: Mask to active distance cols d = tgid_y * 32 + lane < rel_extent
     s_lshl_b32      s14, s13, 5                 ; d_base = tgid_y * 32
     v_add_nc_u32    v1, s14, v0                 ; dist d
     v_cmp_lt_u32    vcc_lo, v1, s9
     s_and_saveexec_b32 s15, vcc_lo
     s_cbranch_execz .Lcrb_exit
 
-    ; Decompose flat mh (s12) -> m = mh / 24 (s32), h = mh % 24 (s33)
-    s_cmp_le_u32    s8, 1
-    s_cbranch_scc0  .Lcrb_div
-    s_mov_b32       s32, 0
-    s_mov_b32       s33, s12
-    s_branch        .Lcrb_dec
-.Lcrb_div:
-    s_mov_b32       s34, 24
-    AUX_DIV_U32     s32, s12, s34, s35, v2, v3, crb_div
-    s_mul_i32       s35, s32, 24
-    s_sub_u32       s33, s12, s35
-.Lcrb_dec:
-
-    ; Lanes 0..15 load rel_q[mh, 0..15] + optional BF16 scale[h, 0..15], apply L2Clip(8.0) + LogScale!
-    s_lshl_b32      s34, s12, 6                 ; mh * 64 B
-    s_add_u32       s0, s0, s34
-    s_addc_u32      s1, s1, 0
-    s_lshl_b32      s34, s33, 5                 ; h * 16 * 2 B = h * 32 B
-    s_add_u32       s2, s2, s34
-    s_addc_u32      s3, s3, 0
-
-    v_mov_b32       v4, 0
-    v_cmp_gt_u32    vcc_lo, 16, v0
-    s_and_saveexec_b32 s35, vcc_lo
-    v_lshlrev_b32   v2, 2, v0
-    global_load_dword v4, v2, s[0:1]
-    s_bitcmp1_b32   s11, 0
-    s_cbranch_scc0  .Lcrb_ns
-    v_lshlrev_b32   v3, 1, v0
-    global_load_ushort v5, v3, s[2:3]
-    s_waitcnt       vmcnt(0)
-    v_lshlrev_b32   v5, 16, v5
-    v_mul_f32       v4, v4, v5
-    s_branch        .Lcrb_sq
-.Lcrb_ns:
-    s_waitcnt       vmcnt(0)
-.Lcrb_sq:
-    s_or_b32        exec_lo, exec_lo, s35
-
-    ; Sum squares over lanes 0..15 (lanes 16..31 have v4=0)
-    v_mul_f32       v5, v4, v4
-    AUX_WAVE32_SUM  v5, v6
-    v_sqrt_f32      v5, v5
-    v_add_f32       v5, 0x358637BD, v5          ; + 1e-6
-    v_rcp_f32       v5, v5
-    v_mul_f32       v5, 0x41000000, v5          ; 8.0 / (norm + 1e-6)
-    v_min_f32       v5, 1.0, v5
-
-    s_bitcmp1_b32   s11, 2                      ; log_scale?
-    s_cbranch_scc0  .Lcrb_apply
-    s_add_u32       s34, s10, s32
-    s_add_u32       s34, s34, 1
-    v_cvt_f32_u32   v6, s34
-    v_mul_f32       v6, 0x39000000, v6
-    v_max_f32       v6, 1.0, v6
-    v_log_f32       v6, v6
-    v_mul_f32       v6, 0x3F317218, v6
-    v_fma_f32       v6, 0x3DCCCCCD, v6, 1.0
-    v_mul_f32       v5, v5, v6
-.Lcrb_apply:
-    v_mul_f32       v4, v4, v5                  ; clipped rel_q[mh, lane] in lanes 0..15!
-
-    ; Broadcast lanes 0..15 -> s[16:31] via v_readlane_b32!
-    .irp k, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        v_readlane_b32 s[16+\k], v4, \k
+    .irp r, 0,1,2,3,4,5,6,7
+        v_mov_b32   v[12+\r], 0
     .endr
 
-    ; Exact 2-wait 8-wide rel_bias projection
-    s_lshl_b32      s34, s9, 1                  ; row stride BF16[16, rel_extent] = 2048 B
+    ; Ping-pong 4x4 BF16 projection across 8 rows (ZERO mid-loop vmcnt(0) stalls!)
+    s_lshl_b32      s38, s9, 1                  ; proj row stride = rel_extent * 2 B
     v_lshlrev_b32   v2, 1, v1                   ; d * 2 B
-    v_mov_b32       v4, 0
 
-    .irp k, 0,1,2,3,4,5,6,7
-        global_load_ushort v[5+\k], v2, s[4:5]
-        v_add_nc_u32 v2, s34, v2
+    .irp kk, 0,1,2,3
+        global_load_ushort v[4+\kk], v2, s[4:5]
+        v_add_nc_u32 v2, s38, v2
     .endr
-    s_waitcnt       vmcnt(0)
-    .irp k, 0,1,2,3,4,5,6,7
-        v_lshlrev_b32   v[5+\k], 16, v[5+\k]
-        v_fma_f32       v4, s[16+\k], v[5+\k], v4
+    .irp kk, 0,1,2,3
+        global_load_ushort v[8+\kk], v2, s[4:5]
+        v_add_nc_u32 v2, s38, v2
     .endr
+    s_waitcnt       vmcnt(4)
+    CRB_COMPUTE4    4, 0
 
-    .irp k, 0,1,2,3,4,5,6,7
-        global_load_ushort v[5+\k], v2, s[4:5]
-        .if \k < 7
-            v_add_nc_u32 v2, s34, v2
+    .irp kk, 0,1,2,3
+        global_load_ushort v[4+\kk], v2, s[4:5]
+        v_add_nc_u32 v2, s38, v2
+    .endr
+    s_waitcnt       vmcnt(4)
+    CRB_COMPUTE4    8, 4
+
+    .irp kk, 0,1,2,3
+        global_load_ushort v[8+\kk], v2, s[4:5]
+        .if \kk < 3
+            v_add_nc_u32 v2, s38, v2
         .endif
     .endr
-    s_waitcnt       vmcnt(0)
-    .irp k, 0,1,2,3,4,5,6,7
-        v_lshlrev_b32   v[5+\k], 16, v[5+\k]
-        v_fma_f32       v4, s[24+\k], v[5+\k], v4
-    .endr
+    s_waitcnt       vmcnt(4)
+    CRB_COMPUTE4    4, 8
 
-    s_mul_i32       s35, s12, s9
-    s_lshl_b32      s35, s35, 2
-    s_add_u32       s6, s6, s35
-    s_addc_u32      s7, s7, 0
-    v_lshlrev_b32   v2, 2, v1
-    global_store_dword v2, v4, s[6:7]
+    s_waitcnt       vmcnt(0)
+    CRB_COMPUTE4    8, 12
+
+    ; Step 3: Coalesced store of all 8 rows to out[(mh_base + 0..7) * rel_extent + d]
+    s_mul_i32       s36, s32, s9
+    s_mul_hi_u32    s37, s32, s9
+    s_lshl_b64      s[36:37], s[36:37], 2       ; mh_base * rel_extent * 4 B (64-bit safe)
+    s_add_u32       s6, s6, s36
+    s_addc_u32      s7, s7, s37
+    s_lshl_b32      s39, s9, 2                  ; row stride = rel_extent * 4 B
+    v_lshlrev_b32   v2, 2, v1                   ; d * 4 B
+    .irp r, 0,1,2,3,4,5,6,7
+        global_store_dword v2, v[12+\r], s[6:7]
+        .if \r < 7
+            s_add_u32  s6, s6, s39
+            s_addc_u32 s7, s7, 0
+        .endif
+    .endr
 
 .Lcrb_exit:
     s_endpgm
@@ -5874,44 +5933,52 @@ sconv4_static_res_m:
 ;   All 8 waves cooperate on KV load/decode + barriers; active waves compute 4 pairs (b=0,2,4,6)
 ;   using conflict-free ds_read_b64 + v_perm_b32 + v_dot2_f32_f16 + overlapped rel_bias!
 ; ============================================================================
-.macro FAR3Q_COOP8_TILE s_wid, s_active, s_tblk, s_slot_blk, s_pos_m, s_b, s_perm_lo, s_perm_hi, lbl
-    ; 1. Cooperative Bc=8 load: wave w loads KV token (t_blk + w) at slot (t_slot_blk + w) % max_seq
+.macro FAR3Q_COOP8_PREFETCH s_wid, s_slot_blk
+    s_add_u32       s38, \s_slot_blk, \s_wid
+    s_sub_u32       s39, s38, s24
+    s_cmp_ge_u32    s38, s24
+    s_cselect_b32   s38, s39, s38
+    s_lshl_b32      s39, s38, 7
+    v_lshlrev_b32   v38, 2, v0
+    v_add_nc_u32    v38, s39, v38
+    global_load_dword v1,  v38, s[2:3]          ; prefetch K[w] into v1
+    global_load_dword v39, v38, s[4:5]          ; prefetch V[w] into v39
+.endm
+
+.macro FAR3Q_COOP8_TILE s_wid, s_active, s_tblk, s_tend, s_slot_blk, s_pos_m, s_b, s_perm_lo, s_perm_hi, lbl
+    ; 1. Issue current tile's (k_sc[w], v_sc[w]) SMEM load + wait for already-prefetched (v1=K[w], v39=V[w])!
     s_add_u32       s38, \s_slot_blk, \s_wid
     s_sub_u32       s39, s38, s24
     s_cmp_ge_u32    s38, s24
     s_cselect_b32   s38, s39, s38               ; slot_w in [0, max_seq)
-    s_lshl_b32      s39, s38, 7                 ; slot_w * 128 B
-    v_add_nc_u32    v38, s39, v1
-    global_load_dword v2, v38, s[2:3]           ; K[w]
-    global_load_dword v3, v38, s[4:5]           ; V[w]
     s_lshl_b32      s39, s38, 3                 ; slot_w * 8 B
-    s_load_dwordx2  s[44:45], s[6:7], s39       ; (k_sc[w], v_sc[w])
-    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    s_load_dwordx2  s[44:45], s[6:7], s39       ; (k_sc[w], v_sc[w]) — overlapped with LUT decode!
+    s_waitcnt       vmcnt(0)                    ; 0-cycle hit on tiles 1..N (overlapped behind prev tile!)
 
-    ; Decode 4 K FP8 bytes -> v[24:27] and 4 V FP8 bytes -> v[28:31] via LDS[0..1023]
-    v_and_b32       v24, 0xFF, v2
+    ; Decode 4 K FP8 bytes (v1) -> v[24:27] and 4 V FP8 bytes (v39) -> v[28:31] via LDS[0..1023]
+    v_and_b32       v24, 0xFF, v1
     v_lshlrev_b32   v24, 2, v24
     ds_read_b32     v24, v24
-    v_lshrrev_b32   v25, 6, v2
+    v_lshrrev_b32   v25, 6, v1
     v_and_b32       v25, 0x3FC, v25
     ds_read_b32     v25, v25
-    v_lshrrev_b32   v26, 14, v2
+    v_lshrrev_b32   v26, 14, v1
     v_and_b32       v26, 0x3FC, v26
     ds_read_b32     v26, v26
-    v_lshrrev_b32   v27, 22, v2
+    v_lshrrev_b32   v27, 22, v1
     v_and_b32       v27, 0x3FC, v27
     ds_read_b32     v27, v27
 
-    v_and_b32       v28, 0xFF, v3
+    v_and_b32       v28, 0xFF, v39
     v_lshlrev_b32   v28, 2, v28
     ds_read_b32     v28, v28
-    v_lshrrev_b32   v29, 6, v3
+    v_lshrrev_b32   v29, 6, v39
     v_and_b32       v29, 0x3FC, v29
     ds_read_b32     v29, v29
-    v_lshrrev_b32   v30, 14, v3
+    v_lshrrev_b32   v30, 14, v39
     v_and_b32       v30, 0x3FC, v30
     ds_read_b32     v30, v30
-    v_lshrrev_b32   v31, 22, v3
+    v_lshrrev_b32   v31, 22, v39
     v_and_b32       v31, 0x3FC, v31
     ds_read_b32     v31, v31
 
@@ -5938,6 +6005,25 @@ sconv4_static_res_m:
     s_mov_b32       exec_lo, s38
     s_waitcnt       lgkmcnt(0)
     s_barrier
+
+    ; 1b. Software-pipelined VMEM prefetch of NEXT 8-token tile into (v1, v39) BEFORE compute!
+    s_add_u32       s38, \s_tblk, 16
+    s_cmp_le_u32    s38, \s_tend
+    s_cbranch_scc0  .Lcoop8_nopf_\lbl
+    s_add_u32       s38, \s_slot_blk, 8
+    s_sub_u32       s39, s38, s24
+    s_cmp_ge_u32    s38, s24
+    s_cselect_b32   s38, s39, s38               ; next_slot_blk in [0, max_seq)
+    s_add_u32       s38, s38, \s_wid
+    s_sub_u32       s39, s38, s24
+    s_cmp_ge_u32    s38, s24
+    s_cselect_b32   s38, s39, s38               ; next_slot_w in [0, max_seq)
+    s_lshl_b32      s39, s38, 7
+    v_lshlrev_b32   v38, 2, v0
+    v_add_nc_u32    v38, s39, v38
+    global_load_dword v1,  v38, s[2:3]          ; overlapped next K[w]
+    global_load_dword v39, v38, s[4:5]          ; overlapped next V[w]
+.Lcoop8_nopf_\lbl:
 
     ; 2. Active waves consume all 4 pairs (b = 0, 2, 4, 6) from conflict-free LDS
     s_cmp_eq_u32    \s_active, 0
@@ -6223,9 +6309,10 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_cbranch_scc0  .Lftsk_post_coop
 
     AUX_MOD_U32     s74, s73, s24, s38, v35, v36, ftsk_cslot
+    FAR3Q_COOP8_PREFETCH s69, s74
     s_setprio       1
 .Lftsk_coop_loop:
-    FAR3Q_COOP8_TILE s69, s70, s73, s74, s67, s75, s76, s77, tsk8
+    FAR3Q_COOP8_TILE s69, s70, s73, s79, s74, s67, s75, s76, s77, tsk8
     s_add_u32       s73, s73, 8
     s_add_u32       s74, s74, 8
     s_sub_u32       s38, s74, s24
@@ -6234,6 +6321,7 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_add_u32       s38, s73, 8
     s_cmp_le_u32    s38, s79
     s_cbranch_scc1  .Lftsk_coop_loop
+    v_lshlrev_b32   v1, 2, v0                   ; restore v1 = lane * 4 B for fringes!
 
 .Lftsk_post_coop:
     ; No more WG barriers below! Inactive waves (m >= M) exit immediately.
@@ -6550,9 +6638,10 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_cbranch_scc0  .Lfpf_post_coop
 
     AUX_MOD_U32     s65, s64, s24, s38, v35, v36, fpf_cslot
+    FAR3Q_COOP8_PREFETCH s60, s65
     s_setprio       1
 .Lfpf_coop_loop:
-    FAR3Q_COOP8_TILE s60, s61, s64, s65, s36, s67, s68, s69, pf8
+    FAR3Q_COOP8_TILE s60, s61, s64, s63, s65, s36, s67, s68, s69, pf8
     s_add_u32       s64, s64, 8
     s_add_u32       s65, s65, 8
     s_sub_u32       s38, s65, s24
@@ -6561,6 +6650,7 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_add_u32       s38, s64, 8
     s_cmp_le_u32    s38, s63
     s_cbranch_scc1  .Lfpf_coop_loop
+    v_lshlrev_b32   v1, 2, v0                   ; restore v1 = lane * 4 B for fringes!
 
 .Lfpf_post_coop:
     ; No more WG barriers below! Inactive waves (m >= M) exit immediately.

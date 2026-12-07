@@ -524,9 +524,11 @@ static inline void pm4_emit(pm4_ib_t *ib, uint32_t v) {
     }
 }
 
+static pm4_profiler_t *g_active_prof = NULL;
+
 int pm4_profiler_init(gfx_device_t *dev, pm4_profiler_t *prof, uint32_t max_events) {
     memset(prof, 0, sizeof(*prof));
-    if (max_events == 0) max_events = 16384u;
+    if (max_events < 65536u) max_events = 65536u;
     int r = gfx_bo_alloc(dev, (size_t)max_events * sizeof(uint64_t), false, &prof->ts_bo);
     if (r) return r;
     memset(prof->ts_bo.cpu_ptr, 0, (size_t)max_events * sizeof(uint64_t));
@@ -543,11 +545,13 @@ int pm4_profiler_init(gfx_device_t *dev, pm4_profiler_t *prof, uint32_t max_even
     prof->num_events = 0;
     prof->counter_freq_khz = dev->gpu_counter_freq_khz ? dev->gpu_counter_freq_khz : 25000u;
     prof->enabled = true;
+    g_active_prof = prof;
     return 0;
 }
 
 void pm4_profiler_free(pm4_profiler_t *prof) {
     if (!prof) return;
+    if (g_active_prof == prof) g_active_prof = NULL;
     free(prof->ev_types);
     free(prof->ev_tags);
     gfx_bo_free(&prof->ts_bo);
@@ -584,6 +588,12 @@ void pm4_ib_attach_profiler(pm4_ib_t *ib, pm4_profiler_t *prof) {
     if (prof && prof->enabled && ib->count == 0) {
         pm4_profiler_record(ib, PM4_PROF_EV_IB_START, "ib_start");
     }
+}
+
+void pm4_ib_attach_active_profiler(pm4_ib_t *ib) {
+    if (!ib || ib->prof || !g_active_prof || !g_active_prof->enabled) return;
+    if (ib->count == 0) pm4_profiler_reset(g_active_prof);
+    pm4_ib_attach_profiler(ib, g_active_prof);
 }
 
 #define PM4_PROF_MAX_KERNELS 192
@@ -900,7 +910,7 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         tail[6] = 0x00000000u;
         tail[7] = 0x00000000u;
         tail[8] = 0x0000000Au;
-        tail[9] = 0x0000C3F1u;
+        tail[9] = 0x0000C3F0u; /* drop GLI_INV (bit 0) to keep SQ I$ warm; keep GL2_WB|GL2_INV for GTT CPU writes */
         submit_count = ib->count + 10u;
     }
 

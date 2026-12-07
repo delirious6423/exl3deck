@@ -66,6 +66,9 @@ void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib) {
 void pm4_cs_partial_flush_vmem(pm4_ib_t *ib) {
     pm4_cs_partial_flush_and_acquire(ib);
 }
+void pm4_ib_attach_active_profiler(pm4_ib_t *ib) {
+    (void)ib;
+}
 
 int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out) {
     (void)dev; (void)size; (void)executable; (void)out;

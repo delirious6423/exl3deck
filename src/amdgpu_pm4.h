@@ -169,6 +169,7 @@ int  pm4_profiler_init(gfx_device_t *dev, pm4_profiler_t *prof, uint32_t max_eve
 void pm4_profiler_free(pm4_profiler_t *prof);
 void pm4_profiler_reset(pm4_profiler_t *prof);
 void pm4_ib_attach_profiler(pm4_ib_t *ib, pm4_profiler_t *prof);
+void pm4_ib_attach_active_profiler(pm4_ib_t *ib);
 void pm4_emit_timestamp(pm4_ib_t *ib, uint64_t dst_gpu_va);
 void pm4_profiler_record(pm4_ib_t *ib, uint8_t ev_type, const char *tag);
 void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label);

@@ -1068,7 +1068,8 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                     (uint32_t)(rt->rel_bias_buf_va & 0xFFFFFFFFu),      (uint32_t)(rt->rel_bias_buf_va >> 32),
                     1u, 1024u, seq_pos, (lw->rel_l2_clip_scale_va ? 1u : 0u) | full_flag
                 };
-                pm4_dispatch_kernel_nobarrier(ib, &k->k_l2clip_rel_bias_proj_m, IK2_Q_HEADS, rel_gy, 1, 32, 1, 1, ud_rb, 12);
+                pm4_dispatch_kernel_nobarrier(ib, &k->k_l2clip_rel_bias_proj_m,
+                                              (IK2_Q_HEADS + 31u) / 32u, rel_gy, 1, 128, 1, 1, ud_rb, 12);
                 if (rec) {
                     rec->has_rel[vlayer]     = 1u;
                     rec->used_fused_rel      = true;
@@ -1971,6 +1972,7 @@ int ik2_emit_full_token_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
     if (max_vlayers == 0 || max_vlayers > IK2_NUM_VIRT_LAYERS) {
         max_vlayers = IK2_NUM_VIRT_LAYERS;
     }
+    pm4_ib_attach_active_profiler(ib);
     if (ik2_emit_embed(ib, k, rt, token_id) != 0) return -ENOSPC;
     for (uint32_t vl = 0; vl < max_vlayers; ++vl) {
         if (ik2_emit_layer_pre_moe(ib, k, rt, vl, seq_pos) != 0) return -ENOSPC;
@@ -3104,6 +3106,7 @@ int ik2_emit_spec_verify_m(pm4_ib_t *ib, const ik2_kernels_t *k,
     if (max_vlayers == 0 || max_vlayers > IK2_NUM_VIRT_LAYERS) {
         max_vlayers = IK2_NUM_VIRT_LAYERS;
     }
+    pm4_ib_attach_active_profiler(ib);
 
     /* 1. Batched EXL3 K=4 Embedding Lookup for all M draft tokens */
     for (uint32_t m = 0; m < M; ++m) {
@@ -3414,6 +3417,7 @@ int ik2_emit_spec_verify_m(pm4_ib_t *ib, const ik2_kernels_t *k,
 int ik2_emit_tree_embed_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                           const ik2_runtime_t *rt, const uint32_t *token_ids, uint32_t M) {
     if (M == 0u || M > 512u) return -EINVAL;
+    pm4_ib_attach_active_profiler(ib);
     for (uint32_t m = 0; m < M; ++m) {
         uint32_t tid = (token_ids[m] < rt->vocab_size && rt->vocab_size > 0) ? token_ids[m] : 0u;
         uint64_t dst_va = rt->x_act_va + (uint64_t)m * (uint64_t)IK2_HIDDEN_DIM * sizeof(float);
@@ -3452,6 +3456,7 @@ int ik2_emit_tree_pre_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                             uint64_t sconv_save_vl_va) {
     if (M == 0u || M > 512u || !rt->attn_rel_extra_cpu) return -EINVAL;
     if (M > 16u && tree_mask_va != 0ull) return -EINVAL;
+    if (vlayer == 0u) pm4_ib_attach_active_profiler(ib);
     uint32_t pl = 0, pass = 0;
     ik2_virt_to_phys(vlayer, &pl, &pass);
     const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
@@ -3726,7 +3731,8 @@ int ik2_emit_tree_pre_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(rt->rel_bias_buf_va & 0xFFFFFFFFu),      (uint32_t)(rt->rel_bias_buf_va >> 32),
                 M, 1024u, seq_pos, (lw->rel_l2_clip_scale_va ? 1u : 0u) | full_flag
             };
-            pm4_dispatch_kernel_nobarrier(ib, &k->k_l2clip_rel_bias_proj_m, IK2_Q_HEADS * M, rel_gy, 1, 32, 1, 1, ud_rb, 12);
+            pm4_dispatch_kernel_nobarrier(ib, &k->k_l2clip_rel_bias_proj_m,
+                                          (IK2_Q_HEADS * M + 31u) / 32u, rel_gy, 1, 128, 1, 1, ud_rb, 12);
         } else {
             if (lw->is_full_attn && tree_depth_cpu) {
                 for (uint32_t m = 0; m < M; ++m) {
