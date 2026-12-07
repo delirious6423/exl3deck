@@ -199,7 +199,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
 
     snprintf(p, sizeof(p), "%s/inkling2_pk16_max.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_top8_pk16max",  80, 48, 13, 16384, &k->k_exl3_trellis_gemm_top8_pk16max) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "block_fp8_gemm_pk16max",          80, 48, 11, 17408, &k->k_block_fp8_gemm_pk16max) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "block_fp8_gemm_pk16max",          80, 48, 11, 16384, &k->k_block_fp8_gemm_pk16max) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_shortlist_pk16max",     80, 48, 13, 17920, &k->k_block_fp8_shortlist_pk16max) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_3q_pk16max",  128, 64, 16,  9216, &k->k_flash_attn_swa_gqa_3q_pk16max) != 0) return -1;
 
@@ -1766,9 +1766,19 @@ int main(int argc, char **argv) {
         printf("[inkling2] Note: %s not found; skipping prompt tokenization.\n", tok_path);
     }
 
-    /* Exact 5:1 SWA (1024 + 64 spec/prefill headroom) / Full (max_ctx) KV cache sizing -> only 0.60 GiB at 32K ctx! */
+    /* Exact 5:1 SWA (1024 + exact chunk/spec headroom) / Full (max_ctx) KV cache sizing */
     bool want_batched_prefill = (hybrid_resident && n_prompt > 1 && !bench_32k && !bench_spec_32k);
-    uint32_t swa_pad = (spec_decode || spec_tree || spec_adaptive || want_batched_prefill) ? 64u : 0u;
+    uint32_t prefill_chunk_target = 1u;
+    if (want_batched_prefill && n_prompt >= 2) {
+        prefill_chunk_target = (n_prompt >= 512) ? 512u
+                             : ((n_prompt >= 256) ? 256u
+                             : ((n_prompt >= 128) ? 128u
+                             : ((n_prompt >= 64) ? 64u
+                             : ((n_prompt >= 32) ? 32u
+                             : ((n_prompt >= 16) ? 16u : (uint32_t)n_prompt)))));
+    }
+    uint32_t swa_pad = (spec_decode || spec_tree || spec_adaptive) ? 64u : 0u;
+    if (want_batched_prefill && prefill_chunk_target > swa_pad) swa_pad = prefill_chunk_target;
     uint32_t swa_cap = (cfg.max_ctx <= IK2_SWA_WINDOW) ? cfg.max_ctx : (IK2_SWA_WINDOW + swa_pad);
     size_t kv_swa_layer  = align256((size_t)IK2_KV_HEADS * (size_t)swa_cap * 128u) * 2u +
                            align256((size_t)IK2_KV_HEADS * (size_t)swa_cap * 2u * sizeof(float));
@@ -1912,9 +1922,15 @@ int main(int argc, char **argv) {
     uint32_t M_spec = (bench_spec_32k || spec_decode)
                           ? ((spec_m >= 1u && spec_m <= IK2_SPEC_MAX_M) ? spec_m : 8u)
                           : 1u;
+    bool all_shared_gu = (kernels.k_rmsnorm_bf16w_h128_f32_m.code_bo.bo_handle != NULL);
+    for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS && all_shared_gu; ++pl) {
+        if (!rt.phys_layers[pl].has_shared_gu_suh || !rt.phys_layers[pl].shared_gu_suh_va) all_shared_gu = false;
+    }
+    bool shrink_x_rot = (all_shared_gu && !bench_spec_32k);
     uint32_t M_alloc = M_spec;
     if (want_batched_prefill && n_prompt >= 2) {
-        uint32_t pm = (n_prompt >= 128) ? 128u : ((n_prompt >= 64) ? 64u : ((n_prompt >= 32) ? 32u : ((n_prompt >= 16) ? 16u : (uint32_t)n_prompt)));
+        uint32_t pm = prefill_chunk_target;
+        if (!shrink_x_rot && pm > 128u) pm = 128u;
         if (M_alloc < pm) M_alloc = pm;
     }
     uint32_t vocab_sz = rt.vocab_size ? rt.vocab_size : 201024u;
@@ -1923,15 +1939,42 @@ int main(int argc, char **argv) {
     size_t off_x_act       = scratch_off; scratch_off += align256(M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_x_norm_f16  = scratch_off; scratch_off += align256(M_alloc * IK2_HIDDEN_DIM * sizeof(uint16_t));
     size_t off_x_norm_f32  = scratch_off; scratch_off += align256(M_alloc * IK2_HIDDEN_DIM * sizeof(float));
-    size_t off_x_rot       = scratch_off; scratch_off += align256(IK2_TOP_K * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
-    size_t off_x_rot_up    = scratch_off; scratch_off += align256(IK2_TOP_K * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
-    size_t off_exp_out8    = scratch_off; scratch_off += align256(IK2_TOP_K * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
-    size_t off_q_buf       = scratch_off; scratch_off += align256(M_alloc * 3072u * sizeof(float));
-    size_t off_k_buf       = scratch_off; scratch_off += align256(M_alloc * 1024u * sizeof(float));
-    size_t off_v_buf       = scratch_off; scratch_off += align256(M_alloc * 1024u * sizeof(float));
-    size_t off_attn_out    = scratch_off; scratch_off += align256(M_alloc * 3072u * sizeof(float));
-    size_t off_attn_out16  = scratch_off; scratch_off += align256(M_alloc * 3072u * sizeof(uint16_t));
-    size_t off_attn_gate   = scratch_off; scratch_off += align256(M_alloc * 3072u * sizeof(float));
+    /* Reclaim 16x x_rot when 24/24 layers use verified shared gate/up suh (FP16[2, M, D] = 4.5 MiB @ M=512!) */
+    size_t off_x_rot       = scratch_off;
+    size_t off_x_rot_up    = 0;
+    if (shrink_x_rot) {
+        size_t xrot_half = align256(M_alloc * IK2_HIDDEN_DIM * sizeof(uint16_t));
+        size_t xrot_tot  = 2u * xrot_half;
+        if (xrot_tot < 512ull * 1024ull) xrot_tot = 512ull * 1024ull; /* headroom for M<=8 cross-pass/QKVG reuse */
+        off_x_rot_up = off_x_rot + xrot_half;
+        scratch_off += align256(xrot_tot);
+    } else {
+        scratch_off += align256(IK2_TOP_K * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
+        off_x_rot_up = scratch_off;
+        scratch_off += align256(IK2_TOP_K * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
+    }
+    /* Disjoint Attention vs MoE Stage Union (saves ~90 MiB @ M=512 with zero aliasing hazard!):
+     *   Attn arm: q_buf + k_buf + v_buf + attn_out + attn_out16 + attn_gate + rel_q + rel_bias
+     *   MoE  arm: [ffn_gate + ffn_up] (aliased with exp_out8 after Phase 3!) + ffn_inter32 */
+    size_t off_stage_union = scratch_off;
+    size_t u_attn = off_stage_union;
+    size_t off_q_buf       = u_attn; u_attn += align256(M_alloc * 3072u * sizeof(float));
+    size_t off_k_buf       = u_attn; u_attn += align256(M_alloc * 1024u * sizeof(float));
+    size_t off_v_buf       = u_attn; u_attn += align256(M_alloc * 1024u * sizeof(float));
+    size_t off_attn_out    = u_attn; u_attn += align256(M_alloc * 3072u * sizeof(float));
+    size_t off_attn_out16  = u_attn; u_attn += align256(M_alloc * 3072u * sizeof(uint16_t));
+    size_t off_attn_gate   = u_attn; u_attn += align256(M_alloc * 3072u * sizeof(float));
+    size_t off_rel_q       = u_attn; u_attn += align256(M_alloc * 384u * sizeof(float));
+    size_t off_rel_bias    = u_attn; u_attn += align256(M_alloc * IK2_Q_HEADS * 1024u * sizeof(float));
+    size_t u_moe = off_stage_union;
+    size_t off_ffn_gate    = u_moe;  u_moe  += align256(IK2_TOP_K * M_alloc * IK2_EXPERT_INTER_DIM * sizeof(float));
+    size_t off_ffn_up      = u_moe;  u_moe  += align256(IK2_TOP_K * M_alloc * IK2_EXPERT_INTER_DIM * sizeof(float));
+    size_t off_exp_out8    = off_stage_union; /* live in Phase 4/5 (after gate/up dead) & msg_gate (before attn) */
+    size_t exp_out8_end    = off_exp_out8 + align256(IK2_TOP_K * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
+    if (u_moe < exp_out8_end) u_moe = exp_out8_end;
+    size_t off_ffn_inter32 = u_moe;  u_moe  += align256(IK2_TOP_K * M_alloc * IK2_EXPERT_INTER_DIM * sizeof(float));
+    scratch_off = (u_attn > u_moe) ? u_attn : u_moe;
+
     uint32_t M_pout        = (M_alloc <= 16u) ? M_alloc : 16u;
     size_t off_attn_pout   = scratch_off; scratch_off += align256(M_pout * IK2_Q_HEADS * 16u * 128u * sizeof(float));
     size_t off_attn_pml    = scratch_off; scratch_off += align256(M_pout * IK2_Q_HEADS * 16u * 2u * sizeof(float));
@@ -1940,21 +1983,21 @@ int main(int argc, char **argv) {
     size_t off_r_logits    = scratch_off; scratch_off += align256(M_alloc * IK2_NUM_EXPERTS * sizeof(float));
     size_t off_r_idx       = scratch_off; scratch_off += align256(M_alloc * IK2_TOP_K * sizeof(uint32_t));
     size_t off_r_w         = scratch_off; scratch_off += align256(M_alloc * IK2_TOP_K * sizeof(float));
-    size_t off_ffn_gate    = scratch_off; scratch_off += align256(IK2_TOP_K * M_alloc * IK2_EXPERT_INTER_DIM * sizeof(float));
-    size_t off_ffn_up      = scratch_off; scratch_off += align256(IK2_TOP_K * M_alloc * IK2_EXPERT_INTER_DIM * sizeof(float));
-    size_t off_ffn_inter32 = scratch_off; scratch_off += align256(IK2_TOP_K * M_alloc * IK2_EXPERT_INTER_DIM * sizeof(float));
     size_t off_df_scratch  = scratch_off; scratch_off += align256(1536ull * 1024ull);
-    size_t off_rel_q       = scratch_off; scratch_off += align256(M_alloc * 384u * sizeof(float));
-    size_t off_rel_bias    = scratch_off; scratch_off += align256(M_alloc * IK2_Q_HEADS * 1024u * sizeof(float));
     size_t off_sink_logits = scratch_off; scratch_off += align256(M_alloc * IK2_Q_HEADS * sizeof(float));
-    size_t off_attn_res_b  = scratch_off; scratch_off += align256(16u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
+    /* Exact block counts: attn_res_blocks uses 5 (B=0..4), pre_loop uses 2, prev_pass uses 3! */
+    size_t off_attn_res_b  = scratch_off; scratch_off += align256(5u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_attn_res_m  = scratch_off; scratch_off += align256(3u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
-    size_t off_pre_loop_b  = scratch_off; scratch_off += align256(4u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
-    size_t off_prev_pass_b = scratch_off; scratch_off += align256(4u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
+    size_t off_pre_loop_b  = scratch_off; scratch_off += align256(2u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
+    size_t off_prev_pass_b = scratch_off; scratch_off += align256(3u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_dyn_sconv_w = scratch_off; scratch_off += align256(M_alloc * 32u * sizeof(float));
     size_t off_attn_rel_ex = scratch_off; scratch_off += align256(IK2_NUM_VIRT_LAYERS * 64u);
     size_t off_qkvg_desc   = scratch_off; scratch_off += align256(IK2_NUM_VIRT_LAYERS * 128u);
-    size_t off_df_taps     = scratch_off; scratch_off += align256(4u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
+    bool need_df_taps      = (spec_decode && df_ckpt.w.loaded);
+    size_t off_df_taps     = scratch_off;
+    if (need_df_taps) {
+        scratch_off += align256(4u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
+    }
     bool df_kv_f16         = (kernels.k_qwen3_qknorm_rope_f16_m.code_bo.bo_handle != NULL);
     uint32_t df_kv_cap     = (df_ckpt.w.loaded && spec_decode) ? (df_kv_f16 ? 2048u : 256u) : 0u;
     size_t off_df_kv       = scratch_off;
@@ -1962,9 +2005,11 @@ int main(int argc, char **argv) {
         size_t elem_sz = df_kv_f16 ? sizeof(uint16_t) : sizeof(float);
         scratch_off += align256((size_t)IK2_DFLASH2_LAYERS * 2u * (size_t)(df_kv_cap + 8u) * 1024u * elem_sz);
     }
-    size_t off_ctrl_tmp    = scratch_off; scratch_off += align256(M_alloc * 4608u * sizeof(float));
+    size_t off_ctrl_tmp    = scratch_off; scratch_off += align256(M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_aux_scratch = scratch_off; scratch_off += align256(M_alloc * 1024u);
-    size_t off_moe_gmeta   = scratch_off; scratch_off += align256(((size_t)M_alloc * IK2_TOP_K * 64u) > (256u * 128u) ? ((size_t)M_alloc * IK2_TOP_K * 64u) : (256u * 128u));
+    size_t gmeta_bytes     = ((size_t)M_alloc * IK2_TOP_K * 64u > (16384u + 256u * 512u))
+                                 ? ((size_t)M_alloc * IK2_TOP_K * 64u) : (16384u + 256u * 512u);
+    size_t off_moe_gmeta   = scratch_off; scratch_off += align256(gmeta_bytes);
     size_t off_rtr_cnt     = scratch_off; scratch_off += 256u;
     size_t off_sconv_all   = scratch_off;
     size_t sconv_vl_bytes  = align256(3u * IK2_HIDDEN_DIM * sizeof(float)) * 2u +
@@ -2168,7 +2213,7 @@ int main(int argc, char **argv) {
     rt.attn_rel_extra_cpu  = (uint8_t *)scratch_bo.cpu_ptr + off_attn_rel_ex;
     rt.qkvg_desc_va        = sb + off_qkvg_desc;
     rt.qkvg_desc_cpu       = (uint8_t *)scratch_bo.cpu_ptr + off_qkvg_desc;
-    rt.dflash_taps_va      = sb + off_df_taps;
+    rt.dflash_taps_va      = need_df_taps ? (sb + off_df_taps) : 0ull;
     rt.dflash_kv_va        = (df_kv_cap > 0u) ? (sb + off_df_kv) : 0ull;
     rt.dflash_kv_cap       = df_kv_cap;
     rt.turbo_topk          = turbo_topk;
@@ -2674,7 +2719,7 @@ int main(int argc, char **argv) {
         if (rem_p > rem_ctx) rem_p = rem_ctx;
 
         if (use_batched_prefill && rem_p >= 2u) {
-            uint32_t chunk_max = (M_alloc <= 128u) ? M_alloc : 128u;
+            uint32_t chunk_max = (M_alloc <= 512u) ? M_alloc : 512u;
             uint32_t chunk_m = (rem_p < chunk_max) ? rem_p : chunk_max;
             double step_ms = 0.0;
             bool is_final_prefill_chunk = ((pi + (int)chunk_m) >= n_prompt) || ((seq_pos + chunk_m) >= cfg.max_ctx);
@@ -2692,7 +2737,7 @@ int main(int argc, char **argv) {
             }
             prefill_ms += step_ms;
 
-            uint32_t lin_slots[256];
+            uint32_t lin_slots[512];
             for (uint32_t m = 0; m < chunk_m; ++m) lin_slots[m] = m;
             if (spec_adaptive) {
                 for (uint32_t m = 0; m < chunk_m; ++m) ik2_ngram_append(&ngram, prompt_ids[pi + (int)m]);

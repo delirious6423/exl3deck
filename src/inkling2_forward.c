@@ -3247,7 +3247,7 @@ int ik2_emit_tree_pre_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                             uint64_t tree_mask_va, uint64_t tree_depth_va,
                             uint64_t tree_parent_va, const uint16_t *tree_depth_cpu,
                             uint64_t sconv_save_vl_va) {
-    if (M == 0u || M > 128u || !rt->attn_rel_extra_cpu) return -EINVAL;
+    if (M == 0u || M > 512u || !rt->attn_rel_extra_cpu) return -EINVAL;
     if (M > 16u && tree_mask_va != 0ull) return -EINVAL;
     uint32_t pl = 0, pass = 0;
     ik2_virt_to_phys(vlayer, &pl, &pass);
@@ -3627,9 +3627,9 @@ int ik2_emit_tree_pre_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                                 lw->ctrl_down_va[3], lw->ctrl_forget_va[3], lw->ctrl_gain_va[3],
                                 h_mlp_va, IK2_HIDDEN_DIM, M);
     }
-    if (M == 1u && ik2_use_shared_gu_suh(k, rt, lw)) {
+    if (ik2_use_shared_gu_suh(k, rt, lw)) {
         emit_rmsnorm_bf16w_h128_m(ib, k, h_mlp_va, lw->mlp_norm_va, lw->shared_gu_suh_va,
-                                  rt->x_norm_f32_va, rt->x_rot_va, IK2_HIDDEN_DIM, 1u, 12u);
+                                  rt->x_norm_f32_va, rt->x_rot_va, IK2_HIDDEN_DIM, M, 12u);
     } else {
         emit_rmsnorm_bf16w_m(ib, &k->k_rmsnorm_bf16w_m, h_mlp_va, lw->mlp_norm_va, rt->x_norm_f32_va, IK2_HIDDEN_DIM, 1u, M);
     }
@@ -3701,12 +3701,13 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         if (grp16_max > 256u) grp16_max = 256u;
     }
 
-    /* Phase 1: Deduplicate router_idx[M*8] (overlapped!) + Batched M*8 FP16 Input WHT128 + suh.
-     * Note: for M==1 with verified shared gate/up suh, mlp_norm already computed [2, 1, D] FP16 in x_rot_va!
-     * (Once grouped_m/grouped16_m/pk16max support bit-30 x_dense_tok_idx, M>=2 can reuse the same flags=12 path.) */
-    bool use_xrot_f16     = (use_grouped_moe || use_grouped16_moe || k_top8 == &k->k_exl3_trellis_gemv_top8_v3);
-    bool use_shared_gu_m1 = (M == 1u && !use_grouped_moe && !use_grouped16_moe &&
-                             k_top8 == &k->k_exl3_trellis_gemv_top8_v3 && ik2_use_shared_gu_suh(k, rt, lw));
+    /* Phase 1: Deduplicate router_idx[M*8] + Batched FP16 Input WHT128 + suh.
+     * With verified shared gate/up suh (24/24 layers), mlp_norm already computed [2, M, D] FP16
+     * in x_rot_va -> skip 2x hadamard128_scale_top8 and pass bit-30 (0x40000000) x_dense_tok_idx! */
+    bool use_xrot_f16  = (use_grouped_moe || use_grouped16_moe || k_top8 == &k->k_exl3_trellis_gemv_top8_v3);
+    bool use_shared_gu = (ik2_use_shared_gu_suh(k, rt, lw) &&
+                          (use_grouped_moe || use_grouped16_moe ||
+                           (M == 1u && k_top8 == &k->k_exl3_trellis_gemv_top8_v3)));
     if (use_grouped16_moe) {
         uint32_t route_s5 = use_hybrid_pk16 ? (hyb_max_big | 0x80000000u) : grp16_max;
         uint32_t ud_gr16[6] = {
@@ -3714,16 +3715,18 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu), (uint32_t)(rt->moe_group_meta_va >> 32),
             M, route_s5
         };
-        pm4_dispatch_kernel_nobarrier(ib, &k->k_moe_group_route_128_m, 1, 1, 1, 32, 1, 1, ud_gr16, 6);
+        if (use_shared_gu) pm4_dispatch_kernel(ib, &k->k_moe_group_route_128_m, 1, 1, 1, 32, 1, 1, ud_gr16, 6);
+        else               pm4_dispatch_kernel_nobarrier(ib, &k->k_moe_group_route_128_m, 1, 1, 1, 32, 1, 1, ud_gr16, 6);
     } else if (use_grouped_moe) {
         uint32_t ud_gr[5] = {
             (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),     (uint32_t)(rt->router_idx_va >> 32),
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu), (uint32_t)(rt->moe_group_meta_va >> 32),
             M
         };
-        pm4_dispatch_kernel_nobarrier(ib, &k->k_moe_group_route_m, 1, 1, 1, 32, 1, 1, ud_gr, 5);
+        if (use_shared_gu) pm4_dispatch_kernel(ib, &k->k_moe_group_route_m, 1, 1, 1, 32, 1, 1, ud_gr, 5);
+        else               pm4_dispatch_kernel_nobarrier(ib, &k->k_moe_group_route_m, 1, 1, 1, 32, 1, 1, ud_gr, 5);
     }
-    if (!use_shared_gu_m1) {
+    if (!use_shared_gu) {
         uint32_t h128_flags = 1u | 0x40000000u | (use_xrot_f16 ? 0x80000000u : 0u);
         uint32_t ud_hg[11] = {
             (uint32_t)(rt->x_norm_f32_va & 0xFFFFFFFFu),    (uint32_t)(rt->x_norm_f32_va >> 32),
@@ -3753,12 +3756,16 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         uint32_t gy_grp = use_grouped16_moe ? grp16_max : (M * IK2_TOP_K);
         uint32_t n_tiles = IK2_EXPERT_INTER_DIM / 16u;
         uint32_t gx_grp  = (n_tiles + 3u) / 4u;
+        uint32_t kb_grp  = use_shared_gu ? (kb_gu | 0x40000000u) : kb_gu;
+        uint64_t xrot_up_va_eff = use_shared_gu
+                                      ? (rt->x_rot_va + (uint64_t)M * (uint64_t)IK2_HIDDEN_DIM * sizeof(uint16_t))
+                                      : rt->x_rot_up_va;
         uint32_t ud_g[11] = {
             (uint32_t)(lw->gate_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->gate_trellis_ptrs_va >> 32),
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu),    (uint32_t)(rt->moe_group_meta_va >> 32),
             (uint32_t)(rt->x_rot_va & 0xFFFFFFFFu),             (uint32_t)(rt->x_rot_va >> 32),
             (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),          (uint32_t)(rt->ffn_gate_va >> 32),
-            IK2_HIDDEN_DIM / 16u, n_tiles, kb_gu
+            IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp
         };
         pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_g, 11);
         if (use_hybrid_pk16) {
@@ -3768,7 +3775,7 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(big_va & 0xFFFFFFFFu),                   (uint32_t)(big_va >> 32),
                 (uint32_t)(rt->x_rot_va & 0xFFFFFFFFu),             (uint32_t)(rt->x_rot_va >> 32),
                 (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),          (uint32_t)(rt->ffn_gate_va >> 32),
-                IK2_HIDDEN_DIM / 16u, n_tiles, kb_gu | 0x20000000u, 0u, hyb_max_big
+                IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp | 0x20000000u, 0u, hyb_max_big
             };
             pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_trellis_gemm_top8_pk16max,
                                           n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_gb, 13);
@@ -3776,9 +3783,9 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         uint32_t ud_u[11] = {
             (uint32_t)(lw->up_trellis_ptrs_va & 0xFFFFFFFFu),   (uint32_t)(lw->up_trellis_ptrs_va >> 32),
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu),    (uint32_t)(rt->moe_group_meta_va >> 32),
-            (uint32_t)(rt->x_rot_up_va & 0xFFFFFFFFu),          (uint32_t)(rt->x_rot_up_va >> 32),
+            (uint32_t)(xrot_up_va_eff & 0xFFFFFFFFu),           (uint32_t)(xrot_up_va_eff >> 32),
             (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),            (uint32_t)(rt->ffn_up_va >> 32),
-            IK2_HIDDEN_DIM / 16u, n_tiles, kb_gu
+            IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp
         };
         if (use_hybrid_pk16) {
             pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_u, 11);
@@ -3786,9 +3793,9 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             uint32_t ud_ub[13] = {
                 (uint32_t)(lw->up_trellis_ptrs_va & 0xFFFFFFFFu),   (uint32_t)(lw->up_trellis_ptrs_va >> 32),
                 (uint32_t)(big_va & 0xFFFFFFFFu),                   (uint32_t)(big_va >> 32),
-                (uint32_t)(rt->x_rot_up_va & 0xFFFFFFFFu),          (uint32_t)(rt->x_rot_up_va >> 32),
+                (uint32_t)(xrot_up_va_eff & 0xFFFFFFFFu),           (uint32_t)(xrot_up_va_eff >> 32),
                 (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),            (uint32_t)(rt->ffn_up_va >> 32),
-                IK2_HIDDEN_DIM / 16u, n_tiles, kb_gu | 0x20000000u, 0u, hyb_max_big
+                IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp | 0x20000000u, 0u, hyb_max_big
             };
             pm4_dispatch_kernel(ib, &k->k_exl3_trellis_gemm_top8_pk16max,
                                 n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_ub, 13);
@@ -3798,10 +3805,10 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
     } else {
         bool is_v3 = (k_top8 == &k->k_exl3_trellis_gemv_top8_v3);
         uint64_t xrot_tok_stride = use_xrot_f16 ? (rot_stride / 2ull) : rot_stride;
-        uint32_t kb_gu_eff = use_shared_gu_m1 ? (kb_gu | 0x40000000u) : kb_gu;
-        uint32_t xrot_str  = use_shared_gu_m1 ? 0u : IK2_HIDDEN_DIM;
-        uint64_t xrot_u_base = use_shared_gu_m1 ? (rt->x_rot_va + (uint64_t)IK2_HIDDEN_DIM * sizeof(uint16_t))
-                                                : rt->x_rot_up_va;
+        uint32_t kb_gu_eff = use_shared_gu ? (kb_gu | 0x40000000u) : kb_gu;
+        uint32_t xrot_str  = use_shared_gu ? 0u : IK2_HIDDEN_DIM;
+        uint64_t xrot_u_base = use_shared_gu ? (rt->x_rot_va + (uint64_t)IK2_HIDDEN_DIM * sizeof(uint16_t))
+                                             : rt->x_rot_up_va;
         for (uint32_t m = 0; m < M; ++m) {
             uint64_t rm_idx = rt->router_idx_va + (uint64_t)m * IK2_TOP_K * sizeof(uint32_t);
             emit_exl3_trellis_top8(ib, k_top8, lw->gate_trellis_ptrs_va, rm_idx,
