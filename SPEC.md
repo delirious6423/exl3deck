@@ -1,4 +1,10 @@
-# Technical Specification: Bare-Metal `gfx1033` Assembly Inference Engine for Inkling 2 Mini (EXL3)
+# Technical Specification: Bare-Metal `gfx1033` Assembly Inference Engine (`exl3deck` / Inkling 2 Mini)
+
+> **Historical Design Spec Note:** This document is the original Phase 0–4 architectural specification written for `exl3deck`'s initial reference model (`inkling2_loop` / Inkling 2 Mini EXL3). Some details have evolved in the current implementation:
+> - **Submission path:** Uses static/retained `libdrm_amdgpu` PM4 command buffers (the optional `/dev/kfd` AQL path and persistent 8-CU megakernel described below are not implemented).
+> - **Register & prefill scaling:** Decode/aux kernels stay ≤ 64 VGPRs/wave, while compute-roof GEMM/Flash-Attention kernels allow up to **128 VGPRs/wave** (`src/verify_kernels.py`) and prefill scales up to **`M=512`** (`src/inkling2_pk16_max.s`).
+> - **Vision encoder:** The NVFP4 vision tower is currently accounted for in `--dry-run` memory planning only; end-to-end multimodal image input is planned.
+> - See [README.md](README.md) and [docs/KERNELS.md](docs/KERNELS.md) for current capabilities and the universal EXL3 roadmap.
 
 **Target Device:** Steam Deck OLED (AMD Van Gogh APU, RDNA 2 / `gfx1033`)  
 **Memory Envelope:** 12 GB usable unified LPDDR5 (out of 16 GB system total)  

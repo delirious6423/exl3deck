@@ -1,28 +1,21 @@
-# Inkling 2 Mini — Bare-Metal `gfx1033` EXL3 Inference Engine (Steam Deck OLED)
+# `src/` — Engine Runtime, `gfx1033` Kernels & Verification Suite
 
-Bare-metal RDNA 2 (`gfx1033`) assembly inference engine targeting [grant-ai/Inkling-2-Mini-EXL3](https://huggingface.co/grant-ai/Inkling-2-Mini-EXL3) (10.08 GB / 9.39 GiB all-in: 2.67 bpw `mcg` EXL3 experts + Block-FP8 dense + NVFP4 vision + QAT DFlash2 r4 drafter) within the Steam Deck OLED's 12 GB unified RAM budget.
+See the root [README.md](../README.md) for setup, quick start, and full CLI documentation, [SPEC.md](../SPEC.md) for the hardware/memory architecture, and [docs/KERNELS.md](../docs/KERNELS.md) for the complete 16-module assembly inventory.
 
-## Project Layout
+## Key Components
 
-- `Technical Specification - Inkling 2 Mini gfx1033 EXL3 Engine` (Google Doc) / `SPEC.md` — Full 8-section architecture, memory budget, kernel design, roofline, and 5-phase bring-up plan.
-- `Inkling 2 Mini 12 GB Quantization Comparison` (Google Doc) — Head-to-head comparison of EXL3 vs. GSQ-RCO, Ora Computing, Unsloth, AtomicChat, and Strata quants under 12 GB unified RAM.
-- `src/amdgpu_pm4.h`, `src/amdgpu_pm4.c` — Phase 0 bare-metal `libdrm_amdgpu` PM4 compute submission harness (no Vulkan, no Mesa/RADV, no ROCm) + `/dev/kfd` probe.
-- `src/bw_slc_bench.s` — Phase 0 `gfx1033` Wave32 `global_load_dwordx4 ... slc` non-temporal LPDDR5 bandwidth microbenchmark.
-- `src/exl3_mcg_gemv.s` — Phase 1 `gfx1033` Wave32 EXL3 `mcg` (`K=2` / `K=3`) + in-register `ds_swizzle_b32` 16-point WHT GEMV kernel.
-- `src/bench_main.c` — Phase 0 + Phase 1 C benchmark & numerical verification runner.
-- `src/ref_exl3_mcg.py` — Phase 1 CPU float64 reference decoder, WHT16 verifier, and binary test-vector generator.
-- `src/Makefile` — SteamOS / Arch Linux build script (`llvm-mc -mcpu=gfx1033` + `ld.lld` + `gcc`).
+- **PM4 Submission Layer:** `amdgpu_pm4.h`, `amdgpu_pm4.c` — Bare-metal `libdrm_amdgpu` PM4 compute submission harness (no Vulkan, Mesa/RADV, or ROCm).
+- **Inference Runtime:** `inkling2_cli.c`, `inkling2_engine.{c,h}`, `inkling2_forward.{c,h}`, `ngram_drafter.{c,h}` — 12 GiB unified memory planner, 48-virtual-layer looped forward pass, DFlash2 r4 speculative decoding, and adaptive/tree verification.
+- **Checkpoint & Tokenizer:** `checkpoint_loader.{c,h}`, `safetensors_loader.{c,h}`, `bpe_tokenizer.{c,h}` — Standalone C11 multi-shard safetensors loader and BPE tokenizer.
+- **Assembly Kernels (`*.s`):** 16 hand-written RDNA 2 (`gfx1033`, Wave32) modules assembled with `llvm-mc -mcpu=gfx1033` + `ld.lld`.
+- **Verification & Benchmarks:** `bench_main.c`, `test_loader.c`, `test_e2e_runtime.c`, `verify_kernels.py`, `eval_niah.py`, `ref_*.py`.
 
-## Steam Deck OLED Quick Start (Phase 0 & Phase 1)
+## Build & Test Targets
 
 ```bash
-cd src
-make all
-make test-cpu
-
-# Phase 0: Verify sustained LPDDR5 slc streaming bandwidth (target >= 75 GB/s)
-./pm4_bench bw bw_slc_bench.bin 256 16
-
-# Phase 1: Verify gfx1033 EXL3 mcg + 16-pt WHT GEMV against CPU float64 reference
-./pm4_bench gemv exl3_mcg_gemv.bin test_k3_2304x1152.bin
+make all             # Build C11 binaries and assemble all 16 .elf/.bin kernels
+make verify-kernels  # Static ISA, zero-spill, VGPR/SGPR, and 32-bank LDS audit
+make test-cpu        # CPU float64 reference decoders, loader, tokenizer & dry-run
+make test-gpu        # Live gfx1033 PM4 bandwidth, GEMV/FA, and peak TFLOPS checks
+make clean           # Remove build artifacts and generated test fixtures
 ```

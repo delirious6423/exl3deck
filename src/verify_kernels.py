@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-verify_kernels.py — WP1 Static & ELF Verifier for gfx1033 (RDNA 2 Wave32) Kernels
+verify_kernels.py — Static & ELF Verifier for gfx1033 (RDNA 2 Wave32) Kernels
 
 Checks:
   1. Zero scratch spills (0 scratch_load*/scratch_store*/flat_load*/flat_store*)
@@ -439,6 +439,7 @@ def main():
         used_v = info["max_v"] + 1 if info["max_v"] >= 0 else 0
         used_s = info["max_s"] + 1 if info["max_s"] >= 0 else 0
         hw_v = ((decl_v + 7) // 8) * 8 if decl_v > 0 else 8
+        hw_s = ((decl_s + 7) // 8) * 8 if decl_s > 0 else 8
         cap_v = 128 if eb in ROOF_ELFS else 64
         if eb in ROOF_ELFS:
             max_roof_v = max(max_roof_v, used_v)
@@ -456,6 +457,14 @@ def main():
         if used_v > cap_v:
             hard_errors.append(
                 f"VGPR CAP EXCEEDED {eb}:{sym}: used={used_v} > cap={cap_v}"
+            )
+        if used_s > hw_s:
+            hard_errors.append(
+                f"SGPR OVERFLOW {eb}:{sym}: used={used_s} > hw_alloc={hw_s} (declared={decl_s})"
+            )
+        elif used_s > decl_s:
+            vgpr_warnings.append(
+                f"SGPR tight {eb}:{sym}: used={used_s} > declared={decl_s} (fits hw_alloc={hw_s})"
             )
         if used_s > 106:
             hard_errors.append(

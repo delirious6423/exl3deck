@@ -1,0 +1,11 @@
+exl3deck
+Copyright 2026 The exl3deck Contributors
+
+This product is licensed under the Apache License, Version 2.0 (the "License").
+You may not use this product except in compliance with the License.
+
+Third-Party Models and Formats Referenced:
+- Inkling 2 Mini base architecture: thinkingmachines/Inkling-2-Mini
+- EXL3 quantized checkpoint: grant-ai/Inkling-2-Mini-EXL3
+- Model weights are NOT distributed in this repository and remain subject to
+  their respective upstream licenses.

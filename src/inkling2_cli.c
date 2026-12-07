@@ -3,8 +3,8 @@
  *
  * Usage:
  *   ./inkling2_cli --dry-run --max-ctx 65536 --dflash2 1 --vision 1
- *   ./inkling2_cli --model-dir /home/deck/models/Inkling-2-Mini-EXL3 --kernel-dir . --prompt "Hello" --max-tokens 8 --shortlist 1
- *   ./inkling2_cli --model-dir /home/deck/models/Inkling-2-Mini-EXL3 --kernel-dir . --bench-32k --shortlist 1 --max-tokens 6
+ *   ./inkling2_cli --model-dir ~/models/Inkling-2-Mini-EXL3 --kernel-dir . --prompt "Hello" --max-tokens 8 --shortlist 1
+ *   ./inkling2_cli --model-dir ~/models/Inkling-2-Mini-EXL3 --kernel-dir . --bench-32k --shortlist 1 --max-tokens 6
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -225,7 +225,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "logit_softcap_f32",              12, 16,  4,    0, &k->k_aux_logit_softcap_f32) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_router_top8_sigmoid_bias",   24, 24, 10, 1024, &k->k_moe_router_top8_sigmoid_bias) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "rel_bias_proj_m",                28, 40,  8,    0, &k->k_rel_bias_proj_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel",         32, 48, 16, 1024, &k->k_flash_attn_swa_gqa_rel) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel",         32, 56, 16, 1024, &k->k_flash_attn_swa_gqa_rel) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "qwen3_qknorm_rope_m",            24, 24,  8,    0, &k->k_qwen3_qknorm_rope_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "dflash2_bidir_attn",             32, 32, 10,    0, &k->k_dflash2_bidir_attn) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "dflash2_bidir_attn_gqa4_f16",    48, 48, 10, 8192, &k->k_dflash2_bidir_attn_gqa4_f16) != 0) return -1;
@@ -2375,6 +2375,57 @@ done:
     return rc;
 }
 
+static void print_usage(const char *prog) {
+    printf("exl3deck (inkling2_cli) — Bare-Metal gfx1033 EXL3 Inference Engine (Steam Deck)\n\n");
+    printf("Usage: %s [options]\n\n", prog);
+    printf("Core Options:\n");
+    printf("  -h, --help                 Show this help message and exit\n");
+    printf("  --model-dir <path>         Checkpoint directory (default: .)\n");
+    printf("  --kernel-dir <path>        Compiled .elf/.bin kernel directory (default: .)\n");
+    printf("  --prompt <text>            Inline prompt text (default: \"Hello\")\n");
+    printf("  --prompt-file <path>       Read prompt from file\n");
+    printf("  --max-ctx <N>              Max KV cache context length (default: 2048)\n");
+    printf("  --ctx-len <N>              Override max context length after presets\n");
+    printf("  --max-tokens <N>           Max tokens to generate (default: 8)\n");
+    printf("  --max-layers <N>           Limit virtual layers executed (default: 48)\n");
+    printf("  --temp <float>             Sampling temperature, 0.0 = greedy (default: 0.0)\n");
+    printf("  --shortlist <0|1>          Use 32K vocab shortlist for LM head (default: 0)\n");
+    printf("  --dflash2 <0|1>            Load DFlash2 r4 speculative drafter (default: 0)\n");
+    printf("  --vision <0|1>             Include vision tower in --dry-run memory plan (default: 0)\n");
+    printf("  --dry-run                  Print 12 GiB unified memory plan and exit\n\n");
+    printf("Speculative Decoding:\n");
+    printf("  --spec-decode <0|1>        Enable DFlash2 speculative decoding (default: 0)\n");
+    printf("  --spec-m <N>               Draft verify batch size M (default: 8)\n");
+    printf("  --spec-tree <0|1>          Enable M<=64 tree verification (default: 0)\n");
+    printf("  --spec-adaptive <0|1>      Confidence-guided adaptive draft width (default: 0)\n");
+    printf("  --spec-chain <0|1>         2-step chained DFlash2 tree drafting (default: 0)\n");
+    printf("  --ngram-m <2..64>          Hybrid grafted n-gram draft length (default: 32)\n");
+    printf("  --d2-draft <0|1>           Enable D2 requantized drafter path (default: 0)\n");
+    printf("  --draft-shortlist <0|1>    Use 32K shortlist in drafter head (default: 1)\n");
+    printf("  --spec-eps <float>         Relaxed acceptance threshold, 0.0 = exact (default: 0.0)\n\n");
+    printf("Opt-In Speed Presets & Tuning (all default OFF):\n");
+    printf("  --fast                     High-quality fast preset (LUT3 MoE + NVFP4 dense + 2-pass prefill + adaptive spec)\n");
+    printf("  --turbo                    Max-speed preset (LUT2/3 MoE + NVFP4 dense + 2-pass loop + top-p 0.85 + spec-eps 0.25)\n");
+    printf("  --fast-moe-lut <0|1|2>     In-place MoE LUT repacking (+0 B RAM, default: 0)\n");
+    printf("  --fast-dense-nvfp4 <0|1>   In-place FP8->NVFP4 dense QKVG+O (+0 B RAM, default: 0)\n");
+    printf("  --prefill-passes <1..3>    Looped core passes during prefill (default: 3)\n");
+    printf("  --loop-passes <1..3>       Looped core passes during decode (default: 3)\n");
+    printf("  --loop-exit-eps <float>    Early-exit threshold for loop passes (default: 0.0)\n");
+    printf("  --expert-top-p <float>     Nucleus top-p expert pruning, 0.0 = OFF (default: 0.0)\n");
+    printf("  --turbo-topk <2..8>        Override routed expert count k (default: 8)\n\n");
+    printf("Benchmarks, Memory & Diagnostics:\n");
+    printf("  --bench-2k / --bench-32k   Run 2K / 32K decode benchmark\n");
+    printf("  --bench-spec-32k           Run 32K speculative decode benchmark\n");
+    printf("  --bench-prefill            Run prefill throughput benchmark\n");
+    printf("  --profile-pm4              Print per-kernel PM4 GPU timing attribution\n");
+    printf("  --hybrid-resident <0|1>    Keep dense weights in pinned GTT (default: 1)\n");
+    printf("  --userptr <0|1>            Use AMDGPU userptr mapping (default: 0)\n");
+    printf("  --allow-swap <0|1>         Allow startup when free RAM needs swap (default: 0)\n");
+    printf("  --ecache-mb <N>            Expert cache budget in MiB, 0 = auto (default: 0)\n");
+    printf("  --debug-df2                Enable verbose DFlash2 diagnostics\n");
+    printf("  --test-spec-kernels        Run built-in speculative kernel self-test\n");
+}
+
 int main(int argc, char **argv) {
     ik2_config_t cfg = {
         .model_dir   = ".",
@@ -2426,7 +2477,11 @@ int main(int argc, char **argv) {
     uint32_t ctx_len_override = 0u;
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--dry-run") == 0) cfg.dry_run = true;
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        }
+        else if (strcmp(argv[i], "--dry-run") == 0) cfg.dry_run = true;
         else if (strcmp(argv[i], "--bench-32k") == 0) { bench_32k = true; cfg.max_ctx = 32768u; }
         else if (strcmp(argv[i], "--bench-2k") == 0) { bench_32k = true; bench_2k = true; cfg.max_ctx = 2048u; }
         else if (strcmp(argv[i], "--bench-spec-32k") == 0) { bench_spec_32k = true; cfg.max_ctx = 32768u; cfg.use_dflash2 = true; }
@@ -2514,6 +2569,9 @@ int main(int argc, char **argv) {
             cfg.use_dflash2 = true;
             spec_eps = 0.25f;
             printf("[inkling2] Preset --turbo: --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 2 --loop-passes 2 --expert-top-p 0.85 --spec-decode 1 --spec-adaptive 1 --spec-eps 0.25\n");
+        } else {
+            fprintf(stderr, "[inkling2] Unknown option or missing value for: %s (use --help for usage)\n", argv[i]);
+            return 1;
         }
     }
     if (use_userptr && !hybrid_resident_explicit) {
@@ -2585,7 +2643,7 @@ int main(int argc, char **argv) {
         gfx_device_close(&dev);
         return 1;
     }
-    printf("[inkling2] Loaded all 92 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
+    printf("[inkling2] Loaded all 132 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
 
     if (test_spec_kernels) {
         int trc = run_test_spec_kernels(&dev, &kernels);

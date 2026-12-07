@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-eval_niah.py — WP7 Reproducible Needle-in-a-Haystack (NIAH) & Wall-Clock Eval
-for Inkling-2-Mini-EXL3 on Steam Deck OLED (gfx1033).
+eval_niah.py — Reproducible Needle-in-a-Haystack (NIAH) & Wall-Clock Eval
+for exl3deck / Inkling-2-Mini-EXL3 on Steam Deck (gfx1033).
 
 Tests 2K–32K context lengths (default: 2048, 8192, 32768) for:
   1. Exact needle recall (checks passkey presence in generated output)
@@ -271,9 +271,9 @@ def run_dry_self_test(contexts, depths):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="WP7 NIAH & Wall-Clock Eval for Inkling-2-Mini-EXL3")
+    ap = argparse.ArgumentParser(description="NIAH & Wall-Clock Eval for exl3deck (Inkling-2-Mini-EXL3)")
     ap.add_argument("--cli", default=os.path.join(SRC_DIR, "inkling2_cli"))
-    ap.add_argument("--model-dir", default="/home/deck/models/Inkling-2-Mini-EXL3")
+    ap.add_argument("--model-dir", default=os.environ.get("INKLING2_MODEL_DIR", os.path.expanduser("~/models/Inkling-2-Mini-EXL3")))
     ap.add_argument("--kernel-dir", default=SRC_DIR)
     ap.add_argument("--contexts", default="2048,8192,32768", help="Comma-separated target contexts")
     ap.add_argument("--depths", default="0.5", help="Comma-separated needle depths in [0,1]")

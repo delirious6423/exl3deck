@@ -303,7 +303,7 @@ def run_tests() -> None:
 
     # 10. Live real-checkpoint ExLlamaV3 bit-exact check (if checkpoint present)
     import json, os, struct
-    model_dir = "/home/deck/models/Inkling-2-Mini-EXL3"
+    model_dir = os.environ.get("INKLING2_MODEL_DIR", os.path.expanduser("~/models/Inkling-2-Mini-EXL3"))
     idx_path = os.path.join(model_dir, "model.safetensors.index.json")
     if os.path.exists(idx_path):
         with open(idx_path, "r") as f:

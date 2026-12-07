@@ -22,7 +22,8 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Editor / OS
+# Editor / OS / Runtime lockfiles
 .DS_Store
 *.swp
 *~
+.ram.lock
