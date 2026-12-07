@@ -27,6 +27,8 @@ typedef struct {
     uint32_t *tokens;  /* [IK2_NGRAM_MAX_HIST] */
     int32_t  *head12;  /* [IK2_NGRAM_TABLE_SIZE] 12-gram hash chain */
     int32_t  *prev12;  /* [IK2_NGRAM_MAX_HIST] */
+    int32_t  *head5;   /* [IK2_NGRAM_TABLE_SIZE] 5-gram hash chain */
+    int32_t  *prev5;   /* [IK2_NGRAM_MAX_HIST] */
     int32_t  *head3;   /* [IK2_NGRAM_TABLE_SIZE] 3-gram hash chain */
     int32_t  *prev3;   /* [IK2_NGRAM_MAX_HIST] */
     uint32_t  len;
@@ -58,6 +60,17 @@ void     ik2_ngram_commit_cf(ik2_ngram_index_t *idx, int used_ngram, uint32_t n_
 uint32_t ik2_ngram_lookup(const ik2_ngram_index_t *idx, uint32_t cur_tok,
                           uint32_t max_draft, uint32_t *out_draft,
                           uint32_t *match_n_out);
+
+/* Multi-branch lookup for hybrid n-gram + DFlash2 grafted tree (returns 0..max_branches) */
+typedef struct {
+    uint32_t tokens[32];
+    uint32_t len;
+    uint32_t match_len;
+} ik2_ngram_branch_t;
+
+uint32_t ik2_ngram_lookup_branches(const ik2_ngram_index_t *idx, uint32_t cur_tok,
+                                   uint32_t max_draft, uint32_t max_branches,
+                                   ik2_ngram_branch_t *out_branches);
 
 #ifdef __cplusplus
 }

@@ -319,6 +319,7 @@ typedef struct {
     gfx_kernel_t k_exl3_lut3_gemv_top8;
     gfx_kernel_t k_exl3_lut3_gemm_grouped16_m;
     gfx_kernel_t k_exl3_lut3_gemm_pk16;
+    gfx_kernel_t k_flash_attn_swa_gqa_rel_3q_tree64;
 } ik2_kernels_t;
 
 typedef struct {
@@ -501,6 +502,11 @@ int  ik2_emit_dflash2_block_conv1ib(pm4_ib_t *ib, const ik2_kernels_t *k,
                                     uint64_t df_scratch_va, uint32_t cur_tok,
                                     uint32_t seq_pos, uint32_t ctx_len,
                                     uint32_t block_size, bool use_shortlist);
+int  ik2_emit_dflash2_block_conv1ib_prefix(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                           const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                           uint64_t df_scratch_va, const uint32_t *prefix_toks,
+                                           uint32_t n_prefix, uint32_t seq_pos, uint32_t ctx_len,
+                                           uint32_t block_size, bool use_shortlist);
 int  ik2_emit_spec_verify_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                             const ik2_runtime_t *rt, const uint32_t *token_ids,
                             uint32_t M, uint32_t seq_pos, uint32_t max_vlayers,
@@ -585,10 +591,10 @@ typedef struct {
     uint64_t sconv_save_base_va;
     size_t   sconv_save_vl_bytes;
     pm4_ib_t ib;
-    uint32_t off_embed_tok[16];
-    uint32_t off_q_l2_pos[IK2_NUM_VIRT_LAYERS][16];
+    uint32_t off_embed_tok[64];
+    uint32_t off_q_l2_pos[IK2_NUM_VIRT_LAYERS][64];
     uint8_t  q_l2_per_node[IK2_NUM_VIRT_LAYERS];
-    uint32_t off_rel_pos[IK2_NUM_VIRT_LAYERS][16];
+    uint32_t off_rel_pos[IK2_NUM_VIRT_LAYERS][64];
     uint8_t  rel_per_node[IK2_NUM_VIRT_LAYERS];
     uint32_t off_rel_gy[IK2_NUM_VIRT_LAYERS];
     uint32_t off_kv_pos[IK2_NUM_VIRT_LAYERS];

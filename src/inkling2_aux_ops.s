@@ -7950,4 +7950,236 @@ logits_topk_stats_m:
 
 .Llts_exit:
     s_endpgm
+
+; ============================================================================
+; 30. flash_attn_swa_gqa_rel_3q_tree64
+;     64-node (M <= 64) GQA-3 Shared-KV Packed-FP16 Tree-Verify Attention!
+;     Identical ABI to flash_attn_swa_gqa_rel_3q_tree except tree_mask_ptr
+;     points to uint64_t[M] (64-bit ancestor bitmask per node, M = 1..64).
+;     Launch: vgprs=40, sgprs=80, user_sgprs=16, lds_bytes=1024,
+;             needs_tgid_y=true, grid=(8, M, 1), block=(32, 1, 1)
+; ============================================================================
+.globl flash_attn_swa_gqa_rel_3q_tree64
+.p2align 8
+.type flash_attn_swa_gqa_rel_3q_tree64,@function
+
+flash_attn_swa_gqa_rel_3q_tree64:
+    s_load_dwordx4  s[20:23], s[14:15], 0
+    s_load_dwordx2  s[24:25], s[14:15], 16
+    s_load_dwordx4  s[60:63], s[14:15], 24      ; s[60:61]=tree_mask64_ptr, s[62:63]=tree_depth_ptr
+    s_waitcnt       lgkmcnt(0)
+    s_lshr_b32      s27, s25, 31                ; out_is_f16
+    s_and_b32       s25, s25, 0x7FFFFFFF        ; M (1..64)
+
+    s_cmp_le_u32    s25, 1
+    s_cselect_b32   s26, 0, s17                 ; m
+    s_cmp_lt_u32    s26, s25
+    s_cbranch_scc0  .Lfat64_exit
+
+    FAR3Q_BUILD_FP16_LUT t64
+
+    ; flat_q0 = m * 24 + kv_head * 3
+    s_mul_i32       s28, s26, 24
+    s_mul_i32       s38, s16, 3
+    s_add_u32       s28, s28, s38
+    s_lshl_b32      s29, s28, 9
+
+    ; Load dynamic sinks -> s30, s32, s34; l_acc = 1.0 -> s31, s33, s35
+    s_lshl_b32      s38, s28, 2
+    s_load_dword    s30, s[20:21], s38
+    s_add_u32       s38, s38, 4
+    s_load_dword    s32, s[20:21], s38
+    s_add_u32       s38, s38, 4
+    s_load_dword    s34, s[20:21], s38
+    s_mov_b32       s31, 0x3F800000
+    s_mov_b32       s33, 0x3F800000
+    s_mov_b32       s35, 0x3F800000
+
+    s_add_u32       s38, s0, s29
+    s_addc_u32      s39, s1, 0
+    FAR3Q_LOAD_PACK_Q3 38, 39
+    s_waitcnt       lgkmcnt(0)
+
+    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B
+
+    ; Load 64-bit tree_mask64[m] -> s[72:73] and depth[m] -> s65
+    s_or_b32        s38, s60, s61
+    s_cmp_eq_u32    s38, 0
+    s_cbranch_scc0  .Lfat64_ld_mask
+    s_mov_b64       s[72:73], 2
+    s_lshl_b64      s[72:73], s[72:73], s26
+    s_sub_u32       s72, s72, 1
+    s_subb_u32      s73, s73, 0
+    s_branch        .Lfat64_mask_ok
+.Lfat64_ld_mask:
+    s_lshl_b32      s38, s26, 3                 ; m * 8 B
+    s_load_dwordx2  s[72:73], s[60:61], s38
+    s_waitcnt       lgkmcnt(0)
+.Lfat64_mask_ok:
+
+    s_or_b32        s66, s62, s63               ; has_tree_depth?
+    s_cmp_eq_u32    s66, 0
+    s_cbranch_scc0  .Lfat64_ld_depth
+    s_mov_b32       s65, s26
+    s_branch        .Lfat64_depth_ok
+.Lfat64_ld_depth:
+    s_lshl_b32      s38, s26, 1
+    s_and_b32       s39, s38, 0xFFFFFFFC
+    s_load_dword    s65, s[62:63], s39
+    s_waitcnt       lgkmcnt(0)
+    s_and_b32       s38, s26, 1
+    s_lshl_b32      s38, s38, 4
+    s_lshr_b32      s65, s65, s38
+    s_and_b32       s65, s65, 0xFFFF
+.Lfat64_depth_ok:
+
+    s_cmp_ge_u32    s22, s25
+    s_cbranch_scc0  .Lfat64_fin
+    s_sub_u32       s67, s22, s25               ; base_seq
+    s_add_u32       s36, s67, s65               ; pos_m = base_seq + depth[m]
+
+    s_mov_b32       s37, 0                      ; start_pos
+    s_cmp_gt_u32    s23, 0
+    s_cbranch_scc0  .Lfat64_full
+    s_add_u32       s38, s36, 1
+    s_cmp_gt_u32    s38, s23
+    s_cbranch_scc0  .Lfat64_full
+    s_sub_u32       s37, s38, s23
+.Lfat64_full:
+
+    ; 64-bit KV cache base for kv_head = s16
+    s_mul_i32       s38, s16, s24
+    s_mul_hi_u32    s39, s16, s24
+    s_lshl_b64      s[40:41], s[38:39], 7
+    s_add_u32       s2, s2, s40
+    s_addc_u32      s3, s3, s41
+    s_add_u32       s4, s4, s40
+    s_addc_u32      s5, s5, s41
+    s_lshl_b64      s[40:41], s[38:39], 3
+    s_add_u32       s6, s6, s40
+    s_addc_u32      s7, s7, s41
+
+    s_or_b32        s42, s8, s9
+    s_lshl_b32      s40, s28, 12
+    s_add_u32       s8,  s8, s40
+    s_addc_u32      s9,  s9, 0
+    s_add_u32       s56, s8, 4096
+    s_addc_u32      s57, s9, 0
+    s_add_u32       s58, s56, 4096
+    s_addc_u32      s59, s57, 0
+
+    s_mov_b32       s41, 0x3FB8AA3B             ; log2(e)
+    AUX_MOD_U32     s43, s37, s24, s38, v35, v36, fat64_start
+    AUX_MOD_U32     s68, s67, s24, s38, v35, v36, fat64_base
+
+    ; Phase 1: Ping-pong prefix KV tokens t in [start_pos .. base_seq - 1]
+    s_cmp_lt_u32    s37, s67
+    s_cbranch_scc0  .Lfat64_tree_phase
+
+    s_setprio       1
+    FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s36, t64_p0
+    s_add_u32       s43, s43, 1
+    s_cmp_ge_u32    s43, s24
+    s_cselect_b32   s43, 0, s43
+    s_add_u32       s37, s37, 1
+    s_cmp_lt_u32    s37, s67
+    s_cbranch_scc0  .Lfat64_pfx_tail_A
+
+.Lfat64_pfx_loop:
+    FAR3Q_PREFETCH  v4, v5, 50, 51, s52, s53, s54, s36, t64_pb
+    s_waitcnt       vmcnt(2) lgkmcnt(0)
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, t64_a
+
+    s_add_u32       s43, s43, 1
+    s_cmp_ge_u32    s43, s24
+    s_cselect_b32   s43, 0, s43
+    s_add_u32       s37, s37, 1
+    s_cmp_lt_u32    s37, s67
+    s_cbranch_scc0  .Lfat64_pfx_tail_B
+
+    FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s36, t64_pa
+    s_waitcnt       vmcnt(2) lgkmcnt(0)
+    FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, t64_b
+
+    s_add_u32       s43, s43, 1
+    s_cmp_ge_u32    s43, s24
+    s_cselect_b32   s43, 0, s43
+    s_add_u32       s37, s37, 1
+    s_cmp_lt_u32    s37, s67
+    s_cbranch_scc1  .Lfat64_pfx_loop
+
+.Lfat64_pfx_tail_A:
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, t64_ta
+    s_branch        .Lfat64_tree_phase
+
+.Lfat64_pfx_tail_B:
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, t64_tb
+
+    ; Phase 2: Draft tree tokens j in 0..M-1 (64-bit mask check via s_bitcmp1_b64!)
+.Lfat64_tree_phase:
+    s_mov_b32       s69, 0                      ; j = 0..M-1
+.Lfat64_tree_loop:
+    s_bitcmp1_b64   s[72:73], s69
+    s_cbranch_scc0  .Lfat64_tree_next
+
+    s_cmp_eq_u32    s66, 0
+    s_cbranch_scc0  .Lfat64_ld_dj
+    s_mov_b32       s70, s69
+    s_branch        .Lfat64_dj_ok
+.Lfat64_ld_dj:
+    s_lshl_b32      s38, s69, 1
+    s_and_b32       s39, s38, 0xFFFFFFFC
+    s_load_dword    s70, s[62:63], s39
+    s_waitcnt       lgkmcnt(0)
+    s_and_b32       s38, s69, 1
+    s_lshl_b32      s38, s38, 4
+    s_lshr_b32      s70, s70, s38
+    s_and_b32       s70, s70, 0xFFFF
+.Lfat64_dj_ok:
+    s_sub_u32       s40, s65, s70               ; dist = depth[m] - depth[j]
+    s_cmp_gt_u32    s23, 0
+    s_cbranch_scc0  .Lfat64_tw_ok
+    s_cmp_lt_u32    s40, s23
+    s_cbranch_scc0  .Lfat64_tree_next
+.Lfat64_tw_ok:
+
+    s_add_u32       s37, s68, s69
+    s_sub_u32       s38, s37, s24
+    s_cmp_ge_u32    s37, s24
+    s_cselect_b32   s37, s38, s37
+    s_lshl_b32      s38, s37, 7
+    v_add_nc_u32    v35, s38, v1
+    global_load_dword v2, v35, s[2:3]
+    global_load_dword v3, v35, s[4:5]
+    s_lshl_b32      s39, s37, 3
+    s_load_dwordx2  s[44:45], s[6:7], s39
+
+    s_mov_b32       s46, 0
+    s_mov_b32       s47, 0
+    s_mov_b32       s48, 0
+    s_cmp_eq_u32    s42, 0
+    s_cbranch_scc1  .Lfat64_tree_nb
+    s_cmp_lt_u32    s40, 1024
+    s_cbranch_scc0  .Lfat64_tree_nb
+    s_lshl_b32      s40, s40, 2
+    s_load_dword    s46, s[8:9],   s40
+    s_load_dword    s47, s[56:57], s40
+    s_load_dword    s48, s[58:59], s40
+.Lfat64_tree_nb:
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, t64_2
+
+.Lfat64_tree_next:
+    s_add_u32       s69, s69, 1
+    s_cmp_lt_u32    s69, s25
+    s_cbranch_scc1  .Lfat64_tree_loop
+
+.Lfat64_fin:
+    s_setprio       0
+    FAR3Q_EPILOGUE_STORE t64
+
+.Lfat64_exit:
+    s_endpgm
     .space 512, 0
