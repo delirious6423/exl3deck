@@ -1061,6 +1061,7 @@ block_fp8_gemm_4row_m:
     s_cmp_lt_u32    s12, s9
     s_cbranch_scc0  .Lfp8m_exit
 
+.Lfp8m_body:
     ; Build 4-SGPR GFX10 raw buffer SRD for W in s[16:19] (OOB_SELECT=3, RESOURCE_LEVEL=1, FMT=0x14)
     s_lshl_b32      s24, s8, 7              ; K_dim = K_blocks * 128
     s_mov_b32       s16, s0
@@ -1287,3 +1288,113 @@ block_fp8_gemm_4row_m:
 
 .Lfp8m_exit:
     s_endpgm
+
+
+; ============================================================================
+; 7. block_fp8_qkvg_4desc_4row_m — Fused 4-Descriptor Q+K+V+Gate Block-FP8
+;    GEMM for M=1..8 tokens (4 waves/WG = 16 rows/WG, shared 1 KB LDS LUT)
+;
+;    Reads x_f16[M, K] ONCE across Q(3072)+K(1024)+V(1024)+G(3072) = 8192 rows
+;    in a single dispatch, eliminating 3 dispatches + barriers per layer.
+;    Shares .Lfp8m_body (64 VGPRs, 48 SGPRs, 1024 B LDS, 0 scratch spills).
+;
+; User SGPR ABI (7) — identical to block_fp8_qkvg_fused_m:
+;   s[0:1] = desc_ptr    (ik2_qkvg_desc_t[4], 32 B each: w_va, scale_va, y_va, row_start, row_count)
+;   s[2:3] = x_f16_ptr   (FP16[M, K_blocks * 128] row-major)
+;   s4     = K_blocks    (K / 128)
+;   s5     = total_rows  (e.g., 8192)
+;   s6     = M           (batch size 1..8)
+; System SGPR: s7 = tgid_x (16-row tile 0..(total_rows+15)/16-1)
+; Grid: ((total_rows + 15) / 16, 1, 1), Block: (128, 1, 1), VGPRs: 64, SGPRs: 48, LDS: 1024 B
+; ============================================================================
+.globl block_fp8_qkvg_4desc_4row_m
+.p2align 8
+.type block_fp8_qkvg_4desc_4row_m,@function
+
+block_fp8_qkvg_4desc_4row_m:
+    s_cmp_eq_u32    s4, 0
+    s_cbranch_scc1  .Lfp8m_exit
+    s_cmp_eq_u32    s6, 0
+    s_cbranch_scc1  .Lfp8m_exit
+
+    ; Build 256-entry OCP FP8 E4M3FN -> FP16 LUT in 1 KB LDS (128 threads x 2 iters!)
+    s_mov_b32       s12, 0
+.Lqkvg_lut_init:
+    v_add_nc_u32    v20, s12, v0
+    DECODE_FP8_E4M3 v21, v20, v22, v23, v24
+    v_cvt_f16_f32   v21, v21
+    v_lshlrev_b32   v22, 2, v20
+    ds_write_b32    v22, v21
+    s_add_u32       s12, s12, 128
+    s_cmp_lt_u32    s12, 256
+    s_cbranch_scc1  .Lqkvg_lut_init
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; Extract wave_id (s12 = v0 >> 5) and lane_id (v0 = v0 & 31)
+    v_lshrrev_b32   v20, 5, v0
+    v_readfirstlane_b32 s12, v20
+    v_and_b32       v0, 31, v0
+
+    ; base_row = tgid_x * 16 + wave_id * 4
+    s_lshl_b32      s13, s7, 4
+    s_lshl_b32      s12, s12, 2
+    s_add_u32       s12, s13, s12           ; s12 = base_row
+    s_cmp_lt_u32    s12, s5
+    s_cbranch_scc0  .Lfp8m_exit
+
+    ; Stage K_blocks (s8), M (s10), x_f16_ptr (s[4:5]) for .Lfp8m_body
+    s_mov_b32       s8,  s4
+    s_mov_b32       s10, s6
+    s_mov_b64       s[4:5], s[2:3]
+
+    ; Load all 4 descriptors' (row_start, row_count) in parallel from K-cache
+    s_load_dwordx2  s[16:17], s[0:1], 24
+    s_load_dwordx2  s[18:19], s[0:1], 56
+    s_load_dwordx2  s[20:21], s[0:1], 88
+    s_load_dwordx2  s[22:23], s[0:1], 120
+    s_waitcnt       lgkmcnt(0)
+
+    ; Select matching descriptor d[0..3]: (base_row - row_start) < row_count
+    s_sub_u32       s14, s12, s16
+    s_cmp_lt_u32    s14, s17
+    s_cbranch_scc0  .Lqkvg_chk1
+    s_mov_b32       s13, 0
+    s_mov_b32       s12, s14
+    s_mov_b32       s9,  s17
+    s_branch        .Lqkvg_found
+
+.Lqkvg_chk1:
+    s_sub_u32       s14, s12, s18
+    s_cmp_lt_u32    s14, s19
+    s_cbranch_scc0  .Lqkvg_chk2
+    s_mov_b32       s13, 32
+    s_mov_b32       s12, s14
+    s_mov_b32       s9,  s19
+    s_branch        .Lqkvg_found
+
+.Lqkvg_chk2:
+    s_sub_u32       s14, s12, s20
+    s_cmp_lt_u32    s14, s21
+    s_cbranch_scc0  .Lqkvg_chk3
+    s_mov_b32       s13, 64
+    s_mov_b32       s12, s14
+    s_mov_b32       s9,  s21
+    s_branch        .Lqkvg_found
+
+.Lqkvg_chk3:
+    s_sub_u32       s14, s12, s22
+    s_cmp_lt_u32    s14, s23
+    s_cbranch_scc0  .Lfp8m_exit
+    s_mov_b32       s13, 96
+    s_mov_b32       s12, s14
+    s_mov_b32       s9,  s23
+
+.Lqkvg_found:
+    ; Load selected 32-byte descriptor (w_va, scale_va, y_va, row_start, row_count)
+    s_load_dwordx8  s[24:31], s[0:1], s13
+    s_waitcnt       lgkmcnt(0)
+    s_mov_b64       s[0:1], s[24:25]        ; w_va
+    s_mov_b64       s[2:3], s[26:27]        ; scale_va
+    s_mov_b64       s[6:7], s[28:29]        ; y_va
+    s_branch        .Lfp8m_body

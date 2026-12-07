@@ -113,6 +113,17 @@ int  ik2_checkpoint_init_hybrid_resident(ik2_checkpoint_t *ckpt, gfx_device_t *d
 typedef struct {
     gfx_bo_t              bo;
     ik2_dflash2_weights_t w;
+    st_file_t             st;
+    bool                  st_open_ok;
+    bool                  has_selector;
+    uint32_t              selector_vocab;
+    uint32_t              selector_rank;
+    const uint8_t        *pred_cb_q;   /* [vocab, 128] U8 packed FP4 E2M1 (mmap'd, 0 GTT) */
+    const uint8_t        *pred_cb_sc;  /* [vocab, 16]  FP8 E4M3 */
+    float                 pred_cb_sc2;
+    const uint8_t        *succ_cb_q;   /* [vocab, 128] U8 packed FP4 E2M1 (mmap'd, 0 GTT) */
+    const uint8_t        *succ_cb_sc;  /* [vocab, 16]  FP8 E4M3 */
+    float                 succ_cb_sc2;
 } ik2_dflash2_ckpt_t;
 
 int  ik2_dflash2_load(ik2_dflash2_ckpt_t *df, gfx_device_t *dev, const char *model_dir);

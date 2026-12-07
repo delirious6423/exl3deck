@@ -306,10 +306,13 @@ block_fp8_qkvg_fused_m:
 ;      s[4:5]   = gate_svh_ptrs  (uint64_t[128] or [8] -> FP16[D])
 ;      s[6:7]   = up_svh_ptrs    (uint64_t[128] or [8] -> FP16[D])
 ;      s[8:9]   = down_suh_ptrs  (uint64_t[128] or [8] -> FP16[D])
-;      s[10:11] = out_ptr        (FP32[8, M, D], may alias gate_pre_ptr!)
-;      s[12:13] = router_idx_ptr (uint32_t[8], or 0 for direct slot s = tgid_y)
+;      s[10:11] = out_ptr        (FP32[8, M, D] if !(flags&2), FP16[8, M, D] if flags&2;
+;                                 may alias gate_pre_ptr in FP32 mode)
+;      s[12:13] = router_idx_ptr (uint32_t[8], or 0 for direct slot s = tgid_y;
+;                                 0xFFFFFFFFu sentinel early-exits for --turbo-topk)
 ;      s14      = (M << 16) | (D & 0xFFFF)   (e.g. D=1152, M=1..128)
-;      s15      = flags          (0 = Inkling-2-Mini 4.0/25.0 softcap SwiGLU; 1 = plain SiLU)
+;      s15      = flags          (bit0: 0=Inkling-2-Mini 4.0/25.0 softcap SwiGLU, 1=plain SiLU;
+;                                 bit1: 0=FP32 out_ptr, 1=FP16 out_ptr)
 ;    System SGPRs: s16 = tgid_x (m * (D/128) + blk), s17 = tgid_y (expert slot s, 0..7)
 ;    Launch: vgprs=32, sgprs=40, user_sgprs=16, lds_bytes=0, needs_tgid_y=true,
 ;            grid=((D / 128) * M, 8, 1), block=(32, 1, 1)
@@ -355,6 +358,8 @@ exl3_h128_svh_swiglu_suh_m:
     s_lshl_b32      s25, s17, 2
     s_load_dword    s24, s[12:13], s25
     s_waitcnt       lgkmcnt(0)
+    s_cmp_eq_u32    s24, 0xFFFFFFFF
+    s_cbranch_scc1  .Lfsw_exit
 .Lfsw_id_ok:
 
     ; Load 3 FP16 scale pointers for expert_id: gate_svh (s[26:27]), up_svh (s[28:29]), down_suh (s[30:31])
@@ -376,7 +381,11 @@ exl3_h128_svh_swiglu_suh_m:
     s_addc_u32      s1, s1, 0
     s_add_u32       s2, s2, s25
     s_addc_u32      s3, s3, 0
-    s_add_u32       s10, s10, s25
+    ; out_ptr stride: *2 B if flags&2 (FP16), else *4 B (FP32)
+    s_lshr_b32      s32, s25, 1
+    s_bitcmp1_b32   s15, 1
+    s_cselect_b32   s32, s32, s25
+    s_add_u32       s10, s10, s32
     s_addc_u32      s11, s11, 0
 
     ; Scale byte offset for blk: blk * 256 B
@@ -482,10 +491,23 @@ exl3_h128_svh_swiglu_suh_m:
 .Lfsw_h128_out:
     ; 4) out = H128(inter * down_suh)
     FUSED_WHT128    v4, v5, v6, v7, v20, v21, v22, s33, s34, s35
+    s_bitcmp1_b32   s15, 1
+    s_cbranch_scc1  .Lfsw_store_f16
     global_store_dword v1, v4, s[10:11] offset:0
     global_store_dword v1, v5, s[10:11] offset:128
     global_store_dword v1, v6, s[10:11] offset:256
     global_store_dword v1, v7, s[10:11] offset:384
+    s_endpgm
+
+.Lfsw_store_f16:
+    v_cvt_f16_f32   v4, v4
+    v_cvt_f16_f32   v5, v5
+    v_cvt_f16_f32   v6, v6
+    v_cvt_f16_f32   v7, v7
+    global_store_short v2, v4, s[10:11] offset:0
+    global_store_short v2, v5, s[10:11] offset:64
+    global_store_short v2, v6, s[10:11] offset:128
+    global_store_short v2, v7, s[10:11] offset:192
 
 .Lfsw_exit:
     s_endpgm

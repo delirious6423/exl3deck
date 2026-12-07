@@ -55,6 +55,7 @@ typedef struct {
 
 typedef struct {
     ik2_nvfp4_lin_t     fc;
+    ik2_nvfp4_lin_t     selector_hidden_proj; /* 37th NVFP4 module: [256, 2304] */
     uint64_t            hidden_norm_va;
     uint64_t            final_norm_va;
     ik2_dflash2_layer_t layers[IK2_DFLASH2_LAYERS];
@@ -287,6 +288,17 @@ typedef struct {
     gfx_kernel_t k_flash_attn_swa_gqa_rel_3q_splitk;
     gfx_kernel_t k_flash_attn_swa_gqa_rel_3q_tree;
     gfx_kernel_t k_qwen3_qknorm_rope_f16_m;
+    /* v1.2 P1/P2 Aux Micro-Fusions & 32K Tree Split-K / Query-Tiled Prefill */
+    gfx_kernel_t k_l2clip_rel_bias_proj_m;
+    gfx_kernel_t k_sconv4_static_res_m;
+    gfx_kernel_t k_flash_attn_swa_gqa_rel_3q_tree_splitk;
+    gfx_kernel_t k_flash_attn_swa_gqa_rel_3q_prefill;
+    gfx_kernel_t k_l2clip_kv_append_fp8_m;
+    gfx_kernel_t k_block_fp8_qkvg_4desc_4row_m;
+    gfx_kernel_t k_nvfp4_gate_up_swiglu_f16_m;
+    /* v1.2 P2 M=32..128 Streaming Linear Prefill Grouped-MoE */
+    gfx_kernel_t k_moe_group_route_128_m;
+    gfx_kernel_t k_exl3_trellis_gemm_grouped16_m;
 } ik2_kernels_t;
 
 typedef struct {
@@ -365,6 +377,7 @@ typedef struct {
     uint32_t            max_seq;
     uint32_t            vocab_size;
     uint32_t            mcg_mult;         /* 0xCBAC1FED */
+    uint32_t            turbo_topk;       /* 8 = bit-exact default; 4..7 = optional turbo pruning */
     bool                has_real_weights; /* true when real Inkling-2-Mini weights bound */
 } ik2_runtime_t;
 
@@ -416,6 +429,7 @@ int  ik2_emit_dflash2_block(pm4_ib_t *ib, const ik2_kernels_t *k,
 #define IK2_DF2_OFF_GATE_F32 0x94000ull
 #define IK2_DF2_OFF_UP_F32   0xCA000ull
 #define IK2_DF2_OFF_INTER16  0x100000ull
+#define IK2_DF2_OFF_SEL_H    0x120000ull /* FP32[8, 256] = 8 KiB candidate_selector hidden_proj */
 
 int  ik2_emit_dflash2_embed_blk(pm4_ib_t *ib, const ik2_kernels_t *k,
                                 const ik2_runtime_t *rt, uint64_t df_scratch_va,
@@ -461,6 +475,9 @@ int  ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                          uint64_t sconv_save_vl_va);
 int  ik2_emit_tree_unembed_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                              const ik2_runtime_t *rt, uint32_t M, bool use_shortlist);
+int  ik2_emit_tree_unembed_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                const ik2_runtime_t *rt, uint32_t M, bool use_shortlist,
+                                int32_t single_row);
 int  ik2_emit_kv_compact_branch(pm4_ib_t *ib, const ik2_kernels_t *k,
                                 const ik2_runtime_t *rt, uint64_t branch_slots_va,
                                 uint32_t base_seq, uint32_t n_acc, uint32_t max_vlayers);

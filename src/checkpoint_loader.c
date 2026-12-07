@@ -1122,67 +1122,99 @@ int ik2_dflash2_load(ik2_dflash2_ckpt_t *df, gfx_device_t *dev, const char *mode
     memset(df, 0, sizeof(*df));
     char path[512];
     snprintf(path, sizeof(path), "%s/dflash2/model.safetensors", model_dir);
-    st_file_t st;
-    if (st_open(&st, path) != 0) return -ENOENT;
+    if (st_open(&df->st, path) != 0) return -ENOENT;
+    df->st_open_ok = true;
 
-    /* Allocate single 256 MiB slab BO for all 5 DFlash2 r4 NVFP4 layers + convs + fc + norms */
+    /* Allocate single 256 MiB slab BO for all 5 DFlash2 r4 NVFP4 layers + convs + fc + selector_proj + norms */
     size_t slab_bytes = 256ull * 1024ull * 1024ull;
     int r = gfx_bo_alloc(dev, slab_bytes, false, &df->bo);
-    if (r != 0) { st_close(&st); return r; }
+    if (r != 0) { st_close(&df->st); df->st_open_ok = false; return r; }
 
     size_t off = 0;
-    if ((r = df_copy_nvfp4(&st, "fc", &df->bo, &off, &df->w.fc)) != 0) goto fail;
-    if ((r = df_copy(&st, "hidden_norm.weight", &df->bo, &off, &df->w.hidden_norm_va)) != 0) goto fail;
-    if ((r = df_copy(&st, "norm.weight", &df->bo, &off, &df->w.final_norm_va)) != 0) goto fail;
+    if ((r = df_copy_nvfp4(&df->st, "fc", &df->bo, &off, &df->w.fc)) != 0) goto fail;
+    if ((r = df_copy(&df->st, "hidden_norm.weight", &df->bo, &off, &df->w.hidden_norm_va)) != 0) goto fail;
+    if ((r = df_copy(&df->st, "norm.weight", &df->bo, &off, &df->w.final_norm_va)) != 0) goto fail;
+
+    /* Load 37th NVFP4 module: candidate_selector.hidden_projection [256, 2304] + mmap codebooks (0 GTT) */
+    if (df_copy_nvfp4(&df->st, "candidate_selector.hidden_projection",
+                      &df->bo, &off, &df->w.selector_hidden_proj) == 0) {
+        const st_tensor_t *tpq  = st_find(&df->st, "candidate_selector.predecessor_codebook");
+        const st_tensor_t *tpsc = st_find(&df->st, "candidate_selector.predecessor_codebook_scale");
+        const st_tensor_t *tps2 = st_find(&df->st, "candidate_selector.predecessor_codebook_scale_2");
+        const st_tensor_t *tsq  = st_find(&df->st, "candidate_selector.successor_codebook");
+        const st_tensor_t *tssc = st_find(&df->st, "candidate_selector.successor_codebook_scale");
+        const st_tensor_t *tss2 = st_find(&df->st, "candidate_selector.successor_codebook_scale_2");
+        if (tpq && tpsc && tps2 && tsq && tssc && tss2 &&
+            tpq->ndim == 2 && tpq->shape[1] == 128 && tsq->ndim == 2 && tsq->shape[1] == 128 &&
+            tpq->shape[0] == tsq->shape[0]) {
+            df->selector_vocab = (uint32_t)tpq->shape[0];
+            df->selector_rank  = 256u;
+            df->pred_cb_q      = (const uint8_t *)st_tensor_data(&df->st, tpq);
+            df->pred_cb_sc     = (const uint8_t *)st_tensor_data(&df->st, tpsc);
+            memcpy(&df->pred_cb_sc2, st_tensor_data(&df->st, tps2), sizeof(float));
+            df->succ_cb_q      = (const uint8_t *)st_tensor_data(&df->st, tsq);
+            df->succ_cb_sc     = (const uint8_t *)st_tensor_data(&df->st, tssc);
+            memcpy(&df->succ_cb_sc2, st_tensor_data(&df->st, tss2), sizeof(float));
+            df->has_selector   = true;
+        } else {
+            memset(&df->w.selector_hidden_proj, 0, sizeof(df->w.selector_hidden_proj));
+        }
+    }
 
     for (uint32_t l = 0; l < IK2_DFLASH2_LAYERS; ++l) {
         ik2_dflash2_layer_t *dl = &df->w.layers[l];
         char pfx[128];
         snprintf(pfx, sizeof(pfx), "layers.%u.input_layernorm.weight", l);
-        if ((r = df_copy(&st, pfx, &df->bo, &off, &dl->in_norm_va)) != 0) goto fail;
+        if ((r = df_copy(&df->st, pfx, &df->bo, &off, &dl->in_norm_va)) != 0) goto fail;
         snprintf(pfx, sizeof(pfx), "layers.%u.post_attention_layernorm.weight", l);
-        if ((r = df_copy(&st, pfx, &df->bo, &off, &dl->post_norm_va)) != 0) goto fail;
+        if ((r = df_copy(&df->st, pfx, &df->bo, &off, &dl->post_norm_va)) != 0) goto fail;
         snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.q_norm.weight", l);
-        (void)df_copy(&st, pfx, &df->bo, &off, &dl->q_norm_va);
+        (void)df_copy(&df->st, pfx, &df->bo, &off, &dl->q_norm_va);
         snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.k_norm.weight", l);
-        (void)df_copy(&st, pfx, &df->bo, &off, &dl->k_norm_va);
+        (void)df_copy(&df->st, pfx, &df->bo, &off, &dl->k_norm_va);
         snprintf(pfx, sizeof(pfx), "layers.%u.attention_conv.base_kernel", l);
-        (void)df_copy(&st, pfx, &df->bo, &off, &dl->attn_conv_base_va);
+        (void)df_copy(&df->st, pfx, &df->bo, &off, &dl->attn_conv_base_va);
         snprintf(pfx, sizeof(pfx), "layers.%u.attention_conv.kernel_projection.weight", l);
-        (void)df_copy(&st, pfx, &df->bo, &off, &dl->attn_conv_proj_va);
+        (void)df_copy(&df->st, pfx, &df->bo, &off, &dl->attn_conv_proj_va);
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp_conv.base_kernel", l);
-        (void)df_copy(&st, pfx, &df->bo, &off, &dl->mlp_conv_base_va);
+        (void)df_copy(&df->st, pfx, &df->bo, &off, &dl->mlp_conv_base_va);
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp_conv.kernel_projection.weight", l);
-        (void)df_copy(&st, pfx, &df->bo, &off, &dl->mlp_conv_proj_va);
+        (void)df_copy(&df->st, pfx, &df->bo, &off, &dl->mlp_conv_proj_va);
 
         snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.q_proj", l);
-        if ((r = df_copy_nvfp4(&st, pfx, &df->bo, &off, &dl->q_proj)) != 0) goto fail;
+        if ((r = df_copy_nvfp4(&df->st, pfx, &df->bo, &off, &dl->q_proj)) != 0) goto fail;
         snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.k_proj", l);
-        if ((r = df_copy_nvfp4(&st, pfx, &df->bo, &off, &dl->k_proj)) != 0) goto fail;
+        if ((r = df_copy_nvfp4(&df->st, pfx, &df->bo, &off, &dl->k_proj)) != 0) goto fail;
         snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.v_proj", l);
-        if ((r = df_copy_nvfp4(&st, pfx, &df->bo, &off, &dl->v_proj)) != 0) goto fail;
+        if ((r = df_copy_nvfp4(&df->st, pfx, &df->bo, &off, &dl->v_proj)) != 0) goto fail;
         snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.o_proj", l);
-        if ((r = df_copy_nvfp4(&st, pfx, &df->bo, &off, &dl->o_proj)) != 0) goto fail;
+        if ((r = df_copy_nvfp4(&df->st, pfx, &df->bo, &off, &dl->o_proj)) != 0) goto fail;
 
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp.gate_proj", l);
-        if ((r = df_copy_nvfp4(&st, pfx, &df->bo, &off, &dl->gate_proj)) != 0) goto fail;
+        if ((r = df_copy_nvfp4(&df->st, pfx, &df->bo, &off, &dl->gate_proj)) != 0) goto fail;
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp.up_proj", l);
-        if ((r = df_copy_nvfp4(&st, pfx, &df->bo, &off, &dl->up_proj)) != 0) goto fail;
+        if ((r = df_copy_nvfp4(&df->st, pfx, &df->bo, &off, &dl->up_proj)) != 0) goto fail;
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp.down_proj", l);
-        if ((r = df_copy_nvfp4(&st, pfx, &df->bo, &off, &dl->down_proj)) != 0) goto fail;
+        if ((r = df_copy_nvfp4(&df->st, pfx, &df->bo, &off, &dl->down_proj)) != 0) goto fail;
     }
 
-    st_close(&st);
+    if (!df->has_selector) {
+        st_close(&df->st);
+        df->st_open_ok = false;
+    }
     df->w.loaded = true;
     return 0;
 
 fail:
-    st_close(&st);
     ik2_dflash2_free(df);
     return r;
 }
 
 void ik2_dflash2_free(ik2_dflash2_ckpt_t *df) {
+    if (df->st_open_ok) {
+        st_close(&df->st);
+        df->st_open_ok = false;
+    }
     gfx_bo_free(&df->bo);
     memset(df, 0, sizeof(*df));
 }

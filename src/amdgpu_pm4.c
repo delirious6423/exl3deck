@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -133,17 +134,30 @@ int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out)
     if (size == 0 || size > SIZE_MAX - (size_t)4095u) {
         return -EINVAL;
     }
-    size_t aligned = (size + (size_t)4095u) & ~(size_t)4095u;
+
+    /* P0 Hugepage TLB: align BOs >= 2 MiB to 2 MiB physical & GPU VA (graceful fallback to 4 KiB) */
+    const size_t huge_align = (size_t)2u * 1024u * 1024u;
+    size_t align = (!executable && size >= huge_align && size <= SIZE_MAX - (huge_align - 1u))
+                       ? huge_align : (size_t)4096u;
+    size_t aligned = (size + (align - 1u)) & ~(align - 1u);
 
     struct amdgpu_bo_alloc_request req;
     memset(&req, 0, sizeof(req));
     req.alloc_size = aligned;
-    req.phys_alignment = 4096;
+    req.phys_alignment = align;
     req.preferred_heap = executable ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
     req.flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
 
     amdgpu_bo_handle bo = NULL;
     int r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+    if (r && align > (size_t)4096u) {
+        /* Fallback to 4 KiB alignment if 2 MiB contiguous/aligned alloc fails */
+        align = (size_t)4096u;
+        aligned = (size + (size_t)4095u) & ~(size_t)4095u;
+        req.alloc_size = aligned;
+        req.phys_alignment = align;
+        r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+    }
     if (r) {
         fprintf(stderr, "[pm4] amdgpu_bo_alloc(%zu) failed: %d\n", aligned, r);
         return r;
@@ -153,7 +167,12 @@ int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out)
     amdgpu_va_handle va_h = NULL;
     r = amdgpu_va_range_alloc((amdgpu_device_handle)dev->dev_handle,
                               amdgpu_gpu_va_range_general,
-                              aligned, 4096, 0, &va, &va_h, 0);
+                              aligned, align, 0, &va, &va_h, 0);
+    if (r && align > (size_t)4096u) {
+        r = amdgpu_va_range_alloc((amdgpu_device_handle)dev->dev_handle,
+                                  amdgpu_gpu_va_range_general,
+                                  aligned, 4096, 0, &va, &va_h, 0);
+    }
     if (r) {
         amdgpu_bo_free(bo);
         return r;
@@ -178,6 +197,11 @@ int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out)
         amdgpu_bo_free(bo);
         return r;
     }
+#ifdef MADV_HUGEPAGE
+    if (aligned >= huge_align) {
+        (void)madvise(cpu, aligned, MADV_HUGEPAGE);
+    }
+#endif
 
     uint32_t kms_h = 0;
     (void)amdgpu_bo_export(bo, amdgpu_bo_handle_type_kms, &kms_h);

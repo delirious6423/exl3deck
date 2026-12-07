@@ -111,11 +111,13 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_shortlist", 32, 32, 12, 0, &k->k_block_fp8_gemv_shortlist) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_shortlist_lut", 32, 48, 12, 1024, &k->k_block_fp8_gemv_shortlist_lut) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemm_4row_m", 64, 48, 11, 1024, &k->k_block_fp8_gemm_4row_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_4desc_4row_m", 64, 48, 7, 1024, &k->k_block_fp8_qkvg_4desc_4row_m) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/nvfp4_gemv.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemv", 32, 32, 11, 0, &k->k_nvfp4_gemv) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemv_4row", 40, 40, 11, 1024, &k->k_nvfp4_gemv_4row) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemm_m", 64, 48, 12, 1024, &k->k_nvfp4_gemm_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "nvfp4_gate_up_swiglu_f16_m", 64, 48, 16, 1024, &k->k_nvfp4_gate_up_swiglu_f16_m) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_loop_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "moe_router_top8", 32, 32, 6, 1024, &k->k_moe_router_top8) != 0) return -1;
@@ -165,6 +167,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "moe_group_route_m", 32, 32, 5, 1024, &k->k_moe_group_route_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_grouped_m", 56, 48, 11, 0, &k->k_exl3_trellis_gemm_grouped_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "bf16_gemm_f32_m", 40, 32, 12, 0, &k->k_bf16_gemm_f32_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "l2clip_kv_append_fp8_m", 32, 32, 15, 0, &k->k_l2clip_kv_append_fp8_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "moe_group_route_128_m",  32, 32,  6, 1536, &k->k_moe_group_route_128_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_grouped16_m", 96, 64, 11, 0, &k->k_exl3_trellis_gemm_grouped16_m) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_tiled_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_top8_tiled", 64, 40, 13, 1024, &k->k_exl3_trellis_gemm_top8_tiled) != 0) return -1;
@@ -226,6 +231,10 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_splitk", 40, 64, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_splitk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_tree", 40, 72, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_tree) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "qwen3_qknorm_rope_f16_m",        24, 24, 10,    0, &k->k_qwen3_qknorm_rope_f16_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "l2clip_rel_bias_proj_m",         28, 48, 12,    0, &k->k_l2clip_rel_bias_proj_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "sconv4_static_res_m",            24, 32, 10,    0, &k->k_sconv4_static_res_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_tree_splitk", 40, 72, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_prefill",     40, 64, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_prefill) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_fused_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_m",         32, 40,  7, 1024, &k->k_block_fp8_qkvg_fused_m) != 0) return -1;
@@ -238,6 +247,11 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_flash_attn_swa_gqa_rel_3q.needs_tgid_y     = true;
     k->k_flash_attn_swa_gqa_rel_3q_splitk.needs_tgid_y = true;
     k->k_flash_attn_swa_gqa_rel_3q_tree.needs_tgid_y = true;
+    k->k_l2clip_rel_bias_proj_m.needs_tgid_y         = true;
+    k->k_flash_attn_swa_gqa_rel_3q_tree_splitk.needs_tgid_y = true;
+    k->k_flash_attn_swa_gqa_rel_3q_prefill.needs_tgid_y     = true;
+    k->k_l2clip_kv_append_fp8_m.needs_tgid_y                = true;
+    k->k_exl3_trellis_gemm_grouped16_m.needs_tgid_y         = true;
     k->k_exl3_h128_svh_swiglu_suh_m.needs_tgid_y   = true;
     k->k_l2_clip_logscale_m.needs_tgid_y           = true;
     k->k_rel_bias_proj_m.needs_tgid_y              = true;
@@ -277,6 +291,15 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
 }
 
 static void free_all_kernels(ik2_kernels_t *k) {
+    gfx_kernel_free(&k->k_exl3_trellis_gemm_grouped16_m);
+    gfx_kernel_free(&k->k_moe_group_route_128_m);
+    gfx_kernel_free(&k->k_nvfp4_gate_up_swiglu_f16_m);
+    gfx_kernel_free(&k->k_block_fp8_qkvg_4desc_4row_m);
+    gfx_kernel_free(&k->k_l2clip_kv_append_fp8_m);
+    gfx_kernel_free(&k->k_flash_attn_swa_gqa_rel_3q_prefill);
+    gfx_kernel_free(&k->k_flash_attn_swa_gqa_rel_3q_tree_splitk);
+    gfx_kernel_free(&k->k_sconv4_static_res_m);
+    gfx_kernel_free(&k->k_l2clip_rel_bias_proj_m);
     gfx_kernel_free(&k->k_qwen3_qknorm_rope_f16_m);
     gfx_kernel_free(&k->k_flash_attn_swa_gqa_rel_3q_tree);
     gfx_kernel_free(&k->k_flash_attn_swa_gqa_rel_3q_splitk);
@@ -660,6 +683,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                                 const uint32_t *router_idx_cpu,
                                 const uint32_t *token_ids, uint32_t M, uint32_t seq_pos,
                                 uint32_t max_vlayers, bool use_shortlist,
+                                int32_t unembed_row,
                                 uint64_t tree_mask_va, uint64_t tree_depth_va,
                                 uint64_t tree_parent_va, const uint16_t *tree_depth_cpu,
                                 uint64_t sconv_save_base_va, size_t sconv_save_vl_bytes,
@@ -676,7 +700,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
             pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
             if (ik2_emit_tree_embed_m(&ib, kernels, rt, token_ids, M) != 0) return -ENOSPC;
             for (uint32_t vl = 0u; vl < max_vlayers; ++vl) {
-                uint64_t sc_va = sconv_save_base_va + (uint64_t)vl * sconv_save_vl_bytes;
+                uint64_t sc_va = sconv_save_base_va ? (sconv_save_base_va + (uint64_t)vl * sconv_save_vl_bytes) : 0ull;
                 if (ik2_emit_tree_pre_moe_m(&ib, kernels, rt, vl, seq_pos, M,
                                             tree_mask_va, tree_depth_va, tree_parent_va,
                                             tree_depth_cpu, sc_va) != 0 ||
@@ -684,7 +708,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                     return -ENOSPC;
                 }
             }
-            if (ik2_emit_tree_unembed_m(&ib, kernels, rt, M, use_shortlist) != 0) return -ENOSPC;
+            if (ik2_emit_tree_unembed_m_ex(&ib, kernels, rt, M, use_shortlist, unembed_row) != 0) return -ENOSPC;
             size_t n_sub = append_all_hybrid_gtt_bos(ecache, base_resources, n_base_res);
             double ms = 0.0;
             int r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms);
@@ -707,7 +731,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                 if (ik2_emit_tree_embed_m(&ib, kernels, rt, token_ids, M) != 0) return -ENOSPC;
             }
             for (uint32_t vl = b_vl_start[b]; vl < vl_hi; ++vl) {
-                uint64_t sc_va = sconv_save_base_va + (uint64_t)vl * sconv_save_vl_bytes;
+                uint64_t sc_va = sconv_save_base_va ? (sconv_save_base_va + (uint64_t)vl * sconv_save_vl_bytes) : 0ull;
                 if (ik2_emit_tree_pre_moe_m(&ib, kernels, rt, vl, seq_pos, M,
                                             tree_mask_va, tree_depth_va, tree_parent_va,
                                             tree_depth_cpu, sc_va) != 0 ||
@@ -716,7 +740,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                 }
             }
             if (is_last) {
-                if (ik2_emit_tree_unembed_m(&ib, kernels, rt, M, use_shortlist) != 0) return -ENOSPC;
+                if (ik2_emit_tree_unembed_m_ex(&ib, kernels, rt, M, use_shortlist, unembed_row) != 0) return -ENOSPC;
             }
             size_t n_sub = append_hybrid_phase_bos(ckpt, ecache, base_resources, n_base_res,
                                                    b, b_pl_start[b], b_pl_end[b]);
@@ -784,7 +808,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
     pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
     if (ik2_emit_tree_moe_m(&ib, kernels, rt, max_vlayers - 1u, M, tree_parent_va,
                             sconv_save_base_va + (uint64_t)(max_vlayers - 1u) * sconv_save_vl_bytes) != 0 ||
-        ik2_emit_tree_unembed_m(&ib, kernels, rt, M, use_shortlist) != 0) {
+        ik2_emit_tree_unembed_m_ex(&ib, kernels, rt, M, use_shortlist, unembed_row) != 0) {
         return -ENOSPC;
     }
     r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms);
@@ -1119,16 +1143,116 @@ static char *read_entire_file(const char *path) {
     return buf;
 }
 
+static inline float df2_fp8_e4m3_to_f32(uint8_t b) {
+    uint32_t sign = ((uint32_t)b >> 7) & 1u;
+    uint32_t exp  = ((uint32_t)b >> 3) & 0xFu;
+    uint32_t mant = (uint32_t)b & 0x7u;
+    if (exp == 0xFu && mant == 0x7u) return 0.0f;
+    if (exp == 0u) {
+        float v = (float)mant * (1.0f / 512.0f);
+        return sign ? -v : v;
+    }
+    uint32_t u = (sign << 31) | ((exp + 120u) << 23) | (mant << 20);
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static void df2_dequant_nvfp4_row256(const uint8_t *cb_q, const uint8_t *cb_sc, float sc2,
+                                     uint32_t tok, float out[256]) {
+    static const float fp4_lut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    const uint8_t *q  = cb_q  + (size_t)tok * 128u;
+    const uint8_t *sc = cb_sc + (size_t)tok * 16u;
+    for (uint32_t g = 0u; g < 16u; ++g) {
+        float s = df2_fp8_e4m3_to_f32(sc[g]) * sc2;
+        const uint8_t *qg = q + g * 8u;
+        float *og = out + g * 16u;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint8_t byte = qg[j];
+            og[j * 2u + 0u] = fp4_lut[byte & 0x0Fu] * s;
+            og[j * 2u + 1u] = fp4_lut[byte >> 4]    * s;
+        }
+    }
+}
+
 /*
- * Dynamic Top-16 probability tree builder (< 0.1 ms CPU) from DFlash2 block logits.
- * Produces topological nodes 0..15 (parent[i] < i) with exact 16-bit ancestor bitmasks:
- *   - node 0: root (cur_tok, depth=0, mask=0x0001)
- *   - depth 1: top-4 candidates from dlog[1]
- *   - depth 2..7: greedy highest-logprob expansions up to 16 total nodes!
+ * DFlash2 37th NVFP4 module (candidate_selector, rank=256, top_k=16, after_correction):
+ *   Score(a, b) = softcap( U_t(b) + <A(a) * H(h_t), B(b)> )
+ * Extracts top-16 candidates from raw unary logits U_t, applies bilinear transition correction
+ * conditioned on predecessor token `prev_tok`, applies 30*tanh(x/30), and returns sorted top-16.
+ */
+static void df2_selector_top16(const ik2_dflash2_ckpt_t *df, const float *row, uint32_t scan_vocab,
+                               const uint32_t *shortlist_ids, uint32_t shortlist_sz,
+                               bool use_shortlist, const float *h_proj256, uint32_t prev_tok,
+                               uint32_t out_toks[16], float out_scores[16], float out_lps[16]) {
+    uint32_t k_max = (scan_vocab < 16u) ? scan_vocab : 16u;
+    for (uint32_t k = 0u; k < 16u; ++k) { out_toks[k] = 0u; out_scores[k] = -1e30f; out_lps[k] = -1e30f; }
+    if (k_max == 0u) return;
+
+    /* 1. Extract top-16 raw unary candidates in 1 linear pass */
+    for (uint32_t v = 0u; v < scan_vocab; ++v) {
+        float l = row[v];
+        if (l > out_scores[k_max - 1u]) {
+            uint32_t pos = k_max - 1u;
+            while (pos > 0u && l > out_scores[pos - 1u]) {
+                out_scores[pos] = out_scores[pos - 1u];
+                out_toks[pos]   = out_toks[pos - 1u];
+                pos--;
+            }
+            out_scores[pos] = l;
+            out_toks[pos]   = (use_shortlist && shortlist_ids && v < shortlist_sz) ? shortlist_ids[v] : v;
+        }
+    }
+
+    /* 2. Apply rank-256 trilinear selector correction + after_correction softcap */
+    if (df && df->has_selector && h_proj256 && prev_tok < df->selector_vocab) {
+        float a_vec[256], b_vec[256];
+        df2_dequant_nvfp4_row256(df->pred_cb_q, df->pred_cb_sc, df->pred_cb_sc2, prev_tok, a_vec);
+        for (uint32_t r = 0u; r < 256u; ++r) a_vec[r] *= h_proj256[r];
+        for (uint32_t k = 0u; k < k_max; ++k) {
+            float corr = 0.0f;
+            if (out_toks[k] < df->selector_vocab) {
+                df2_dequant_nvfp4_row256(df->succ_cb_q, df->succ_cb_sc, df->succ_cb_sc2, out_toks[k], b_vec);
+                for (uint32_t r = 0u; r < 256u; ++r) corr += a_vec[r] * b_vec[r];
+            }
+            float raw_s = out_scores[k] + corr;
+            out_scores[k] = 30.0f * tanhf(raw_s * (1.0f / 30.0f));
+        }
+        /* Insertion-sort top-16 descending by corrected score */
+        for (uint32_t i = 1u; i < k_max; ++i) {
+            float key_s = out_scores[i];
+            uint32_t key_t = out_toks[i];
+            int j = (int)i - 1;
+            while (j >= 0 && out_scores[j] < key_s) {
+                out_scores[j + 1] = out_scores[j];
+                out_toks[j + 1]   = out_toks[j];
+                j--;
+            }
+            out_scores[j + 1] = key_s;
+            out_toks[j + 1]   = key_t;
+        }
+    }
+
+    /* 3. Compute conditional log-probabilities over top-16 */
+    float max_s = out_scores[0];
+    double z = 0.0;
+    for (uint32_t k = 0u; k < k_max; ++k) z += exp((double)(out_scores[k] - max_s));
+    float log_z = max_s + (float)log(z > 1e-30 ? z : 1e-30);
+    for (uint32_t k = 0u; k < k_max; ++k) out_lps[k] = out_scores[k] - log_z;
+}
+
+/*
+ * Dynamic Top-16 probability tree builder (< 0.2 ms CPU) from DFlash2 block logits + candidate_selector.
+ * Every parent node `p` expands children conditioned on `tree->node_tok[p]` via the rank-256 selector,
+ * eliminating chimera branches across alternative depth-1 prefixes.
  */
 static void build_top16_spec_tree(const float *logits_blk, uint32_t eff_vocab,
                                   const uint32_t *shortlist_ids, uint32_t shortlist_sz,
-                                  bool use_shortlist, uint32_t cur_tok, uint32_t max_depth,
+                                  bool use_shortlist, const ik2_dflash2_ckpt_t *df_ckpt,
+                                  const float *sel_h_cpu, uint32_t cur_tok, uint32_t max_depth,
                                   ik2_spec_tree_t *tree) {
     memset(tree, 0, sizeof(*tree));
     if (max_depth > 7u) max_depth = 7u;
@@ -1140,35 +1264,12 @@ static void build_top16_spec_tree(const float *logits_blk, uint32_t eff_vocab,
     if (max_depth == 0u || eff_vocab == 0u) return;
 
     uint32_t scan_vocab = (!use_shortlist && eff_vocab > 200058u) ? 200058u : eff_vocab;
-    /* Extract top-4 (token_id, logprob) per draft position d = 1..max_depth */
-    uint32_t top_id[8][4];
-    float    top_lp[8][4];
-    for (uint32_t d = 1u; d <= max_depth; ++d) {
-        const float *row = logits_blk + (size_t)d * (size_t)eff_vocab;
-        float max_l = row[0];
-        for (uint32_t v = 1u; v < scan_vocab; ++v) if (row[v] > max_l) max_l = row[v];
-        double z = 0.0;
-        for (uint32_t v = 0u; v < scan_vocab; ++v) z += exp((double)(row[v] - max_l));
-        float log_z = max_l + (float)log(z > 1e-30 ? z : 1e-30);
-        for (int k = 0; k < 4; ++k) { top_id[d][k] = 0u; top_lp[d][k] = -1e30f; }
-        for (uint32_t v = 0u; v < scan_vocab; ++v) {
-            float lp = row[v] - log_z;
-            if (lp > top_lp[d][3]) {
-                int pos = 3;
-                while (pos > 0 && lp > top_lp[d][pos - 1]) {
-                    top_lp[d][pos] = top_lp[d][pos - 1];
-                    top_id[d][pos] = top_id[d][pos - 1];
-                    pos--;
-                }
-                top_lp[d][pos] = lp;
-                top_id[d][pos] = (use_shortlist && shortlist_ids && v < shortlist_sz) ? shortlist_ids[v] : v;
-            }
-        }
-    }
-
-    /* Structured dynamic branching fanout: depth1=4, depth2=2+2+1+1 (top children), depth3..7=beam */
-    float node_score[16];
-    uint8_t next_child[16];
+    uint32_t p_child_tok[16][4];
+    float    p_child_lp[16][4];
+    bool     p_scored[16];
+    float    node_score[16];
+    uint8_t  next_child[16];
+    memset(p_scored, 0, sizeof(p_scored));
     memset(next_child, 0, sizeof(next_child));
     node_score[0] = 0.0f;
 
@@ -1181,11 +1282,24 @@ static void build_top16_spec_tree(const float *logits_blk, uint32_t eff_vocab,
             if (nd > max_depth) continue;
             uint8_t max_fan = (p == 0u) ? 4u : ((nd == 2u) ? 2u : 1u);
             if (next_child[p] >= max_fan) continue;
-            float sc = node_score[p] + top_lp[nd][next_child[p]];
+            if (!p_scored[p]) {
+                uint32_t t16[16];
+                float s16[16], lp16[16];
+                const float *row = logits_blk + (size_t)nd * (size_t)eff_vocab;
+                const float *hp  = sel_h_cpu ? (sel_h_cpu + (size_t)(nd - 1u) * 256u) : NULL;
+                df2_selector_top16(df_ckpt, row, scan_vocab, shortlist_ids, shortlist_sz,
+                                   use_shortlist, hp, tree->node_tok[p], t16, s16, lp16);
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    p_child_tok[p][c] = t16[c];
+                    p_child_lp[p][c]  = lp16[c];
+                }
+                p_scored[p] = true;
+            }
+            float sc = node_score[p] + p_child_lp[p][next_child[p]];
             if (sc > best_sc) {
                 best_sc = sc;
                 best_p = (int)p;
-                best_tok = top_id[nd][next_child[p]];
+                best_tok = p_child_tok[p][next_child[p]];
             }
         }
         if (best_p < 0) break;
@@ -1219,6 +1333,7 @@ int main(int argc, char **argv) {
     uint32_t ecache_mb = 0u; /* 0 = auto from MemAvailable - 2.0 GiB */
     uint32_t spec_m = 8u;
     uint32_t ngram_m = 32u;
+    uint32_t turbo_topk = 8u;
     bool use_shortlist = false;
     bool use_userptr = false;
     bool hybrid_resident = true;
@@ -1262,6 +1377,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--dflash2") == 0 && i + 1 < argc) cfg.use_dflash2 = atoi(argv[++i]) != 0;
         else if (strcmp(argv[i], "--vision") == 0 && i + 1 < argc) cfg.use_vision = atoi(argv[++i]) != 0;
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) cfg.temperature = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--turbo-topk") == 0 && i + 1 < argc) {
+            int k_in = atoi(argv[++i]);
+            if (k_in < 4) k_in = 4;
+            if (k_in > 8) k_in = 8;
+            turbo_topk = (uint32_t)k_in;
+        }
     }
     if (use_userptr && !hybrid_resident_explicit) {
         hybrid_resident = false;
@@ -1474,11 +1595,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    uint32_t M_alloc = (bench_spec_32k || spec_decode)
-                           ? ((spec_m >= 1u && spec_m <= IK2_SPEC_MAX_M) ? spec_m : 8u)
-                           : 1u;
-    if (want_batched_prefill) {
-        uint32_t pm = (n_prompt >= 16) ? 16u : (uint32_t)n_prompt;
+    uint32_t M_spec = (bench_spec_32k || spec_decode)
+                          ? ((spec_m >= 1u && spec_m <= IK2_SPEC_MAX_M) ? spec_m : 8u)
+                          : 1u;
+    uint32_t M_alloc = M_spec;
+    if (want_batched_prefill && n_prompt >= 2) {
+        uint32_t pm = (n_prompt >= 64) ? 64u : ((n_prompt >= 32) ? 32u : ((n_prompt >= 16) ? 16u : (uint32_t)n_prompt));
         if (M_alloc < pm) M_alloc = pm;
     }
     uint32_t vocab_sz = rt.vocab_size ? rt.vocab_size : 201024u;
@@ -1496,8 +1618,9 @@ int main(int argc, char **argv) {
     size_t off_attn_out    = scratch_off; scratch_off += align256(M_alloc * 3072u * sizeof(float));
     size_t off_attn_out16  = scratch_off; scratch_off += align256(M_alloc * 3072u * sizeof(uint16_t));
     size_t off_attn_gate   = scratch_off; scratch_off += align256(M_alloc * 3072u * sizeof(float));
-    size_t off_attn_pout   = scratch_off; scratch_off += align256(M_alloc * IK2_Q_HEADS * 16u * 128u * sizeof(float));
-    size_t off_attn_pml    = scratch_off; scratch_off += align256(M_alloc * IK2_Q_HEADS * 16u * 2u * sizeof(float));
+    uint32_t M_pout        = (M_spec <= 16u) ? M_spec : 16u;
+    size_t off_attn_pout   = scratch_off; scratch_off += align256(M_pout * IK2_Q_HEADS * 16u * 128u * sizeof(float));
+    size_t off_attn_pml    = scratch_off; scratch_off += align256(M_pout * IK2_Q_HEADS * 16u * 2u * sizeof(float));
     size_t off_proj_tmp    = scratch_off; scratch_off += align256(M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_moe_acc     = scratch_off; scratch_off += align256(M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_r_logits    = scratch_off; scratch_off += align256(M_alloc * IK2_NUM_EXPERTS * sizeof(float));
@@ -1519,7 +1642,7 @@ int main(int argc, char **argv) {
     size_t off_qkvg_desc   = scratch_off; scratch_off += align256(IK2_NUM_VIRT_LAYERS * 128u);
     size_t off_df_taps     = scratch_off; scratch_off += align256(4u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     bool df_kv_f16         = (kernels.k_qwen3_qknorm_rope_f16_m.code_bo.bo_handle != NULL);
-    uint32_t df_kv_cap     = (df_ckpt.w.loaded && spec_decode) ? (df_kv_f16 ? 1024u : 256u) : 0u;
+    uint32_t df_kv_cap     = (df_ckpt.w.loaded && spec_decode) ? (df_kv_f16 ? 2048u : 256u) : 0u;
     size_t off_df_kv       = scratch_off;
     if (df_kv_cap > 0u) {
         size_t elem_sz = df_kv_f16 ? sizeof(uint16_t) : sizeof(float);
@@ -1535,12 +1658,15 @@ int main(int argc, char **argv) {
     scratch_off += sconv_tot_bytes;
     size_t off_tree_meta   = scratch_off; scratch_off += align256(512u);
     uint32_t tree_max_m    = (M_alloc <= 64u) ? M_alloc : 64u;
+    uint32_t sconv_save_m  = (spec_decode || spec_tree || spec_adaptive || bench_prefill)
+                                 ? ((M_spec <= 64u) ? M_spec : 64u) : 0u;
     size_t off_sconv_save  = scratch_off;
-    size_t sconv_save_vl_bytes = align256((size_t)tree_max_m * (size_t)IK2_SCONV_SAVE_ELEMS_PER_TOK * sizeof(float));
-    if (spec_decode || spec_tree || spec_adaptive || want_batched_prefill || bench_prefill) {
+    size_t sconv_save_vl_bytes = align256((size_t)sconv_save_m * (size_t)IK2_SCONV_SAVE_ELEMS_PER_TOK * sizeof(float));
+    if (sconv_save_m > 0u) {
         scratch_off += (size_t)IK2_NUM_VIRT_LAYERS * sconv_save_vl_bytes;
     }
-    size_t off_logits_out  = scratch_off; scratch_off += align256((size_t)M_alloc * (size_t)logits_cols * sizeof(float));
+    uint32_t M_logits      = bench_prefill ? M_alloc : ((M_spec > 1u) ? M_spec : 1u);
+    size_t off_logits_out  = scratch_off; scratch_off += align256((size_t)M_logits * (size_t)logits_cols * sizeof(float));
 
     gfx_bo_t kv_bo = {0}, scratch_bo = {0};
     ik2_expert_cache_t ecache;
@@ -1724,6 +1850,7 @@ int main(int argc, char **argv) {
     rt.dflash_taps_va      = sb + off_df_taps;
     rt.dflash_kv_va        = (df_kv_cap > 0u) ? (sb + off_df_kv) : 0ull;
     rt.dflash_kv_cap       = df_kv_cap;
+    rt.turbo_topk          = turbo_topk;
     rt.dflash_kv_is_f16    = df_kv_f16;
     rt.ctrl_tmp_va         = sb + off_ctrl_tmp;
     rt.aux_scratch_va      = sb + off_aux_scratch;
@@ -1885,6 +2012,15 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_flash_attn_swa_gqa_rel_3q_splitk.code_bo;
     resources[n_res++] = &kernels.k_flash_attn_swa_gqa_rel_3q_tree.code_bo;
     resources[n_res++] = &kernels.k_qwen3_qknorm_rope_f16_m.code_bo;
+    resources[n_res++] = &kernels.k_l2clip_rel_bias_proj_m.code_bo;
+    resources[n_res++] = &kernels.k_sconv4_static_res_m.code_bo;
+    resources[n_res++] = &kernels.k_flash_attn_swa_gqa_rel_3q_tree_splitk.code_bo;
+    resources[n_res++] = &kernels.k_flash_attn_swa_gqa_rel_3q_prefill.code_bo;
+    resources[n_res++] = &kernels.k_l2clip_kv_append_fp8_m.code_bo;
+    resources[n_res++] = &kernels.k_block_fp8_qkvg_4desc_4row_m.code_bo;
+    resources[n_res++] = &kernels.k_nvfp4_gate_up_swiglu_f16_m.code_bo;
+    resources[n_res++] = &kernels.k_moe_group_route_128_m.code_bo;
+    resources[n_res++] = &kernels.k_exl3_trellis_gemm_grouped16_m.code_bo;
 
     if (n_prompt <= 0) {
         prompt_ids[0] = has_tok ? tok.bos_id : 1u;
@@ -2171,14 +2307,18 @@ int main(int argc, char **argv) {
         if (rem_p > rem_ctx) rem_p = rem_ctx;
 
         if (use_batched_prefill && rem_p >= 2u) {
-            uint32_t chunk_max = (tree_max_m <= 16u) ? tree_max_m : 16u;
+            uint32_t chunk_max = (tree_max_m <= 64u) ? tree_max_m : 64u;
             uint32_t chunk_m = (rem_p < chunk_max) ? rem_p : chunk_max;
             double step_ms = 0.0;
+            bool is_final_prefill_chunk = ((pi + (int)chunk_m) >= n_prompt) || ((seq_pos + chunk_m) >= cfg.max_ctx);
+            int32_t prefill_unembed_row = is_final_prefill_chunk ? (int32_t)(chunk_m - 1u) : INT32_MAX;
+            /* Linear prefill: sconv_save_base_va=0ull updates sconv4 in-place on GPU (0 CPU copy, 0 save BO!) */
             r = run_tree_verify_step(&dev, &ib_bo, &kernels, &rt, &ckpt, &ecache,
                                      resources, n_res, router_idx_cpu,
                                      prompt_ids + pi, chunk_m, seq_pos, max_layers, use_shortlist,
+                                     prefill_unembed_row,
                                      0ull, 0ull, 0ull, NULL,
-                                     sb + off_sconv_save, sconv_save_vl_bytes, &step_ms);
+                                     0ull, 0u, &step_ms);
             if (r != 0) {
                 fprintf(stderr, "[inkling2] Batched prefill at tok %d (M=%u) failed: %d\n", pi, chunk_m, r);
                 goto cleanup;
@@ -2187,9 +2327,6 @@ int main(int argc, char **argv) {
 
             uint32_t lin_slots[64];
             for (uint32_t m = 0; m < chunk_m; ++m) lin_slots[m] = m;
-            commit_sconv_branch((uint8_t *)scratch_bo.cpu_ptr, off_sconv_all, sconv_vl_bytes,
-                                off_sconv_save, sconv_save_vl_bytes, &rt, chunk_m,
-                                lin_slots, chunk_m, max_layers);
             if (spec_adaptive) {
                 for (uint32_t m = 0; m < chunk_m; ++m) ik2_ngram_append(&ngram, prompt_ids[pi + (int)m]);
             }
@@ -2207,7 +2344,7 @@ int main(int argc, char **argv) {
                     prefill_ms += cms;
                 }
             }
-            last_prefill_logit_row = (size_t)(chunk_m - 1u);
+            last_prefill_logit_row = 0u;
             seq_pos += chunk_m;
             pi += (int)chunk_m;
         } else {
@@ -2388,9 +2525,13 @@ int main(int argc, char **argv) {
                     do_tree16 = true;
                 }
 
+                const float *sel_h_cpu = df_ckpt.has_selector
+                    ? (const float *)((const uint8_t *)scratch_bo.cpu_ptr + off_df_scratch + IK2_DF2_OFF_SEL_H)
+                    : NULL;
                 if (do_tree16) {
                     build_top16_spec_tree(logits_cpu, eff_vocab, ckpt.shortlist_ids_cpu,
-                                          ckpt.shortlist_size, use_shortlist, cur_tok, max_k, &tree);
+                                          ckpt.shortlist_size, use_shortlist,
+                                          &df_ckpt, sel_h_cpu, cur_tok, max_k, &tree);
                     tree.is_linear = false;
                 } else {
                     tree.node_tok[0] = cur_tok;
@@ -2399,11 +2540,23 @@ int main(int argc, char **argv) {
                     tree.mask[0]     = 0x0001u;
                     tree.n_nodes     = 1u;
                     tree.is_linear   = true;
+                    uint32_t prev_tok = cur_tok;
                     for (uint32_t m = 0; m < chain_k; ++m) {
                         const float *dlog = logits_cpu + (size_t)(m + 1u) * (size_t)eff_vocab;
-                        uint32_t ds = ik2_sample_token(dlog, df_scan_vocab, 0.0f, 1.0f, &rng);
-                        uint32_t dt = (use_shortlist && ckpt.shortlist_ids_cpu && ds < ckpt.shortlist_size)
-                                          ? ckpt.shortlist_ids_cpu[ds] : ds;
+                        uint32_t dt = 0u;
+                        if (df_ckpt.has_selector && sel_h_cpu) {
+                            uint32_t t16[16];
+                            float s16[16], lp16[16];
+                            df2_selector_top16(&df_ckpt, dlog, df_scan_vocab, ckpt.shortlist_ids_cpu,
+                                               ckpt.shortlist_size, use_shortlist,
+                                               sel_h_cpu + (size_t)m * 256u, prev_tok, t16, s16, lp16);
+                            dt = t16[0];
+                        } else {
+                            uint32_t ds = ik2_sample_token(dlog, df_scan_vocab, 0.0f, 1.0f, &rng);
+                            dt = (use_shortlist && ckpt.shortlist_ids_cpu && ds < ckpt.shortlist_size)
+                                     ? ckpt.shortlist_ids_cpu[ds] : ds;
+                        }
+                        prev_tok = dt;
                         uint32_t idx = tree.n_nodes++;
                         tree.node_tok[idx] = dt;
                         tree.parent[idx]   = (int8_t)(idx - 1u);
@@ -2447,6 +2600,7 @@ int main(int argc, char **argv) {
                 r = run_tree_verify_step(&dev, &ib_bo, &kernels, &rt, &ckpt, &ecache,
                                          resources, n_res, router_idx_cpu,
                                          tree.node_tok, M_t, seq_pos, max_layers, use_shortlist,
+                                         -1,
                                          arg_mask_va, arg_depth_va, arg_parent_va, arg_depth_cpu,
                                          sb + off_sconv_save, sconv_save_vl_bytes, &vms);
                 if (r != 0) { fprintf(stderr, "\n[spec] Tree verify failed: %d\n", r); break; }
