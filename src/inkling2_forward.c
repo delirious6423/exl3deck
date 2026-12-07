@@ -54,6 +54,34 @@ typedef struct {
     uint32_t row_count;
 } ik2_qkvg_desc_t;
 
+#define IK2_DENSE_NVFP4_GS_BITS 0x3B800000u /* 1.0f / 256.0f */
+
+static void emit_nvfp4_dense_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                  uint64_t w_fp4_va, uint64_t sc_fp8_va,
+                                  uint64_t x_f16_va, uint64_t y_f32_va,
+                                  uint32_t K, uint32_t N, uint32_t M, bool barrier) {
+    if (M == 0u || K == 0u || N == 0u) return;
+    uint32_t gx = (N + 15u) / 16u;
+    uint32_t done = 0u;
+    while (done < M) {
+        uint32_t c = M - done;
+        if (c > 8u) c = 8u;
+        uint64_t xc = x_f16_va + (uint64_t)done * (uint64_t)K * sizeof(uint16_t);
+        uint64_t yc = y_f32_va + (uint64_t)done * (uint64_t)N * sizeof(float);
+        uint32_t ud[12] = {
+            (uint32_t)(w_fp4_va & 0xFFFFFFFFu),  (uint32_t)(w_fp4_va >> 32),
+            (uint32_t)(sc_fp8_va & 0xFFFFFFFFu), (uint32_t)(sc_fp8_va >> 32),
+            (uint32_t)(xc & 0xFFFFFFFFu),        (uint32_t)(xc >> 32),
+            (uint32_t)(yc & 0xFFFFFFFFu),        (uint32_t)(yc >> 32),
+            K / 16u, N, IK2_DENSE_NVFP4_GS_BITS, c
+        };
+        bool last = (done + c == M) && barrier;
+        if (last) pm4_dispatch_kernel(ib, &k->k_nvfp4_gemm_m, gx, 1, 1, 128, 1, 1, ud, 12);
+        else      pm4_dispatch_kernel_nobarrier(ib, &k->k_nvfp4_gemm_m, gx, 1, 1, 128, 1, 1, ud, 12);
+        done += c;
+    }
+}
+
 static void emit_qkvg_fused_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
                                  const ik2_runtime_t *rt, const ik2_layer_weights_t *lw,
                                  uint32_t vlayer, uint64_t x_f16_va,
@@ -62,11 +90,23 @@ static void emit_qkvg_fused_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
     ik2_qkvg_desc_t *d = (ik2_qkvg_desc_t *)((uint8_t *)rt->qkvg_desc_cpu + (size_t)vlayer * 128u);
     uint32_t k_rs = multi_x_slot ? (3072u | (1u << 30)) : 3072u;
     uint32_t v_rs = multi_x_slot ? (4096u | (2u << 30)) : 4096u;
-    d[0].w_va = lw->wq_fp8_va;        d[0].scale_va = lw->wq_scale_va;        d[0].y_va = rt->q_buf_va;     d[0].row_start = 0u;    d[0].row_count = 3072u;
-    d[1].w_va = lw->wk_fp8_va;        d[1].scale_va = lw->wk_scale_va;        d[1].y_va = k_dst_va;         d[1].row_start = k_rs;  d[1].row_count = 1024u;
-    d[2].w_va = lw->wv_fp8_va;        d[2].scale_va = lw->wv_scale_va;        d[2].y_va = v_dst_va;         d[2].row_start = v_rs;  d[2].row_count = 1024u;
-    d[3].w_va = lw->gate_attn_fp8_va; d[3].scale_va = lw->gate_attn_scale_va; d[3].y_va = rt->attn_gate_va; d[3].row_start = 5120u; d[3].row_count = 3072u;
+    bool use_nv4 = (lw->dense_nvfp4 && M <= 8u && k->k_nvfp4_qkvg_4desc_4row_m.code_bo.bo_handle != NULL);
+    d[0].w_va = lw->wq_fp8_va;        d[0].scale_va = use_nv4 ? lw->wq_nv_scale_va        : lw->wq_scale_va;        d[0].y_va = rt->q_buf_va;     d[0].row_start = 0u;    d[0].row_count = 3072u;
+    d[1].w_va = lw->wk_fp8_va;        d[1].scale_va = use_nv4 ? lw->wk_nv_scale_va        : lw->wk_scale_va;        d[1].y_va = k_dst_va;         d[1].row_start = k_rs;  d[1].row_count = 1024u;
+    d[2].w_va = lw->wv_fp8_va;        d[2].scale_va = use_nv4 ? lw->wv_nv_scale_va        : lw->wv_scale_va;        d[2].y_va = v_dst_va;         d[2].row_start = v_rs;  d[2].row_count = 1024u;
+    d[3].w_va = lw->gate_attn_fp8_va; d[3].scale_va = use_nv4 ? lw->gate_attn_nv_scale_va : lw->gate_attn_scale_va; d[3].y_va = rt->attn_gate_va; d[3].row_start = 5120u; d[3].row_count = 3072u;
     uint64_t d_va = rt->qkvg_desc_va + (uint64_t)vlayer * 128ull;
+    if (use_nv4) {
+        uint32_t ud4[8] = {
+            (uint32_t)(d_va & 0xFFFFFFFFu),     (uint32_t)(d_va >> 32),
+            (uint32_t)(x_f16_va & 0xFFFFFFFFu), (uint32_t)(x_f16_va >> 32),
+            IK2_HIDDEN_DIM / 16u, 8192u, M, IK2_DENSE_NVFP4_GS_BITS
+        };
+        uint32_t gx16 = (8192u + 15u) / 16u;
+        if (barrier) pm4_dispatch_kernel(ib, &k->k_nvfp4_qkvg_4desc_4row_m, gx16, 1, 1, 128, 1, 1, ud4, 8);
+        else         pm4_dispatch_kernel_nobarrier(ib, &k->k_nvfp4_qkvg_4desc_4row_m, gx16, 1, 1, 128, 1, 1, ud4, 8);
+        return;
+    }
     uint32_t ud[7] = {
         (uint32_t)(d_va & 0xFFFFFFFFu),     (uint32_t)(d_va >> 32),
         (uint32_t)(x_f16_va & 0xFFFFFFFFu), (uint32_t)(x_f16_va >> 32),
@@ -1194,8 +1234,13 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
         }
 
         /* 5. wo_ud (reads direct FP16 attn_out_f16_va!) + attn_sconv + AttnRes block push / residual add */
-        emit_block_fp8_fast(ib, k, lw->dense_o_fp8_va, lw->dense_o_scale_va,
-                            rt->attn_out_f16_va, rt->proj_tmp_va, 3072u, IK2_HIDDEN_DIM);
+        if (lw->dense_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+            emit_nvfp4_dense_m_ex(ib, k, lw->dense_o_fp8_va, lw->dense_o_nv_scale_va,
+                                  rt->attn_out_f16_va, rt->proj_tmp_va, 3072u, IK2_HIDDEN_DIM, 1u, true);
+        } else {
+            emit_block_fp8_fast(ib, k, lw->dense_o_fp8_va, lw->dense_o_scale_va,
+                                rt->attn_out_f16_va, rt->proj_tmp_va, 3072u, IK2_HIDDEN_DIM);
+        }
         if ((pl % 6u) == 0u) {
             if (lw->attn_sconv_w_va) {
                 emit_sconv4_static_m(ib, k, rt->proj_tmp_va, lw->attn_sconv_w_va,
@@ -3945,6 +3990,9 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 rec->qkvg_k_dst[vlayer] = wk_dst;
                 rec->qkvg_v_dst[vlayer] = wv_dst;
             }
+        } else if (lw->dense_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+            emit_nvfp4_dense_m_ex(ib, k, lw->wq_fp8_va, lw->wq_nv_scale_va, rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, M, false);
+            emit_nvfp4_dense_m_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_nv_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, M, false);
         } else {
             emit_block_fp8_m_ex(ib, k, lw->wq_fp8_va, lw->wq_scale_va, rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, M, false);
             emit_block_fp8_m_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, M, false);
@@ -3965,7 +4013,11 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             if (!shared_kv) {
                 emit_rmsnorm_bf16w_dual_m(ib, k, h_k_va, k_norm_va, rt->x_norm_f32_va, rt->x_norm_f16_va, IK2_HIDDEN_DIM, M);
             }
-            emit_block_fp8_m_ex(ib, k, lw->wk_fp8_va, lw->wk_scale_va, rt->x_norm_f16_va, wk_dst, IK2_HIDDEN_DIM, 1024u, M, !shared_kv);
+            if (lw->dense_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                emit_nvfp4_dense_m_ex(ib, k, lw->wk_fp8_va, lw->wk_nv_scale_va, rt->x_norm_f16_va, wk_dst, IK2_HIDDEN_DIM, 1024u, M, !shared_kv);
+            } else {
+                emit_block_fp8_m_ex(ib, k, lw->wk_fp8_va, lw->wk_scale_va, rt->x_norm_f16_va, wk_dst, IK2_HIDDEN_DIM, 1024u, M, !shared_kv);
+            }
             if (has_k_dyn) {
                 emit_bf16_gemm_m_ex(ib, k, lw->k_sconv_proj_va, rt->x_norm_f32_va, 0ull, rt->dyn_sconv_w_va,
                                     IK2_HIDDEN_DIM, 32u, 0u, M, true);
@@ -3982,7 +4034,11 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             if (!shared_kv) {
                 emit_rmsnorm_bf16w_dual_m(ib, k, h_v_va, v_norm_va, rt->x_norm_f32_va, rt->x_norm_f16_va, IK2_HIDDEN_DIM, M);
             }
-            emit_block_fp8_m_ex(ib, k, lw->wv_fp8_va, lw->wv_scale_va, rt->x_norm_f16_va, wv_dst, IK2_HIDDEN_DIM, 1024u, M, true);
+            if (lw->dense_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                emit_nvfp4_dense_m_ex(ib, k, lw->wv_fp8_va, lw->wv_nv_scale_va, rt->x_norm_f16_va, wv_dst, IK2_HIDDEN_DIM, 1024u, M, true);
+            } else {
+                emit_block_fp8_m_ex(ib, k, lw->wv_fp8_va, lw->wv_scale_va, rt->x_norm_f16_va, wv_dst, IK2_HIDDEN_DIM, 1024u, M, true);
+            }
             if (has_v_dyn) {
                 emit_bf16_gemm_m_ex(ib, k, lw->v_sconv_proj_va, rt->x_norm_f32_va, 0ull, rt->dyn_sconv_w_va,
                                     IK2_HIDDEN_DIM, 32u, 0u, M, true);
@@ -4191,8 +4247,13 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
 
     /* 5. wo_ud (reads direct FP16 attn_out_f16_va!) + Tree/Linear attn_sconv + AttnRes block push / residual add */
     uint64_t wo_dst = lw->attn_sconv_w_va ? attn_raw_va : rt->proj_tmp_va;
-    emit_block_fp8_m_ex(ib, k, lw->dense_o_fp8_va, lw->dense_o_scale_va,
-                        rt->attn_out_f16_va, wo_dst, 3072u, IK2_HIDDEN_DIM, M, true);
+    if (lw->dense_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+        emit_nvfp4_dense_m_ex(ib, k, lw->dense_o_fp8_va, lw->dense_o_nv_scale_va,
+                              rt->attn_out_f16_va, wo_dst, 3072u, IK2_HIDDEN_DIM, M, true);
+    } else {
+        emit_block_fp8_m_ex(ib, k, lw->dense_o_fp8_va, lw->dense_o_scale_va,
+                            rt->attn_out_f16_va, wo_dst, 3072u, IK2_HIDDEN_DIM, M, true);
+    }
     if ((pl % 6u) == 0u) {
         if (lw->attn_sconv_w_va) {
             if (sconv_inplace) {
@@ -5049,10 +5110,11 @@ void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t
             bool multi_x  = (ret->used_qkvg[vl] == 2u);
             uint32_t k_rs = multi_x ? (3072u | (1u << 30)) : 3072u;
             uint32_t v_rs = multi_x ? (4096u | (2u << 30)) : 4096u;
-            d[0].w_va = lw->wq_fp8_va;        d[0].scale_va = lw->wq_scale_va;        d[0].y_va = rt->q_buf_va;        d[0].row_start = 0u;    d[0].row_count = 3072u;
-            d[1].w_va = lw->wk_fp8_va;        d[1].scale_va = lw->wk_scale_va;        d[1].y_va = ret->qkvg_k_dst[vl]; d[1].row_start = k_rs;  d[1].row_count = 1024u;
-            d[2].w_va = lw->wv_fp8_va;        d[2].scale_va = lw->wv_scale_va;        d[2].y_va = ret->qkvg_v_dst[vl]; d[2].row_start = v_rs;  d[2].row_count = 1024u;
-            d[3].w_va = lw->gate_attn_fp8_va; d[3].scale_va = lw->gate_attn_scale_va; d[3].y_va = rt->attn_gate_va;    d[3].row_start = 5120u; d[3].row_count = 3072u;
+            bool use_nv4 = (lw->dense_nvfp4 && M <= 8u);
+            d[0].w_va = lw->wq_fp8_va;        d[0].scale_va = use_nv4 ? lw->wq_nv_scale_va        : lw->wq_scale_va;        d[0].y_va = rt->q_buf_va;        d[0].row_start = 0u;    d[0].row_count = 3072u;
+            d[1].w_va = lw->wk_fp8_va;        d[1].scale_va = use_nv4 ? lw->wk_nv_scale_va        : lw->wk_scale_va;        d[1].y_va = ret->qkvg_k_dst[vl]; d[1].row_start = k_rs;  d[1].row_count = 1024u;
+            d[2].w_va = lw->wv_fp8_va;        d[2].scale_va = use_nv4 ? lw->wv_nv_scale_va        : lw->wv_scale_va;        d[2].y_va = ret->qkvg_v_dst[vl]; d[2].row_start = v_rs;  d[2].row_count = 1024u;
+            d[3].w_va = lw->gate_attn_fp8_va; d[3].scale_va = use_nv4 ? lw->gate_attn_nv_scale_va : lw->gate_attn_scale_va; d[3].y_va = rt->attn_gate_va;    d[3].row_start = 5120u; d[3].row_count = 3072u;
         }
         if (ret->q_l2_per_node[vl] && tree_depth_cpu) {
             for (uint32_t m = 0u; m < M; ++m) {

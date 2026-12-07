@@ -637,6 +637,7 @@ nvfp4_gemm_m:
     s_cmp_lt_u32    s13, s9
     s_cbranch_scc0  .Lnvm_exit
 
+.Lnvm_body:
     ; Build 4-SGPR GFX10 raw buffer SRDs (OOB_SELECT=3, RESOURCE_LEVEL=1, FMT=0x14):
     ;   W SRD in s[16:19] (num_records = N_dim * K_groups * 8)
     ;   S SRD in s[20:23] (num_records = N_dim * K_groups)
@@ -1477,4 +1478,301 @@ nvfp4_gate_up_swiglu_f16_m:
     NVFP4S_STORE2_SWIGLU_TOK 7, v39, v47, v55, v63
 
 .Lnvs_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 5. nvfp4_qkvg_4desc_4row_m — Fused 4-Descriptor Q+K+V+Gate NVFP4 GEMM
+;    for M=1..8 tokens (4 waves/WG = 16 rows/WG, shared 2 KB FP4+FP8 LDS LUT)
+;    Supports per-descriptor x_slot (row_start >> 30) across all 48 layers!
+;    Shares .Lnvm_body (64 VGPRs, 48 SGPRs, 2048 B LDS, 0 scratch spills).
+;
+; User SGPR ABI (8):
+;   s[0:1] = desc_ptr    (ik2_qkvg_desc_t[4]: w_fp4_va, scale_fp8_va, y_va, row_start|(slot<<30), row_count)
+;   s[2:3] = x_f16_ptr   (FP16[*, K] row-major)
+;   s4     = K_groups    (K / 16)
+;   s5     = total_rows  (e.g. 8192)
+;   s6     = M           (1..8)
+;   s7     = global_scale (FP32 bits, e.g. 0x3B800000 = 1/256)
+; System SGPR: s8 = tgid_x (16-row tile)
+; Grid: ((total_rows + 15) / 16, 1, 1), Block: (128, 1, 1), VGPRs: 64, SGPRs: 48, LDS: 2048 B
+; ============================================================================
+.globl nvfp4_qkvg_4desc_4row_m
+.p2align 8
+.type nvfp4_qkvg_4desc_4row_m,@function
+
+nvfp4_qkvg_4desc_4row_m:
+    s_cmp_eq_u32    s4, 0
+    s_cbranch_scc1  .Lnvm_exit
+    s_cmp_eq_u32    s6, 0
+    s_cbranch_scc1  .Lnvm_exit
+
+    ; Build 2 KB LDS LUTs: [0..1023] FP4 pair->fp16x2, [1024..2047] FP8 scale->fp16x2
+    s_mov_b32       s14, 0
+.Lnvq_lut_init:
+    v_add_nc_u32    v24, s14, v0
+    v_and_b32       v25, 0x0F, v24
+    DECODE_FP4_E2M1 v26, v25, v28, v29, v30
+    v_lshrrev_b32   v25, 4, v24
+    DECODE_FP4_E2M1 v27, v25, v28, v29, v30
+    v_cvt_pkrtz_f16_f32 v26, v26, v27
+    v_lshlrev_b32   v25, 2, v24
+    ds_write_b32    v25, v26
+    NVFP4_DECODE_FP8_FAST v26, v24, v28, v29
+    v_cvt_pkrtz_f16_f32 v26, v26, v26
+    ds_write_b32    v25, v26 offset:1024
+    s_add_u32       s14, s14, 128
+    s_cmp_lt_u32    s14, 256
+    s_cbranch_scc1  .Lnvq_lut_init
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; wave_id (s13) & lane_id (v0)
+    v_lshrrev_b32   v24, 5, v0
+    v_readfirstlane_b32 s13, v24
+    v_and_b32       v0, 31, v0
+
+    ; base_row = tgid_x (s8) * 16 + wave_id * 4
+    s_lshl_b32      s14, s8, 4
+    s_lshl_b32      s13, s13, 2
+    s_add_u32       s13, s14, s13
+    s_cmp_lt_u32    s13, s5
+    s_cbranch_scc0  .Lnvm_exit
+
+    ; Stage K_groups (s8), global_scale (s10), M (s11), fp16_out=0 (s43), x_f16_ptr (s[4:5])
+    s_mov_b32       s8,  s4
+    s_mov_b32       s10, s7
+    s_mov_b32       s11, s6
+    s_mov_b32       s43, 0
+    s_mov_b64       s[4:5], s[2:3]
+
+    ; Load all 4 descriptors' (row_start|(x_slot<<30), row_count) in parallel
+    s_load_dwordx2  s[16:17], s[0:1], 24
+    s_load_dwordx2  s[18:19], s[0:1], 56
+    s_load_dwordx2  s[20:21], s[0:1], 88
+    s_load_dwordx2  s[22:23], s[0:1], 120
+    s_waitcnt       lgkmcnt(0)
+
+    s_and_b32       s15, s16, 0x3FFFFFFF
+    s_sub_u32       s14, s13, s15
+    s_cmp_lt_u32    s14, s17
+    s_cbranch_scc0  .Lnvq_chk1
+    s_lshr_b32      s15, s16, 30
+    s_mov_b32       s12, 0
+    s_mov_b32       s13, s14
+    s_mov_b32       s9,  s17
+    s_branch        .Lnvq_found
+
+.Lnvq_chk1:
+    s_and_b32       s15, s18, 0x3FFFFFFF
+    s_sub_u32       s14, s13, s15
+    s_cmp_lt_u32    s14, s19
+    s_cbranch_scc0  .Lnvq_chk2
+    s_lshr_b32      s15, s18, 30
+    s_mov_b32       s12, 32
+    s_mov_b32       s13, s14
+    s_mov_b32       s9,  s19
+    s_branch        .Lnvq_found
+
+.Lnvq_chk2:
+    s_and_b32       s15, s20, 0x3FFFFFFF
+    s_sub_u32       s14, s13, s15
+    s_cmp_lt_u32    s14, s21
+    s_cbranch_scc0  .Lnvq_chk3
+    s_lshr_b32      s15, s20, 30
+    s_mov_b32       s12, 64
+    s_mov_b32       s13, s14
+    s_mov_b32       s9,  s21
+    s_branch        .Lnvq_found
+
+.Lnvq_chk3:
+    s_and_b32       s15, s22, 0x3FFFFFFF
+    s_sub_u32       s14, s13, s15
+    s_cmp_lt_u32    s14, s23
+    s_cbranch_scc0  .Lnvm_exit
+    s_lshr_b32      s15, s22, 30
+    s_mov_b32       s12, 96
+    s_mov_b32       s13, s14
+    s_mov_b32       s9,  s23
+
+.Lnvq_found:
+    ; Advance x_f16_ptr (s[4:5]) by x_slot (s15) * M (s11) * (K_groups * 32 B)
+    s_lshl_b32      s14, s8, 5              ; K * 2 B
+    s_mul_i32       s14, s14, s11           ; M * K * 2 B
+    s_mul_i32       s14, s14, s15           ; x_slot * M * K * 2 B
+    s_add_u32       s4,  s4,  s14
+    s_addc_u32      s5,  s5,  0
+    s_load_dwordx8  s[24:31], s[0:1], s12
+    s_waitcnt       lgkmcnt(0)
+    s_mov_b64       s[0:1], s[24:25]        ; w_fp4_va
+    s_mov_b64       s[2:3], s[26:27]        ; scale_fp8_va
+    s_mov_b64       s[6:7], s[28:29]        ; y_f32_va
+    s_branch        .Lnvm_body
+
+
+; ============================================================================
+; 6. fp8_to_nvfp4_repack — On-GPU Block-FP8 -> NVFP4 (Block-16 E2M1 + FP8 scale)
+;    Quantizes each 128-weight FP8 block (8 x 16-weight NVFP4 groups) in 1 Wave32:
+;      - scale_mul = 256.0f (global_scale = 1/256 = 0x3B800000) -> >20.5 dB SQNR!
+;      - Zero LDS, zero barriers, 2-cycle DPP quad-max reduction, 100% coalesced!
+;
+; User SGPR ABI (10):
+;   s[0:1] = w_fp8_ptr      (uint8_t[N, K] OCP FP8 E4M3FN)
+;   s[2:3] = scale_fp8_ptr  (float[N/128, K/128] FP32 block scales)
+;   s[4:5] = fp4_out_ptr    (uint8_t[N, K/2] packed 2x E2M1/byte)
+;   s[6:7] = scale_out_ptr  (uint8_t[N, K/16] OCP FP8 E4M3FN scales * 256)
+;   s8     = K_blocks       (K / 128)
+;   s9     = N_dim          (N)
+; System SGPRs: s10 = tgid_x (row 0..N-1), s11 = tgid_y (k_blk 0..K_blocks-1)
+; Grid: (N, K/128, 1), Block: (32, 1, 1), VGPRs: 28, SGPRs: 32, LDS: 0 B
+; ============================================================================
+.macro FP32_TO_FP4_E2M1 dst, w_f32, inv_s, t0, t1
+    v_lshrrev_b32   \t0, 31, \w_f32
+    v_lshlrev_b32   \t0, 3, \t0             ; sign << 3
+    v_and_b32       \t1, 0x7FFFFFFF, \w_f32
+    v_mul_f32       \t1, \t1, \inv_s        ; |w| / s_eff
+    v_mov_b32       \dst, 0
+    v_cmp_gt_f32    vcc_lo, \t1, 0x3E800000 ; > 0.25
+    v_cndmask_b32   \dst, \dst, 1, vcc_lo
+    v_cmp_gt_f32    vcc_lo, \t1, 0x3F400000 ; > 0.75
+    v_cndmask_b32   \dst, \dst, 2, vcc_lo
+    v_cmp_gt_f32    vcc_lo, \t1, 0x3FA00000 ; > 1.25
+    v_cndmask_b32   \dst, \dst, 3, vcc_lo
+    v_cmp_gt_f32    vcc_lo, \t1, 0x3FE00000 ; > 1.75
+    v_cndmask_b32   \dst, \dst, 4, vcc_lo
+    v_cmp_gt_f32    vcc_lo, \t1, 0x40200000 ; > 2.5
+    v_cndmask_b32   \dst, \dst, 5, vcc_lo
+    v_cmp_gt_f32    vcc_lo, \t1, 0x40600000 ; > 3.5
+    v_cndmask_b32   \dst, \dst, 6, vcc_lo
+    v_cmp_gt_f32    vcc_lo, \t1, 0x40A00000 ; > 5.0
+    v_cndmask_b32   \dst, \dst, 7, vcc_lo
+    v_or_b32        \dst, \dst, \t0
+.endm
+
+.globl fp8_to_nvfp4_repack
+.p2align 8
+.type fp8_to_nvfp4_repack,@function
+
+fp8_to_nvfp4_repack:
+    s_cmp_lt_u32    s10, s9
+    s_cbranch_scc0  .Lfn_exit
+    s_cmp_lt_u32    s11, s8
+    s_cbranch_scc0  .Lfn_exit
+
+    ; Load FP32 block scale s12 = scale_fp8[(row >> 7) * K_blocks + k_blk]
+    s_lshr_b32      s13, s10, 7
+    s_mul_i32       s13, s13, s8
+    s_add_u32       s13, s13, s11
+    s_lshl_b32      s13, s13, 2
+    s_load_dword    s12, s[2:3], s13
+
+    ; w_in_ptr = w_fp8_va + row * (K_blocks * 128) + k_blk * 128 (64-bit)
+    s_lshl_b32      s14, s8, 7              ; K
+    s_mul_i32       s15, s10, s14
+    s_mul_hi_u32    s16, s10, s14
+    s_lshl_b32      s17, s11, 7
+    s_add_u32       s15, s15, s17
+    s_addc_u32      s16, s16, 0
+    s_add_u32       s14, s0, s15
+    s_addc_u32      s15, s1, s16
+
+    v_lshlrev_b32   v1, 2, v0               ; lane * 4 B
+    global_load_dword v4, v1, s[14:15]
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+
+    ; Decode 4 FP8 bytes -> FP32 v[5:8] scaled by s12
+    v_and_b32       v14, 0xFF, v4
+    NVFP4_DECODE_FP8_FAST v5, v14, v15, v16
+    v_mul_f32       v5, v5, s12
+
+    v_bfe_u32       v14, v4, 8, 8
+    NVFP4_DECODE_FP8_FAST v6, v14, v15, v16
+    v_mul_f32       v6, v6, s12
+
+    v_bfe_u32       v14, v4, 16, 8
+    NVFP4_DECODE_FP8_FAST v7, v14, v15, v16
+    v_mul_f32       v7, v7, s12
+
+    v_lshrrev_b32   v14, 24, v4
+    NVFP4_DECODE_FP8_FAST v8, v14, v15, v16
+    v_mul_f32       v8, v8, s12
+
+    ; Quad-max reduction over 4 lanes (= 16 consecutive weights) in 2 DPP ops!
+    v_and_b32       v9,  0x7FFFFFFF, v5
+    v_and_b32       v10, 0x7FFFFFFF, v6
+    v_max_f32       v9,  v9, v10
+    v_and_b32       v10, 0x7FFFFFFF, v7
+    v_max_f32       v9,  v9, v10
+    v_and_b32       v10, 0x7FFFFFFF, v8
+    v_max_f32       v9,  v9, v10
+    v_max_f32_dpp   v10, v9, v9 quad_perm:[1,0,3,2]
+    v_max_f32       v9,  v9, v10
+    v_max_f32_dpp   v10, v9, v9 quad_perm:[2,3,0,1]
+    v_max_f32       v9,  v9, v10            ; v9 = max(|blk16|)
+
+    ; Encode s_raw = clamp(max * (256.0 / 6.0), 0.0, 448.0) -> nearest positive FP8 E4M3FN byte v11 (0..126)
+    v_mul_f32       v9,  v9, 0x422AAAAB     ; 256.0f / 6.0f
+    v_max_f32       v9,  0,  v9
+    v_min_f32       v9,  0x43E00000, v9     ; 448.0f
+
+    ; Normal path (v9 >= 0.015625f): round bit 19, e8 = (u>>23)-120, m8 = (u>>20)&7
+    v_add_nc_u32    v10, 0x00080000, v9
+    v_lshrrev_b32   v11, 23, v10
+    v_sub_nc_u32    v11, v11, 120
+    v_lshlrev_b32   v11, 3, v11
+    v_bfe_u32       v12, v10, 20, 3
+    v_or_b32        v11, v11, v12
+    v_min_u32       v11, 126, v11           ; never emit NaN (127)
+
+    ; Subnormal path (v9 < 0.015625f): floor(v9 * 512.0 + 0.5) -> [0..8]
+    v_fma_f32       v12, v9, 0x44000000, 0.5
+    v_cvt_u32_f32   v12, v12
+    v_cmp_lt_f32    vcc_lo, v9, 0x3C800000  ; < 2^-6
+    v_cndmask_b32   v11, v11, v12, vcc_lo   ; v11 = exact nearest FP8 E4M3FN byte (0..126)
+
+    ; Reconstruct exact effective scale s_eff = decode_fp8(v11) * (1/256.0) & inv_s
+    NVFP4_DECODE_FP8_FAST v12, v11, v15, v16
+    v_mul_f32       v12, v12, 0x3B800000    ; * (1/256.0f)
+    v_cmp_gt_f32    vcc_lo, v12, 0
+    v_rcp_f32       v13, v12
+    v_cndmask_b32   v12, 0, v13, vcc_lo     ; inv_s = (s_eff > 0) ? 1/s_eff : 0
+
+    ; Quantize 4 weights -> 4 E2M1 nibbles packed into uint16 v13
+    FP32_TO_FP4_E2M1 v14, v5, v12, v15, v16
+    FP32_TO_FP4_E2M1 v17, v6, v12, v15, v16
+    v_lshl_or_b32    v13, v17, 4, v14
+    FP32_TO_FP4_E2M1 v14, v7, v12, v15, v16
+    v_lshl_or_b32    v13, v14, 8, v13
+    FP32_TO_FP4_E2M1 v17, v8, v12, v15, v16
+    v_lshl_or_b32    v13, v17, 12, v13
+
+    ; Store 64 B packed FP4 row chunk: fp4_out_va + row*(K_blocks*64) + k_blk*64 + lane*2
+    s_lshl_b32      s14, s8, 6              ; K / 2
+    s_mul_i32       s15, s10, s14
+    s_mul_hi_u32    s16, s10, s14
+    s_lshl_b32      s17, s11, 6
+    s_add_u32       s15, s15, s17
+    s_addc_u32      s16, s16, 0
+    s_add_u32       s14, s4, s15
+    s_addc_u32      s15, s5, s16
+    v_lshlrev_b32   v2, 1, v0               ; lane * 2 B
+    global_store_short v2, v13, s[14:15]
+
+    ; Store 8 B FP8 block-16 scales (lanes r==0): scale_out_va + row*(K_blocks*8) + k_blk*8 + q
+    s_lshl_b32      s14, s8, 3              ; K / 16
+    s_mul_i32       s15, s10, s14
+    s_mul_hi_u32    s16, s10, s14
+    s_lshl_b32      s17, s11, 3
+    s_add_u32       s15, s15, s17
+    s_addc_u32      s16, s16, 0
+    s_add_u32       s14, s6, s15
+    s_addc_u32      s15, s7, s16
+    v_and_b32       v3, 3, v0               ; r = lane & 3
+    v_lshrrev_b32   v2, 2, v0               ; q = lane >> 2 (0..7)
+    v_cmp_eq_u32    vcc_lo, 0, v3
+    s_and_saveexec_b32 s18, vcc_lo
+    global_store_byte v2, v11, s[14:15]
+    s_or_b32        exec_lo, exec_lo, s18
+
+.Lfn_exit:
     s_endpgm

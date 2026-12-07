@@ -2837,6 +2837,210 @@ static int run_lut3_test(gfx_device_t *dev, const char *dec_elf, const char *pk1
 }
 
 
+/* Standalone GPU unit + microbench test for opt-in --fast-dense-nvfp4 (FP8 -> Block-16 NVFP4) */
+static int run_dense_nvfp4_test(gfx_device_t *dev, const char *nv4_elf, const char *fp8_elf) {
+    gfx_kernel_t k_rp, k_qkvg;
+    if (gfx_kernel_load_elf(dev, nv4_elf, "fp8_to_nvfp4_repack",     28, 32, 10,    0, &k_rp) != 0 ||
+        gfx_kernel_load_elf(dev, nv4_elf, "nvfp4_qkvg_4desc_4row_m", 64, 48,  8, 2048, &k_qkvg) != 0) {
+        return 1;
+    }
+    k_rp.needs_tgid_y = true;
+
+    gfx_bo_t ib_bo;
+    if (gfx_bo_alloc(dev, 65536, false, &ib_bo) != 0) return 1;
+    int rc = 0;
+
+    static const double fp4_mag[8] = { 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+
+    /* 1. Exact float64 correctness: fp8_to_nvfp4_repack + nvfp4_qkvg_4desc_4row_m (multi-x_slot, M=1 & M=4) */
+    {
+        const uint32_t K = 256u, Kb = K / 128u, N = 512u;
+        const uint32_t d_rows[4]  = { 128u, 128u, 128u, 128u };
+        const uint32_t d_slots[4] = { 0u, 1u, 2u, 0u };
+        gfx_bo_t w_fp8_bo, s_fp8_bo, w_fp4_bo, s_nv4_bo, desc_bo, x_bo, y_bo;
+        if (gfx_bo_alloc(dev, (size_t)N * K, false, &w_fp8_bo) != 0 ||
+            gfx_bo_alloc(dev, (size_t)(N / 128u) * Kb * sizeof(float), false, &s_fp8_bo) != 0 ||
+            gfx_bo_alloc(dev, (size_t)N * (K / 2u), false, &w_fp4_bo) != 0 ||
+            gfx_bo_alloc(dev, (size_t)N * (K / 16u), false, &s_nv4_bo) != 0 ||
+            gfx_bo_alloc(dev, 4u * 32u, false, &desc_bo) != 0 ||
+            gfx_bo_alloc(dev, 3u * 4u * K * sizeof(uint16_t), false, &x_bo) != 0 ||
+            gfx_bo_alloc(dev, 4u * N * sizeof(float), false, &y_bo) != 0) return 1;
+
+        uint8_t *wfp8 = (uint8_t *)w_fp8_bo.cpu_ptr;
+        uint32_t seed = 0x76543219u;
+        for (uint32_t i = 0; i < N * K; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            /* Bias toward realistic normal attention weights (~[-1.5, +1.5] FP8 * scale 0.05) */
+            uint8_t b = (uint8_t)((seed >> 24) & 0xBFu); /* exp <= 7 */
+            if ((b & 0x7Fu) == 0x7Fu) b &= 0xFEu;
+            wfp8[i] = b;
+        }
+        float *sfp8 = (float *)s_fp8_bo.cpu_ptr;
+        for (uint32_t i = 0; i < (N / 128u) * Kb; ++i) sfp8[i] = 0.04f + 0.015f * (float)(i & 3u);
+
+        /* Run GPU repack */
+        pm4_ib_t ib;
+        pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+        uint32_t ud_rp[10] = {
+            (uint32_t)(w_fp8_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(w_fp8_bo.gpu_va >> 32),
+            (uint32_t)(s_fp8_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(s_fp8_bo.gpu_va >> 32),
+            (uint32_t)(w_fp4_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(w_fp4_bo.gpu_va >> 32),
+            (uint32_t)(s_nv4_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(s_nv4_bo.gpu_va >> 32),
+            Kb, N
+        };
+        pm4_dispatch_kernel(&ib, &k_rp, N, Kb, 1, 32, 1, 1, ud_rp, 10);
+        gfx_bo_t *res_rp[5] = { &k_rp.code_bo, &w_fp8_bo, &s_fp8_bo, &w_fp4_bo, &s_nv4_bo };
+        double ms_rp = 0.0;
+        int r_rp = gfx_submit_and_wait(dev, &ib_bo, &ib, res_rp, 5, &ms_rp);
+
+        /* Verify repacked NVFP4 weights cosine vs exact FP8 in float64 */
+        const uint8_t *wfp4 = (const uint8_t *)w_fp4_bo.cpu_ptr;
+        const uint8_t *snv4 = (const uint8_t *)s_nv4_bo.cpu_ptr;
+        double w_dot = 0.0, w_na = 0.0, w_nb = 0.0;
+        for (uint32_t r = 0; r < N; ++r) {
+            for (uint32_t k = 0; k < K; ++k) {
+                double wf = (double)fp8_e4m3fn_to_f32_c2(wfp8[r * K + k]) * (double)sfp8[(r / 128u) * Kb + (k / 128u)];
+                uint8_t byte = wfp4[r * (K / 2u) + (k / 2u)];
+                uint8_t nib  = (k & 1u) ? (byte >> 4) : (byte & 0xFu);
+                double mag = fp4_mag[nib & 7u];
+                double qv  = ((nib & 8u) ? -mag : mag) * (double)fp8_e4m3fn_to_f32_c2(snv4[r * (K / 16u) + (k / 16u)]) * (1.0 / 256.0);
+                w_dot += wf * qv; w_na += wf * wf; w_nb += qv * qv;
+            }
+        }
+        double w_cos = w_dot / sqrt(w_na * w_nb);
+        bool ok_rp = (r_rp == 0 && w_cos > 0.990);
+        printf("[nv4:repack] N=%u K=%u | %.3f ms | weight_cos_vs_fp8=%.6f %s\n",
+               N, K, ms_rp, w_cos, ok_rp ? "[PASS]" : "[FAIL]");
+        if (!ok_rp) rc = 2;
+
+        /* Test nvfp4_qkvg_4desc_4row_m for M=1 & M=4 with multi-x_slot {0,1,2,0} */
+        const uint32_t Ms[2] = { 1u, 4u };
+        for (int mi = 0; mi < 2; ++mi) {
+            uint32_t M = Ms[mi];
+            uint16_t *xp = (uint16_t *)x_bo.cpu_ptr;
+            for (uint32_t sl = 0; sl < 3u; ++sl) {
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t k = 0; k < K; ++k) {
+                        xp[(sl * M + m) * K + k] = f32_to_f16(sinf((float)(k + m * 19u + sl * 61u) * 0.08f) * (0.4f + 0.3f * (float)sl));
+                    }
+                }
+            }
+            memset(y_bo.cpu_ptr, 0, (size_t)M * N * sizeof(float));
+            struct { uint64_t w_va, scale_va, y_va; uint32_t row_start, row_count; } *descs = desc_bo.cpu_ptr;
+            uint32_t roff = 0;
+            for (uint32_t d = 0; d < 4u; ++d) {
+                descs[d].w_va      = w_fp4_bo.gpu_va + (uint64_t)roff * (K / 2u);
+                descs[d].scale_va  = s_nv4_bo.gpu_va + (uint64_t)roff * (K / 16u);
+                descs[d].y_va      = y_bo.gpu_va     + (uint64_t)roff * M * sizeof(float);
+                descs[d].row_start = roff | (d_slots[d] << 30);
+                descs[d].row_count = d_rows[d];
+                roff += d_rows[d];
+            }
+            uint32_t ud4[8] = {
+                (uint32_t)(desc_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(desc_bo.gpu_va >> 32),
+                (uint32_t)(x_bo.gpu_va & 0xFFFFFFFFu),    (uint32_t)(x_bo.gpu_va >> 32),
+                K / 16u, N, M, 0x3B800000u /* 1/256 */
+            };
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+            pm4_dispatch_kernel(&ib, &k_qkvg, (N + 15u) / 16u, 1, 1, 128, 1, 1, ud4, 8);
+            gfx_bo_t *res_q[6] = { &k_qkvg.code_bo, &desc_bo, &x_bo, &w_fp4_bo, &s_nv4_bo, &y_bo };
+            double ms_q = 0.0;
+            int r_q = gfx_submit_and_wait(dev, &ib_bo, &ib, res_q, 6, &ms_q);
+            const float *yp = (const float *)y_bo.cpu_ptr;
+            double max_nv = 0.0, y_dot = 0.0, y_na = 0.0, y_nb = 0.0;
+            roff = 0;
+            for (uint32_t d = 0; d < 4u; ++d) {
+                const float *yd = yp + (size_t)roff * M;
+                const uint16_t *xs = xp + (size_t)d_slots[d] * M * K;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t lr = 0; lr < d_rows[d]; ++lr) {
+                        uint32_t gr = roff + lr;
+                        double acc_nv = 0.0, acc_fp8 = 0.0;
+                        for (uint32_t k = 0; k < K; ++k) {
+                            double xv = (double)f16_to_f32(xs[m * K + k]);
+                            uint8_t byte = wfp4[gr * (K / 2u) + (k / 2u)];
+                            uint8_t nib  = (k & 1u) ? (byte >> 4) : (byte & 0xFu);
+                            double mag   = fp4_mag[nib & 7u];
+                            double qv    = ((nib & 8u) ? -mag : mag) * (double)fp8_e4m3fn_to_f32_c2(snv4[gr * (K / 16u) + (k / 16u)]) * (1.0 / 256.0);
+                            double wf    = (double)fp8_e4m3fn_to_f32_c2(wfp8[gr * K + k]) * (double)sfp8[(gr / 128u) * Kb + (k / 128u)];
+                            acc_nv  += qv * xv;
+                            acc_fp8 += wf * xv;
+                        }
+                        double g = (double)yd[m * d_rows[d] + lr];
+                        double err = fabs(g - acc_nv);
+                        if (err > max_nv) max_nv = err;
+                        y_dot += g * acc_fp8; y_na += g * g; y_nb += acc_fp8 * acc_fp8;
+                    }
+                }
+                roff += d_rows[d];
+            }
+            double y_cos = y_dot / sqrt(y_na * y_nb);
+            bool okq = (r_q == 0 && max_nv < 5e-3 && y_cos > 0.990);
+            printf("[nv4:qkvg_xslot] M=%u K=%u | %.3f ms | nv4_err=%.4g cos_vs_fp8=%.6f %s\n",
+                   M, K, ms_q, max_nv, y_cos, okq ? "[PASS]" : "[FAIL]");
+            if (!okq) rc = 2;
+        }
+        gfx_bo_free(&y_bo); gfx_bo_free(&x_bo); gfx_bo_free(&desc_bo);
+        gfx_bo_free(&s_nv4_bo); gfx_bo_free(&w_fp4_bo); gfx_bo_free(&s_fp8_bo); gfx_bo_free(&w_fp8_bo);
+    }
+
+    /* 2. Real-scale M=1 QKVG A/B microbench: 8192 x 2304 FP8 (18.9 MB) vs NVFP4 (10.6 MB) */
+    if (fp8_elf) {
+        gfx_kernel_t k_fp8;
+        if (gfx_kernel_load_elf(dev, fp8_elf, "block_fp8_qkvg_4desc_4row_m", 64, 48, 7, 1024, &k_fp8) == 0) {
+            const uint32_t K = 2304u, N = 8192u;
+            gfx_bo_t w_bo, s_bo, d_bo, x_bo, y_bo;
+            if (gfx_bo_alloc(dev, (size_t)N * K, false, &w_bo) == 0 &&
+                gfx_bo_alloc(dev, (size_t)N * (K / 16u), false, &s_bo) == 0 &&
+                gfx_bo_alloc(dev, 4u * 32u, false, &d_bo) == 0 &&
+                gfx_bo_alloc(dev, K * sizeof(uint16_t), false, &x_bo) == 0 &&
+                gfx_bo_alloc(dev, N * sizeof(float), false, &y_bo) == 0) {
+                struct { uint64_t w_va, scale_va, y_va; uint32_t row_start, row_count; } *descs = d_bo.cpu_ptr;
+                const uint32_t rows[4] = { 3072u, 1024u, 1024u, 3072u };
+                uint32_t ro = 0;
+                for (int d = 0; d < 4; ++d) {
+                    descs[d].w_va = w_bo.gpu_va + (uint64_t)ro * K;
+                    descs[d].scale_va = s_bo.gpu_va;
+                    descs[d].y_va = y_bo.gpu_va + (uint64_t)ro * 4u;
+                    descs[d].row_start = ro; descs[d].row_count = rows[d];
+                    ro += rows[d];
+                }
+                const int iters = 16;
+                double ms_f8 = 0.0, ms_n4 = 0.0;
+                pm4_ib_t ib;
+                uint32_t ud8[7] = { (uint32_t)d_bo.gpu_va, (uint32_t)(d_bo.gpu_va >> 32), (uint32_t)x_bo.gpu_va, (uint32_t)(x_bo.gpu_va >> 32), K / 128u, N, 1u };
+                pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                for (int it = 0; it < iters; ++it) pm4_dispatch_kernel(&ib, &k_fp8, N / 16u, 1, 1, 128, 1, 1, ud8, 7);
+                gfx_bo_t *r1[6] = { &k_fp8.code_bo, &d_bo, &x_bo, &w_bo, &s_bo, &y_bo };
+                gfx_submit_and_wait(dev, &ib_bo, &ib, r1, 6, &ms_f8);
+
+                ro = 0;
+                for (int d = 0; d < 4; ++d) {
+                    descs[d].w_va = w_bo.gpu_va + (uint64_t)ro * (K / 2u);
+                    descs[d].scale_va = s_bo.gpu_va + (uint64_t)ro * (K / 16u);
+                    ro += rows[d];
+                }
+                uint32_t ud4[8] = { (uint32_t)d_bo.gpu_va, (uint32_t)(d_bo.gpu_va >> 32), (uint32_t)x_bo.gpu_va, (uint32_t)(x_bo.gpu_va >> 32), K / 16u, N, 1u, 0x3B800000u };
+                pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                for (int it = 0; it < iters; ++it) pm4_dispatch_kernel(&ib, &k_qkvg, N / 16u, 1, 1, 128, 1, 1, ud4, 8);
+                gfx_bo_t *r2[6] = { &k_qkvg.code_bo, &d_bo, &x_bo, &w_bo, &s_bo, &y_bo };
+                gfx_submit_and_wait(dev, &ib_bo, &ib, r2, 6, &ms_n4);
+
+                double t8 = ms_f8 / iters, t4 = ms_n4 / iters;
+                printf("[nv4:bench_qkvg_8192x2304] fp8=%.3fms (%.1f GB/s) vs nvfp4=%.3fms (%.1f GB/s) | speedup=%.2fx\n",
+                       t8, 18.0 / t8, t4, 10.125 / t4, t8 / t4);
+                gfx_bo_free(&y_bo); gfx_bo_free(&x_bo); gfx_bo_free(&d_bo); gfx_bo_free(&s_bo); gfx_bo_free(&w_bo);
+            }
+            gfx_kernel_free(&k_fp8);
+        }
+    }
+
+    gfx_bo_free(&ib_bo);
+    gfx_kernel_free(&k_qkvg); gfx_kernel_free(&k_rp);
+    return rc;
+}
+
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage:\n"
@@ -2889,6 +3093,8 @@ int main(int argc, char **argv) {
         rc = run_rel_bias_test(&dev, argv[2]);
     } else if (strcmp(argv[1], "lut3_test") == 0) {
         rc = run_lut3_test(&dev, argv[2], argc >= 4 ? argv[3] : NULL);
+    } else if (strcmp(argv[1], "dense_nvfp4") == 0) {
+        rc = run_dense_nvfp4_test(&dev, argv[2], argc >= 4 ? argv[3] : NULL);
     } else {
         fprintf(stderr, "Unknown mode: %s\n", argv[1]);
     }

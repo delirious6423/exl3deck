@@ -120,6 +120,8 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemv_4row", 40, 40, 11, 1024, &k->k_nvfp4_gemv_4row) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemm_m", 64, 48, 12, 2048, &k->k_nvfp4_gemm_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gate_up_swiglu_f16_m", 64, 48, 16, 2048, &k->k_nvfp4_gate_up_swiglu_f16_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "nvfp4_qkvg_4desc_4row_m",    64, 48,  8, 2048, &k->k_nvfp4_qkvg_4desc_4row_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "fp8_to_nvfp4_repack",        28, 32, 10,    0, &k->k_fp8_to_nvfp4_repack) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_loop_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "moe_router_top8", 32, 32, 6, 1024, &k->k_moe_router_top8) != 0) return -1;
@@ -304,11 +306,14 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_exl3_lut3_gemv_top8.needs_tgid_y            = true;
     k->k_exl3_lut3_gemm_grouped16_m.needs_tgid_y     = true;
     k->k_exl3_lut3_gemm_pk16.needs_tgid_y            = true;
+    k->k_fp8_to_nvfp4_repack.needs_tgid_y            = true;
 
     return 0;
 }
 
 static void free_all_kernels(ik2_kernels_t *k) {
+    gfx_kernel_free(&k->k_fp8_to_nvfp4_repack);
+    gfx_kernel_free(&k->k_nvfp4_qkvg_4desc_4row_m);
     gfx_kernel_free(&k->k_exl3_lut3_gemm_pk16);
     gfx_kernel_free(&k->k_exl3_lut3_gemm_grouped16_m);
     gfx_kernel_free(&k->k_exl3_lut3_gemv_top8);
@@ -2276,6 +2281,7 @@ int main(int argc, char **argv) {
     bool debug_df2 = false;
     bool test_spec_kernels = false;
     bool fast_moe_lut = false;
+    bool fast_dense_nvfp4 = false;
     uint32_t ctx_len_override = 0u;
 
     for (int i = 1; i < argc; ++i) {
@@ -2343,6 +2349,8 @@ int main(int argc, char **argv) {
             test_spec_kernels = true;
         } else if (strcmp(argv[i], "--fast-moe-lut") == 0 && i + 1 < argc) {
             fast_moe_lut = (atoi(argv[++i]) != 0);
+        } else if (strcmp(argv[i], "--fast-dense-nvfp4") == 0 && i + 1 < argc) {
+            fast_dense_nvfp4 = (atoi(argv[++i]) != 0);
         }
     }
     if (use_userptr && !hybrid_resident_explicit) {
@@ -3111,6 +3119,8 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_exl3_lut3_gemv_top8.code_bo;
     resources[n_res++] = &kernels.k_exl3_lut3_gemm_grouped16_m.code_bo;
     resources[n_res++] = &kernels.k_exl3_lut3_gemm_pk16.code_bo;
+    resources[n_res++] = &kernels.k_nvfp4_qkvg_4desc_4row_m.code_bo;
+    resources[n_res++] = &kernels.k_fp8_to_nvfp4_repack.code_bo;
 
     /* Task 8B + Phase 2A: Lossless Decoupled Draft LM Head (D2 2.5-bpw 32K shortlist = 23.59 MiB) + Cached MASK Emb */
     gfx_bo_t d2_bo = {0};
@@ -3240,6 +3250,90 @@ int main(int argc, char **argv) {
         }
         printf("[inkling2] --fast-moe-lut: repacked %u K=3 layer-matrices (%u experts each) in-place (+0 B RAM) in %.1f ms\n",
                repacked_mats, IK2_NUM_EXPERTS, rp_ms_total);
+    }
+
+    /* Opt-in --fast-dense-nvfp4 1: In-place GPU repack of Dense FP8 QKVG+O -> Block-16 NVFP4 (+0 B resident RAM!) */
+    if (fast_dense_nvfp4 && !ckpt.using_userptr && ckpt.dense_bo_count > 0 &&
+        kernels.k_fp8_to_nvfp4_repack.code_bo.bo_handle &&
+        kernels.k_nvfp4_qkvg_4desc_4row_m.code_bo.bo_handle &&
+        kernels.k_nvfp4_gemm_m.code_bo.bo_handle &&
+        kernels.k_sconv4_bulk_copy_vec4.code_bo.bo_handle) {
+        const size_t stage_bytes = 4ull * 1024ull * 1024ull; /* holds largest 3.98 MiB NVFP4 matrix */
+        const size_t desc_bytes  = 4096ull;                  /* 120 x 32 B copy descriptors */
+        gfx_bo_t tmp_nv4_bo = {0};
+        if (gfx_bo_alloc(&dev, stage_bytes + desc_bytes, false, &tmp_nv4_bo) == 0) {
+            typedef struct { uint64_t dst_va, src_va; uint32_t num_vec4, pad; } nv4_cp_desc_t;
+            nv4_cp_desc_t *cp_descs = (nv4_cp_desc_t *)((uint8_t *)tmp_nv4_bo.cpu_ptr + stage_bytes);
+            uint64_t cp_descs_va    = tmp_nv4_bo.gpu_va + stage_bytes;
+            pm4_ib_t nvib;
+            pm4_ib_init(&nvib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+            uint32_t n_mats = 0u;
+            for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+                ik2_layer_weights_t *lw = &rt.phys_layers[pl];
+                if (!lw->wq_fp8_va || !lw->wk_fp8_va || !lw->wv_fp8_va ||
+                    !lw->gate_attn_fp8_va || !lw->dense_o_fp8_va) continue;
+                struct { uint64_t w_va, s_va; uint32_t N, K; } mats[5] = {
+                    { lw->wq_fp8_va,        lw->wq_scale_va,        3072u, IK2_HIDDEN_DIM },
+                    { lw->wk_fp8_va,        lw->wk_scale_va,        1024u, IK2_HIDDEN_DIM },
+                    { lw->wv_fp8_va,        lw->wv_scale_va,        1024u, IK2_HIDDEN_DIM },
+                    { lw->gate_attn_fp8_va, lw->gate_attn_scale_va, 3072u, IK2_HIDDEN_DIM },
+                    { lw->dense_o_fp8_va,   lw->dense_o_scale_va,   IK2_HIDDEN_DIM, 3072u },
+                };
+                for (int mi = 0; mi < 5; ++mi) {
+                    size_t fp4_b = (size_t)mats[mi].N * (size_t)(mats[mi].K / 2u);
+                    size_t sc_b  = (size_t)mats[mi].N * (size_t)(mats[mi].K / 16u);
+                    uint64_t sc_stage_va = tmp_nv4_bo.gpu_va + fp4_b;
+                    uint32_t ud_rp[10] = {
+                        (uint32_t)(mats[mi].w_va & 0xFFFFFFFFu),      (uint32_t)(mats[mi].w_va >> 32),
+                        (uint32_t)(mats[mi].s_va & 0xFFFFFFFFu),      (uint32_t)(mats[mi].s_va >> 32),
+                        (uint32_t)(tmp_nv4_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(tmp_nv4_bo.gpu_va >> 32),
+                        (uint32_t)(sc_stage_va & 0xFFFFFFFFu),        (uint32_t)(sc_stage_va >> 32),
+                        mats[mi].K / 128u, mats[mi].N
+                    };
+                    pm4_dispatch_kernel(&nvib, &kernels.k_fp8_to_nvfp4_repack,
+                                        mats[mi].N, mats[mi].K / 128u, 1, 32, 1, 1, ud_rp, 10);
+                    cp_descs[n_mats].dst_va   = mats[mi].w_va;
+                    cp_descs[n_mats].src_va   = tmp_nv4_bo.gpu_va;
+                    cp_descs[n_mats].num_vec4 = (uint32_t)((fp4_b + sc_b) / 16u);
+                    cp_descs[n_mats].pad      = 0u;
+                    uint64_t dva = cp_descs_va + (uint64_t)n_mats * sizeof(nv4_cp_desc_t);
+                    uint32_t ud_cp[4] = {
+                        (uint32_t)(dva & 0xFFFFFFFFu), (uint32_t)(dva >> 32), 1u, 0u
+                    };
+                    pm4_dispatch_kernel(&nvib, &kernels.k_sconv4_bulk_copy_vec4, 1, 1, 1, 64, 1, 1, ud_cp, 4);
+                    n_mats++;
+                }
+            }
+            size_t nr = ckpt.dense_bo_count + 3u;
+            gfx_bo_t **nv_res = (gfx_bo_t **)malloc(nr * sizeof(gfx_bo_t *));
+            if (nv_res && n_mats > 0u) {
+                size_t k_i = 0;
+                for (size_t bi = 0; bi < ckpt.dense_bo_count; ++bi) nv_res[k_i++] = &ckpt.gpu_bos[bi];
+                nv_res[k_i++] = &tmp_nv4_bo;
+                nv_res[k_i++] = &kernels.k_fp8_to_nvfp4_repack.code_bo;
+                nv_res[k_i++] = &kernels.k_sconv4_bulk_copy_vec4.code_bo;
+                double nvms = 0.0;
+                if (gfx_submit_and_wait(&dev, &ib_bo, &nvib, nv_res, k_i, &nvms) == 0) {
+                    for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+                        ik2_layer_weights_t *lw = &rt.phys_layers[pl];
+                        if (!lw->wq_fp8_va || !lw->wk_fp8_va || !lw->wv_fp8_va ||
+                            !lw->gate_attn_fp8_va || !lw->dense_o_fp8_va) continue;
+                        lw->wq_nv_scale_va        = lw->wq_fp8_va        + (uint64_t)3072u * (IK2_HIDDEN_DIM / 2u);
+                        lw->wk_nv_scale_va        = lw->wk_fp8_va        + (uint64_t)1024u * (IK2_HIDDEN_DIM / 2u);
+                        lw->wv_nv_scale_va        = lw->wv_fp8_va        + (uint64_t)1024u * (IK2_HIDDEN_DIM / 2u);
+                        lw->gate_attn_nv_scale_va = lw->gate_attn_fp8_va + (uint64_t)3072u * (IK2_HIDDEN_DIM / 2u);
+                        lw->dense_o_nv_scale_va   = lw->dense_o_fp8_va   + (uint64_t)IK2_HIDDEN_DIM * (3072u / 2u);
+                        lw->dense_nvfp4           = true;
+                    }
+                    printf("[inkling2] --fast-dense-nvfp4: repacked %u FP8 QKVG+O matrices -> Block-16 NVFP4 in-place (+0 B RAM, -43.8%% dense BW) in %.1f ms\n",
+                           n_mats, nvms);
+                } else {
+                    fprintf(stderr, "[inkling2] WARNING: --fast-dense-nvfp4 repack failed; keeping exact FP8.\n");
+                }
+            }
+            free(nv_res);
+            gfx_bo_free(&tmp_nv4_bo);
+        }
     }
 
     if (n_prompt <= 0) {

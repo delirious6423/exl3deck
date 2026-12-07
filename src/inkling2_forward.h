@@ -147,6 +147,14 @@ typedef struct {
     bool     lut3_gate_up;         /* opt-in --fast-moe-lut: K=3 gate/up repacked in-place to LUT3 */
     bool     lut3_down;            /* opt-in --fast-moe-lut: K=3 down repacked in-place to LUT3 */
 
+    /* Opt-in --fast-dense-nvfp4: in-place compacted Block-16 NVFP4 scales inside FP8 buffers (+0 B RAM) */
+    uint64_t wq_nv_scale_va;
+    uint64_t wk_nv_scale_va;
+    uint64_t wv_nv_scale_va;
+    uint64_t gate_attn_nv_scale_va;
+    uint64_t dense_o_nv_scale_va;
+    bool     dense_nvfp4;
+
     uint32_t k_bits_gate_up;
     uint32_t k_bits_down;
     uint32_t sink_logit_bits;      /* FP32 learned attention sink logit */
@@ -320,6 +328,9 @@ typedef struct {
     gfx_kernel_t k_exl3_lut3_gemm_grouped16_m;
     gfx_kernel_t k_exl3_lut3_gemm_pk16;
     gfx_kernel_t k_flash_attn_swa_gqa_rel_3q_tree64;
+    /* Opt-in --fast-dense-nvfp4: In-place FP8->NVFP4 dense attention kernels (+0 B RAM) */
+    gfx_kernel_t k_nvfp4_qkvg_4desc_4row_m;
+    gfx_kernel_t k_fp8_to_nvfp4_repack;
 } ik2_kernels_t;
 
 typedef struct {
