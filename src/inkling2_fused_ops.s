@@ -16,20 +16,12 @@
 ; --- Shared Wave32 helper macros ---
 
 .macro FUSED_WAVE32_SUM v, tmp
-    ds_swizzle_b32  \tmp, \v offset:0x401F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \v, \v, \tmp
-    ds_swizzle_b32  \tmp, \v offset:0x201F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \v, \v, \tmp
-    ds_swizzle_b32  \tmp, \v offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \v, \v, \tmp
-    ds_swizzle_b32  \tmp, \v offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \v, \v, \tmp
-    ds_swizzle_b32  \tmp, \v offset:0x101F
-    s_waitcnt       lgkmcnt(0)
+    ; Zero-LDS RDNA 2 DPP16 row_xmask Wave32 reduction
+    v_add_f32_dpp   \v, \v, \v row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \v, \v, \v row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \v, \v, \v row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \v, \v, \v row_xmask:8 row_mask:0xf bank_mask:0xf
+    v_permlanex16_b32 \tmp, \v, 0, 0
     v_add_f32       \v, \v, \tmp
 .endm
 
@@ -512,7 +504,8 @@ exl3_h128_svh_swiglu_suh_m:
 ;      s[6:7] = y_norm_ptr    (FP32[M, D] or FP16[M, D], may be 0)
 ;      s[8:9] = y_rot_f32_ptr (FP32[M, D], may be 0)
 ;      s10    = D             (multiple of 128, e.g. 2304)
-;      s11    = (M << 16) | flags  (flags & 1: write y_norm_ptr as FP16)
+;      s11    = (M << 16) | flags  (flags & 1: write y_norm_ptr as FP16;
+;                                   flags & 2: dual output — write FP32 to y_norm_ptr AND FP16 to y_rot_f32_ptr, no H128!)
 ;    System SGPR: s12 = tgid_x (token m, 0..M-1)
 ;    Launch: vgprs=28, sgprs=32, user_sgprs=12, lds_bytes=0,
 ;            grid=(M, 1, 1), block=(32, 1, 1)
@@ -547,25 +540,28 @@ rmsnorm_bf16w_h128_f32_m:
     s_addc_u32      s7, s7, 0
 .Lrmh_no_yn:
 
-    s_or_b32        s19, s8, s9                 ; has_y_rot?
+    s_or_b32        s19, s8, s9                 ; has_y_rot (or dual_f16 if flags&2)?
     s_cmp_eq_u32    s19, 0
     s_cbranch_scc1  .Lrmh_no_yr
+    s_bitcmp1_b32   s14, 1
+    s_cbranch_scc1  .Lrmh_yr_f16
     s_add_u32       s8, s8, s16
+    s_addc_u32      s9, s9, 0
+    s_branch        .Lrmh_no_yr
+.Lrmh_yr_f16:
+    s_lshl_b32      s18, s15, 1                 ; m * D * 2 B (FP16 dual output)
+    s_add_u32       s8, s8, s18
     s_addc_u32      s9, s9, 0
 .Lrmh_no_yr:
 
-    ; Pass 1: sum(x^2) across D (multiple of 128)
-    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B
-    v_lshlrev_b32   v2, 1, v0                   ; lane * 2 B
+    ; Pass 1: vectorized dwordx4 sum(x^2) across D (multiple of 128)
+    v_lshlrev_b32   v1, 4, v0                   ; lane * 16 B (4 FP32s)
     v_mov_b32       v3, 0                       ; sum_sq
     s_mov_b32       s20, 0                      ; off_f32 = 0, 512, ...
     s_lshl_b32      s21, s10, 2                 ; D * 4 B
 .Lrmh_p1:
     v_add_nc_u32    v10, s20, v1
-    global_load_dword v4, v10, s[0:1] offset:0
-    global_load_dword v5, v10, s[0:1] offset:128
-    global_load_dword v6, v10, s[0:1] offset:256
-    global_load_dword v7, v10, s[0:1] offset:384
+    global_load_dwordx4 v[4:7], v10, s[0:1]
     s_waitcnt       vmcnt(0)
     v_fma_f32       v3, v4, v4, v3
     v_fma_f32       v3, v5, v5, v3
@@ -574,6 +570,9 @@ rmsnorm_bf16w_h128_f32_m:
     s_add_u32       s20, s20, 512
     s_cmp_lt_u32    s20, s21
     s_cbranch_scc1  .Lrmh_p1
+
+    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B (for Pass 2 H128 layout)
+    v_lshlrev_b32   v2, 1, v0                   ; lane * 2 B
 
     FUSED_WAVE32_SUM v3, v4
     v_cvt_f32_u32   v4, s10
@@ -602,6 +601,8 @@ rmsnorm_bf16w_h128_f32_m:
     global_load_ushort v12, v11, s[2:3] offset:128
     global_load_ushort v13, v11, s[2:3] offset:192
     s_cmp_eq_u32    s19, 0
+    s_cbranch_scc1  .Lrmh_no_suh_ld
+    s_bitcmp1_b32   s14, 1                      ; dual_f16 mode skips suh load!
     s_cbranch_scc1  .Lrmh_no_suh_ld
     global_load_ushort v14, v11, s[4:5] offset:0
     global_load_ushort v15, v11, s[4:5] offset:64
@@ -646,6 +647,18 @@ rmsnorm_bf16w_h128_f32_m:
 .Lrmh_st_rot:
     s_cmp_eq_u32    s19, 0
     s_cbranch_scc1  .Lrmh_p2_next
+    s_bitcmp1_b32   s14, 1                      ; dual_f16 mode: write FP16 to s[8:9]
+    s_cbranch_scc0  .Lrmh_do_h128
+    v_cvt_f16_f32   v18, v4
+    v_cvt_f16_f32   v19, v5
+    v_cvt_f16_f32   v20, v6
+    v_cvt_f16_f32   v21, v7
+    global_store_short v11, v18, s[8:9] offset:0
+    global_store_short v11, v19, s[8:9] offset:64
+    global_store_short v11, v20, s[8:9] offset:128
+    global_store_short v11, v21, s[8:9] offset:192
+    s_branch        .Lrmh_p2_next
+.Lrmh_do_h128:
     v_cvt_f32_f16   v14, v14
     v_cvt_f32_f16   v15, v15
     v_cvt_f32_f16   v16, v16
@@ -846,6 +859,7 @@ block_fp8_qkvg_fused_4row_m:
     v_mov_b32       v19, 0
 
     ; Prefetch block 0 -> Buf A (v[4:7], v[8:9], s32)
+    s_setprio       1
     s_load_dword        s32, s[18:19], 0
     global_load_dword   v4,     v1, s[24:25] slc
     global_load_dword   v5,     v1, s[26:27] slc
@@ -922,6 +936,7 @@ block_fp8_qkvg_fused_4row_m:
     FUSED_DOT4_FP8_4ROW_LUT v10, v11, v12, v13, v14, v15, s33
 
 .Lqkvg4_m1_reduce:
+    s_setprio       0
     FUSED_WAVE32_SUM v16, v24
     FUSED_WAVE32_SUM v17, v24
     FUSED_WAVE32_SUM v18, v24
@@ -958,6 +973,7 @@ block_fp8_qkvg_fused_4row_m:
     s_addc_u32      s41, s3, s15
 
     s_mov_b32       s42, 0                      ; kb = 0..K_blocks-1
+    s_setprio       1
 .Lqkvg4_k_loop:
     s_lshl_b32      s43, s42, 7                 ; kb * 128 B
     v_add_nc_u32    v3, s43, v1
@@ -1018,6 +1034,7 @@ block_fp8_qkvg_fused_4row_m:
     s_cbranch_scc1  .Lqkvg4_k_loop
 
     ; Wave32 reduce and store up to 4 tokens x 4 rows via global_store_dwordx4!
+    s_setprio       0
     .irp t, 0,1,2,3
         .if \t > 0
             s_cmp_gt_u32 s39, \t

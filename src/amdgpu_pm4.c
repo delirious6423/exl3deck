@@ -20,6 +20,8 @@
 #include <libdrm/amdgpu.h>
 #include <libdrm/amdgpu_drm.h>
 
+static uint64_t g_bo_free_gen = 1;
+
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -95,6 +97,15 @@ int gfx_device_open(gfx_device_t *dev, const char *render_node) {
 }
 
 void gfx_device_close(gfx_device_t *dev) {
+    if (dev->cached_bo_list) {
+        amdgpu_bo_list_destroy((amdgpu_bo_list_handle)dev->cached_bo_list);
+        dev->cached_bo_list = NULL;
+    }
+    if (dev->cached_bo_handles) {
+        free(dev->cached_bo_handles);
+        dev->cached_bo_handles = NULL;
+        dev->cached_bo_count = 0;
+    }
     if (dev->drm_fd >= 0 && dev->raw_ctx_id != 0) {
         union drm_amdgpu_ctx raw_ctx;
         memset(&raw_ctx, 0, sizeof(raw_ctx));
@@ -243,6 +254,7 @@ int gfx_bo_import_userptr(gfx_device_t *dev, void *cpu_ptr, size_t size, gfx_bo_
 }
 
 void gfx_bo_free(gfx_bo_t *bo) {
+    __atomic_fetch_add(&g_bo_free_gen, 1, __ATOMIC_RELAXED);
     if (bo->is_userptr) {
         if (bo->kms_handle && bo->drm_fd >= 0) {
             struct drm_amdgpu_gem_va gva;
@@ -435,8 +447,16 @@ void gfx_kernel_free(gfx_kernel_t *k) {
 void pm4_ib_init(pm4_ib_t *ib, uint32_t *backing, size_t cap_dwords) {
     ib->dwords = backing;
     ib->count = 0;
-    ib->capacity = cap_dwords;
-    ib->overflow = false;
+    /* Reserve 10 dwords for the trailing end-of-IB full GL2_WB|GL2_INV flush in gfx_submit_and_wait */
+    ib->capacity = (cap_dwords > 10u) ? (cap_dwords - 10u) : 0u;
+    ib->overflow = (cap_dwords <= 10u);
+    ib->state_init = false;
+    ib->last_entry_va = 0;
+    ib->last_rsrc1 = 0;
+    ib->last_rsrc2 = 0;
+    ib->last_bx = 0;
+    ib->last_by = 0;
+    ib->last_bz = 0;
 }
 
 static inline void pm4_emit(pm4_ib_t *ib, uint32_t v) {
@@ -456,11 +476,32 @@ void pm4_set_sh_reg(pm4_ib_t *ib, uint32_t reg_offset, const uint32_t *vals, uin
 }
 
 void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib) {
+    /* 1. Wait for all compute waves to retire before invalidating L0/L1 */
+    pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0));
+    pm4_emit(ib, (0x07u) | (4u << 8)); /* EVENT_TYPE=CS_PARTIAL_FLUSH, EVENT_INDEX=4 */
+
+    /*
+     * 2. Lightweight GFX10 compute-to-compute ACQUIRE_MEM:
+     *    On RDNA 2 (gfx1033), GL2 is unified and coherent across all 8 CUs,
+     *    and vector L0 (GLV) / L1 (GL1) are write-through to GL2.
+     *    Only invalidate GL1, GLV, GLK (0x0380) — keep GL2 and I-cache (GLI) hot!
+     */
+    pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6));
+    pm4_emit(ib, 0x00000000u);   /* CP_COHER_CNTL */
+    pm4_emit(ib, 0xFFFFFFFFu);   /* CP_COHER_SIZE */
+    pm4_emit(ib, 0x00FFFFFFu);   /* CP_COHER_SIZE_HI */
+    pm4_emit(ib, 0x00000000u);   /* CP_COHER_BASE */
+    pm4_emit(ib, 0x00000000u);   /* CP_COHER_BASE_HI */
+    pm4_emit(ib, 0x0000000Au);   /* POLL_INTERVAL */
+    pm4_emit(ib, 0x00000380u);   /* GCR_CNTL: GL1_INV|GLV_INV|GLK_INV (no GL2_WB/INV, no GLI_INV) */
+}
+
+void pm4_cs_full_flush_and_acquire(pm4_ib_t *ib) {
     /* 1. Wait for all compute waves to retire before flushing caches */
     pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0));
     pm4_emit(ib, (0x07u) | (4u << 8)); /* EVENT_TYPE=CS_PARTIAL_FLUSH, EVENT_INDEX=4 */
 
-    /* 2. GFX10 ACQUIRE_MEM: writeback + invalidate GL2, GL1, GLV, GLK, GLM, GLI */
+    /* 2. Full GFX10 ACQUIRE_MEM: writeback + invalidate GL2, GL1, GLV, GLK, GLM, GLI (for CPU readback) */
     pm4_emit(ib, PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6));
     pm4_emit(ib, 0x00000000u);   /* CP_COHER_CNTL */
     pm4_emit(ib, 0xFFFFFFFFu);   /* CP_COHER_SIZE */
@@ -475,36 +516,51 @@ void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
                                    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                                    uint32_t block_x, uint32_t block_y, uint32_t block_z,
                                    const uint32_t *user_data, uint32_t num_user_dwords) {
-    /* Reset COMPUTE_START_X/Y/Z and COMPUTE_RESOURCE_LIMITS against stale ring state */
-    uint32_t start_xyz[3] = { 0u, 0u, 0u };
-    pm4_set_sh_reg(ib, R_00B810_COMPUTE_START_X, start_xyz, 3);
-    uint32_t res_limits = 0u;
-    pm4_set_sh_reg(ib, R_00B854_COMPUTE_RESOURCE_LIMITS, &res_limits, 1);
-
     /* Program entry address (256-byte aligned, shifted right by 8) */
     uint64_t entry_va = k->code_bo.gpu_va + k->code_offset;
     if ((entry_va & 255ull) != 0 || num_user_dwords > 16u) {
         ib->overflow = true;
         return;
     }
-    uint32_t pgm_addr[2] = {
-        (uint32_t)((entry_va >> 8) & 0xFFFFFFFFu),
-        (uint32_t)((entry_va >> 40) & 0xFFu)
-    };
-    pm4_set_sh_reg(ib, R_00B830_COMPUTE_PGM_LO, pgm_addr, 2);
 
     uint32_t tidig_cnt = (block_z > 1u) ? 2u : ((block_y > 1u) ? 1u : 0u);
-    uint32_t rsrc12[2] = {
-        RSRC1_GFX1033(k->vgprs, k->sgprs),
-        RSRC2_GFX1033(k->user_sgprs, k->lds_bytes, 1u, (grid_y > 1u || k->needs_tgid_y), (grid_z > 1u), tidig_cnt)
-    };
-    pm4_set_sh_reg(ib, R_00B848_COMPUTE_PGM_RSRC1, rsrc12, 2);
+    uint32_t rsrc1 = RSRC1_GFX1033(k->vgprs, k->sgprs);
+    uint32_t rsrc2 = RSRC2_GFX1033(k->user_sgprs, k->lds_bytes, 1u, (grid_y > 1u || k->needs_tgid_y), (grid_z > 1u), tidig_cnt);
 
-    uint32_t rsrc3 = 0u;
-    pm4_set_sh_reg(ib, R_00B8A0_COMPUTE_PGM_RSRC3, &rsrc3, 1);
+    /* One-time IB prologue for constant registers */
+    if (!ib->state_init) {
+        uint32_t start_xyz[3] = { 0u, 0u, 0u };
+        pm4_set_sh_reg(ib, R_00B810_COMPUTE_START_X, start_xyz, 3);
+        uint32_t res_limits = 0u;
+        pm4_set_sh_reg(ib, R_00B854_COMPUTE_RESOURCE_LIMITS, &res_limits, 1);
+        uint32_t rsrc3 = 0u;
+        pm4_set_sh_reg(ib, R_00B8A0_COMPUTE_PGM_RSRC3, &rsrc3, 1);
+    }
 
-    uint32_t num_threads[3] = { block_x, block_y, block_z };
-    pm4_set_sh_reg(ib, R_00B81C_COMPUTE_NUM_THREAD_X, num_threads, 3);
+    if (!ib->state_init || entry_va != ib->last_entry_va) {
+        uint32_t pgm_addr[2] = {
+            (uint32_t)((entry_va >> 8) & 0xFFFFFFFFu),
+            (uint32_t)((entry_va >> 40) & 0xFFu)
+        };
+        pm4_set_sh_reg(ib, R_00B830_COMPUTE_PGM_LO, pgm_addr, 2);
+        ib->last_entry_va = entry_va;
+    }
+
+    if (!ib->state_init || rsrc1 != ib->last_rsrc1 || rsrc2 != ib->last_rsrc2) {
+        uint32_t rsrc12[2] = { rsrc1, rsrc2 };
+        pm4_set_sh_reg(ib, R_00B848_COMPUTE_PGM_RSRC1, rsrc12, 2);
+        ib->last_rsrc1 = rsrc1;
+        ib->last_rsrc2 = rsrc2;
+    }
+
+    if (!ib->state_init || block_x != ib->last_bx || block_y != ib->last_by || block_z != ib->last_bz) {
+        uint32_t num_threads[3] = { block_x, block_y, block_z };
+        pm4_set_sh_reg(ib, R_00B81C_COMPUTE_NUM_THREAD_X, num_threads, 3);
+        ib->last_bx = block_x;
+        ib->last_by = block_y;
+        ib->last_bz = block_z;
+    }
+    ib->state_init = true;
 
     if (num_user_dwords > 0 && user_data) {
         pm4_set_sh_reg(ib, R_00B900_COMPUTE_USER_DATA_0, user_data, num_user_dwords);
@@ -540,6 +596,31 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         return -EINVAL;
     }
 
+    /*
+     * Append a single end-of-IB full GL2_WB|GL2_INV flush so CPU readbacks
+     * are 100% coherent without flushing GL2 between intra-IB dispatches.
+     */
+    size_t submit_count = ib->count;
+    if (ib_bo->cpu_ptr == (void *)ib->dwords) {
+        if ((ib->count + 10u) > (ib_bo->size / 4u)) {
+            fprintf(stderr, "[pm4] IB too full for end-of-IB GL2 flush (count=%zu, cap=%zu)\n",
+                    ib->count, ib_bo->size / 4u);
+            return -ENOSPC;
+        }
+        uint32_t *tail = (uint32_t *)ib_bo->cpu_ptr + ib->count;
+        tail[0] = PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0);
+        tail[1] = (0x07u) | (4u << 8);
+        tail[2] = PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6);
+        tail[3] = 0x00000000u;
+        tail[4] = 0xFFFFFFFFu;
+        tail[5] = 0x00FFFFFFu;
+        tail[6] = 0x00000000u;
+        tail[7] = 0x00000000u;
+        tail[8] = 0x0000000Au;
+        tail[9] = 0x0000C3F1u;
+        submit_count = ib->count + 10u;
+    }
+
     size_t total_bos = num_resources + 1;
     bool has_userptr = ib_bo->is_userptr;
     for (size_t i = 0; i < num_resources && !has_userptr; ++i) {
@@ -560,7 +641,7 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         struct drm_amdgpu_cs_chunk_ib ib_chunk_data;
         memset(&ib_chunk_data, 0, sizeof(ib_chunk_data));
         ib_chunk_data.va_start = ib_bo->gpu_va;
-        ib_chunk_data.ib_bytes = (uint32_t)(ib->count * 4u);
+        ib_chunk_data.ib_bytes = (uint32_t)(submit_count * 4u);
         ib_chunk_data.ip_type = AMDGPU_HW_IP_COMPUTE;
         ib_chunk_data.ip_instance = 0;
         ib_chunk_data.ring = 0;
@@ -612,24 +693,51 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         return r;
     }
 
-    amdgpu_bo_handle *handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
-    if (!handles) return -ENOMEM;
-
-    handles[0] = (amdgpu_bo_handle)ib_bo->bo_handle;
-    for (size_t i = 0; i < num_resources; ++i) {
-        handles[i + 1] = (amdgpu_bo_handle)resources[i]->bo_handle;
+    uint64_t cur_gen = __atomic_load_n(&g_bo_free_gen, __ATOMIC_RELAXED);
+    amdgpu_bo_list_handle bo_list = NULL;
+    bool cache_hit = (dev->cached_bo_list != NULL &&
+                      dev->cached_bo_gen == cur_gen &&
+                      dev->cached_bo_count == total_bos &&
+                      dev->cached_bo_handles != NULL &&
+                      dev->cached_bo_handles[0] == ib_bo->bo_handle);
+    if (cache_hit) {
+        for (size_t i = 0; i < num_resources; ++i) {
+            if (dev->cached_bo_handles[i + 1] != resources[i]->bo_handle) {
+                cache_hit = false;
+                break;
+            }
+        }
     }
 
-    amdgpu_bo_list_handle bo_list = NULL;
-    int r = amdgpu_bo_list_create((amdgpu_device_handle)dev->dev_handle,
-                                  (uint32_t)total_bos, handles, NULL, &bo_list);
-    free(handles);
-    if (r) return r;
+    if (cache_hit) {
+        bo_list = (amdgpu_bo_list_handle)dev->cached_bo_list;
+    } else {
+        amdgpu_bo_handle *handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
+        if (!handles) return -ENOMEM;
+        handles[0] = (amdgpu_bo_handle)ib_bo->bo_handle;
+        for (size_t i = 0; i < num_resources; ++i) {
+            handles[i + 1] = (amdgpu_bo_handle)resources[i]->bo_handle;
+        }
+        int r = amdgpu_bo_list_create((amdgpu_device_handle)dev->dev_handle,
+                                      (uint32_t)total_bos, handles, NULL, &bo_list);
+        if (r) {
+            free(handles);
+            return r;
+        }
+        if (dev->cached_bo_list) {
+            amdgpu_bo_list_destroy((amdgpu_bo_list_handle)dev->cached_bo_list);
+        }
+        free(dev->cached_bo_handles);
+        dev->cached_bo_list = bo_list;
+        dev->cached_bo_handles = (void **)handles;
+        dev->cached_bo_count = total_bos;
+        dev->cached_bo_gen = cur_gen;
+    }
 
     struct amdgpu_cs_ib_info ib_info;
     memset(&ib_info, 0, sizeof(ib_info));
     ib_info.ib_mc_address = ib_bo->gpu_va;
-    ib_info.size = (uint32_t)ib->count;
+    ib_info.size = (uint32_t)submit_count;
 
     struct amdgpu_cs_request req;
     memset(&req, 0, sizeof(req));
@@ -640,9 +748,8 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
     req.resources = bo_list;
 
     double t0 = now_ms();
-    r = amdgpu_cs_submit((amdgpu_context_handle)dev->ctx_handle, 0, &req, 1);
+    int r = amdgpu_cs_submit((amdgpu_context_handle)dev->ctx_handle, 0, &req, 1);
     if (r) {
-        amdgpu_bo_list_destroy(bo_list);
         return r;
     }
 
@@ -657,7 +764,6 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
     r = amdgpu_cs_query_fence_status(&fence, AMDGPU_TIMEOUT_INFINITE, 0, &expired);
     double t1 = now_ms();
 
-    amdgpu_bo_list_destroy(bo_list);
     if (elapsed_ms_out) *elapsed_ms_out = t1 - t0;
     return r;
 }

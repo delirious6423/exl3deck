@@ -186,6 +186,7 @@ typedef struct {
     gfx_kernel_t k_block_fp8_gemv_lut;
     gfx_kernel_t k_block_fp8_gemv_shortlist;
     gfx_kernel_t k_block_fp8_gemv_shortlist_lut;
+    gfx_kernel_t k_block_fp8_gemm_4row_m;
     gfx_kernel_t k_exl3_trellis_gemv_indirect;
     gfx_kernel_t k_exl3_hadamard128_scale_indirect;
     gfx_kernel_t k_flash_attn_swa_gqa_splitk;
@@ -195,12 +196,14 @@ typedef struct {
     gfx_kernel_t k_exl3_trellis_gemv_top8_v3;
     gfx_kernel_t k_exl3_hadamard128_scale_top8;
     gfx_kernel_t k_moe_weighted_reduce8_f32;
+    gfx_kernel_t k_exl3_h128_svh_reduce8_m;
     gfx_kernel_t k_flash_attn_swa_gqa_3q;
     gfx_kernel_t k_flash_attn_swa_gqa_3q_splitk;
     gfx_kernel_t k_flash_attn_merge_splitk;
 
     /* Phase 6/7 M-batched register-reused speculative verification + 4-row NVFP4 kernels */
     gfx_kernel_t k_nvfp4_gemv_4row;
+    gfx_kernel_t k_nvfp4_gemm_m;
     gfx_kernel_t k_exl3_trellis_gemm_top8_m;
     gfx_kernel_t k_block_fp8_gemm_lut_m;
     gfx_kernel_t k_block_fp8_shortlist_lut_m;
@@ -210,6 +213,9 @@ typedef struct {
     gfx_kernel_t k_rmsnorm_bf16w_m;
     gfx_kernel_t k_exl3_hadamard128_scale_top8_m;
     gfx_kernel_t k_moe_weighted_reduce8_m;
+    gfx_kernel_t k_moe_group_route_m;
+    gfx_kernel_t k_exl3_trellis_gemm_grouped_m;
+    gfx_kernel_t k_bf16_gemm_f32_m;
 
     /* Phase 8 LDS-tiled M=16/32 compute-roof kernels */
     gfx_kernel_t k_exl3_trellis_gemm_top8_tiled;
@@ -275,6 +281,12 @@ typedef struct {
     gfx_kernel_t k_message_gate_r64_up_m;
     gfx_kernel_t k_attn_res_mix_scores_m;
     gfx_kernel_t k_attn_res_mix_apply_m;
+    gfx_kernel_t k_attn_res_mix_1wg_m;
+    gfx_kernel_t k_message_gate_r64_1wg_m;
+    gfx_kernel_t k_flash_attn_swa_gqa_rel_3q;
+    gfx_kernel_t k_flash_attn_swa_gqa_rel_3q_splitk;
+    gfx_kernel_t k_flash_attn_swa_gqa_rel_3q_tree;
+    gfx_kernel_t k_qwen3_qknorm_rope_f16_m;
 } ik2_kernels_t;
 
 typedef struct {
@@ -313,10 +325,12 @@ typedef struct {
     uint64_t            qkvg_desc_va;           /* 48 * 128 B 4-entry descriptors for block_fp8_qkvg_fused_m */
     void               *qkvg_desc_cpu;          /* CPU pointer to qkvg_desc_va */
     uint64_t            dflash_taps_va;         /* FP32[4, M, 2304] tapped hidden states [5,23,41,48] */
-    uint64_t            dflash_kv_va;           /* FP32[5, 2, 264, 1024] DFlash2 context+block KV cache */
-    uint32_t            dflash_kv_cap;          /* 256 context slots (+ 8 block slots = 264) */
+    uint64_t            dflash_kv_va;           /* FP16/FP32[5, 2, cap+8, 1024] DFlash2 context+block KV cache */
+    uint32_t            dflash_kv_cap;          /* 1024 FP16 (or 256 FP32) context slots (+ 8 block slots) */
+    bool                dflash_kv_is_f16;       /* true when using compact FP16 context KV */
     uint64_t            ctrl_tmp_va;            /* FP32[M, 4608] controller scratch */
     uint64_t            aux_scratch_va;         /* FP32[M, 256] parallel message_gate z[M,64] / attn_res scores[M,16,8] */
+    uint64_t            moe_group_meta_va;      /* M*8*64 B grouped-MoE route metadata */
 
     /* Activation & scratch GPU VAs */
     uint64_t            gauss_lut_va;     /* FP32[256] Gaussian codebook LUT */
@@ -454,6 +468,11 @@ int  ik2_emit_dflash2_ctx_append_slot(pm4_ib_t *ib, const ik2_kernels_t *k,
                                       const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
                                       uint64_t df_scratch_va, uint32_t ctx_pos,
                                       uint32_t tap_slot, uint32_t tap_M);
+int  ik2_emit_dflash2_ctx_append_batch(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                       const ik2_runtime_t *rt, const ik2_dflash2_weights_t *df,
+                                       uint64_t df_scratch_va, uint32_t base_ctx_pos,
+                                       const uint32_t *tap_slots, uint32_t n_slots,
+                                       uint32_t tap_M);
 
 #ifdef __cplusplus
 }

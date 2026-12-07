@@ -961,10 +961,17 @@ int ik2_checkpoint_init_hybrid_resident(ik2_checkpoint_t *ckpt, gfx_device_t *de
             }
             if (n_jobs == 0) continue;
 
-            uint32_t n_thr = (n_jobs < 4u) ? n_jobs : 4u;
-            pthread_t thrs[4];
-            bool thr_ok[4] = { false, false, false, false };
-            hybrid_worker_arg_t args[4];
+            uint32_t n_thr = (n_jobs < 8u) ? n_jobs : 8u;
+            pthread_t thrs[8];
+            bool thr_ok[8] = { false, false, false, false, false, false, false, false };
+            hybrid_worker_arg_t args[8];
+            int32_t pre_si = ckpt->layer_shard_idx[pl];
+            if (pre_si >= 0 && (size_t)pre_si < ckpt->num_shards) {
+                st_file_t *sh = &ckpt->shards[pre_si];
+                if (sh->mapped && sh->file_size > 0) {
+                    (void)madvise(sh->mapped, sh->file_size, MADV_SEQUENTIAL);
+                }
+            }
             uint32_t base = 0;
             for (uint32_t t = 0; t < n_thr; ++t) {
                 uint32_t chunk = (n_jobs - base + (n_thr - t - 1u)) / (n_thr - t);

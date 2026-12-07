@@ -14,6 +14,67 @@
 
 .text
 
+; WP5: 1D Workgroup Swizzle in groups of 8 along N for 8-CU L2 tile sharing!
+.macro ROOF_SWIZZLE_8N_2D s_tgid, s_nt, s_mt, s_nout, s_mout, s_t0, s_t1, s_t2, v_t0, v_t1, lbl
+    s_cmp_eq_u32    \s_mt, 1
+    s_cbranch_scc0  .Lrswz_2d_\lbl
+    s_mov_b32       \s_mout, 0
+    s_mov_b32       \s_nout, \s_tgid
+    s_branch        .Lrswz_done_\lbl
+.Lrswz_2d_\lbl:
+    s_and_b32       \s_t0, \s_nt, -8
+    s_mul_i32       \s_t1, \s_t0, \s_mt
+    s_cmp_lt_u32    \s_tgid, \s_t1
+    s_cbranch_scc0  .Lrswz_tail_\lbl
+    s_lshl_b32      \s_t2, \s_mt, 3
+    v_cvt_f32_u32   \v_t0, \s_t2
+    v_rcp_f32       \v_t0, \v_t0
+    v_cvt_f32_u32   \v_t1, \s_tgid
+    v_mul_f32       \v_t0, \v_t1, \v_t0
+    v_cvt_u32_f32   \v_t0, \v_t0
+    v_readfirstlane_b32 \s_t0, \v_t0
+    s_mul_i32       \s_t1, \s_t0, \s_t2
+    s_cmp_gt_u32    \s_t1, \s_tgid
+    s_cbranch_scc0  .Lrswz_f1_\lbl
+    s_sub_u32       \s_t0, \s_t0, 1
+    s_sub_u32       \s_t1, \s_t1, \s_t2
+.Lrswz_f1_\lbl:
+    s_sub_u32       \s_t1, \s_tgid, \s_t1
+    s_cmp_ge_u32    \s_t1, \s_t2
+    s_cbranch_scc0  .Lrswz_f2_\lbl
+    s_add_u32       \s_t0, \s_t0, 1
+    s_sub_u32       \s_t1, \s_t1, \s_t2
+.Lrswz_f2_\lbl:
+    s_lshr_b32      \s_mout, \s_t1, 3
+    s_and_b32       \s_t1, \s_t1, 7
+    s_lshl_b32      \s_t0, \s_t0, 3
+    s_add_u32       \s_nout, \s_t0, \s_t1
+    s_branch        .Lrswz_done_\lbl
+.Lrswz_tail_\lbl:
+    s_sub_u32       \s_t1, \s_tgid, \s_t1
+    s_and_b32       \s_t2, \s_nt, 7
+    v_cvt_f32_u32   \v_t0, \s_t2
+    v_rcp_f32       \v_t0, \v_t0
+    v_cvt_f32_u32   \v_t1, \s_t1
+    v_mul_f32       \v_t0, \v_t1, \v_t0
+    v_cvt_u32_f32   \v_t0, \v_t0
+    v_readfirstlane_b32 \s_mout, \v_t0
+    s_mul_i32       \s_nout, \s_mout, \s_t2
+    s_cmp_gt_u32    \s_nout, \s_t1
+    s_cbranch_scc0  .Lrswz_t1_\lbl
+    s_sub_u32       \s_mout, \s_mout, 1
+    s_sub_u32       \s_nout, \s_nout, \s_t2
+.Lrswz_t1_\lbl:
+    s_sub_u32       \s_nout, \s_t1, \s_nout
+    s_cmp_ge_u32    \s_nout, \s_t2
+    s_cbranch_scc0  .Lrswz_t2_\lbl
+    s_add_u32       \s_mout, \s_mout, 1
+    s_sub_u32       \s_nout, \s_nout, \s_t2
+.Lrswz_t2_\lbl:
+    s_add_u32       \s_nout, \s_t0, \s_nout
+.Lrswz_done_\lbl:
+.endm
+
 ; --- Shared helper macros ---
 
 .macro ROOF_DECODE_FP8 dst, src, t1, t2
@@ -107,27 +168,12 @@ block_fp8_gemm_roof:
     s_cmp_eq_u32    s10, 0
     s_cbranch_scc1  .Lfpr_exit
 
-    ; Unpack 1D tgid_x (s11) -> (n_tile, m_tile) where n_tiles = ceil(N / 64)
+    ; WP5: Swizzled 1D tgid_x (s11) -> (n_tile, m_tile) in groups of 8 along N
     s_add_u32       s12, s9, 63
     s_lshr_b32      s12, s12, 6                 ; n_tiles
-    v_cvt_f32_u32   v20, s12
-    v_rcp_f32       v20, v20
-    v_cvt_f32_u32   v21, s11
-    v_mul_f32       v20, v21, v20
-    v_cvt_u32_f32   v20, v20
-    v_readfirstlane_b32 s13, v20                ; m_tile
-    s_mul_i32       s14, s13, s12
-    s_cmp_gt_u32    s14, s11
-    s_cbranch_scc0  .Lfpr_d1
-    s_sub_u32       s13, s13, 1
-    s_sub_u32       s14, s14, s12
-.Lfpr_d1:
-    s_sub_u32       s15, s11, s14               ; n_tile
-    s_cmp_ge_u32    s15, s12
-    s_cbranch_scc0  .Lfpr_d2
-    s_add_u32       s13, s13, 1
-    s_sub_u32       s15, s15, s12
-.Lfpr_d2:
+    s_add_u32       s14, s10, 31
+    s_lshr_b32      s14, s14, 5                 ; m_tiles (ceil(M / 32))
+    ROOF_SWIZZLE_8N_2D s11, s12, s14, s15, s13, s16, s17, s18, v20, v21, fpr
     s_lshl_b32      s23, s15, 6                 ; row_base = n_tile * 64
     s_lshl_b32      s24, s13, 5                 ; m_base   = m_tile * 32
     s_cmp_lt_u32    s23, s9
@@ -370,27 +416,12 @@ block_fp8_shortlist_roof:
     s_cmp_eq_u32    s12, 0
     s_cbranch_scc1  .Lslr_exit
 
-    ; Unpack 1D tgid_x (s13) -> (n_tile, m_tile) where n_tiles = ceil(M_rows / 64)
+    ; WP5: Swizzled 1D tgid_x (s13) -> (n_tile, m_tile) in groups of 8 along N
     s_add_u32       s14, s11, 63
-    s_lshr_b32      s14, s14, 6
-    v_cvt_f32_u32   v20, s14
-    v_rcp_f32       v20, v20
-    v_cvt_f32_u32   v21, s13
-    v_mul_f32       v20, v21, v20
-    v_cvt_u32_f32   v20, v20
-    v_readfirstlane_b32 s15, v20                ; m_tile
-    s_mul_i32       s16, s15, s14
-    s_cmp_gt_u32    s16, s13
-    s_cbranch_scc0  .Lslr_d1
-    s_sub_u32       s15, s15, 1
-    s_sub_u32       s16, s16, s14
-.Lslr_d1:
-    s_sub_u32       s17, s13, s16               ; n_tile
-    s_cmp_ge_u32    s17, s14
-    s_cbranch_scc0  .Lslr_d2
-    s_add_u32       s15, s15, 1
-    s_sub_u32       s17, s17, s14
-.Lslr_d2:
+    s_lshr_b32      s14, s14, 6                 ; n_tiles
+    s_add_u32       s16, s12, 31
+    s_lshr_b32      s16, s16, 5                 ; m_tiles (ceil(M / 32))
+    ROOF_SWIZZLE_8N_2D s13, s14, s16, s17, s15, s18, s19, s20, v20, v21, slr
     s_lshl_b32      s23, s17, 6                 ; row_base
     s_lshl_b32      s24, s15, 5                 ; m_base
     s_cmp_lt_u32    s23, s11

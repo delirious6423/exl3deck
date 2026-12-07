@@ -90,6 +90,10 @@ typedef struct {
     uint32_t  chip_external_rev;
     uint32_t  cu_active_number;
     bool      kfd_available;
+    void     *cached_bo_list;
+    void    **cached_bo_handles;
+    size_t    cached_bo_count;
+    uint64_t  cached_bo_gen;
 } gfx_device_t;
 
 typedef struct {
@@ -97,6 +101,13 @@ typedef struct {
     size_t    count;
     size_t    capacity;
     bool      overflow;
+    bool      state_init;
+    uint64_t  last_entry_va;
+    uint32_t  last_rsrc1;
+    uint32_t  last_rsrc2;
+    uint32_t  last_bx;
+    uint32_t  last_by;
+    uint32_t  last_bz;
 } pm4_ib_t;
 
 typedef struct {
@@ -131,6 +142,7 @@ void gfx_kernel_free(gfx_kernel_t *k);
 void pm4_ib_init(pm4_ib_t *ib, uint32_t *backing, size_t cap_dwords);
 void pm4_set_sh_reg(pm4_ib_t *ib, uint32_t reg_offset, const uint32_t *vals, uint32_t n);
 void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib);
+void pm4_cs_full_flush_and_acquire(pm4_ib_t *ib);
 void pm4_dispatch_kernel(pm4_ib_t *ib, const gfx_kernel_t *k,
                          uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                          uint32_t block_x, uint32_t block_y, uint32_t block_z,

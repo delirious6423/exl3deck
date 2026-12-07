@@ -20,7 +20,7 @@ KERNELS := bw_slc_bench.bin exl3_mcg_gemv.bin block_fp8_gemv.bin nvfp4_gemv.bin 
 ELFS    := $(KERNELS:.bin=.elf)
 
 .PRECIOUS: %.elf
-.PHONY: all kernels test-cpu test-gpu clean
+.PHONY: all kernels verify-kernels test-cpu test-gpu clean
 
 all: pm4_bench test_loader test_e2e_runtime inkling2_cli kernels $(ELFS)
 
@@ -37,6 +37,9 @@ inkling2_cli: amdgpu_pm4.c bpe_tokenizer.c checkpoint_loader.c safetensors_loade
 	$(CC) $(CFLAGS) amdgpu_pm4.c bpe_tokenizer.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c inkling2_cli.c -o $@ $(LDFLAGS)
 
 kernels: $(KERNELS)
+
+verify-kernels: $(ELFS)
+	python3 verify_kernels.py
 
 %.o: %.s
 	$(LLVM_MC) -triple=amdgcn-amd-amdhsa -mcpu=$(MCPU) -filetype=obj $< -o $@

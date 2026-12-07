@@ -727,7 +727,181 @@ flash_attn_swa_gqa_splitk:
 .p2align 8
 .type flash_attn_swa_gqa_3q,@function
 
+; Interleaved 3-head Wave32 sum reduction (4 lgkmcnt stalls instead of 12!)
+.macro ATTN3Q_WAVE32_SUM3 a, b, c, t0, t1, t2
+    ds_swizzle_b32  \t0, \a offset:0x041F
+    ds_swizzle_b32  \t1, \b offset:0x041F
+    ds_swizzle_b32  \t2, \c offset:0x041F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       \a, \a, \t0
+    v_add_f32       \b, \b, \t1
+    v_add_f32       \c, \c, \t2
+
+    ds_swizzle_b32  \t0, \a offset:0x081F
+    ds_swizzle_b32  \t1, \b offset:0x081F
+    ds_swizzle_b32  \t2, \c offset:0x081F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       \a, \a, \t0
+    v_add_f32       \b, \b, \t1
+    v_add_f32       \c, \c, \t2
+
+    ds_swizzle_b32  \t0, \a offset:0x101F
+    ds_swizzle_b32  \t1, \b offset:0x101F
+    ds_swizzle_b32  \t2, \c offset:0x101F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       \a, \a, \t0
+    v_add_f32       \b, \b, \t1
+    v_add_f32       \c, \c, \t2
+
+    ds_swizzle_b32  \t0, \a offset:0x201F
+    ds_swizzle_b32  \t1, \b offset:0x201F
+    ds_swizzle_b32  \t2, \c offset:0x201F
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       \a, \a, \t0
+    v_add_f32       \b, \b, \t1
+    v_add_f32       \c, \c, \t2
+
+    v_permlanex16_b32 \t0, \a, 0, 0
+    v_permlanex16_b32 \t1, \b, 0, 0
+    v_permlanex16_b32 \t2, \c, 0, 0
+    v_add_f32       \a, \a, \t0
+    v_add_f32       \b, \b, \t1
+    v_add_f32       \c, \c, \t2
+.endm
+
+; ----------------------------------------------------------------------------
+; Macro: ATTN3Q_STEP_LUT — Uses 1 KB LDS[0..1023] FP8->FP32 LUT across all 3
+;        GQA Q heads + interleaved 3-way Wave32 reduction + overlapped V LUT
+;        reads hidden behind 3x online-softmax exp/mul!
+; ----------------------------------------------------------------------------
+.macro ATTN3Q_STEP_LUT k_raw, v_raw, s_ks, s_vs
+    ; Decode 4 K bytes via 1 KB LDS[0..1023] LUT
+    v_and_b32       v39, 0xFF, \k_raw
+    v_lshlrev_b32   v39, 2, v39
+    ds_read_b32     v32, v39
+    v_bfe_u32       v40, \k_raw, 8, 8
+    v_lshlrev_b32   v40, 2, v40
+    ds_read_b32     v33, v40
+    v_bfe_u32       v41, \k_raw, 16, 8
+    v_lshlrev_b32   v41, 2, v41
+    ds_read_b32     v34, v41
+    v_bfe_u32       v42, \k_raw, 24, 8
+    v_lshlrev_b32   v42, 2, v42
+    ds_read_b32     v35, v42
+    s_waitcnt       lgkmcnt(0)
+
+    v_mul_f32       v36, v4,  v32
+    v_mul_f32       v37, v8,  v32
+    v_mul_f32       v38, v12, v32
+    v_fma_f32       v36, v5,  v33, v36
+    v_fma_f32       v37, v9,  v33, v37
+    v_fma_f32       v38, v13, v33, v38
+    v_fma_f32       v36, v6,  v34, v36
+    v_fma_f32       v37, v10, v34, v37
+    v_fma_f32       v38, v14, v34, v38
+    v_fma_f32       v36, v7,  v35, v36
+    v_fma_f32       v37, v11, v35, v37
+    v_fma_f32       v38, v15, v35, v38
+
+    v_mul_f32       v36, \s_ks, v36
+    v_mul_f32       v37, \s_ks, v37
+    v_mul_f32       v38, \s_ks, v38
+
+    ; Interleaved 3-head Wave32 reduction (4 stalls instead of 12!)
+    ATTN3Q_WAVE32_SUM3 v36, v37, v38, v39, v40, v41
+
+    ; Issue 4 V LUT reads NOW so they overlap with 3x online softmax (45 insns)!
+    v_and_b32       v39, 0xFF, \v_raw
+    v_lshlrev_b32   v39, 2, v39
+    ds_read_b32     v32, v39
+    v_bfe_u32       v40, \v_raw, 8, 8
+    v_lshlrev_b32   v40, 2, v40
+    ds_read_b32     v33, v40
+    v_bfe_u32       v41, \v_raw, 16, 8
+    v_lshlrev_b32   v41, 2, v41
+    ds_read_b32     v34, v41
+    v_bfe_u32       v42, \v_raw, 24, 8
+    v_lshlrev_b32   v42, 2, v42
+    ds_read_b32     v35, v42
+
+    ; Online softmax update Q0
+    v_max_f32       v39, s32, v36
+    v_sub_f32       v40, s32, v39
+    v_mul_f32       v40, s26, v40
+    v_exp_f32       v40, v40
+    v_sub_f32       v36, v36, v39
+    v_mul_f32       v36, s26, v36
+    v_exp_f32       v36, v36
+    v_fma_f32       v41, s33, v40, v36
+    v_readfirstlane_b32 s32, v39
+    v_readfirstlane_b32 s33, v41
+    v_mul_f32       v16, v16, v40
+    v_mul_f32       v17, v17, v40
+    v_mul_f32       v18, v18, v40
+    v_mul_f32       v19, v19, v40
+    v_mul_f32       v36, \s_vs, v36
+
+    ; Online softmax update Q1
+    v_max_f32       v39, s34, v37
+    v_sub_f32       v40, s34, v39
+    v_mul_f32       v40, s26, v40
+    v_exp_f32       v40, v40
+    v_sub_f32       v37, v37, v39
+    v_mul_f32       v37, s26, v37
+    v_exp_f32       v37, v37
+    v_fma_f32       v41, s35, v40, v37
+    v_readfirstlane_b32 s34, v39
+    v_readfirstlane_b32 s35, v41
+    v_mul_f32       v20, v20, v40
+    v_mul_f32       v21, v21, v40
+    v_mul_f32       v22, v22, v40
+    v_mul_f32       v23, v23, v40
+    v_mul_f32       v37, \s_vs, v37
+
+    ; Online softmax update Q2
+    v_max_f32       v39, s36, v38
+    v_sub_f32       v40, s36, v39
+    v_mul_f32       v40, s26, v40
+    v_exp_f32       v40, v40
+    v_sub_f32       v38, v38, v39
+    v_mul_f32       v38, s26, v38
+    v_exp_f32       v38, v38
+    v_fma_f32       v41, s37, v40, v38
+    v_readfirstlane_b32 s36, v39
+    v_readfirstlane_b32 s37, v41
+    v_mul_f32       v24, v24, v40
+    v_mul_f32       v25, v25, v40
+    v_mul_f32       v26, v26, v40
+    v_mul_f32       v27, v27, v40
+    v_mul_f32       v38, \s_vs, v38
+
+    ; V LUT reads already completed during softmax!
+    s_waitcnt       lgkmcnt(0)
+
+    v_fma_f32       v16, v36, v32, v16
+    v_fma_f32       v17, v36, v33, v17
+    v_fma_f32       v18, v36, v34, v18
+    v_fma_f32       v19, v36, v35, v19
+
+    v_fma_f32       v20, v37, v32, v20
+    v_fma_f32       v21, v37, v33, v21
+    v_fma_f32       v22, v37, v34, v22
+    v_fma_f32       v23, v37, v35, v23
+
+    v_fma_f32       v24, v38, v32, v24
+    v_fma_f32       v25, v38, v33, v25
+    v_fma_f32       v26, v38, v34, v26
+    v_fma_f32       v27, v38, v35, v27
+.endm
+
 flash_attn_swa_gqa_3q:
+    ; All 256 threads build 256-entry FP8->FP32 LUT in LDS[0..1023] in 1 step!
+    DECODE_FP8_KV   v40, v0, v41, v42, v43
+    v_lshlrev_b32   v41, 2, v0
+    ds_write_b32    v41, v40
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
     v_and_b32       v3, 31, v0              ; lane (0..31)
     v_lshrrev_b32   v40, 5, v0
     v_readfirstlane_b32 s27, v40            ; s27 = wave_id (0..7)
@@ -839,7 +1013,7 @@ flash_attn_swa_gqa_3q:
 
     ; Drain Buf A while Buf B streams from LPDDR5
     s_waitcnt       vmcnt(2) lgkmcnt(1)
-    ATTN3Q_STEP     v28, v29, s22, s23
+    ATTN3Q_STEP_LUT v28, v29, s22, s23
 
     s_add_u32       s28, s28, 8
     s_cmp_lt_u32    s28, s12
@@ -855,7 +1029,7 @@ flash_attn_swa_gqa_3q:
 
     ; Drain Buf B while Buf A streams from LPDDR5
     s_waitcnt       vmcnt(2) lgkmcnt(1)
-    ATTN3Q_STEP     v30, v31, s24, s25
+    ATTN3Q_STEP_LUT v30, v31, s24, s25
 
     s_add_u32       s28, s28, 8
     s_cmp_lt_u32    s28, s12
@@ -863,14 +1037,16 @@ flash_attn_swa_gqa_3q:
 
 .L3q_tail_A:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    ATTN3Q_STEP     v28, v29, s22, s23
+    ATTN3Q_STEP_LUT v28, v29, s22, s23
     s_branch        .L3q_merge
 
 .L3q_tail_B:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    ATTN3Q_STEP     v30, v31, s24, s25
+    ATTN3Q_STEP_LUT v30, v31, s24, s25
 
 .L3q_merge:
+    ; Ensure all 8 waves are done reading LDS[0..1023] LUT before reusing LDS for merge!
+    s_barrier
     ; Sequential 3-head LDS merge using the same 4160 B LDS buffer!
     ; Loop q_local = 0, 1, 2 (s38)
     s_mov_b32       s38, 0
@@ -1022,128 +1198,7 @@ flash_attn_swa_gqa_3q:
     s_endpgm
 
 
-; ----------------------------------------------------------------------------
-; Macro: ATTN3Q_STEP_LUT — Uses 1 KB LDS[0..1023] FP8->FP32 LUT (8 LDS reads
-;        instead of 80 VALU insns per token!) across all 3 GQA Q heads!
-; ----------------------------------------------------------------------------
-.macro ATTN3Q_STEP_LUT k_raw, v_raw, s_ks, s_vs
-    ; Decode 4 K bytes via 1 KB LDS[0..1023] LUT
-    v_and_b32       v39, 0xFF, \k_raw
-    v_lshlrev_b32   v39, 2, v39
-    ds_read_b32     v32, v39
-    v_bfe_u32       v40, \k_raw, 8, 8
-    v_lshlrev_b32   v40, 2, v40
-    ds_read_b32     v33, v40
-    v_bfe_u32       v41, \k_raw, 16, 8
-    v_lshlrev_b32   v41, 2, v41
-    ds_read_b32     v34, v41
-    v_bfe_u32       v42, \k_raw, 24, 8
-    v_lshlrev_b32   v42, 2, v42
-    ds_read_b32     v35, v42
-    s_waitcnt       lgkmcnt(0)
-
-    v_mul_f32       v36, v4,  v32
-    v_mul_f32       v37, v8,  v32
-    v_mul_f32       v38, v12, v32
-    v_fma_f32       v36, v5,  v33, v36
-    v_fma_f32       v37, v9,  v33, v37
-    v_fma_f32       v38, v13, v33, v38
-    v_fma_f32       v36, v6,  v34, v36
-    v_fma_f32       v37, v10, v34, v37
-    v_fma_f32       v38, v14, v34, v38
-    v_fma_f32       v36, v7,  v35, v36
-    v_fma_f32       v37, v11, v35, v37
-    v_fma_f32       v38, v15, v35, v38
-
-    v_mul_f32       v36, \s_ks, v36
-    v_mul_f32       v37, \s_ks, v37
-    v_mul_f32       v38, \s_ks, v38
-
-    ATTN3Q_WAVE32_SUM v36, v39
-    ATTN3Q_WAVE32_SUM v37, v39
-    ATTN3Q_WAVE32_SUM v38, v39
-
-    ; Online softmax update Q0
-    v_max_f32       v39, s32, v36
-    v_sub_f32       v40, s32, v39
-    v_mul_f32       v40, s26, v40
-    v_exp_f32       v40, v40
-    v_sub_f32       v36, v36, v39
-    v_mul_f32       v36, s26, v36
-    v_exp_f32       v36, v36
-    v_fma_f32       v41, s33, v40, v36
-    v_readfirstlane_b32 s32, v39
-    v_readfirstlane_b32 s33, v41
-    v_mul_f32       v16, v16, v40
-    v_mul_f32       v17, v17, v40
-    v_mul_f32       v18, v18, v40
-    v_mul_f32       v19, v19, v40
-    v_mul_f32       v36, \s_vs, v36
-
-    ; Online softmax update Q1
-    v_max_f32       v39, s34, v37
-    v_sub_f32       v40, s34, v39
-    v_mul_f32       v40, s26, v40
-    v_exp_f32       v40, v40
-    v_sub_f32       v37, v37, v39
-    v_mul_f32       v37, s26, v37
-    v_exp_f32       v37, v37
-    v_fma_f32       v41, s35, v40, v37
-    v_readfirstlane_b32 s34, v39
-    v_readfirstlane_b32 s35, v41
-    v_mul_f32       v20, v20, v40
-    v_mul_f32       v21, v21, v40
-    v_mul_f32       v22, v22, v40
-    v_mul_f32       v23, v23, v40
-    v_mul_f32       v37, \s_vs, v37
-
-    ; Online softmax update Q2
-    v_max_f32       v39, s36, v38
-    v_sub_f32       v40, s36, v39
-    v_mul_f32       v40, s26, v40
-    v_exp_f32       v40, v40
-    v_sub_f32       v38, v38, v39
-    v_mul_f32       v38, s26, v38
-    v_exp_f32       v38, v38
-    v_fma_f32       v41, s37, v40, v38
-    v_readfirstlane_b32 s36, v39
-    v_readfirstlane_b32 s37, v41
-    v_mul_f32       v24, v24, v40
-    v_mul_f32       v25, v25, v40
-    v_mul_f32       v26, v26, v40
-    v_mul_f32       v27, v27, v40
-    v_mul_f32       v38, \s_vs, v38
-
-    ; Decode 4 V bytes via 1 KB LDS[0..1023] LUT
-    v_and_b32       v39, 0xFF, \v_raw
-    v_lshlrev_b32   v39, 2, v39
-    ds_read_b32     v32, v39
-    v_bfe_u32       v40, \v_raw, 8, 8
-    v_lshlrev_b32   v40, 2, v40
-    ds_read_b32     v33, v40
-    v_bfe_u32       v41, \v_raw, 16, 8
-    v_lshlrev_b32   v41, 2, v41
-    ds_read_b32     v34, v41
-    v_bfe_u32       v42, \v_raw, 24, 8
-    v_lshlrev_b32   v42, 2, v42
-    ds_read_b32     v35, v42
-    s_waitcnt       lgkmcnt(0)
-
-    v_fma_f32       v16, v36, v32, v16
-    v_fma_f32       v17, v36, v33, v17
-    v_fma_f32       v18, v36, v34, v18
-    v_fma_f32       v19, v36, v35, v19
-
-    v_fma_f32       v20, v37, v32, v20
-    v_fma_f32       v21, v37, v33, v21
-    v_fma_f32       v22, v37, v34, v22
-    v_fma_f32       v23, v37, v35, v23
-
-    v_fma_f32       v24, v38, v32, v24
-    v_fma_f32       v25, v38, v33, v25
-    v_fma_f32       v26, v38, v34, v26
-    v_fma_f32       v27, v38, v35, v27
-.endm
+; (ATTN3Q_STEP_LUT defined above before flash_attn_swa_gqa_3q)
 
 
 ; ============================================================================
@@ -1172,25 +1227,16 @@ flash_attn_swa_gqa_3q:
 .type flash_attn_swa_gqa_3q_splitk,@function
 
 flash_attn_swa_gqa_3q_splitk:
+    ; All 256 threads build 256-entry FP8->FP32 LUT in LDS[0..1023] in 1 step!
+    DECODE_FP8_KV   v40, v0, v41, v42, v43
+    v_lshlrev_b32   v41, 2, v0
+    ds_write_b32    v41, v40
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
     v_and_b32       v3, 31, v0              ; lane (0..31)
     v_lshrrev_b32   v40, 5, v0
     v_readfirstlane_b32 s27, v40            ; wave_id (0..7)
-
-    ; Wave 0 cooperatively builds 256-entry FP8->FP32 LUT in LDS[0..1023]
-    s_cmp_eq_u32    s27, 0
-    s_cbranch_scc0  .L3qsk_lut_wait
-    s_mov_b32       s28, 0
-.L3qsk_lut_loop:
-    v_add_nc_u32    v39, s28, v3
-    DECODE_FP8_KV   v40, v39, v41, v42, v43
-    v_lshlrev_b32   v41, 2, v39
-    ds_write_b32    v41, v40
-    s_add_u32       s28, s28, 32
-    s_cmp_lt_u32    s28, 256
-    s_cbranch_scc1  .L3qsk_lut_loop
-    s_waitcnt       lgkmcnt(0)
-.L3qsk_lut_wait:
-    s_barrier
 
     ; Unpack S_splits (s39) and max_seq (s40) from s15
     s_lshr_b32      s39, s15, 24            ; S_splits

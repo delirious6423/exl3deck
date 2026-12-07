@@ -13,6 +13,70 @@
 ; ============================================================================
 
 .text
+.equ PRIO_COMPUTE, 2
+
+; WP5: 1D Workgroup Swizzle in groups of 8 along N for 8-CU L2 tile sharing!
+; Exact bijection: (tgid_x) -> (n_tile in 0..s_nt-1, m_tile in 0..s_mt-1)
+.macro SWIZZLE_8N_2D s_tgid, s_nt, s_mt, s_nout, s_mout, s_t0, s_t1, s_t2, v_t0, v_t1, lbl
+    s_cmp_eq_u32    \s_mt, 1
+    s_cbranch_scc0  .Lswz8_2d_\lbl
+    s_mov_b32       \s_mout, 0
+    s_mov_b32       \s_nout, \s_tgid
+    s_branch        .Lswz8_done_\lbl
+.Lswz8_2d_\lbl:
+    s_and_b32       \s_t0, \s_nt, -8            ; n_full = n_tiles & ~7
+    s_mul_i32       \s_t1, \s_t0, \s_mt         ; full_elems = n_full * m_tiles
+    s_cmp_lt_u32    \s_tgid, \s_t1
+    s_cbranch_scc0  .Lswz8_tail_\lbl
+    ; Full 8-wide N-group: grp_sz = m_tiles * 8
+    s_lshl_b32      \s_t2, \s_mt, 3
+    v_cvt_f32_u32   \v_t0, \s_t2
+    v_rcp_f32       \v_t0, \v_t0
+    v_cvt_f32_u32   \v_t1, \s_tgid
+    v_mul_f32       \v_t0, \v_t1, \v_t0
+    v_cvt_u32_f32   \v_t0, \v_t0
+    v_readfirstlane_b32 \s_t0, \v_t0            ; g = tgid / grp_sz
+    s_mul_i32       \s_t1, \s_t0, \s_t2
+    s_cmp_gt_u32    \s_t1, \s_tgid
+    s_cbranch_scc0  .Lswz8_f1_\lbl
+    s_sub_u32       \s_t0, \s_t0, 1
+    s_sub_u32       \s_t1, \s_t1, \s_t2
+.Lswz8_f1_\lbl:
+    s_sub_u32       \s_t1, \s_tgid, \s_t1       ; rem = tgid - g * grp_sz
+    s_cmp_ge_u32    \s_t1, \s_t2
+    s_cbranch_scc0  .Lswz8_f2_\lbl
+    s_add_u32       \s_t0, \s_t0, 1
+    s_sub_u32       \s_t1, \s_t1, \s_t2
+.Lswz8_f2_\lbl:
+    s_lshr_b32      \s_mout, \s_t1, 3           ; m_tile = rem >> 3
+    s_and_b32       \s_t1, \s_t1, 7
+    s_lshl_b32      \s_t0, \s_t0, 3
+    s_add_u32       \s_nout, \s_t0, \s_t1       ; n_tile = g*8 + (rem & 7)
+    s_branch        .Lswz8_done_\lbl
+.Lswz8_tail_\lbl:
+    s_sub_u32       \s_t1, \s_tgid, \s_t1       ; rem = tgid - full_elems
+    s_and_b32       \s_t2, \s_nt, 7             ; tail_n = n_tiles & 7
+    v_cvt_f32_u32   \v_t0, \s_t2
+    v_rcp_f32       \v_t0, \v_t0
+    v_cvt_f32_u32   \v_t1, \s_t1
+    v_mul_f32       \v_t0, \v_t1, \v_t0
+    v_cvt_u32_f32   \v_t0, \v_t0
+    v_readfirstlane_b32 \s_mout, \v_t0          ; m_tile = rem / tail_n
+    s_mul_i32       \s_nout, \s_mout, \s_t2
+    s_cmp_gt_u32    \s_nout, \s_t1
+    s_cbranch_scc0  .Lswz8_t1_\lbl
+    s_sub_u32       \s_mout, \s_mout, 1
+    s_sub_u32       \s_nout, \s_nout, \s_t2
+.Lswz8_t1_\lbl:
+    s_sub_u32       \s_nout, \s_t1, \s_nout
+    s_cmp_ge_u32    \s_nout, \s_t2
+    s_cbranch_scc0  .Lswz8_t2_\lbl
+    s_add_u32       \s_mout, \s_mout, 1
+    s_sub_u32       \s_nout, \s_nout, \s_t2
+.Lswz8_t2_\lbl:
+    s_add_u32       \s_nout, \s_t0, \s_nout     ; n_tile = n_full + (rem % tail_n)
+.Lswz8_done_\lbl:
+.endm
 
 ; --- Shared helper macros ---
 
@@ -134,25 +198,10 @@ block_fp8_gemm_pk16max:
     s_cbranch_scc1  .Lfpp_exit
 
     s_add_u32       s12, s9, 63
-    s_lshr_b32      s12, s12, 6
-    v_cvt_f32_u32   v20, s12
-    v_rcp_f32       v20, v20
-    v_cvt_f32_u32   v21, s11
-    v_mul_f32       v20, v21, v20
-    v_cvt_u32_f32   v20, v20
-    v_readfirstlane_b32 s13, v20
-    s_mul_i32       s14, s13, s12
-    s_cmp_gt_u32    s14, s11
-    s_cbranch_scc0  .Lfpp_d1
-    s_sub_u32       s13, s13, 1
-    s_sub_u32       s14, s14, s12
-.Lfpp_d1:
-    s_sub_u32       s15, s11, s14
-    s_cmp_ge_u32    s15, s12
-    s_cbranch_scc0  .Lfpp_d2
-    s_add_u32       s13, s13, 1
-    s_sub_u32       s15, s15, s12
-.Lfpp_d2:
+    s_lshr_b32      s12, s12, 6                 ; n_tiles
+    s_add_u32       s14, s10, 63
+    s_lshr_b32      s14, s14, 6                 ; m_tiles
+    SWIZZLE_8N_2D   s11, s12, s14, s15, s13, s16, s17, s18, v20, v21, fpp
     s_lshl_b32      s23, s15, 6
     s_lshl_b32      s24, s13, 6
     s_cmp_lt_u32    s23, s9
@@ -194,23 +243,29 @@ block_fp8_gemm_pk16max:
     s_lshl_b32      s19, s16, 5
     s_lshl_b32      s20, s16, 1
 
+    ; WP4: GFX10 raw untyped buffer SRDs for branchless OOB_SELECT=3 clamping!
+    ;   s[32:35] = W SRD (num_records = N * K_bytes)
+    ;   s[36:39] = X SRD (num_records = M * K_dim * 2)
+    s_mov_b32       s32, s0
+    s_and_b32       s33, s1, 0xFFFF
+    s_mul_i32       s34, s9, s16
+    s_mov_b32       s35, 0x31014000
+
+    s_mov_b32       s36, s4
+    s_and_b32       s37, s5, 0xFFFF
+    s_mul_i32       s38, s10, s20
+    s_mov_b32       s39, 0x31014000
+
+    ; 32-bit voffsets for W (v16) and X (v28)
     v_add_nc_u32    v24, s23, v19
     v_mul_lo_u32    v16, v24, s16
-    v_mul_hi_u32    v17, v24, s16
     v_lshlrev_b32   v25, 2, v20
-    v_add_co_u32    v16, vcc_lo, v25, v16
-    v_add_co_ci_u32 v17, vcc_lo, 0,   v17, vcc_lo
-    v_add_co_u32    v16, vcc_lo, s0,  v16
-    v_add_co_ci_u32 v17, vcc_lo, s1,  v17, vcc_lo
+    v_add_nc_u32    v16, v25, v16
 
     v_add_nc_u32    v24, s24, v19
     v_mul_lo_u32    v28, v24, s20
-    v_mul_hi_u32    v29, v24, s20
     v_lshlrev_b32   v25, 3, v20
-    v_add_co_u32    v28, vcc_lo, v25, v28
-    v_add_co_ci_u32 v29, vcc_lo, 0,   v29, vcc_lo
-    v_add_co_u32    v28, vcc_lo, s4,  v28
-    v_add_co_ci_u32 v29, vcc_lo, s5,  v29, vcc_lo
+    v_add_nc_u32    v28, v25, v28
 
     s_lshr_b32      s21, s23, 7
     s_mul_i32       s21, s21, s8
@@ -234,36 +289,20 @@ block_fp8_gemm_pk16max:
     s_mov_b32       s27, 0
 
 .Lfpp_sub:
+    ; WP4: Branchless GFX10 hardware OOB buffer_load_dword/x2 (zero exec_lo masks!)
     v_mov_b32       v24, v16
-    v_mov_b32       v25, v17
     .irp p, 0,1,2,3
-        v_mov_b32       v[4+\p], 0
-        v_add_nc_u32    v26, s23, v19
-        v_add_nc_u32    v26, (16 * \p), v26
-        v_cmp_lt_u32    vcc_lo, v26, s9
-        s_and_saveexec_b32 s29, vcc_lo
-        global_load_dword v[4+\p], v[24:25], off slc
-        s_or_b32        exec_lo, exec_lo, s29
+        buffer_load_dword v[4+\p], v24, s[32:35], 0 offen slc
         .if \p < 3
-            v_add_co_u32    v24, vcc_lo, s17, v24
-            v_add_co_ci_u32 v25, vcc_lo, 0,   v25, vcc_lo
+            v_add_nc_u32 v24, s17, v24
         .endif
     .endr
 
     v_mov_b32       v24, v28
-    v_mov_b32       v25, v29
     .irp p, 0,1,2,3
-        v_mov_b32       v[8+2*\p], 0
-        v_mov_b32       v[9+2*\p], 0
-        v_add_nc_u32    v26, s24, v19
-        v_add_nc_u32    v26, (16 * \p), v26
-        v_cmp_lt_u32    vcc_lo, v26, s10
-        s_and_saveexec_b32 s29, vcc_lo
-        global_load_dwordx2 v[8+2*\p:9+2*\p], v[24:25], off
-        s_or_b32        exec_lo, exec_lo, s29
+        buffer_load_dwordx2 v[8+2*\p:9+2*\p], v24, s[36:39], 0 offen
         .if \p < 3
-            v_add_co_u32    v24, vcc_lo, s19, v24
-            v_add_co_ci_u32 v25, vcc_lo, 0,   v25, vcc_lo
+            v_add_nc_u32 v24, s19, v24
         .endif
     .endr
 
@@ -279,7 +318,9 @@ block_fp8_gemm_pk16max:
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
+    s_setprio       PRIO_COMPUTE
     PK16_PIPE16_DOT2 1024, 5120
+    s_setprio       0
 
     s_xor_b32       s30, s30, 8192
     s_cmp_eq_u32    s30, 0
@@ -288,10 +329,8 @@ block_fp8_gemm_pk16max:
     v_add_nc_u32    v2, s29, v2
     v_add_nc_u32    v3, s29, v3
 
-    v_add_co_u32    v16, vcc_lo, 32, v16
-    v_add_co_ci_u32 v17, vcc_lo, 0,  v17, vcc_lo
-    v_add_co_u32    v28, vcc_lo, 64, v28
-    v_add_co_ci_u32 v29, vcc_lo, 0,  v29, vcc_lo
+    v_add_nc_u32    v16, 32, v16
+    v_add_nc_u32    v28, 64, v28
 
     s_add_u32       s27, s27, 1
     s_cmp_lt_u32    s27, 4
@@ -355,25 +394,10 @@ block_fp8_shortlist_pk16max:
     s_cbranch_scc1  .Lslp_exit
 
     s_add_u32       s14, s11, 63
-    s_lshr_b32      s14, s14, 6
-    v_cvt_f32_u32   v20, s14
-    v_rcp_f32       v20, v20
-    v_cvt_f32_u32   v21, s13
-    v_mul_f32       v20, v21, v20
-    v_cvt_u32_f32   v20, v20
-    v_readfirstlane_b32 s15, v20
-    s_mul_i32       s16, s15, s14
-    s_cmp_gt_u32    s16, s13
-    s_cbranch_scc0  .Lslp_d1
-    s_sub_u32       s15, s15, 1
-    s_sub_u32       s16, s16, s14
-.Lslp_d1:
-    s_sub_u32       s17, s13, s16
-    s_cmp_ge_u32    s17, s14
-    s_cbranch_scc0  .Lslp_d2
-    s_add_u32       s15, s15, 1
-    s_sub_u32       s17, s17, s14
-.Lslp_d2:
+    s_lshr_b32      s14, s14, 6                 ; n_tiles
+    s_add_u32       s16, s12, 63
+    s_lshr_b32      s16, s16, 6                 ; m_tiles
+    SWIZZLE_8N_2D   s13, s14, s16, s17, s15, s18, s19, s20, v20, v21, slp
     s_lshl_b32      s23, s17, 6
     s_lshl_b32      s24, s15, 6
     s_cmp_lt_u32    s23, s11
@@ -532,7 +556,9 @@ block_fp8_shortlist_pk16max:
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
+    s_setprio       PRIO_COMPUTE
     PK16_PIPE16_DOT2 1024, 5120
+    s_setprio       0
 
     s_xor_b32       s30, s30, 8192
     s_cmp_eq_u32    s30, 0
@@ -776,14 +802,15 @@ exl3_trellis_gemm_top8_pk16max:
     s_addc_u32      s5, s5, 0
     s_lshl_b32      s23, s8, 6
     s_lshl_b32      s38, s23, 4
+    ; WP4: GFX10 raw untyped buffer SRD for X in s[44:47] (num_records = M * K_bytes)
+    s_mov_b32       s44, s4
+    s_and_b32       s45, s5, 0xFFFF
+    s_mul_i32       s46, s12, s23
+    s_mov_b32       s47, 0x31014000
     v_add_nc_u32    v30, s35, v27
     v_mul_lo_u32    v28, v30, s23
-    v_mul_hi_u32    v29, v30, s23
     v_lshlrev_b32   v31, 3, v26
-    v_add_co_u32    v28, vcc_lo, v31, v28
-    v_add_co_ci_u32 v29, vcc_lo, 0,   v29, vcc_lo
-    v_add_co_u32    v28, vcc_lo, s4,  v28
-    v_add_co_ci_u32 v29, vcc_lo, s5,  v29, vcc_lo
+    v_add_nc_u32    v28, v31, v28
 
     s_mul_i32       s15, s34, s12
     s_mul_i32       s15, s15, s9
@@ -807,23 +834,14 @@ exl3_trellis_gemm_top8_pk16max:
     s_mov_b32       s40, -8192
 
 .Lexp_kloop:
-    ; 1. Issue BOTH k_tile0 & k_tile1 trellis loads + X(k_tile0) in parallel!
+    ; 1. Issue BOTH k_tile0 & k_tile1 trellis loads + branchless SRD X(k_tile0) in parallel!
     global_load_dword v76, v20, s[0:1] slc
     global_load_dword v77, v20, s[2:3] slc
     v_mov_b32       v14, v28
-    v_mov_b32       v15, v29
     .irp p, 0,1,2,3
-        v_mov_b32       v[4+2*\p], 0
-        v_mov_b32       v[5+2*\p], 0
-        v_add_nc_u32    v13, s35, v27
-        v_add_nc_u32    v13, (16 * \p), v13
-        v_cmp_lt_u32    vcc_lo, v13, s12
-        s_and_saveexec_b32 s24, vcc_lo
-        global_load_dwordx2 v[4+2*\p:5+2*\p], v[14:15], off
-        s_or_b32        exec_lo, exec_lo, s24
+        buffer_load_dwordx2 v[4+2*\p:5+2*\p], v14, s[44:47], 0 offen
         .if \p < 3
-            v_add_co_u32    v14, vcc_lo, s38, v14
-            v_add_co_ci_u32 v15, vcc_lo, 0,   v15, vcc_lo
+            v_add_nc_u32 v14, s38, v14
         .endif
     .endr
     s_waitcnt       vmcnt(0)
@@ -836,25 +854,17 @@ exl3_trellis_gemm_top8_pk16max:
     ds_write_b32    v3, v6 offset:4224
     ds_write_b32    v3, v7 offset:4288
 
-    ; Load X(k_tile1) (+64 B) while decoding W(k_tile0)!
-    v_add_co_u32    v14, vcc_lo, 64, v28
-    v_add_co_ci_u32 v15, vcc_lo, 0,  v29, vcc_lo
+    ; Load X(k_tile1) (+64 B) branchlessly while decoding W(k_tile0)!
+    v_add_nc_u32    v14, 64, v28
     .irp p, 0,1,2,3
-        v_mov_b32       v[64+2*\p], 0
-        v_mov_b32       v[65+2*\p], 0
-        v_add_nc_u32    v13, s35, v27
-        v_add_nc_u32    v13, (16 * \p), v13
-        v_cmp_lt_u32    vcc_lo, v13, s12
-        s_and_saveexec_b32 s24, vcc_lo
-        global_load_dwordx2 v[64+2*\p:65+2*\p], v[14:15], off
-        s_or_b32        exec_lo, exec_lo, s24
+        buffer_load_dwordx2 v[64+2*\p:65+2*\p], v14, s[44:47], 0 offen
         .if \p < 3
-            v_add_co_u32    v14, vcc_lo, s38, v14
-            v_add_co_ci_u32 v15, vcc_lo, 0,   v15, vcc_lo
+            v_add_nc_u32 v14, s38, v14
         .endif
     .endr
 
     ; Decode W(k_tile0) -> LDS[0..2047] & W(k_tile1) -> LDS[2048..4095] IN PARALLEL with X(k_tile1) load!
+    s_setprio       PRIO_COMPUTE
     s_cmp_eq_u32    s10, 2
     s_cbranch_scc0  .Lexp_dec_k3
     PK16_EXL3_DECODE_K2 v76, 0
@@ -864,6 +874,7 @@ exl3_trellis_gemm_top8_pk16max:
     PK16_EXL3_DECODE_K3 v76, 0
     PK16_EXL3_DECODE_K3 v77, 2048
 .Lexp_dec_done:
+    s_setprio       0
 
     s_waitcnt       vmcnt(0)
     v_cvt_pkrtz_f16_f32 v4, v65, v64
@@ -878,7 +889,9 @@ exl3_trellis_gemm_top8_pk16max:
     s_barrier
 
     ; 512 SOFTWARE-PIPELINED v_dot2_f32_f16 PER BARRIER!!
+    s_setprio       PRIO_COMPUTE
     PK16_PIPE16_DOT2 0, 4096
+    s_setprio       0
 
     s_xor_b32       s39, s39, 8192
     s_cmp_eq_u32    s39, 0
@@ -892,8 +905,7 @@ exl3_trellis_gemm_top8_pk16max:
     s_addc_u32      s1, s1, 0
     s_add_u32       s2, s2, s41
     s_addc_u32      s3, s3, 0
-    v_add_co_u32    v28, vcc_lo, 128, v28
-    v_add_co_ci_u32 v29, vcc_lo, 0,   v29, vcc_lo
+    v_add_nc_u32    v28, 128, v28
 
     s_add_u32       s19, s19, 2
     s_cmp_lt_u32    s19, s8
@@ -988,14 +1000,17 @@ exl3_trellis_gemm_top8_pk16max:
     ds_write_b32    v3, v12  offset:(512 + \kidx * 1024 + 512)
 .endm
 
-; Blockwise Online Softmax for B_c = 4 KV tokens (AT MOST 1 rescale of O[0..31] per 4 KV tokens!)
+; Blockwise Online Softmax for B_c = 4 KV tokens with WP3 Lazy Rescaling (> 256 = 2^8)!
+;   Only rescales O[0..31] when m4 > vm + 8.0f (exp2(m4 - vm) > 256.0f), keeping
+;   all unscaled FP16 probs <= 256.0 (zero overflow) and skipping ~95% of 32x O-rescales!
 ;   Inputs: s0, s1, s2, s3 in VGPRs; vm, vl, obase; sv0..sv3 (normalized V scales in [-1, 1])
 ;   Outputs: \vp01 = f16vec2_rne(p0*sv0, p1*sv1), \vp23 = f16vec2_rne(p2*sv2, p3*sv3)
 .macro MAX_SM4 vm, vl, obase, s0, s1, s2, s3, vp01, vp23, sv0, sv1, sv2, sv3, lbl
     v_max_f32       v114, \s0, \s1
     v_max_f32       v115, \s2, \s3
     v_max_f32       v114, v114, v115            ; m4 = max(s0..s3)
-    v_cmp_gt_f32    vcc_lo, v114, \vm
+    v_add_f32       v115, 0x41000000, \vm       ; vm + 8.0f (2^8 = 256.0 lazy threshold)
+    v_cmp_gt_f32    vcc_lo, v114, v115
     s_cbranch_vccz  .Lm4_nr_\lbl
     v_max_f32       v114, \vm, v114             ; m_new
     v_sub_f32       v115, \vm, v114
@@ -1318,11 +1333,13 @@ flash_attn_swa_gqa_3q_pk16max:
     v_pack_b32_f16  v8, v8, v14
     v_pack_b32_f16  v9, v9, v15
 
-    ; 128 BACK-TO-BACK v_pk_fma_f16 FOR ALL 4 Q·K SCORES BEFORE 1 SINGLE s_barrier!
+    ; 128 BACK-TO-BACK v_dot2_f32_f16 FOR ALL 4 Q·K SCORES BEFORE 1 SINGLE s_barrier!
+    s_setprio       PRIO_COMPUTE
     MAX_QK_REG      v6, 0
     MAX_QK_REG      v7, 1
     MAX_QK_REG      v8, 2
     MAX_QK_REG      v9, 3
+    s_setprio       0
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
@@ -1353,6 +1370,7 @@ flash_attn_swa_gqa_3q_pk16max:
     MAX_SM4_REDUCE  0,   0,  v4,   v5,   48, v122, v123, q0
     MAX_SM4_REDUCE  512, 32, v112, v113, 80, v124, v125, q1
 
+    s_setprio       PRIO_COMPUTE
     .irp d, 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30
         v_readlane_b32  s20, v118, (\d + 0)
         v_readlane_b32  s21, v118, (\d + 1)
@@ -1371,6 +1389,7 @@ flash_attn_swa_gqa_3q_pk16max:
         v_dot2_f32_f16  v115, s23, v125, v115
         v_fma_f32       v[80+\d+1], s48, v115, v[80+\d+1]
     .endr
+    s_setprio       0
 
     ; Ping-pong 4096 B LDS buffer (512 <-> 4608) -> ONLY 1 s_barrier per 4 KV tokens!
     v_xor_b32       v2, 4096, v2

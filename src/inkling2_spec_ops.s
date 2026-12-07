@@ -22,6 +22,7 @@
 ; ============================================================================
 
 .text
+.equ PRIO_COMPUTE, 2
 
 ; --- Shared helper macros ---
 
@@ -78,10 +79,67 @@
 .endm
 
 ; Load M tokens' x_rot[r0..r3] into packed FP16 v[32:39] (r3,r2) and v[40:47] (r1,r0)
-; Batches 2 tokens (4 dwordx2 loads) per s_waitcnt vmcnt(0) -> 2x fewer stalls!
+; Fast M==8 path batches 4 tokens (8 dwordx2 loads) per wait -> ONLY 2 waits!
 .macro LOAD_X_PACK8_M
     s_mov_b32       s26, s4
     s_mov_b32       s27, s5
+    s_cmp_eq_u32    s24, 8
+    s_cbranch_scc0  70f
+
+    ; Fast M==8 path: Batch 0 (tokens 0,1 -> v[48:55]; tokens 2,3 -> v[36:39,44:47])
+    global_load_dwordx2 v[48:49], v5, s[26:27]
+    global_load_dwordx2 v[50:51], v6, s[26:27]
+    s_add_u32       s26, s26, s23
+    s_addc_u32      s27, s27, 0
+    global_load_dwordx2 v[52:53], v5, s[26:27]
+    global_load_dwordx2 v[54:55], v6, s[26:27]
+    s_add_u32       s26, s26, s23
+    s_addc_u32      s27, s27, 0
+    global_load_dwordx2 v[36:37], v5, s[26:27]
+    global_load_dwordx2 v[38:39], v6, s[26:27]
+    s_add_u32       s26, s26, s23
+    s_addc_u32      s27, s27, 0
+    global_load_dwordx2 v[44:45], v5, s[26:27]
+    global_load_dwordx2 v[46:47], v6, s[26:27]
+    s_waitcnt       vmcnt(0)
+    v_cvt_pkrtz_f16_f32 v32, v51, v50
+    v_cvt_pkrtz_f16_f32 v40, v49, v48
+    v_cvt_pkrtz_f16_f32 v33, v55, v54
+    v_cvt_pkrtz_f16_f32 v41, v53, v52
+    v_cvt_pkrtz_f16_f32 v34, v39, v38
+    v_cvt_pkrtz_f16_f32 v42, v37, v36
+    v_cvt_pkrtz_f16_f32 v35, v47, v46
+    v_cvt_pkrtz_f16_f32 v43, v45, v44
+
+    ; Batch 1 (tokens 4,5 -> v[48:55]; tokens 6,7 -> v[36:39,44:47])
+    s_add_u32       s26, s26, s23
+    s_addc_u32      s27, s27, 0
+    global_load_dwordx2 v[48:49], v5, s[26:27]
+    global_load_dwordx2 v[50:51], v6, s[26:27]
+    s_add_u32       s26, s26, s23
+    s_addc_u32      s27, s27, 0
+    global_load_dwordx2 v[52:53], v5, s[26:27]
+    global_load_dwordx2 v[54:55], v6, s[26:27]
+    s_add_u32       s26, s26, s23
+    s_addc_u32      s27, s27, 0
+    global_load_dwordx2 v[36:37], v5, s[26:27]
+    global_load_dwordx2 v[38:39], v6, s[26:27]
+    s_add_u32       s26, s26, s23
+    s_addc_u32      s27, s27, 0
+    global_load_dwordx2 v[44:45], v5, s[26:27]
+    global_load_dwordx2 v[46:47], v6, s[26:27]
+    s_waitcnt       vmcnt(0)
+    v_cvt_pkrtz_f16_f32 v38, v39, v38
+    v_cvt_pkrtz_f16_f32 v39, v47, v46
+    v_cvt_pkrtz_f16_f32 v46, v37, v36
+    v_cvt_pkrtz_f16_f32 v47, v45, v44
+    v_cvt_pkrtz_f16_f32 v36, v51, v50
+    v_cvt_pkrtz_f16_f32 v44, v49, v48
+    v_cvt_pkrtz_f16_f32 v37, v55, v54
+    v_cvt_pkrtz_f16_f32 v45, v53, v52
+    s_branch        93f
+
+70:
     ; Batch 0: tokens 0 & 1 (4 loads in flight -> 1 wait!)
     global_load_dwordx2 v[48:49], v5, s[26:27]
     global_load_dwordx2 v[50:51], v6, s[26:27]
@@ -337,18 +395,34 @@ exl3_trellis_gemm_top8_m:
     v_mov_b32       v30, 0
     v_mov_b32       v31, 0
 
+    ; Prefetch k_tile = 0 into v8 (L2 cached, no slc!)
+    global_load_dword v8, v7, s[0:1]
+
     s_mov_b32       s19, 0                      ; k_tile = 0
     s_cmp_eq_u32    s10, 2
     s_cbranch_scc1  .Lgm_k2_loop
 
-    ; ===================== SPECIALIZED K=3 M-TOKEN LOOP =====================
+    ; ===================== SPECIALIZED K=3 M-TOKEN LOOP (PIPELINED) =====================
 .Lgm_k3_loop:
-    global_load_dword v8, v7, s[0:1] slc        ; 1x coalesced 96B tile load!
-    LOAD_X_PACK8_M                              ; loads x[0..M-1] into v[32:47]
-    s_waitcnt       vmcnt(0)
+    LOAD_X_PACK8_M                              ; waits vmcnt(0), so v8 is ready!
     ds_bpermute_b32 v10, v3, v8
     ds_bpermute_b32 v11, v4, v8
+
+    ; Advance pointers & prefetch NEXT k_tile into v8 during 92-cycle VALU compute!
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lgm_k3_nopref
+    s_waitcnt       lgkmcnt(0)                  ; ensure bpermute read v8 before overwriting v8
+    global_load_dword v8, v7, s[0:1]
+    s_branch        .Lgm_k3_comp
+.Lgm_k3_nopref:
     s_waitcnt       lgkmcnt(0)
+.Lgm_k3_comp:
+    s_setprio       PRIO_COMPUTE
     v_alignbit_b32  v1,  v11, v10, v2
     v_lshrrev_b32   v12, v2,  v11
 
@@ -385,24 +459,33 @@ exl3_trellis_gemm_top8_m:
     SPEC_MCG_F16_U24 v48, v14, v13, s16, s17, s18, s22
     v_pack_b32_f16  v15, v15, v48
     DOT8_TOKENS     16, 40, v15
+    s_setprio       0
 
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc1  .Lgm_k3_loop
+    s_branch        .Lgm_reduce
+
+    ; ===================== SPECIALIZED K=2 M-TOKEN LOOP (PIPELINED) =====================
+.Lgm_k2_loop:
+    LOAD_X_PACK8_M                              ; waits vmcnt(0), so v8 is ready!
+    ds_bpermute_b32 v10, v3, v8
+    ds_bpermute_b32 v11, v4, v8
+
+    ; Advance pointers & prefetch NEXT k_tile into v8 during 90-cycle VALU compute!
     s_add_u32       s0, s0, s20
     s_addc_u32      s1, s1, 0
     s_add_u32       s4, s4, 64
     s_addc_u32      s5, s5, 0
     s_add_u32       s19, s19, 1
     s_cmp_lt_u32    s19, s8
-    s_cbranch_scc1  .Lgm_k3_loop
-    s_branch        .Lgm_reduce
-
-    ; ===================== SPECIALIZED K=2 M-TOKEN LOOP =====================
-.Lgm_k2_loop:
-    global_load_dword v8, v7, s[0:1] slc        ; 1x coalesced 64B tile load!
-    LOAD_X_PACK8_M
-    s_waitcnt       vmcnt(0)
-    ds_bpermute_b32 v10, v3, v8
-    ds_bpermute_b32 v11, v4, v8
+    s_cbranch_scc0  .Lgm_k2_nopref
     s_waitcnt       lgkmcnt(0)
+    global_load_dword v8, v7, s[0:1]
+    s_branch        .Lgm_k2_comp
+.Lgm_k2_nopref:
+    s_waitcnt       lgkmcnt(0)
+.Lgm_k2_comp:
+    s_setprio       PRIO_COMPUTE
     v_alignbit_b32  v1, v11, v10, v2
 
     v_and_b32       v14, 0xFFFF, v1
@@ -432,25 +515,29 @@ exl3_trellis_gemm_top8_m:
     SPEC_MCG_F16_U24 v48, v14, v13, s16, s17, s18, s22
     v_pack_b32_f16  v15, v15, v48
     DOT8_TOKENS     16, 40, v15
+    s_setprio       0
 
-    s_add_u32       s0, s0, s20
-    s_addc_u32      s1, s1, 0
-    s_add_u32       s4, s4, 64
-    s_addc_u32      s5, s5, 0
-    s_add_u32       s19, s19, 1
     s_cmp_lt_u32    s19, s8
     s_cbranch_scc1  .Lgm_k2_loop
 
     ; ===================== 4-LANE REDUCE & STORE M TOKENS =====================
 .Lgm_reduce:
-    ; Reduce all 16 accumulators across t%4 = 0..3
-    .irp r, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        ds_swizzle_b32  v48, v\r offset:0x041F
+    ; Batched 8-way ds_swizzle_b32 reduction (4 lgkmcnt(0) waits instead of 32!)
+    .irp grp, 16,24
+        .irp i, 0,1,2,3,4,5,6,7
+            ds_swizzle_b32  v[48+\i], v[\grp+\i] offset:0x041F
+        .endr
         s_waitcnt       lgkmcnt(0)
-        v_add_f32       v\r, v\r, v48
-        ds_swizzle_b32  v48, v\r offset:0x081F
+        .irp i, 0,1,2,3,4,5,6,7
+            v_add_f32       v[\grp+\i], v[\grp+\i], v[48+\i]
+        .endr
+        .irp i, 0,1,2,3,4,5,6,7
+            ds_swizzle_b32  v[48+\i], v[\grp+\i] offset:0x081F
+        .endr
         s_waitcnt       lgkmcnt(0)
-        v_add_f32       v\r, v\r, v48
+        .irp i, 0,1,2,3,4,5,6,7
+            v_add_f32       v[\grp+\i], v[\grp+\i], v[48+\i]
+        .endr
     .endr
 
     v_and_b32       v48, 3, v0
@@ -510,38 +597,38 @@ block_fp8_gemm_lut_m:
     s_cmp_eq_u32    s10, 0
     s_cbranch_scc1  .Lfp8m_exit
 
-    ; Build 256-entry FP8->FP16 LUT in 1 KB LDS
-    s_mov_b32       s12, 0
-.Lfp8m_lut_init:
-    v_add_nc_u32    v24, s12, v0
-    SPEC_DECODE_FP8 v25, v24, v26, v27
-    v_cvt_f16_f32   v25, v25
-    v_lshlrev_b32   v26, 2, v24
-    ds_write_b32    v26, v25
-    s_add_u32       s12, s12, 32
-    s_cmp_lt_u32    s12, 256
-    s_cbranch_scc1  .Lfp8m_lut_init
-    s_waitcnt       lgkmcnt(0)
-
-    ; 64-bit w_row = w_fp8_ptr + row * K_dim
+    ; Compute pointers FIRST so k_blk=0 w_fp8 & scale prefetch DURING 1 KB LDS LUT build!
     s_lshl_b32      s12, s8, 7                  ; K_dim
     s_mul_i32       s14, s11, s12
     s_mul_hi_u32    s15, s11, s12
     s_add_u32       s14, s0, s14
     s_addc_u32      s15, s1, s15
 
-    ; scale_row = scale_ptr + (row >> 7) * K_blocks * 4
     s_lshr_b32      s16, s11, 7
     s_mul_i32       s16, s16, s8
     s_lshl_b32      s16, s16, 2
     s_add_u32       s16, s2, s16
     s_addc_u32      s17, s3, 0
 
-    ; x token stride = K_dim * 2 B (s13)
-    s_lshl_b32      s13, s12, 1
-
+    s_lshl_b32      s13, s12, 1                 ; x token stride = K_dim * 2 B
     v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B (4 FP8)
     v_lshlrev_b32   v2, 3, v0                   ; lane * 8 B (4 FP16)
+
+    ; Prefetch k_blk = 0 w_fp8 (v4) & scale (s20) BEFORE building LDS LUT!
+    s_load_dword    s20, s[16:17], 0
+    global_load_dword v4, v1, s[14:15] slc
+
+    ; Build 256-entry FP8->FP16 LUT in 1 KB LDS (hides k_blk=0 LPDDR5 latency!)
+    s_mov_b32       s19, 0
+.Lfp8m_lut_init:
+    v_add_nc_u32    v24, s19, v0
+    SPEC_DECODE_FP8 v25, v24, v26, v27
+    v_cvt_f16_f32   v25, v25
+    v_lshlrev_b32   v26, 2, v24
+    ds_write_b32    v26, v25
+    s_add_u32       s19, s19, 32
+    s_cmp_lt_u32    s19, 256
+    s_cbranch_scc1  .Lfp8m_lut_init
 
     v_mov_b32       v16, 0
     v_mov_b32       v17, 0
@@ -553,14 +640,11 @@ block_fp8_gemm_lut_m:
     v_mov_b32       v23, 0
 
     s_mov_b32       s18, 0                      ; k_blk = 0
+    s_waitcnt       vmcnt(0) lgkmcnt(0)         ; drains LUT writes + k_blk=0 w_fp8 & scale
 
 .Lfp8m_k_loop:
-    s_lshl_b32      s19, s18, 2
-    s_load_dword    s20, s[16:17], s19          ; block scale
-    global_load_dword v4, v1, s[14:15] slc      ; 4 FP8 weights (ONCE for all M tokens!)
-    s_waitcnt       vmcnt(0) lgkmcnt(0)
-
     ; Lookup 4 FP16 weights in 1 KB LDS -> packed w01 (v6), w23 (v7)
+    ; Issue Group 0 x loads (tokens 0..3) IN PARALLEL with LDS LUT reads!
     v_and_b32       v24, 0xFF, v4
     v_lshlrev_b32   v24, 2, v24
     ds_read_b32     v6, v24
@@ -569,18 +653,13 @@ block_fp8_gemm_lut_m:
     ds_read_b32     v7, v25
     v_bfe_u32       v26, v4, 16, 8
     v_lshlrev_b32   v26, 2, v26
-    ds_read_b32     v8, v26
+    ds_read_b32     v28, v26
     v_bfe_u32       v27, v4, 24, 8
     v_lshlrev_b32   v27, 2, v27
-    ds_read_b32     v9, v27
-    s_waitcnt       lgkmcnt(0)
-    v_pack_b32_f16  v6, v6, v7                  ; w01
-    v_pack_b32_f16  v7, v8, v9                  ; w23
+    ds_read_b32     v29, v27
 
-    ; Reuse w01 (v6), w23 (v7), s20 across all M tokens (batched 4 loads/wait!)
     s_mov_b32       s22, s4
     s_mov_b32       s23, s5
-    ; Group 0: tokens 0..3 (all in flight -> 1 wait!)
     global_load_dwordx2 v[8:9], v2, s[22:23]
     s_cmp_lt_u32    1, s10
     s_cbranch_scc0  .Lfp8m_g0w
@@ -598,15 +677,31 @@ block_fp8_gemm_lut_m:
     s_addc_u32      s23, s23, 0
     global_load_dwordx2 v[14:15], v2, s[22:23]
 .Lfp8m_g0w:
-    s_waitcnt       vmcnt(0)
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    v_pack_b32_f16  v6, v6, v7                  ; w01
+    v_pack_b32_f16  v7, v28, v29                ; w23
+
+    ; Prefetch NEXT k_blk w_fp8 (v3) & scale (s21) BEFORE Group 0/1 compute!
+    s_add_u32       s18, s18, 1
+    s_cmp_lt_u32    s18, s8
+    s_cbranch_scc0  .Lfp8m_g0_dot
+    s_add_u32       s14, s14, 128
+    s_addc_u32      s15, s15, 0
+    s_lshl_b32      s19, s18, 2
+    s_load_dword    s21, s[16:17], s19
+    global_load_dword v3, v1, s[14:15] slc
+
+.Lfp8m_g0_dot:
+    s_setprio       PRIO_COMPUTE
     .irp m, 0,1,2,3
         s_cmp_lt_u32    \m, s10
-        s_cbranch_scc0  .Lfp8m_k_next
-        v_mov_b32       v24, 0
-        v_dot2_f32_f16  v24, v6, v[8+2*\m], v24
+        s_cbranch_scc0  .Lfp8m_g0_end
+        v_dot2_f32_f16  v24, v6, v[8+2*\m], 0
         v_dot2_f32_f16  v24, v7, v[9+2*\m], v24
         v_fma_f32       v[16+\m], v24, s20, v[16+\m]
     .endr
+.Lfp8m_g0_end:
+    s_setprio       0
 
     ; Group 1: tokens 4..7 (all in flight -> 1 wait!)
     s_cmp_lt_u32    4, s10
@@ -631,29 +726,41 @@ block_fp8_gemm_lut_m:
     global_load_dwordx2 v[14:15], v2, s[22:23]
 .Lfp8m_g1w:
     s_waitcnt       vmcnt(0)
+    s_setprio       PRIO_COMPUTE
     .irp m, 0,1,2,3
         s_cmp_lt_u32    (4+\m), s10
-        s_cbranch_scc0  .Lfp8m_k_next
-        v_mov_b32       v24, 0
-        v_dot2_f32_f16  v24, v6, v[8+2*\m], v24
+        s_cbranch_scc0  .Lfp8m_g1_end
+        v_dot2_f32_f16  v24, v6, v[8+2*\m], 0
         v_dot2_f32_f16  v24, v7, v[9+2*\m], v24
         v_fma_f32       v[20+\m], v24, s20, v[20+\m]
     .endr
+.Lfp8m_g1_end:
+    s_setprio       0
 
 .Lfp8m_k_next:
-    s_add_u32       s14, s14, 128
-    s_addc_u32      s15, s15, 0
+    s_cmp_lt_u32    s18, s8
+    s_cbranch_scc0  .Lfp8m_reduce
     s_add_u32       s4,  s4,  256
     s_addc_u32      s5,  s5,  0
-    s_add_u32       s18, s18, 1
-    s_cmp_lt_u32    s18, s8
-    s_cbranch_scc1  .Lfp8m_k_loop
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    v_mov_b32       v4, v3
+    s_mov_b32       s20, s21
+    s_branch        .Lfp8m_k_loop
 
-    ; Wave32 reduce and lane 0 store y[m, row]
+.Lfp8m_reduce:
+    ; Batched 8-way Wave32 reduction (4 lgkmcnt(0) waits instead of 32!)
+    .irp swz, 0x041F,0x081F,0x101F,0x201F
+        .irp m, 0,1,2,3,4,5,6,7
+            ds_swizzle_b32  v[24+\m], v[16+\m] offset:\swz
+        .endr
+        s_waitcnt       lgkmcnt(0)
+        .irp m, 0,1,2,3,4,5,6,7
+            v_add_f32       v[16+\m], v[16+\m], v[24+\m]
+        .endr
+    .endr
     .irp m, 0,1,2,3,4,5,6,7
-        s_cmp_lt_u32    \m, s10
-        s_cbranch_scc0  .Lfp8m_store
-        SPEC_WAVE32_SUM v[16+\m], v24
+        v_permlanex16_b32 v[24+\m], v[16+\m], 0, 0
+        v_add_f32         v[16+\m], v[16+\m], v[24+\m]
     .endr
 
 .Lfp8m_store:
@@ -1951,6 +2058,7 @@ flash_attn_swa_gqa_3q_splitk_m:
 
 .L3qm_v_accum:
     ; Accumulate pv[h] * V_dec into all active_h O accumulators (check once per 3-head group!)
+    s_setprio       PRIO_COMPUTE
     .irp g, 0,3,6,9
         s_cmp_lt_u32    \g, s75
         s_cbranch_scc0  .L3qm_next_t
@@ -1963,6 +2071,7 @@ flash_attn_swa_gqa_3q_splitk_m:
     .endr
 
 .L3qm_next_t:
+    s_setprio       0
     s_cmp_lt_u32    s28, s12
     s_cbranch_scc1  .L3qm_seq_loop
 
@@ -2067,3 +2176,1431 @@ flash_attn_swa_gqa_3q_splitk_m:
     s_cbranch_scc1  .L3qm_pass_loop
 
     s_endpgm
+
+
+; ============================================================================
+; 10. moe_group_route_m
+;     Zero-sync GPU-side expert deduplicator for exact M-token (M=1..16) MoE!
+;     Reads router_idx[M * 8] (eids in 0..127) and emits compacted groups in
+;     group_meta[M * 8, 16] (64 bytes/group, max 8 tokens/group):
+;       group_meta[u*16 + 0]     = eid (0..127)
+;       group_meta[u*16 + 1]     = count (0..8; 0 = unused group -> early exit)
+;       group_meta[u*16 + 4..11] = tok_slot[0..count-1] (each = m*8 + slot)
+;
+; User SGPRs (5):
+;   s[0:1] = router_idx_va (uint32_t[M * 8])
+;   s[2:3] = group_meta_va (uint32_t[M * 8, 16], 64 B/group, <= 8 KB for M<=16)
+;   s4     = M             (1..16)
+; System SGPR: s5 = tgid_x (unused)
+; Launch: vgprs=32, sgprs=32, user_sgprs=5, lds_bytes=1024,
+;         grid=(1, 1, 1), block=(32, 1, 1)
+; ============================================================================
+.globl moe_group_route_m
+.p2align 8
+.type moe_group_route_m,@function
+
+moe_group_route_m:
+    s_cmp_eq_u32    s4, 0
+    s_cbranch_scc1  .Lmgr_exit
+    s_lshl_b32      s6, s4, 3                   ; total = M * 8 (<= 128)
+
+    ; All 32 lanes initialize LDS[0..511] (eid_to_grp[128]) = 0xFFFFFFFF
+    ; and LDS[512..1023] (grp_cnt[128]) = 0
+    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B (0..124)
+    v_mov_b32       v2, -1
+    v_mov_b32       v3, 0
+    ds_write_b32    v1, v2 offset:0
+    ds_write_b32    v1, v2 offset:128
+    ds_write_b32    v1, v2 offset:256
+    ds_write_b32    v1, v2 offset:384
+    ds_write_b32    v1, v3 offset:512
+    ds_write_b32    v1, v3 offset:640
+    ds_write_b32    v1, v3 offset:768
+    ds_write_b32    v1, v3 offset:896
+    s_waitcnt       lgkmcnt(0)
+
+    ; Lane 0 builds compacted groups in O(M * 8) time
+    s_mov_b32       s7, 0                       ; num_groups = 0
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s19, vcc_lo
+    s_cbranch_execz .Lmgr_zero_unused
+
+    s_mov_b32       s8, 0                       ; ts = 0..total-1
+.Lmgr_loop:
+    s_lshl_b32      s9, s8, 2
+    s_load_dword    s10, s[0:1], s9             ; eid = router_idx[ts]
+    s_waitcnt       lgkmcnt(0)
+    s_and_b32       s10, s10, 127
+
+    v_lshlrev_b32   v2, 2, s10                  ; eid * 4 B in LDS
+    ds_read_b32     v4, v2                      ; u = eid_to_grp[eid]
+    s_waitcnt       lgkmcnt(0)
+    v_readfirstlane_b32 s11, v4
+
+    s_cmp_eq_u32    s11, -1
+    s_cbranch_scc1  .Lmgr_new_grp
+
+    ; Existing group u: check if count < 8
+    v_lshlrev_b32   v5, 2, s11                  ; u * 4 B in LDS
+    ds_read_b32     v6, v5 offset:512           ; c = grp_cnt[u]
+    s_waitcnt       lgkmcnt(0)
+    v_readfirstlane_b32 s12, v6
+    s_cmp_lt_u32    s12, 8
+    s_cbranch_scc0  .Lmgr_new_grp               ; full (c==8) -> split into new group
+
+    ; Append ts to group u at group_meta[u*64 + 16 + c*4], increment count
+    s_lshl_b32      s13, s11, 6                 ; u * 64
+    s_lshl_b32      s14, s12, 2                 ; c * 4
+    s_add_u32       s14, s13, s14
+    s_add_u32       s14, s14, 16                ; u*64 + 16 + c*4
+    v_mov_b32       v7, s14
+    v_mov_b32       v8, s8                      ; ts
+    global_store_dword v7, v8, s[2:3]
+
+    s_add_u32       s12, s12, 1                 ; c + 1
+    v_mov_b32       v6, s12
+    ds_write_b32    v5, v6 offset:512           ; grp_cnt[u] = c + 1
+    s_add_u32       s14, s13, 4                 ; u*64 + 4
+    v_mov_b32       v7, s14
+    global_store_dword v7, v6, s[2:3]           ; group_meta[u].count = c + 1
+    s_waitcnt       lgkmcnt(0)
+    s_branch        .Lmgr_next
+
+.Lmgr_new_grp:
+    s_mov_b32       s11, s7                     ; u = num_groups
+    s_add_u32       s7, s7, 1                   ; num_groups++
+    v_mov_b32       v4, s11
+    ds_write_b32    v2, v4                      ; eid_to_grp[eid] = u
+    v_lshlrev_b32   v5, 2, s11
+    v_mov_b32       v6, 1
+    ds_write_b32    v5, v6 offset:512           ; grp_cnt[u] = 1
+    s_waitcnt       lgkmcnt(0)
+
+    s_lshl_b32      s13, s11, 6                 ; u * 64
+    v_mov_b32       v7, s13
+    v_mov_b32       v8, s10                     ; eid
+    v_mov_b32       v9, 1                       ; count = 1
+    global_store_dwordx2 v7, v[8:9], s[2:3]     ; [0]=eid, [1]=count=1
+    v_mov_b32       v10, s8                     ; ts
+    global_store_dword v7, v10, s[2:3] offset:16 ; [4]=tok_slot[0]=ts
+
+.Lmgr_next:
+    s_add_u32       s8, s8, 1
+    s_cmp_lt_u32    s8, s6
+    s_cbranch_scc1  .Lmgr_loop
+
+.Lmgr_zero_unused:
+    s_or_b32        exec_lo, exec_lo, s19       ; restore all 32 lanes
+    v_mov_b32       v3, 0
+.Lmgr_zloop:
+    s_cmp_lt_u32    s7, s6
+    s_cbranch_scc0  .Lmgr_exit
+    v_add_nc_u32    v4, s7, v0                  ; u = base + lane
+    v_cmp_lt_u32    vcc_lo, v4, s6
+    s_and_saveexec_b32 s18, vcc_lo
+    v_lshlrev_b32   v5, 6, v4                   ; u * 64
+    global_store_dword v5, v3, s[2:3] offset:4  ; count = 0
+    s_or_b32        exec_lo, exec_lo, s18
+    s_add_u32       s7, s7, 32
+    s_branch        .Lmgr_zloop
+
+.Lmgr_exit:
+    s_endpgm
+
+
+; Helper macros for exl3_trellis_gemm_grouped_m
+.macro GRP_DOT2_TOKENS abase, xbase, w_pk
+    v_dot2_f32_f16  v[\abase+0], \w_pk, v[\xbase+0], v[\abase+0]
+    v_dot2_f32_f16  v[\abase+1], \w_pk, v[\xbase+1], v[\abase+1]
+.endm
+
+.macro GRP_DOT4_TOKENS abase, xbase, w_pk
+    v_dot2_f32_f16  v[\abase+0], \w_pk, v[\xbase+0], v[\abase+0]
+    v_dot2_f32_f16  v[\abase+1], \w_pk, v[\xbase+1], v[\abase+1]
+    v_dot2_f32_f16  v[\abase+2], \w_pk, v[\xbase+2], v[\abase+2]
+    v_dot2_f32_f16  v[\abase+3], \w_pk, v[\xbase+3], v[\abase+3]
+.endm
+
+.macro GRP_MCG_DOT_U24 acc, cw, xdup, t0, t1, s_lo16, s_hi16, s_mask, s_xor
+    v_mul_u32_u24   \t0, \s_lo16, \cw
+    v_mul_u32_u24   \t1, \s_hi16, \cw
+    v_lshl_add_u32  \t1, \t1, 16, \t0
+    v_and_b32       \t1, \s_mask, \t1
+    v_xor_b32       \t1, \s_xor,  \t1
+    v_dot2_f32_f16  \acc, \t1, \xdup, \acc
+.endm
+
+; ---- Tier 1.5 (count == 2): Single-copy 100% overlapped trellis + both X tokens! ----
+.macro GRP_C2_PREFETCH_X
+    s_add_u32       s26, s4, s40
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[48:49], v5, s[26:27]
+    global_load_dwordx2 v[50:51], v6, s[26:27]
+    s_add_u32       s26, s4, s41
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[52:53], v5, s[26:27]
+    global_load_dwordx2 v[54:55], v6, s[26:27]
+.endm
+
+.macro GRP_C2_COMPUTE_K3
+    s_setprio       PRIO_COMPUTE
+    v_alignbit_b32  v1,  v11, v10, v2
+    v_lshrrev_b32   v12, v2,  v11
+    v_and_b32       v14, 0xFFFF, v1
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 3, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT2_TOKENS 24, 32, v15
+    v_bfe_u32       v14, v1, 6, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 9, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT2_TOKENS 24, 40, v15
+    v_bfe_u32       v14, v1, 12, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 15, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT2_TOKENS 16, 32, v15
+    v_alignbit_b32  v12, v12, v1, 18
+    v_and_b32       v14, 0xFFFF, v12
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v12, 3, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT2_TOKENS 16, 40, v15
+    s_setprio       0
+.endm
+
+.macro GRP_C2_COMPUTE_K2
+    s_setprio       PRIO_COMPUTE
+    v_alignbit_b32  v1, v11, v10, v2
+    v_and_b32       v14, 0xFFFF, v1
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 2, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT2_TOKENS 24, 32, v15
+    v_bfe_u32       v14, v1, 4, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 6, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT2_TOKENS 24, 40, v15
+    v_bfe_u32       v14, v1, 8, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 10, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT2_TOKENS 16, 32, v15
+    v_bfe_u32       v14, v1, 12, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 14, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT2_TOKENS 16, 40, v15
+    s_setprio       0
+.endm
+
+; ---- Tier 2 (count == 3..4): Single-copy 100% overlapped trellis + all 3..4 X tokens! ----
+.macro GRP_C4_PREFETCH_X
+    s_add_u32       s26, s4, s40
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[48:49], v5, s[26:27]
+    global_load_dwordx2 v[50:51], v6, s[26:27]
+    s_add_u32       s26, s4, s41
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[52:53], v5, s[26:27]
+    global_load_dwordx2 v[54:55], v6, s[26:27]
+    s_add_u32       s26, s4, s42
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[36:37], v5, s[26:27]
+    global_load_dwordx2 v[38:39], v6, s[26:27]
+    s_cmp_eq_u32    s15, 4
+    s_cbranch_scc0  64f
+    s_add_u32       s26, s4, s43
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[44:45], v5, s[26:27]
+    global_load_dwordx2 v[46:47], v6, s[26:27]
+64:
+.endm
+
+.macro GRP_C4_COMPUTE_K3
+    s_setprio       PRIO_COMPUTE
+    v_alignbit_b32  v1,  v11, v10, v2
+    v_lshrrev_b32   v12, v2,  v11
+    v_and_b32       v14, 0xFFFF, v1
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 3, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT4_TOKENS 24, 32, v15
+    v_bfe_u32       v14, v1, 6, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 9, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT4_TOKENS 24, 40, v15
+    v_bfe_u32       v14, v1, 12, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 15, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT4_TOKENS 16, 32, v15
+    v_alignbit_b32  v12, v12, v1, 18
+    v_and_b32       v14, 0xFFFF, v12
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v12, 3, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT4_TOKENS 16, 40, v15
+    s_setprio       0
+.endm
+
+.macro GRP_C4_COMPUTE_K2
+    s_setprio       PRIO_COMPUTE
+    v_alignbit_b32  v1, v11, v10, v2
+    v_and_b32       v14, 0xFFFF, v1
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 2, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT4_TOKENS 24, 32, v15
+    v_bfe_u32       v14, v1, 4, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 6, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT4_TOKENS 24, 40, v15
+    v_bfe_u32       v14, v1, 8, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 10, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT4_TOKENS 16, 32, v15
+    v_bfe_u32       v14, v1, 12, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 14, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    GRP_DOT4_TOKENS 16, 40, v15
+    s_setprio       0
+.endm
+
+; ---- Tier 3 (count == 5..8): Single-copy overlapped trellis + 3-stage X pipeline! ----
+; Entry invariant: v8 (trellis) + tok 0..1 (v[48:55]) + tok 2..3 (v[32:39]) are in flight (5 + 4 VMEM ops).
+.macro GRP_C8_PREP_AND_PREFETCH
+    s_waitcnt       vmcnt(4)
+    ds_bpermute_b32 v10, v3, v8
+    ds_bpermute_b32 v11, v4, v8
+    v_cvt_pkrtz_f16_f32 v40, v49, v48
+    v_cvt_pkrtz_f16_f32 v46, v51, v50
+    v_cvt_pkrtz_f16_f32 v41, v53, v52
+    v_cvt_pkrtz_f16_f32 v47, v55, v54
+
+    ; Issue tok 4 (+ tok 5 if count >= 6) into freed v[48:55] BEFORE waiting for tok 2..3!
+    s_add_u32       s26, s4, s44
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[48:49], v5, s[26:27]
+    global_load_dwordx2 v[50:51], v6, s[26:27]
+    s_cmp_lt_u32    5, s15
+    s_cbranch_scc0  71f
+    s_add_u32       s26, s4, s45
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[52:53], v5, s[26:27]
+    global_load_dwordx2 v[54:55], v6, s[26:27]
+    s_waitcnt       vmcnt(4)
+    s_branch        72f
+71: s_waitcnt       vmcnt(2)
+72:
+    ; Convert tok 2..3 (v[32:39]) and place tok 0..1 hi (v46, v47 -> v32, v33)
+    v_cvt_pkrtz_f16_f32 v42, v33, v32
+    v_cvt_pkrtz_f16_f32 v43, v37, v36
+    v_cvt_pkrtz_f16_f32 v34, v35, v34
+    v_cvt_pkrtz_f16_f32 v35, v39, v38
+    v_mov_b32       v32, v46
+    v_mov_b32       v33, v47
+
+    ; Issue optional tok 6 (v[36:39]) & tok 7 (v[44:47]), wait vmcnt(0), convert tok 4..7
+    s_cmp_lt_u32    6, s15
+    s_cbranch_scc0  73f
+    s_add_u32       s26, s4, s46
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[36:37], v5, s[26:27]
+    global_load_dwordx2 v[38:39], v6, s[26:27]
+    s_cmp_lt_u32    7, s15
+    s_cbranch_scc0  74f
+    s_add_u32       s26, s4, s47
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[44:45], v5, s[26:27]
+    global_load_dwordx2 v[46:47], v6, s[26:27]
+    s_waitcnt       vmcnt(0)
+    v_cvt_pkrtz_f16_f32 v38, v39, v38
+    v_cvt_pkrtz_f16_f32 v39, v47, v46
+    v_cvt_pkrtz_f16_f32 v46, v37, v36
+    v_cvt_pkrtz_f16_f32 v47, v45, v44
+    v_cvt_pkrtz_f16_f32 v36, v51, v50
+    v_cvt_pkrtz_f16_f32 v44, v49, v48
+    v_cvt_pkrtz_f16_f32 v37, v55, v54
+    v_cvt_pkrtz_f16_f32 v45, v53, v52
+    s_branch        76f
+74: s_waitcnt       vmcnt(0)
+    v_cvt_pkrtz_f16_f32 v38, v39, v38
+    v_cvt_pkrtz_f16_f32 v46, v37, v36
+    v_mov_b32       v39, 0
+    v_mov_b32       v47, 0
+    v_cvt_pkrtz_f16_f32 v36, v51, v50
+    v_cvt_pkrtz_f16_f32 v44, v49, v48
+    v_cvt_pkrtz_f16_f32 v37, v55, v54
+    v_cvt_pkrtz_f16_f32 v45, v53, v52
+    s_branch        76f
+73: v_mov_b32       v38, 0
+    v_mov_b32       v46, 0
+    v_mov_b32       v39, 0
+    v_mov_b32       v47, 0
+    s_cmp_lt_u32    5, s15
+    s_cbranch_scc0  75f
+    s_waitcnt       vmcnt(0)
+    v_cvt_pkrtz_f16_f32 v36, v51, v50
+    v_cvt_pkrtz_f16_f32 v44, v49, v48
+    v_cvt_pkrtz_f16_f32 v37, v55, v54
+    v_cvt_pkrtz_f16_f32 v45, v53, v52
+    s_branch        76f
+75: v_mov_b32       v37, 0
+    v_mov_b32       v45, 0
+    s_waitcnt       vmcnt(0)
+    v_cvt_pkrtz_f16_f32 v36, v51, v50
+    v_cvt_pkrtz_f16_f32 v44, v49, v48
+76:
+    ; ds_bpermute finished long ago -> 0-cycle lgkmcnt(0), then prefetch next trellis (v8) + tok 0..1!
+    s_waitcnt       lgkmcnt(0)
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  77f
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    global_load_dword v8, v7, s[0:1]
+    s_add_u32       s26, s4, s40
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[48:49], v5, s[26:27]
+    global_load_dwordx2 v[50:51], v6, s[26:27]
+    s_add_u32       s26, s4, s41
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[52:53], v5, s[26:27]
+    global_load_dwordx2 v[54:55], v6, s[26:27]
+77:
+.endm
+
+.macro GRP_C8_COMPUTE_K3
+    s_setprio       PRIO_COMPUTE
+    v_alignbit_b32  v1,  v11, v10, v2
+    v_lshrrev_b32   v12, v2,  v11
+    v_and_b32       v14, 0xFFFF, v1
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 3, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    DOT8_TOKENS     24, 32, v15
+    v_bfe_u32       v14, v1, 6, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 9, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    DOT8_TOKENS     24, 40, v15
+    v_bfe_u32       v14, v1, 12, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 15, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    DOT8_TOKENS     16, 32, v15
+    ; v[32:39] is now DEAD -> prefetch next tok 2..3 into v[32:39] in parallel with Pair 3!
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  78f
+    s_add_u32       s26, s4, s42
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[32:33], v5, s[26:27]
+    global_load_dwordx2 v[34:35], v6, s[26:27]
+    s_add_u32       s26, s4, s43
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[36:37], v5, s[26:27]
+    global_load_dwordx2 v[38:39], v6, s[26:27]
+78:
+    v_alignbit_b32  v12, v12, v1, 18
+    v_and_b32       v14, 0xFFFF, v12
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v12, 3, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    DOT8_TOKENS     16, 40, v15
+    s_setprio       0
+.endm
+
+.macro GRP_C8_COMPUTE_K2
+    s_setprio       PRIO_COMPUTE
+    v_alignbit_b32  v1, v11, v10, v2
+    v_and_b32       v14, 0xFFFF, v1
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 2, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    DOT8_TOKENS     24, 32, v15
+    v_bfe_u32       v14, v1, 4, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 6, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    DOT8_TOKENS     24, 40, v15
+    v_bfe_u32       v14, v1, 8, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 10, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    DOT8_TOKENS     16, 32, v15
+    ; v[32:39] is now DEAD -> prefetch next tok 2..3 into v[32:39] in parallel with Pair 3!
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  79f
+    s_add_u32       s26, s4, s42
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[32:33], v5, s[26:27]
+    global_load_dwordx2 v[34:35], v6, s[26:27]
+    s_add_u32       s26, s4, s43
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[36:37], v5, s[26:27]
+    global_load_dwordx2 v[38:39], v6, s[26:27]
+79:
+    v_bfe_u32       v14, v1, 12, 16
+    SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 14, 16
+    SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+    v_pack_b32_f16  v15, v15, v10
+    DOT8_TOKENS     16, 40, v15
+    s_setprio       0
+.endm
+
+
+; ============================================================================
+; 11. exl3_trellis_gemm_grouped_m
+;     GPU-side Grouped/Deduplicated M-Token EXL3 MoE GEMM (100% bit-exact!)
+;     Reads group_meta[u] emitted by moe_group_route_m:
+;       - If count == 0: immediate s_endpgm!
+;       - Loads expert trellis ONCE and multiplies all count (1..8) routed
+;         (m, slot) tokens in registers!
+;       - Specialized 3-tier dispatch: count==1 (M=1 v3 speed), count==2..4
+;         (4x dot2/pair), count==5..8 (8x dot2/pair)!
+;     Works identically for gate_proj, up_proj, and down_proj using flat
+;     [M*8, K] -> [M*8, N] buffers indexed by tok_slot = m*8 + slot!
+;
+; User SGPRs (11):
+;   s[0:1] = expert_ptrs_va (uint64_t[128])
+;   s[2:3] = group_meta_va  (uint32_t[M*8, 16], from moe_group_route_m)
+;   s[4:5] = x_rot_va       (FP32[M*8, K])
+;   s[6:7] = y_pre_va       (FP32[M*8, N])
+;   s8     = K_tiles        (K / 16)
+;   s9     = N_tiles        (N / 16)
+;   s10    = k_bits         (2 or 3)
+; System SGPRs (needs_tgid_y=true):
+;   s11    = tgid_x         (n_tile 0..N_tiles-1)
+;   s12    = tgid_y         (group u 0..M*8-1)
+; Launch: vgprs=56, sgprs=48, user_sgprs=11, lds_bytes=0, needs_tgid_y=true,
+;         grid=(N_tiles, M*8, 1), block=(32, 1, 1)
+; ============================================================================
+.globl exl3_trellis_gemm_grouped_m
+.p2align 8
+.type exl3_trellis_gemm_grouped_m,@function
+
+exl3_trellis_gemm_grouped_m:
+    s_cmp_lt_u32    s11, s9
+    s_cbranch_scc0  .Lgg_exit
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Lgg_exit
+
+    ; Load group header: s14 = eid, s15 = count (0..8)
+    s_lshl_b32      s13, s12, 6                 ; u * 64 B
+    s_load_dwordx2  s[14:15], s[2:3], s13
+    s_waitcnt       lgkmcnt(0)
+    s_cmp_eq_u32    s15, 0
+    s_cbranch_scc1  .Lgg_exit                   ; unused group -> instant exit!
+
+    ; Load expert trellis_ptr and tok_slot[0..7] into s[32:39]
+    s_lshl_b32      s14, s14, 3                 ; eid * 8 B
+    s_load_dwordx2  s[0:1], s[0:1], s14
+    s_add_u32       s24, s13, 16
+    s_load_dwordx4  s[32:35], s[2:3], s24
+    s_add_u32       s24, s13, 32
+    s_load_dwordx4  s[36:39], s[2:3], s24
+    s_waitcnt       lgkmcnt(0)
+
+    ; Tile strides & n_tile base
+    s_lshl_b32      s23, s8, 6                  ; K_bytes = K_tiles * 64
+    s_lshl_b32      s24, s10, 5                 ; tile_bytes = 32 * k_bits
+    s_mul_i32       s20, s9, s24                ; k_row_stride = N_tiles * tile_bytes
+    s_lshl_b32      s21, s10, 3                 ; tile_dwords = 8 * k_bits
+    s_mul_i32       s16, s11, s24
+    s_add_u32       s0, s0, s16
+    s_addc_u32      s1, s1, 0
+
+    ; Coalesced tile dword offset + EXL3_DQ_OFFSETS (v3=i2*4, v4=i0*4, v2=s2)
+    s_sub_u32       s24, s21, 1
+    v_min_u32       v7, s24, v0
+    v_lshlrev_b32   v7, 2, v7
+
+    v_add_nc_u32    v5, 1, v0
+    v_mul_lo_u32    v5, v5, s21
+    v_sub_nc_u32    v2, 0, v5
+    v_and_b32       v2, 31, v2
+    v_sub_nc_u32    v3, v5, 1
+    v_lshrrev_b32   v3, 5, v3
+    v_lshlrev_b32   v4, 3, v0
+    v_add_nc_u32    v4, 1, v4
+    v_mul_lo_u32    v4, v4, s10
+    v_lshlrev_b32   v5, 5, s21
+    v_sub_nc_u32    v5, v5, 16
+    v_add_nc_u32    v4, v4, v5
+    v_lshrrev_b32   v4, 5, v4
+    v_cmp_le_u32    vcc_lo, s21, v4
+    v_sub_nc_u32    v5, v4, s21
+    v_cndmask_b32   v4, v4, v5, vcc_lo
+    v_lshlrev_b32   v3, 2, v3
+    v_lshlrev_b32   v4, 2, v4
+
+    ; x_rot dwordx2 offsets
+    v_and_b32       v5, 3, v0
+    v_lshlrev_b32   v5, 3, v5
+    v_add_nc_u32    v6, 32, v5
+
+    ; Full-rate u24 MCG constants
+    s_mov_b32       s16, 0x00001FED
+    s_mov_b32       s17, 0x0000CBAC
+    s_mov_b32       s18, 0x8FFF8FFF
+    s_mov_b32       s22, 0x3B603B60
+
+    ; Dispatch on count: 1 -> ultra-fast M=1 path; 2..4 -> 4-tok path; 5..8 -> 8-tok path
+    s_cmp_eq_u32    s15, 1
+    s_cbranch_scc1  .Lgg_c1_entry
+
+    ; Precompute x byte offsets s[40:47] = tok_slot[0..7] * K_bytes
+    s_mul_i32       s40, s32, s23
+    s_mul_i32       s41, s33, s23
+    s_mul_i32       s42, s34, s23
+    s_mul_i32       s43, s35, s23
+    s_mul_i32       s44, s36, s23
+    s_mul_i32       s45, s37, s23
+    s_mul_i32       s46, s38, s23
+    s_mul_i32       s47, s39, s23
+
+    s_cmp_eq_u32    s15, 2
+    s_cbranch_scc1  .Lgg_c2_entry
+    s_cmp_le_u32    s15, 4
+    s_cbranch_scc1  .Lgg_c4_entry
+
+    ; ==================== TIER 3: count == 5..8 (ping-pong trellis + 3-stage overlapped X!) ====================
+    .irp r, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        v_mov_b32   v\r, 0
+    .endr
+    ; Prologue: issue tile 0 trellis (v8) + tok 0..1 (v[48:55]) + tok 2..3 (v[32:39])
+    global_load_dword v8, v7, s[0:1]
+    s_add_u32       s26, s4, s40
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[48:49], v5, s[26:27]
+    global_load_dwordx2 v[50:51], v6, s[26:27]
+    s_add_u32       s26, s4, s41
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[52:53], v5, s[26:27]
+    global_load_dwordx2 v[54:55], v6, s[26:27]
+    s_add_u32       s26, s4, s42
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[32:33], v5, s[26:27]
+    global_load_dwordx2 v[34:35], v6, s[26:27]
+    s_add_u32       s26, s4, s43
+    s_addc_u32      s27, s5, 0
+    global_load_dwordx2 v[36:37], v5, s[26:27]
+    global_load_dwordx2 v[38:39], v6, s[26:27]
+    s_mov_b32       s19, 1
+    s_cmp_eq_u32    s10, 2
+    s_cbranch_scc1  .Lgg_c8_k2
+
+.Lgg_c8_k3:
+    GRP_C8_PREP_AND_PREFETCH
+    GRP_C8_COMPUTE_K3
+    s_add_u32       s19, s19, 1
+    s_cmp_le_u32    s19, s8
+    s_cbranch_scc1  .Lgg_c8_k3
+    s_branch        .Lgg_reduce8
+
+.Lgg_c8_k2:
+    GRP_C8_PREP_AND_PREFETCH
+    GRP_C8_COMPUTE_K2
+    s_add_u32       s19, s19, 1
+    s_cmp_le_u32    s19, s8
+    s_cbranch_scc1  .Lgg_c8_k2
+    s_branch        .Lgg_reduce8
+
+    ; ==================== TIER 1.5: count == 2 (single-copy 100% overlapped trellis + X!) ====================
+.Lgg_c2_entry:
+    v_mov_b32       v16, 0
+    v_mov_b32       v17, 0
+    v_mov_b32       v24, 0
+    v_mov_b32       v25, 0
+    global_load_dword v8, v7, s[0:1]
+    GRP_C2_PREFETCH_X
+    s_mov_b32       s19, 1
+    s_cmp_eq_u32    s10, 2
+    s_cbranch_scc1  .Lgg_c2_k2
+
+.Lgg_c2_k3:
+    s_waitcnt       vmcnt(0)
+    ds_bpermute_b32 v10, v3, v8
+    ds_bpermute_b32 v11, v4, v8
+    v_cvt_pkrtz_f16_f32 v32, v51, v50
+    v_cvt_pkrtz_f16_f32 v40, v49, v48
+    v_cvt_pkrtz_f16_f32 v33, v55, v54
+    v_cvt_pkrtz_f16_f32 v41, v53, v52
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  81f
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    GRP_C2_PREFETCH_X
+    s_waitcnt       lgkmcnt(0)
+    global_load_dword v8, v7, s[0:1]
+    s_branch        82f
+81: s_waitcnt       lgkmcnt(0)
+82: GRP_C2_COMPUTE_K3
+    s_add_u32       s19, s19, 1
+    s_cmp_le_u32    s19, s8
+    s_cbranch_scc1  .Lgg_c2_k3
+    s_branch        .Lgg_reduce2
+
+.Lgg_c2_k2:
+    s_waitcnt       vmcnt(0)
+    ds_bpermute_b32 v10, v3, v8
+    ds_bpermute_b32 v11, v4, v8
+    v_cvt_pkrtz_f16_f32 v32, v51, v50
+    v_cvt_pkrtz_f16_f32 v40, v49, v48
+    v_cvt_pkrtz_f16_f32 v33, v55, v54
+    v_cvt_pkrtz_f16_f32 v41, v53, v52
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  83f
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    GRP_C2_PREFETCH_X
+    s_waitcnt       lgkmcnt(0)
+    global_load_dword v8, v7, s[0:1]
+    s_branch        84f
+83: s_waitcnt       lgkmcnt(0)
+84: GRP_C2_COMPUTE_K2
+    s_add_u32       s19, s19, 1
+    s_cmp_le_u32    s19, s8
+    s_cbranch_scc1  .Lgg_c2_k2
+    s_branch        .Lgg_reduce2
+
+    ; ==================== TIER 2: count == 3..4 (single-copy 100% overlapped trellis + all 3..4 X!) ====================
+.Lgg_c4_entry:
+    .irp r, 16,17,18,19,24,25,26,27,44,45,46,47
+        v_mov_b32   v\r, 0
+    .endr
+    global_load_dword v8, v7, s[0:1]
+    GRP_C4_PREFETCH_X
+    s_mov_b32       s19, 1
+    s_cmp_eq_u32    s10, 2
+    s_cbranch_scc1  .Lgg_c4_k2
+
+.Lgg_c4_k3:
+    s_waitcnt       vmcnt(0)
+    ds_bpermute_b32 v10, v3, v8
+    ds_bpermute_b32 v11, v4, v8
+    v_cvt_pkrtz_f16_f32 v32, v51, v50
+    v_cvt_pkrtz_f16_f32 v40, v49, v48
+    v_cvt_pkrtz_f16_f32 v33, v55, v54
+    v_cvt_pkrtz_f16_f32 v41, v53, v52
+    v_cvt_pkrtz_f16_f32 v34, v39, v38
+    v_cvt_pkrtz_f16_f32 v42, v37, v36
+    v_cvt_pkrtz_f16_f32 v35, v47, v46
+    v_cvt_pkrtz_f16_f32 v43, v45, v44
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  85f
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    GRP_C4_PREFETCH_X
+    s_waitcnt       lgkmcnt(0)
+    global_load_dword v8, v7, s[0:1]
+    s_branch        86f
+85: s_waitcnt       lgkmcnt(0)
+86: GRP_C4_COMPUTE_K3
+    s_add_u32       s19, s19, 1
+    s_cmp_le_u32    s19, s8
+    s_cbranch_scc1  .Lgg_c4_k3
+    s_branch        .Lgg_reduce4
+
+.Lgg_c4_k2:
+    s_waitcnt       vmcnt(0)
+    ds_bpermute_b32 v10, v3, v8
+    ds_bpermute_b32 v11, v4, v8
+    v_cvt_pkrtz_f16_f32 v32, v51, v50
+    v_cvt_pkrtz_f16_f32 v40, v49, v48
+    v_cvt_pkrtz_f16_f32 v33, v55, v54
+    v_cvt_pkrtz_f16_f32 v41, v53, v52
+    v_cvt_pkrtz_f16_f32 v34, v39, v38
+    v_cvt_pkrtz_f16_f32 v42, v37, v36
+    v_cvt_pkrtz_f16_f32 v35, v47, v46
+    v_cvt_pkrtz_f16_f32 v43, v45, v44
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  87f
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    GRP_C4_PREFETCH_X
+    s_waitcnt       lgkmcnt(0)
+    global_load_dword v8, v7, s[0:1]
+    s_branch        88f
+87: s_waitcnt       lgkmcnt(0)
+88: GRP_C4_COMPUTE_K2
+    s_add_u32       s19, s19, 1
+    s_cmp_le_u32    s19, s8
+    s_cbranch_scc1  .Lgg_c4_k2
+    s_branch        .Lgg_reduce4
+
+    ; ==================== TIER 1: count == 1 (ultra-fast M=1 v3 ping-pong!) ====================
+.macro GRP_C1_STEP_K3 tdw, xr0, xr1, xr2, xr3
+    ds_bpermute_b32 v10, v3, \tdw
+    ds_bpermute_b32 v11, v4, \tdw
+    v_cvt_pkrtz_f16_f32 v32, \xr0, \xr0
+    v_cvt_pkrtz_f16_f32 v33, \xr1, \xr1
+    v_cvt_pkrtz_f16_f32 v34, \xr2, \xr2
+    v_cvt_pkrtz_f16_f32 v35, \xr3, \xr3
+    s_waitcnt       lgkmcnt(0)
+    s_setprio       PRIO_COMPUTE
+    v_alignbit_b32  v1,  v11, v10, v2
+    v_lshrrev_b32   v12, v2,  v11
+    v_and_b32       v14, 0xFFFF, v1
+    GRP_MCG_DOT_U24 v24, v14, v35, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 3, 16
+    GRP_MCG_DOT_U24 v24, v14, v34, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 6, 16
+    GRP_MCG_DOT_U24 v24, v14, v33, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 9, 16
+    GRP_MCG_DOT_U24 v24, v14, v32, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 12, 16
+    GRP_MCG_DOT_U24 v16, v14, v35, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 15, 16
+    GRP_MCG_DOT_U24 v16, v14, v34, v10, v15, s16, s17, s18, s22
+    v_alignbit_b32  v12, v12, v1, 18
+    v_and_b32       v14, 0xFFFF, v12
+    GRP_MCG_DOT_U24 v16, v14, v33, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v12, 3, 16
+    GRP_MCG_DOT_U24 v16, v14, v32, v10, v15, s16, s17, s18, s22
+    s_setprio       0
+.endm
+
+.macro GRP_C1_STEP_K2 tdw, xr0, xr1, xr2, xr3
+    ds_bpermute_b32 v10, v3, \tdw
+    ds_bpermute_b32 v11, v4, \tdw
+    v_cvt_pkrtz_f16_f32 v32, \xr0, \xr0
+    v_cvt_pkrtz_f16_f32 v33, \xr1, \xr1
+    v_cvt_pkrtz_f16_f32 v34, \xr2, \xr2
+    v_cvt_pkrtz_f16_f32 v35, \xr3, \xr3
+    s_waitcnt       lgkmcnt(0)
+    s_setprio       PRIO_COMPUTE
+    v_alignbit_b32  v1, v11, v10, v2
+    v_and_b32       v14, 0xFFFF, v1
+    GRP_MCG_DOT_U24 v24, v14, v35, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 2, 16
+    GRP_MCG_DOT_U24 v24, v14, v34, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 4, 16
+    GRP_MCG_DOT_U24 v24, v14, v33, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 6, 16
+    GRP_MCG_DOT_U24 v24, v14, v32, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 8, 16
+    GRP_MCG_DOT_U24 v16, v14, v35, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 10, 16
+    GRP_MCG_DOT_U24 v16, v14, v34, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 12, 16
+    GRP_MCG_DOT_U24 v16, v14, v33, v10, v15, s16, s17, s18, s22
+    v_bfe_u32       v14, v1, 14, 16
+    GRP_MCG_DOT_U24 v16, v14, v32, v10, v15, s16, s17, s18, s22
+    s_setprio       0
+.endm
+
+.Lgg_c1_entry:
+    s_mul_i32       s40, s32, s23               ; tok_slot[0] * K_bytes
+    s_add_u32       s4, s4, s40
+    s_addc_u32      s5, s5, 0
+    v_mov_b32       v16, 0                      ; acc_c0
+    v_mov_b32       v24, 0                      ; acc_c1
+    global_load_dword   v8,       v7, s[0:1]
+    global_load_dwordx2 v[18:19], v5, s[4:5]
+    global_load_dwordx2 v[20:21], v6, s[4:5]
+    s_mov_b32       s19, 1
+    s_cmp_eq_u32    s10, 2
+    s_cbranch_scc1  .Lgg_c1_k2_entry
+
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lgg_c1_k3_tA
+.Lgg_c1_k3_pp:
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    global_load_dword   v9,       v7, s[0:1]
+    global_load_dwordx2 v[28:29], v5, s[4:5]
+    global_load_dwordx2 v[30:31], v6, s[4:5]
+    s_waitcnt       vmcnt(3)
+    GRP_C1_STEP_K3  v8, v18, v19, v20, v21
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lgg_c1_k3_tB
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    global_load_dword   v8,       v7, s[0:1]
+    global_load_dwordx2 v[18:19], v5, s[4:5]
+    global_load_dwordx2 v[20:21], v6, s[4:5]
+    s_waitcnt       vmcnt(3)
+    GRP_C1_STEP_K3  v9, v28, v29, v30, v31
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc1  .Lgg_c1_k3_pp
+.Lgg_c1_k3_tA:
+    s_waitcnt       vmcnt(0)
+    GRP_C1_STEP_K3  v8, v18, v19, v20, v21
+    s_branch        .Lgg_reduce1
+.Lgg_c1_k3_tB:
+    s_waitcnt       vmcnt(0)
+    GRP_C1_STEP_K3  v9, v28, v29, v30, v31
+    s_branch        .Lgg_reduce1
+
+.Lgg_c1_k2_entry:
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lgg_c1_k2_tA
+.Lgg_c1_k2_pp:
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    global_load_dword   v9,       v7, s[0:1]
+    global_load_dwordx2 v[28:29], v5, s[4:5]
+    global_load_dwordx2 v[30:31], v6, s[4:5]
+    s_waitcnt       vmcnt(3)
+    GRP_C1_STEP_K2  v8, v18, v19, v20, v21
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  .Lgg_c1_k2_tB
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 64
+    s_addc_u32      s5, s5, 0
+    global_load_dword   v8,       v7, s[0:1]
+    global_load_dwordx2 v[18:19], v5, s[4:5]
+    global_load_dwordx2 v[20:21], v6, s[4:5]
+    s_waitcnt       vmcnt(3)
+    GRP_C1_STEP_K2  v9, v28, v29, v30, v31
+    s_add_u32       s19, s19, 1
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc1  .Lgg_c1_k2_pp
+.Lgg_c1_k2_tA:
+    s_waitcnt       vmcnt(0)
+    GRP_C1_STEP_K2  v8, v18, v19, v20, v21
+    s_branch        .Lgg_reduce1
+.Lgg_c1_k2_tB:
+    s_waitcnt       vmcnt(0)
+    GRP_C1_STEP_K2  v9, v28, v29, v30, v31
+
+    ; ==================== REDUCE (Zero-LDS RDNA 2 DPP16) & SCATTER STORE ====================
+.Lgg_reduce1:
+    v_add_f32_dpp   v16, v16, v16 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v24, v24, v24 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v16, v16, v16 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v24, v24, v24 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    s_branch        .Lgg_store
+
+.Lgg_reduce2:
+    .irp r, 16,17,24,25
+        v_add_f32_dpp   v\r, v\r, v\r quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    .endr
+    .irp r, 16,17,24,25
+        v_add_f32_dpp   v\r, v\r, v\r quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    .endr
+    s_branch        .Lgg_store
+
+.Lgg_reduce4:
+    .irp r, 16,17,18,19,24,25,26,27
+        v_add_f32_dpp   v\r, v\r, v\r quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    .endr
+    .irp r, 16,17,18,19,24,25,26,27
+        v_add_f32_dpp   v\r, v\r, v\r quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    .endr
+    s_branch        .Lgg_store
+
+.Lgg_reduce8:
+    .irp r, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        v_add_f32_dpp   v\r, v\r, v\r quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    .endr
+    .irp r, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        v_add_f32_dpp   v\r, v\r, v\r quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    .endr
+
+.Lgg_store:
+    v_and_b32       v48, 3, v0
+    v_cmp_eq_u32    vcc_lo, 0, v48
+    s_and_saveexec_b32 s25, vcc_lo
+    s_cbranch_execz .Lgg_exit
+
+    s_lshl_b32      s26, s11, 6                 ; n_tile * 64 B
+    s_add_u32       s6, s6, s26
+    s_addc_u32      s7, s7, 0
+    s_lshl_b32      s27, s9, 6                  ; N_bytes = N_tiles * 64 B
+
+    v_lshrrev_b32   v48, 2, v0                  ; c0
+    v_lshlrev_b32   v48, 2, v48                 ; c0 * 4 B
+    v_add_nc_u32    v49, 32, v48                ; (c0 + 8) * 4 B
+
+    ; Scatter-store c = 0..count-1 to y_pre + tok_slot[c] * N_bytes + n_tile*64 + c0/c1
+    .irp c, 0,1,2,3,4,5,6,7
+        s_cmp_lt_u32    \c, s15
+        s_cbranch_scc0  .Lgg_exit
+        s_mul_i32       s30, s[32+\c], s27
+        s_add_u32       s28, s6, s30
+        s_addc_u32      s29, s7, 0
+        global_store_dword v48, v[16+\c], s[28:29]
+        global_store_dword v49, v[24+\c], s[28:29]
+    .endr
+
+.Lgg_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 12. bf16_gemm_f32_m
+;     Batched M-token (M=1..8) BF16[N, K] @ FP32[M, K] + optional FP32 bias!
+;     Reads each BF16 weight row ONCE (dwordx4 = 8 BF16s/lane = 256 elems/iter)
+;     and reuses across all M tokens with double-buffered x loads!
+;
+; User SGPRs (12):
+;   s[0:1] = w_bf16_ptr (BF16[N, K])
+;   s[2:3] = x_f32_ptr  (FP32[M, K], row-major)
+;   s[4:5] = bias_ptr   (FP32[N], ignored if has_bias == 0)
+;   s[6:7] = y_f32_ptr  (FP32[M, N], row-major)
+;   s8     = K
+;   s9     = N
+;   s10    = has_bias   (1 = add bias[row], 0 = no bias)
+;   s11    = M          (1..8)
+; System SGPR: s12 = tgid_x (row 0..N-1)
+; Launch: vgprs=40, sgprs=32, user_sgprs=12, lds_bytes=0, needs_tgid_y=false,
+;         grid=(N, 1, 1), block=(32, 1, 1)
+; ============================================================================
+.globl bf16_gemm_f32_m
+.p2align 8
+.type bf16_gemm_f32_m,@function
+
+bf16_gemm_f32_m:
+    s_cmp_lt_u32    s12, s9
+    s_cbranch_scc0  .Lbfm_exit
+    s_cmp_eq_u32    s11, 0
+    s_cbranch_scc1  .Lbfm_exit
+
+    ; w_row = w_bf16_ptr + uint64(row) * K * 2
+    s_mul_i32       s14, s12, s8
+    s_mul_hi_u32    s15, s12, s8
+    s_lshl_b64      s[14:15], s[14:15], 1
+    s_add_u32       s0, s0, s14
+    s_addc_u32      s1, s1, s15
+
+    ; Zero 8 token accumulators v[16:23]
+    .irp m, 0,1,2,3,4,5,6,7
+        v_mov_b32   v[16+\m], 0
+    .endr
+
+    s_lshl_b32      s13, s8, 2                  ; x_tok_stride = K * 4 B
+    s_mov_b32       s16, 0                      ; k_base = 0
+    s_and_b32       s17, s8, -256               ; k_main = K & ~255
+    s_cmp_eq_u32    s17, 0
+    s_cbranch_scc1  .Lbfm_tail_chk
+
+    v_lshlrev_b32   v1, 4, v0                   ; lane * 16 B (8 BF16)
+    v_lshlrev_b32   v2, 5, v0                   ; lane * 32 B (first 4 FP32)
+    v_add_nc_u32    v3, 16, v2                  ; lane * 32 + 16 B (next 4 FP32)
+    s_mov_b32       s20, 0xFFFF0000
+
+    ; Save base pointers for tail loop
+    s_mov_b32       s22, s0
+    s_mov_b32       s23, s1
+    s_mov_b32       s24, s2
+    s_mov_b32       s25, s3
+
+.Lbfm_vec_loop:
+    ; Load 8 BF16 weights ONCE + token 0's 8 FP32 inputs in parallel!
+    global_load_dwordx4 v[4:7],   v1, s[22:23]
+    global_load_dwordx4 v[24:27], v2, s[24:25]
+    global_load_dwordx4 v[28:31], v3, s[24:25]
+    s_waitcnt       vmcnt(0)
+
+    ; Unpack 8 BF16 -> 8 FP32 in v[8:15]
+    v_lshlrev_b32   v8,  16, v4
+    v_and_b32       v9,  s20, v4
+    v_lshlrev_b32   v10, 16, v5
+    v_and_b32       v11, s20, v5
+    v_lshlrev_b32   v12, 16, v6
+    v_and_b32       v13, s20, v6
+    v_lshlrev_b32   v14, 16, v7
+    v_and_b32       v15, s20, v7
+
+    ; Reuse w[0..7] across m = 0..M-1 with ping-pong x prefetch!
+    s_mov_b32       s26, s24
+    s_mov_b32       s27, s25
+    .irp m, 0,1,2,3,4,5,6,7
+        .if \m == 0
+            ; Token 0 already in v[24:31]; prefetch token 1 into v[32:39] if M > 1
+            s_cmp_lt_u32    1, s11
+            s_cbranch_scc0  .Lbfm_d0_\m
+            s_add_u32       s26, s26, s13
+            s_addc_u32      s27, s27, 0
+            global_load_dwordx4 v[32:35], v2, s[26:27]
+            global_load_dwordx4 v[36:39], v3, s[26:27]
+.Lbfm_d0_\m:
+            .irp j, 0,1,2,3,4,5,6,7
+                v_fma_f32   v16, v[8+\j], v[24+\j], v16
+            .endr
+        .else
+            s_cmp_lt_u32    \m, s11
+            s_cbranch_scc0  .Lbfm_vec_next
+            s_waitcnt       vmcnt(0)
+            .if (\m & 1) == 1
+                ; Current token in v[32:39]; prefetch next into v[24:31]
+                .if \m < 7
+                    s_cmp_lt_u32    (\m + 1), s11
+                    s_cbranch_scc0  .Lbfm_do_\m
+                    s_add_u32       s26, s26, s13
+                    s_addc_u32      s27, s27, 0
+                    global_load_dwordx4 v[24:27], v2, s[26:27]
+                    global_load_dwordx4 v[28:31], v3, s[26:27]
+                .endif
+.Lbfm_do_\m:
+                .irp j, 0,1,2,3,4,5,6,7
+                    v_fma_f32   v[16+\m], v[8+\j], v[32+\j], v[16+\m]
+                .endr
+            .else
+                ; Current token in v[24:31]; prefetch next into v[32:39]
+                .if \m < 7
+                    s_cmp_lt_u32    (\m + 1), s11
+                    s_cbranch_scc0  .Lbfm_do_\m
+                    s_add_u32       s26, s26, s13
+                    s_addc_u32      s27, s27, 0
+                    global_load_dwordx4 v[32:35], v2, s[26:27]
+                    global_load_dwordx4 v[36:39], v3, s[26:27]
+                .endif
+.Lbfm_do_\m:
+                .irp j, 0,1,2,3,4,5,6,7
+                    v_fma_f32   v[16+\m], v[8+\j], v[24+\j], v[16+\m]
+                .endr
+            .endif
+        .endif
+    .endr
+
+.Lbfm_vec_next:
+    s_add_u32       s22, s22, 512
+    s_addc_u32      s23, s23, 0
+    s_add_u32       s24, s24, 1024
+    s_addc_u32      s25, s25, 0
+    s_add_u32       s16, s16, 256
+    s_cmp_lt_u32    s16, s17
+    s_cbranch_scc1  .Lbfm_vec_loop
+
+.Lbfm_tail_chk:
+    s_cmp_lt_u32    s16, s8
+    s_cbranch_scc0  .Lbfm_reduce
+
+    ; WP4: GFX10 raw untyped buffer SRD for branchless OOB_SELECT=3 BF16 weight tail!
+    s_mov_b32       s20, s0
+    s_and_b32       s21, s1, 0xFFFF
+    s_lshl_b32      s22, s8, 1                  ; K * 2 B
+    s_mov_b32       s23, 0x31014000
+    s_mov_b32       s28, s2
+    s_and_b32       s29, s3, 0xFFFF
+    s_mul_i32       s30, s11, s13               ; M * K * 4 B
+    s_mov_b32       s31, 0x31014000
+
+.Lbfm_tail_loop:
+    v_add_nc_u32    v1, s16, v0
+    v_lshlrev_b32   v2, 1, v1
+    v_lshlrev_b32   v3, 2, v1
+    buffer_load_ushort v4, v2, s[20:23], 0 offen
+    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v4, 16, v4                  ; OOB=0 -> 0.0f!
+    s_mov_b32       s26, 0
+    .irp m, 0,1,2,3,4,5,6,7
+        s_cmp_lt_u32    \m, s11
+        s_cbranch_scc0  .Lbfm_tail_next
+        buffer_load_dword v5, v3, s[28:31], s26 offen
+        s_waitcnt       vmcnt(0)
+        v_fma_f32       v[16+\m], v4, v5, v[16+\m]
+        s_add_u32       s26, s26, s13
+    .endr
+.Lbfm_tail_next:
+    s_add_u32       s16, s16, 32
+    s_cmp_lt_u32    s16, s8
+    s_cbranch_scc1  .Lbfm_tail_loop
+
+.Lbfm_reduce:
+    ; Batched 8-way Wave32 reduction (4 lgkmcnt(0) waits!)
+    .irp swz, 0x041F,0x081F,0x101F,0x201F
+        .irp m, 0,1,2,3,4,5,6,7
+            ds_swizzle_b32  v[24+\m], v[16+\m] offset:\swz
+        .endr
+        s_waitcnt       lgkmcnt(0)
+        .irp m, 0,1,2,3,4,5,6,7
+            v_add_f32       v[16+\m], v[16+\m], v[24+\m]
+        .endr
+    .endr
+    .irp m, 0,1,2,3,4,5,6,7
+        v_permlanex16_b32 v[24+\m], v[16+\m], 0, 0
+        v_add_f32         v[16+\m], v[16+\m], v[24+\m]
+    .endr
+
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s18, vcc_lo
+    s_cbranch_execz .Lbfm_exit
+
+    s_lshl_b32      s19, s12, 2                 ; row * 4 B
+    s_mov_b32       s21, 0                      ; bias = 0.0f
+    s_cmp_eq_u32    s10, 0
+    s_cbranch_scc1  .Lbfm_store
+    s_load_dword    s21, s[4:5], s19
+    s_waitcnt       lgkmcnt(0)
+
+.Lbfm_store:
+    s_lshl_b32      s20, s9, 2                  ; N * 4 B
+    v_mov_b32       v1, s19
+    .irp m, 0,1,2,3,4,5,6,7
+        s_cmp_lt_u32    \m, s11
+        s_cbranch_scc0  .Lbfm_exit
+        v_add_f32       v[16+\m], s21, v[16+\m]
+        global_store_dword v1, v[16+\m], s[6:7]
+        s_add_u32       s6, s6, s20
+        s_addc_u32      s7, s7, 0
+    .endr
+
+.Lbfm_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 13. block_fp8_gemm_lut4_m
+;     4-Wave (4-Row/WG) Shared 1 KB LDS LUT OCP FP8 GEMM for M=1..8 tokens!
+;     4x fewer LDS LUT builds (128 threads build 256-entry LUT in 2 iters!),
+;     double-buffered w_fp8 & scale prefetch, overlapped LDS+x loads, batched reduce!
+;
+; User SGPR ABI (11): IDENTICAL to block_fp8_gemm_lut_m!
+;   s[0:1] = w_fp8_ptr   (uint8_t[N, K])
+;   s[2:3] = scale_ptr   (float[ceil(N/128), K/128])
+;   s[4:5] = x_ptr       (FP16[M, K])
+;   s[6:7] = y_ptr       (FP32[M, N])
+;   s8     = K_blocks    (K / 128)
+;   s9     = N_dim
+;   s10    = M_tokens    (1..8)
+; System SGPR: s11 = tgid_x (4-row block 0..(N+3)/4 - 1)
+; Launch: vgprs=32, sgprs=32, user_sgprs=11, lds_bytes=1024, needs_tgid_y=false,
+;         grid=((N + 3) / 4, 1, 1), block=(128, 1, 1)
+; ============================================================================
+.globl block_fp8_gemm_lut4_m
+.p2align 8
+.type block_fp8_gemm_lut4_m,@function
+
+block_fp8_gemm_lut4_m:
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Lfp8m4_exit
+    s_cmp_eq_u32    s10, 0
+    s_cbranch_scc1  .Lfp8m4_exit
+
+    ; All 128 threads cooperatively build 256-entry FP8->FP16 LUT in ONLY 2 iters!
+    v_mov_b32       v24, v0
+    SPEC_DECODE_FP8 v25, v24, v26, v27
+    v_cvt_f16_f32   v25, v25
+    v_lshlrev_b32   v26, 2, v24
+    ds_write_b32    v26, v25
+    v_add_nc_u32    v24, 128, v0
+    SPEC_DECODE_FP8 v25, v24, v26, v27
+    v_cvt_f16_f32   v25, v25
+    v_lshlrev_b32   v26, 2, v24
+    ds_write_b32    v26, v25
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    ; Per-wave row = tgid_x * 4 + wave_id; lane = v0 & 31
+    v_lshrrev_b32   v24, 5, v0
+    v_readfirstlane_b32 s27, v24                ; wave_id (0..3)
+    s_lshl_b32      s11, s11, 2
+    s_add_u32       s11, s11, s27               ; s11 = row
+    s_cmp_lt_u32    s11, s9
+    s_cbranch_scc0  .Lfp8m4_exit
+
+    v_and_b32       v0, 31, v0                  ; local lane (0..31)
+
+    ; 64-bit w_row = w_fp8_ptr + row * K_dim
+    s_lshl_b32      s12, s8, 7                  ; K_dim
+    s_mul_i32       s14, s11, s12
+    s_mul_hi_u32    s15, s11, s12
+    s_add_u32       s14, s0, s14
+    s_addc_u32      s15, s1, s15
+
+    ; scale_row = scale_ptr + (row >> 7) * K_blocks * 4
+    s_lshr_b32      s16, s11, 7
+    s_mul_i32       s16, s16, s8
+    s_lshl_b32      s16, s16, 2
+    s_add_u32       s16, s2, s16
+    s_addc_u32      s17, s3, 0
+
+    s_lshl_b32      s13, s12, 1                 ; x token stride = K_dim * 2 B
+    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B (4 FP8)
+    v_lshlrev_b32   v2, 3, v0                   ; lane * 8 B (4 FP16)
+
+    ; Prefetch k_blk = 0 w_fp8 (v4) & scale (s20)
+    s_load_dword    s20, s[16:17], 0
+    global_load_dword v4, v1, s[14:15] slc
+
+    .irp m, 0,1,2,3,4,5,6,7
+        v_mov_b32   v[16+\m], 0
+    .endr
+
+    s_mov_b32       s18, 0
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+
+.Lfp8m4_k_loop:
+    v_and_b32       v24, 0xFF, v4
+    v_lshlrev_b32   v24, 2, v24
+    ds_read_b32     v6, v24
+    v_bfe_u32       v25, v4, 8, 8
+    v_lshlrev_b32   v25, 2, v25
+    ds_read_b32     v7, v25
+    v_bfe_u32       v26, v4, 16, 8
+    v_lshlrev_b32   v26, 2, v26
+    ds_read_b32     v28, v26
+    v_bfe_u32       v27, v4, 24, 8
+    v_lshlrev_b32   v27, 2, v27
+    ds_read_b32     v29, v27
+
+    s_mov_b32       s22, s4
+    s_mov_b32       s23, s5
+    global_load_dwordx2 v[8:9], v2, s[22:23]
+    s_cmp_lt_u32    1, s10
+    s_cbranch_scc0  .Lfp8m4_g0w
+    s_add_u32       s22, s22, s13
+    s_addc_u32      s23, s23, 0
+    global_load_dwordx2 v[10:11], v2, s[22:23]
+    s_cmp_lt_u32    2, s10
+    s_cbranch_scc0  .Lfp8m4_g0w
+    s_add_u32       s22, s22, s13
+    s_addc_u32      s23, s23, 0
+    global_load_dwordx2 v[12:13], v2, s[22:23]
+    s_cmp_lt_u32    3, s10
+    s_cbranch_scc0  .Lfp8m4_g0w
+    s_add_u32       s22, s22, s13
+    s_addc_u32      s23, s23, 0
+    global_load_dwordx2 v[14:15], v2, s[22:23]
+.Lfp8m4_g0w:
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    v_pack_b32_f16  v6, v6, v7
+    v_pack_b32_f16  v7, v28, v29
+
+    ; Prefetch NEXT k_blk w_fp8 (v3) & scale (s21) BEFORE Group 0/1 compute!
+    s_add_u32       s18, s18, 1
+    s_cmp_lt_u32    s18, s8
+    s_cbranch_scc0  .Lfp8m4_g0_dot
+    s_add_u32       s14, s14, 128
+    s_addc_u32      s15, s15, 0
+    s_lshl_b32      s19, s18, 2
+    s_load_dword    s21, s[16:17], s19
+    global_load_dword v3, v1, s[14:15] slc
+
+.Lfp8m4_g0_dot:
+    .irp m, 0,1,2,3
+        s_cmp_lt_u32    \m, s10
+        s_cbranch_scc0  .Lfp8m4_k_next
+        v_dot2_f32_f16  v24, v6, v[8+2*\m], 0
+        v_dot2_f32_f16  v24, v7, v[9+2*\m], v24
+        v_fma_f32       v[16+\m], v24, s20, v[16+\m]
+    .endr
+
+    s_cmp_lt_u32    4, s10
+    s_cbranch_scc0  .Lfp8m4_k_next
+    s_add_u32       s22, s22, s13
+    s_addc_u32      s23, s23, 0
+    global_load_dwordx2 v[8:9], v2, s[22:23]
+    s_cmp_lt_u32    5, s10
+    s_cbranch_scc0  .Lfp8m4_g1w
+    s_add_u32       s22, s22, s13
+    s_addc_u32      s23, s23, 0
+    global_load_dwordx2 v[10:11], v2, s[22:23]
+    s_cmp_lt_u32    6, s10
+    s_cbranch_scc0  .Lfp8m4_g1w
+    s_add_u32       s22, s22, s13
+    s_addc_u32      s23, s23, 0
+    global_load_dwordx2 v[12:13], v2, s[22:23]
+    s_cmp_lt_u32    7, s10
+    s_cbranch_scc0  .Lfp8m4_g1w
+    s_add_u32       s22, s22, s13
+    s_addc_u32      s23, s23, 0
+    global_load_dwordx2 v[14:15], v2, s[22:23]
+.Lfp8m4_g1w:
+    s_waitcnt       vmcnt(0)
+    .irp m, 0,1,2,3
+        s_cmp_lt_u32    (4+\m), s10
+        s_cbranch_scc0  .Lfp8m4_k_next
+        v_dot2_f32_f16  v24, v6, v[8+2*\m], 0
+        v_dot2_f32_f16  v24, v7, v[9+2*\m], v24
+        v_fma_f32       v[20+\m], v24, s20, v[20+\m]
+    .endr
+
+.Lfp8m4_k_next:
+    s_cmp_lt_u32    s18, s8
+    s_cbranch_scc0  .Lfp8m4_reduce
+    s_add_u32       s4,  s4,  256
+    s_addc_u32      s5,  s5,  0
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    v_mov_b32       v4, v3
+    s_mov_b32       s20, s21
+    s_branch        .Lfp8m4_k_loop
+
+.Lfp8m4_reduce:
+    .irp swz, 0x041F,0x081F,0x101F,0x201F
+        .irp m, 0,1,2,3,4,5,6,7
+            ds_swizzle_b32  v[24+\m], v[16+\m] offset:\swz
+        .endr
+        s_waitcnt       lgkmcnt(0)
+        .irp m, 0,1,2,3,4,5,6,7
+            v_add_f32       v[16+\m], v[16+\m], v[24+\m]
+        .endr
+    .endr
+    .irp m, 0,1,2,3,4,5,6,7
+        v_permlanex16_b32 v[24+\m], v[16+\m], 0, 0
+        v_add_f32         v[16+\m], v[16+\m], v[24+\m]
+    .endr
+
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s24, vcc_lo
+    s_cbranch_execz .Lfp8m4_exit
+
+    s_lshl_b32      s25, s11, 2
+    s_lshl_b32      s26, s9,  2
+    v_mov_b32       v24, s25
+    .irp m, 0,1,2,3,4,5,6,7
+        s_cmp_lt_u32    \m, s10
+        s_cbranch_scc0  .Lfp8m4_exit
+        global_store_dword v24, v[16+\m], s[6:7]
+        s_add_u32       s6, s6, s26
+        s_addc_u32      s7, s7, 0
+    .endr
+
+.Lfp8m4_exit:
+    s_endpgm
+
+
