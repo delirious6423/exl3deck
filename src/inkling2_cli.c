@@ -235,8 +235,8 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "qwen3_qknorm_rope_f16_m",        24, 24, 10,    0, &k->k_qwen3_qknorm_rope_f16_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "l2clip_rel_bias_proj_m",         28, 48, 12,    0, &k->k_l2clip_rel_bias_proj_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_static_res_m",            24, 32, 10,    0, &k->k_sconv4_static_res_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_tree_splitk", 40, 72, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_prefill",     40, 64, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_prefill) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_tree_splitk", 40, 80, 16, 5632, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_prefill",     40, 72, 16, 5632, &k->k_flash_attn_swa_gqa_rel_3q_prefill) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_router_fused_bf16_top8",            32, 40, 16, 1024, &k->k_moe_router_fused_bf16_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "logits_topk_stats_m",                   32, 32,  7, 3072, &k->k_logits_topk_stats_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_bulk_copy_vec4",                 16, 24,  4,    0, &k->k_sconv4_bulk_copy_vec4) != 0) return -1;
