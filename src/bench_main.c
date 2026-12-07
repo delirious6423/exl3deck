@@ -1411,15 +1411,21 @@ static int run_prefill_unit(gfx_device_t *dev, const char *pk16_elf, const char 
             };
             gfx_bo_t *res[9] = { &k_rms.code_bo, &k_bf16.code_bo, &h_bo, &msg_bo, &dn_bo, &fg_bo, &gn_bo, &tmp_bo, &z_bo };
             uint32_t n_mc = (M + 15u) / 16u;
-            double ms = 0.0;
-            pm4_ib_t ib;
-            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
-            pm4_dispatch_kernel(&ib, &k_rms,  M, 1, 1, 32, 1, 1, ud_cat, 9);
-            pm4_dispatch_kernel(&ib, &k_bf16, 64u * n_mc, 1, 1, 32, 1, 1, ud_dn, 12);
-            pm4_dispatch_kernel_nobarrier(&ib, &k_bf16, D * n_mc, 1, 1, 32, 1, 1, ud_fg, 12);
-            pm4_dispatch_kernel(&ib, &k_bf16, D * n_mc, 1, 1, 32, 1, 1, ud_gn, 12);
-            pm4_dispatch_kernel(&ib, &k_rms,  (total + 127u) / 128u, 1, 1, 32, 1, 1, ud_gt, 9);
-            if (gfx_submit_and_wait(dev, &ib_bo, &ib, res, 9, &ms) != 0) rc = 2;
+            double best_ms = 1e9;
+            for (int it = 0; it < 3; ++it) {
+                memcpy(hp, h_orig, (size_t)total * sizeof(float));
+                pm4_ib_t ib;
+                pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                pm4_dispatch_kernel(&ib, &k_rms,  M, 1, 1, 32, 1, 1, ud_cat, 9);
+                pm4_dispatch_kernel(&ib, &k_bf16, 64u * n_mc, 1, 1, 32, 1, 1, ud_dn, 12);
+                pm4_dispatch_kernel_nobarrier(&ib, &k_bf16, D * n_mc, 1, 1, 32, 1, 1, ud_fg, 12);
+                pm4_dispatch_kernel(&ib, &k_bf16, D * n_mc, 1, 1, 32, 1, 1, ud_gn, 12);
+                pm4_dispatch_kernel(&ib, &k_rms,  (total + 127u) / 128u, 1, 1, 32, 1, 1, ud_gt, 9);
+                double ms_it = 0.0;
+                if (gfx_submit_and_wait(dev, &ib_bo, &ib, res, 9, &ms_it) != 0) { rc = 2; break; }
+                if (it > 0 && ms_it < best_ms) best_ms = ms_it;
+            }
+            double ms = best_ms;
 
             /* Exact float64 verification over 8 sampled tokens */
             double sum_err2 = 0.0, sum_ref2 = 0.0, max_abs = 0.0;

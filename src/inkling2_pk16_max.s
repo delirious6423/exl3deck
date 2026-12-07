@@ -469,12 +469,7 @@ block_fp8_gemm_pk16max:
     PK16_PIPE16_DOT2_SWZ 0, 4096
     s_setprio       0
 
-    ; Undo 64.0f scale boost once on all 32 FP32 accumulators (* 1/64.0f = 0x3C800000)
-    s_mov_b32       s40, 0x3C800000
-    .irp r, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
-        v_mul_f32   v\r, s40, v\r
-    .endr
-
+    ; Note: FP8/64 * FP16(scale*64) already cancels the 64x boost exactly -> accumulators v[32:63] are final!
     v_and_b32       v4, 15, v0
     v_lshlrev_b32   v4, 2, v4
     v_add_nc_u32    v4, s23, v4
