@@ -105,7 +105,7 @@ static int alloc_tensor_bo(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
 /* Allocate an exact-sized dense BO (avoids 256 MiB slab over-allocation & temp malloc peak) */
 static int alloc_exact_dense_bo(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
                                 size_t req_bytes, uint8_t **cpu_out, uint64_t *gpu_va_out) {
-    size_t sz = align_up(req_bytes, 4096u);
+    size_t sz = align_up(req_bytes + 64u, 4096u); /* +64B guard page margin against trailing vector loads */
     if (ckpt->allocated_bytes >= ckpt->budget_bytes ||
         sz > ckpt->budget_bytes - ckpt->allocated_bytes) {
         return -ENOMEM;

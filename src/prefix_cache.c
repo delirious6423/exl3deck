@@ -1,368 +1,2561 @@
 /*
- * prefix_cache.c — Content-Addressed Block-Merkle 48-Virtual-Layer Looped-State Prefix Cache
+ * prefix_cache.c — Block-Merkle 48-Virtual-Layer Looped-Transformer Prefix Cache (v2)
  *
- * Uses zero-page-fault scatter-gather `writev`/`readv` I/O directly between the OS page cache
- * and the 48 virtual-layer GPU/CPU unified memory slices + a 4-way ILP unrolled 64-bit
- * integrity checksum (avoiding 40,000+ `mmap`/`munmap` minor page faults and TLB shootdowns).
+ * Build:
+ *   gcc -O2 -Wall -Wextra -std=c11 -pthread -c prefix_cache.c
  */
 
 #define _POSIX_C_SOURCE 200809L
+
 #include "prefix_cache.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
-#define IK2_PFX_MAGIC   0x3130584650324B49ull /* "IK2PFX01" */
-#define IK2_PFX_VERSION 1u
-#define IK2_PFX_IOV_BATCH 512u
+_Static_assert(sizeof(ik2_pfx_hdr_v1_t) == 64u,   "IK2PFX01 header must be 64 bytes");
+_Static_assert(sizeof(ik2_pfx_hdr_v2_t) == 1024u, "IK2PFX02 header must be 1024 bytes");
+
+/* Maximum iovec batch per writev syscall (stays well under Linux IOV_MAX=1024) */
+#define IK2_PFX_IOV_CHUNK     512u
+/* Upper bound on scatter-gather segments: 48*4 sconv + 48*24 per-head KV + 1 dflash */
+#define IK2_PFX_MAX_SEGS      1408u
+/* Parallel copy chunk granularity across 4 worker threads */
+#define IK2_PFX_COPY_CHUNKS   16u
+/* Max single delta copy op size (256 KiB) for balanced multi-thread distribution */
+#define IK2_PFX_DELTA_OP_MAX  (256ull * 1024ull)
+/* Zero-malloc stack fast-path block capacity (256 * 64 = 16,384 tokens) */
+#define IK2_PFX_STACK_BLOCKS  256u
+
+/* 64-bit XXH64-grade avalanche & round constants */
+#define IK2_H64_P1 0x9E3779B185EBCA87ULL
+#define IK2_H64_P2 0xC2B2AE3D27D4EB4FULL
+#define IK2_H64_P3 0x165667B19E3779F9ULL
+#define IK2_H64_P4 0x85EBCA77C2B2AE63ULL
+#define IK2_H64_P5 0x27D4EB2F165667C5ULL
+
+/* Domain-separated hash seeds */
+#define IK2_SEED_HDR_MAC    0x494B325046584D41ULL
+#define IK2_SEED_STRIPE     0x494B325354525032ULL
+#define IK2_SEED_SCONV      0x494B3253434F4E56ULL
+#define IK2_SEED_SWA_BKT    0x494B32535741424BULL
+#define IK2_SEED_DFLASH_BKT 0x494B3244464C424BULL
+#define IK2_SEED_DFLASH_PAD 0x494B324446504144ULL
+#define IK2_SEED_ROOT_FOLD  0x494B32524F4F5432ULL
+
+/* ============================================================================
+ * 1. UB-Free 64-Bit Primitives & Associative 4-Lane Streaming Hash
+ * ============================================================================ */
+
+static inline uint64_t rotl64(uint64_t x, unsigned r) {
+    return (x << r) | (x >> (64u - r));
+}
+
+static inline uint64_t load_u64_le(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint32_t load_u32_le(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint64_t splitmix64_mix(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static inline uint64_t h64_round(uint64_t acc, uint64_t input) {
+    acc += input * IK2_H64_P2;
+    acc = rotl64(acc, 31);
+    acc *= IK2_H64_P1;
+    return acc;
+}
+
+static inline uint64_t h64_merge_round(uint64_t acc, uint64_t val) {
+    val = h64_round(0ULL, val);
+    acc ^= val;
+    acc = acc * IK2_H64_P1 + IK2_H64_P4;
+    return acc;
+}
+
+static inline uint64_t h64_avalanche(uint64_t h) {
+    h ^= h >> 33;
+    h *= IK2_H64_P2;
+    h ^= h >> 29;
+    h *= IK2_H64_P3;
+    h ^= h >> 32;
+    return h;
+}
 
 typedef struct {
-    uint64_t magic;
-    uint32_t version;
-    uint32_t n_tokens;
-    uint64_t model_fingerprint;
-    uint32_t loop_passes;
-    uint32_t dflash_ctx_len;
-    uint64_t merkle_hi;
-    uint64_t merkle_lo;
-    uint64_t payload_bytes;
-    uint64_t payload_checksum;
-} ik2_pfx_header_t; /* 64 bytes exact */
+    uint64_t total_len;
+    uint64_t seed;
+    uint64_t v1;
+    uint64_t v2;
+    uint64_t v3;
+    uint64_t v4;
+    uint8_t  mem[32];
+    uint32_t memsize;
+} ik2_hash64_state_t;
 
-static inline uint64_t mix64(uint64_t x) {
-    x ^= x >> 30;
-    x *= 0xBF58476D1CE4E5B9ull;
-    x ^= x >> 27;
-    x *= 0x94D049BB133111EBull;
-    x ^= x >> 31;
-    return x;
+static void ik2_hash64_init(ik2_hash64_state_t *st, uint64_t seed) {
+    st->total_len = 0ULL;
+    st->seed      = seed;
+    st->v1        = seed + IK2_H64_P1 + IK2_H64_P2;
+    st->v2        = seed + IK2_H64_P2;
+    st->v3        = seed;
+    st->v4        = seed - IK2_H64_P1;
+    st->memsize   = 0u;
 }
 
-static inline void merkle_step_tok(uint64_t *h0, uint64_t *h1, uint32_t tok, uint32_t pos) {
-    uint64_t v = ((uint64_t)pos << 32) | (uint64_t)tok;
-    *h0 = mix64(*h0 ^ (v * 0x9E3779B97F4A7C15ull));
-    *h1 = mix64(*h1 ^ (v * 0xC2B2AE3D27D4EB4Full) ^ (*h0 >> 17));
+static void ik2_hash64_update(ik2_hash64_state_t *st, const void *input, size_t len) {
+    if (len == 0u) return;
+    const uint8_t *p   = (const uint8_t *)input;
+    const uint8_t *end = p + len;
+    st->total_len += (uint64_t)len;
+
+    if (st->memsize + len < 32u) {
+        memcpy(st->mem + st->memsize, p, len);
+        st->memsize += (uint32_t)len;
+        return;
+    }
+
+    if (st->memsize > 0u) {
+        size_t fill = 32u - st->memsize;
+        memcpy(st->mem + st->memsize, p, fill);
+        st->v1 = h64_round(st->v1, load_u64_le(st->mem + 0));
+        st->v2 = h64_round(st->v2, load_u64_le(st->mem + 8));
+        st->v3 = h64_round(st->v3, load_u64_le(st->mem + 16));
+        st->v4 = h64_round(st->v4, load_u64_le(st->mem + 24));
+        p += fill;
+        st->memsize = 0u;
+    }
+
+    if (p + 32 <= end) {
+        const uint8_t *limit = end - 32;
+        uint64_t v1 = st->v1;
+        uint64_t v2 = st->v2;
+        uint64_t v3 = st->v3;
+        uint64_t v4 = st->v4;
+        do {
+            v1 = h64_round(v1, load_u64_le(p + 0));
+            v2 = h64_round(v2, load_u64_le(p + 8));
+            v3 = h64_round(v3, load_u64_le(p + 16));
+            v4 = h64_round(v4, load_u64_le(p + 24));
+            p += 32;
+        } while (p <= limit);
+        st->v1 = v1;
+        st->v2 = v2;
+        st->v3 = v3;
+        st->v4 = v4;
+    }
+
+    if (p < end) {
+        size_t rem = (size_t)(end - p);
+        memcpy(st->mem, p, rem);
+        st->memsize = (uint32_t)rem;
+    }
 }
 
+static uint64_t ik2_hash64_digest(const ik2_hash64_state_t *st) {
+    uint64_t h;
+    if (st->total_len >= 32ULL) {
+        h = rotl64(st->v1, 1) + rotl64(st->v2, 7) + rotl64(st->v3, 12) + rotl64(st->v4, 18);
+        h = h64_merge_round(h, st->v1);
+        h = h64_merge_round(h, st->v2);
+        h = h64_merge_round(h, st->v3);
+        h = h64_merge_round(h, st->v4);
+    } else {
+        h = st->seed + IK2_H64_P5;
+    }
+    h += st->total_len;
+
+    const uint8_t *p   = st->mem;
+    const uint8_t *end = st->mem + st->memsize;
+    while (p + 8 <= end) {
+        uint64_t k1 = h64_round(0ULL, load_u64_le(p));
+        h ^= k1;
+        h = rotl64(h, 27) * IK2_H64_P1 + IK2_H64_P4;
+        p += 8;
+    }
+    if (p + 4 <= end) {
+        h ^= (uint64_t)load_u32_le(p) * IK2_H64_P1;
+        h = rotl64(h, 23) * IK2_H64_P2 + IK2_H64_P3;
+        p += 4;
+    }
+    while (p < end) {
+        h ^= (uint64_t)(*p) * IK2_H64_P5;
+        h = rotl64(h, 11) * IK2_H64_P1;
+        p++;
+    }
+    return h64_avalanche(h);
+}
+
+static uint64_t ik2_hash64_span(const void *data, size_t len, uint64_t seed) {
+    const uint8_t *p   = (const uint8_t *)data;
+    const uint8_t *end = p + len;
+    uint64_t h;
+
+    if (len >= 32u) {
+        const uint8_t *limit = end - 32;
+        uint64_t v1 = seed + IK2_H64_P1 + IK2_H64_P2;
+        uint64_t v2 = seed + IK2_H64_P2;
+        uint64_t v3 = seed;
+        uint64_t v4 = seed - IK2_H64_P1;
+        do {
+            v1 = h64_round(v1, load_u64_le(p + 0));
+            v2 = h64_round(v2, load_u64_le(p + 8));
+            v3 = h64_round(v3, load_u64_le(p + 16));
+            v4 = h64_round(v4, load_u64_le(p + 24));
+            p += 32;
+        } while (p <= limit);
+
+        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        h = h64_merge_round(h, v1);
+        h = h64_merge_round(h, v2);
+        h = h64_merge_round(h, v3);
+        h = h64_merge_round(h, v4);
+    } else {
+        h = seed + IK2_H64_P5;
+    }
+    h += (uint64_t)len;
+
+    while (p + 8 <= end) {
+        uint64_t k1 = h64_round(0ULL, load_u64_le(p));
+        h ^= k1;
+        h = rotl64(h, 27) * IK2_H64_P1 + IK2_H64_P4;
+        p += 8;
+    }
+    if (p + 4 <= end) {
+        h ^= (uint64_t)load_u32_le(p) * IK2_H64_P1;
+        h = rotl64(h, 23) * IK2_H64_P2 + IK2_H64_P3;
+        p += 4;
+    }
+    while (p < end) {
+        h ^= (uint64_t)(*p) * IK2_H64_P5;
+        h = rotl64(h, 11) * IK2_H64_P1;
+        p++;
+    }
+    return h64_avalanche(h);
+}
+
+/* Legacy v1 single-stream 64-bit checksum (FNV-1a/SplitMix64 word stream) */
+static uint64_t ik2_v1_checksum_span(const uint8_t *p, size_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL ^ (uint64_t)len;
+    size_t i = 0;
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t w = load_u64_le(p + i);
+        h ^= splitmix64_mix(w + (uint64_t)i);
+        h = rotl64(h, 29) * 0x100000001B3ULL;
+    }
+    for (; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001B3ULL;
+    }
+    return splitmix64_mix(h);
+}
+
+/* ============================================================================
+ * 2. Persistent 4-Worker Pthread Pool (Zero Per-Call Thread-Spawn Latency)
+ * ============================================================================ */
+
+typedef void (*ik2_pool_task_fn_t)(void *ctx, uint32_t task_idx);
+
+typedef struct {
+    pthread_mutex_t    dispatch_mu;
+    pthread_mutex_t    mu;
+    pthread_cond_t     work_cv;
+    pthread_cond_t     done_cv;
+    pthread_t          threads[IK2_PFX_NUM_WORKERS];
+    uint32_t           num_spawned;
+    pid_t              owner_pid;
+    bool               initialized;
+    bool               stop;
+
+    uint64_t           generation;
+    uint32_t           active_workers;
+    uint32_t           num_tasks;
+    atomic_uint        next_task;
+    ik2_pool_task_fn_t fn;
+    void              *ctx;
+} ik2_worker_pool_t;
+
+static ik2_worker_pool_t g_pool = {
+    .dispatch_mu = PTHREAD_MUTEX_INITIALIZER
+};
+static bool g_pool_atexit_registered = false;
+static bool g_pool_atfork_registered = false;
+
+static void pool_atfork_child_reset(void) {
+    g_pool.dispatch_mu    = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    g_pool.initialized    = false;
+    g_pool.stop           = false;
+    g_pool.num_spawned    = 0u;
+    g_pool.owner_pid      = (pid_t)0;
+    g_pool.active_workers = 0u;
+}
+
+static void *pool_worker_main(void *arg) {
+    (void)arg;
+    uint64_t seen_gen = 0ULL;
+
+    for (;;) {
+        pthread_mutex_lock(&g_pool.mu);
+        while (!g_pool.stop && g_pool.generation == seen_gen) {
+            pthread_cond_wait(&g_pool.work_cv, &g_pool.mu);
+        }
+        if (g_pool.stop) {
+            pthread_mutex_unlock(&g_pool.mu);
+            return NULL;
+        }
+        seen_gen = g_pool.generation;
+        ik2_pool_task_fn_t fn  = g_pool.fn;
+        void              *ctx = g_pool.ctx;
+        uint32_t           nt  = g_pool.num_tasks;
+        pthread_mutex_unlock(&g_pool.mu);
+
+        for (;;) {
+            uint32_t idx = atomic_fetch_add_explicit(&g_pool.next_task, 1u, memory_order_relaxed);
+            if (idx >= nt) break;
+            fn(ctx, idx);
+        }
+
+        pthread_mutex_lock(&g_pool.mu);
+        if (--g_pool.active_workers == 0u) {
+            pthread_cond_signal(&g_pool.done_cv);
+        }
+        pthread_mutex_unlock(&g_pool.mu);
+    }
+}
+
+void ik2_prefix_cache_shutdown_pool(void) {
+    pthread_mutex_lock(&g_pool.dispatch_mu);
+    if (!g_pool.initialized || g_pool.owner_pid != getpid()) {
+        g_pool.initialized = false;
+        g_pool.num_spawned = 0u;
+        g_pool.owner_pid   = (pid_t)0;
+        pthread_mutex_unlock(&g_pool.dispatch_mu);
+        return;
+    }
+    pthread_mutex_lock(&g_pool.mu);
+    g_pool.stop = true;
+    pthread_cond_broadcast(&g_pool.work_cv);
+    pthread_mutex_unlock(&g_pool.mu);
+
+    for (uint32_t i = 0; i < g_pool.num_spawned; ++i) {
+        (void)pthread_join(g_pool.threads[i], NULL);
+    }
+    g_pool.num_spawned = 0u;
+
+    pthread_cond_destroy(&g_pool.work_cv);
+    pthread_cond_destroy(&g_pool.done_cv);
+    pthread_mutex_destroy(&g_pool.mu);
+    g_pool.initialized = false;
+    g_pool.owner_pid   = (pid_t)0;
+    /* dispatch_mu is static PTHREAD_MUTEX_INITIALIZER and never destroyed (TSan & re-init safe) */
+    pthread_mutex_unlock(&g_pool.dispatch_mu);
+}
+
+static void pool_ensure_locked(void) {
+    pid_t self_pid = getpid();
+    if (g_pool.initialized && g_pool.owner_pid == self_pid) return;
+    g_pool.initialized = false;
+    pthread_mutex_init(&g_pool.mu, NULL);
+    pthread_cond_init(&g_pool.work_cv, NULL);
+    pthread_cond_init(&g_pool.done_cv, NULL);
+    g_pool.num_spawned    = 0u;
+    g_pool.stop           = false;
+    g_pool.generation     = 0ULL;
+    g_pool.active_workers = 0u;
+    g_pool.num_tasks      = 0u;
+    g_pool.fn             = NULL;
+    g_pool.ctx            = NULL;
+    atomic_init(&g_pool.next_task, 0u);
+
+    for (uint32_t i = 0; i < IK2_PFX_NUM_WORKERS; ++i) {
+        if (pthread_create(&g_pool.threads[g_pool.num_spawned], NULL, pool_worker_main, NULL) == 0) {
+            g_pool.num_spawned++;
+        }
+    }
+    g_pool.owner_pid   = self_pid;
+    g_pool.initialized = true;
+    if (!g_pool_atfork_registered) {
+        (void)pthread_atfork(NULL, NULL, pool_atfork_child_reset);
+        g_pool_atfork_registered = true;
+    }
+    if (!g_pool_atexit_registered) {
+        (void)atexit(ik2_prefix_cache_shutdown_pool);
+        g_pool_atexit_registered = true;
+    }
+}
+
+static void pool_run_tasks(uint32_t num_tasks, bool allow_parallel,
+                           ik2_pool_task_fn_t fn, void *ctx) {
+    if (num_tasks == 0u) return;
+    if (!allow_parallel || num_tasks == 1u) {
+        for (uint32_t i = 0; i < num_tasks; ++i) fn(ctx, i);
+        return;
+    }
+
+    pthread_mutex_lock(&g_pool.dispatch_mu);
+    pool_ensure_locked();
+
+    if (!g_pool.initialized || g_pool.stop || g_pool.num_spawned == 0u) {
+        pthread_mutex_unlock(&g_pool.dispatch_mu);
+        for (uint32_t i = 0; i < num_tasks; ++i) fn(ctx, i);
+        return;
+    }
+
+    pthread_mutex_lock(&g_pool.mu);
+    g_pool.fn             = fn;
+    g_pool.ctx            = ctx;
+    g_pool.num_tasks      = num_tasks;
+    g_pool.active_workers = g_pool.num_spawned;
+    atomic_store_explicit(&g_pool.next_task, 0u, memory_order_relaxed);
+    g_pool.generation++;
+    pthread_cond_broadcast(&g_pool.work_cv);
+
+    while (g_pool.active_workers > 0u) {
+        pthread_cond_wait(&g_pool.done_cv, &g_pool.mu);
+    }
+    pthread_mutex_unlock(&g_pool.mu);
+    pthread_mutex_unlock(&g_pool.dispatch_mu);
+}
+
+/* ============================================================================
+ * 3. Single-Pass 4-Lane Block-Merkle 128-Bit Hashing & Fast Fingerprinting
+ * ============================================================================ */
+
+static inline void merkle_init_root(uint64_t model_fingerprint,
+                                    uint64_t *hi_io,
+                                    uint64_t *lo_io) {
+    *hi_io = splitmix64_mix(model_fingerprint ^ 0x494B325046584849ULL);
+    *lo_io = splitmix64_mix(model_fingerprint ^ 0x494B325046584C4FULL);
+}
+
+static inline void merkle_step_block(uint64_t *chain_hi,
+                                     uint64_t *chain_lo,
+                                     const uint32_t *blk_tokens,
+                                     uint32_t blk_len,
+                                     uint32_t blk_idx) {
+    const uint8_t *p   = (const uint8_t *)blk_tokens;
+    size_t         len = (size_t)blk_len * sizeof(uint32_t);
+    const uint8_t *end = p + len;
+    uint64_t seed = 0xCBF29CE484222325ULL ^ ((uint64_t)blk_idx << 32) ^ (uint64_t)blk_len;
+    uint64_t h1, h2;
+
+    if (len >= 32u) {
+        const uint8_t *limit = end - 32;
+        uint64_t v1 = seed + IK2_H64_P1 + IK2_H64_P2;
+        uint64_t v2 = seed + IK2_H64_P2;
+        uint64_t v3 = seed;
+        uint64_t v4 = seed - IK2_H64_P1;
+        do {
+            v1 = h64_round(v1, load_u64_le(p + 0));
+            v2 = h64_round(v2, load_u64_le(p + 8));
+            v3 = h64_round(v3, load_u64_le(p + 16));
+            v4 = h64_round(v4, load_u64_le(p + 24));
+            p += 32;
+        } while (p <= limit);
+
+        h1 = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        h2 = (rotl64(v1, 19) ^ rotl64(v2, 29)) + (rotl64(v3, 41) ^ rotl64(v4, 53));
+        h1 ^= v1 * IK2_H64_P3 + v3 * IK2_H64_P4;
+        h2 ^= v2 * IK2_H64_P4 + v4 * IK2_H64_P3;
+    } else {
+        h1 = seed + IK2_H64_P5;
+        h2 = (seed ^ 0x84222325CBF29CE4ULL) + IK2_H64_P3;
+    }
+
+    h1 += (uint64_t)len;
+    h2 += (uint64_t)len * IK2_H64_P1;
+
+    while (p + 4 <= end) {
+        uint64_t t = (uint64_t)load_u32_le(p);
+        h1 ^= t * IK2_H64_P2;
+        h1 = rotl64(h1, 27) * IK2_H64_P1;
+        h2 ^= (t + IK2_H64_P5) * IK2_H64_P3;
+        h2 = rotl64(h2, 31) * IK2_H64_P4;
+        p += 4;
+    }
+
+    h1 = h64_avalanche(h1);
+    h2 = h64_avalanche(h2);
+
+    uint64_t nh = splitmix64_mix(*chain_hi ^ h1 ^ (*chain_lo >> 17));
+    uint64_t nl = splitmix64_mix(*chain_lo ^ h2 ^ (nh << 13));
+    *chain_hi = nh;
+    *chain_lo = nl;
+}
+
+void ik2_pfx_merkle128_v2(const uint32_t *tokens,
+                          uint32_t n_tokens,
+                          uint64_t model_fingerprint,
+                          uint64_t *hi_out,
+                          uint64_t *lo_out) {
+    uint64_t hi = 0ULL, lo = 0ULL;
+    merkle_init_root(model_fingerprint, &hi, &lo);
+
+    if (tokens != NULL && n_tokens > 0u) {
+        uint32_t pos     = 0u;
+        uint32_t blk_idx = 0u;
+        while (pos < n_tokens) {
+            uint32_t rem = n_tokens - pos;
+            uint32_t cnt = (rem < IK2_PFX_BLOCK_TOKENS) ? rem : IK2_PFX_BLOCK_TOKENS;
+            merkle_step_block(&hi, &lo, tokens + pos, cnt, blk_idx);
+            pos += cnt;
+            blk_idx++;
+        }
+    }
+
+    if (hi_out) *hi_out = hi;
+    if (lo_out) *lo_out = lo;
+}
+
+static void merkle_compute_chain(const uint32_t *tokens,
+                                 uint32_t n_tokens,
+                                 uint64_t model_fingerprint,
+                                 uint64_t *blk_hi_1idx,
+                                 uint64_t *blk_lo_1idx,
+                                 uint64_t *tip_hi_out,
+                                 uint64_t *tip_lo_out) {
+    uint64_t hi = 0ULL, lo = 0ULL;
+    merkle_init_root(model_fingerprint, &hi, &lo);
+
+    uint32_t full_blocks = n_tokens / IK2_PFX_BLOCK_TOKENS;
+    for (uint32_t b = 0; b < full_blocks; ++b) {
+        merkle_step_block(&hi, &lo, tokens + b * IK2_PFX_BLOCK_TOKENS, IK2_PFX_BLOCK_TOKENS, b);
+        if (blk_hi_1idx) blk_hi_1idx[b + 1u] = hi;
+        if (blk_lo_1idx) blk_lo_1idx[b + 1u] = lo;
+    }
+
+    uint32_t rem = n_tokens - full_blocks * IK2_PFX_BLOCK_TOKENS;
+    if (rem > 0u) {
+        merkle_step_block(&hi, &lo, tokens + full_blocks * IK2_PFX_BLOCK_TOKENS, rem, full_blocks);
+    }
+    if (tip_hi_out) *tip_hi_out = hi;
+    if (tip_lo_out) *tip_lo_out = lo;
+}
+
+static bool resolve_dflash_ring(const ik2_pfx_bind_t *bind,
+                                uint32_t *cap_out,
+                                uint32_t *planes_out,
+                                uint32_t *stride_slots_out,
+                                uint32_t *tok_bytes_out) {
+    if (!bind || !bind->dflash_kv || bind->dflash_kv_bytes == 0u || bind->dflash_kv_cap == 0u) {
+        return false;
+    }
+    uint32_t cap          = bind->dflash_kv_cap;
+    uint32_t planes       = bind->dflash_kv_planes ? bind->dflash_kv_planes : 10u;
+    uint32_t stride_slots = bind->dflash_kv_stride_slots ? bind->dflash_kv_stride_slots : cap;
+    if (stride_slots < cap || planes == 0u) return false;
+
+    uint32_t tok_bytes = bind->dflash_tok_bytes;
+    if (tok_bytes == 0u) {
+        size_t denom = (size_t)planes * (size_t)stride_slots;
+        if (denom == 0u || (bind->dflash_kv_bytes % denom) != 0u) return false;
+        size_t tb = bind->dflash_kv_bytes / denom;
+        if (tb == 0u || tb > (size_t)UINT32_MAX) return false;
+        tok_bytes = (uint32_t)tb;
+    }
+
+    size_t used = (size_t)planes * (size_t)stride_slots * (size_t)tok_bytes;
+    if (used == 0u || used > bind->dflash_kv_bytes) return false;
+
+    *cap_out          = cap;
+    *planes_out       = planes;
+    *stride_slots_out = stride_slots;
+    *tok_bytes_out    = tok_bytes;
+    return true;
+}
+
+static uint64_t compute_layout_fingerprint(const ik2_pfx_bind_t *bind) {
+    uint64_t buf[IK2_NUM_VIRT_LAYERS + 3u];
+    size_t n = 0u;
+    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        buf[n++] = ((uint64_t)bind->vl[vl].kv_cap << 1) |
+                   (bind->vl[vl].is_full_attn ? 1ULL : 0ULL);
+    }
+    buf[n++] = (uint64_t)bind->dflash_kv_bytes ^ ((uint64_t)bind->loop_passes * 0x517CC1B727220A95ULL);
+
+    uint32_t df_cap = 0, df_pl = 0, df_str = 0, df_tb = 0;
+    if (resolve_dflash_ring(bind, &df_cap, &df_pl, &df_str, &df_tb)) {
+        buf[n++] = ((uint64_t)df_cap << 32) | (uint64_t)df_pl;
+        buf[n++] = ((uint64_t)df_str << 32) | (uint64_t)df_tb;
+    }
+    return ik2_hash64_span(buf, n * sizeof(uint64_t), 0x494B324C41594F55ULL);
+}
+
+static uint64_t compute_bind_ptr_fingerprint(const ik2_pfx_bind_t *bind) {
+    uintptr_t ptrs[IK2_NUM_VIRT_LAYERS * 7u + 1u];
+    size_t n = 0u;
+    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        ptrs[n++] = (uintptr_t)bind->vl[vl].k_cache;
+        ptrs[n++] = (uintptr_t)bind->vl[vl].v_cache;
+        ptrs[n++] = (uintptr_t)bind->vl[vl].kv_scale;
+        ptrs[n++] = (uintptr_t)bind->vl[vl].attn_sconv;
+        ptrs[n++] = (uintptr_t)bind->vl[vl].mlp_sconv;
+        ptrs[n++] = (uintptr_t)bind->vl[vl].k_sconv;
+        ptrs[n++] = (uintptr_t)bind->vl[vl].v_sconv;
+    }
+    ptrs[n++] = (uintptr_t)bind->dflash_kv;
+    return ik2_hash64_span(ptrs, n * sizeof(uintptr_t), 0x494B325054524650ULL);
+}
+
+uint64_t ik2_prefix_bind_fingerprint(const ik2_pfx_bind_t *bind) {
+    if (!bind) return 0ULL;
+    return splitmix64_mix(bind->model_fingerprint ^ compute_layout_fingerprint(bind));
+}
+
+static int validate_bind(const ik2_pfx_bind_t *bind, uint32_t n_tokens_for_bounds) {
+    if (!bind) return -EINVAL;
+    if (bind->dflash_kv_bytes > 0u && bind->dflash_kv == NULL) return -EINVAL;
+
+    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
+        if (!vb->k_cache || !vb->v_cache || !vb->kv_scale ||
+            !vb->attn_sconv || !vb->mlp_sconv || !vb->k_sconv || !vb->v_sconv) {
+            return -EINVAL;
+        }
+        if (vb->kv_cap == 0u) return -EINVAL;
+        if (vb->is_full_attn && n_tokens_for_bounds > vb->kv_cap) return -EINVAL;
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 4. Segment Layout Planners & 32-Slot-Aligned Bucket Span Geometry
+ * ============================================================================ */
+
+typedef struct {
+    uint8_t *ptr;
+    size_t   file_off;
+    size_t   len;
+} ik2_pfx_seg_t;
+
+typedef struct {
+    ik2_pfx_seg_t segs[IK2_PFX_MAX_SEGS];
+    size_t        n_segs;
+    size_t        hot_sconv_bytes;
+    size_t        hot_delta_bytes;
+    size_t        payload_bytes;
+    size_t        swa_layer_off[IK2_NUM_VIRT_LAYERS];
+    uint32_t      swa_layer_live[IK2_NUM_VIRT_LAYERS];
+    size_t        dflash_off;
+    bool          has_dflash_ring;
+    uint32_t      df_cap;
+    uint32_t      df_planes;
+    uint32_t      df_stride_slots;
+    uint32_t      df_tok_bytes;
+} ik2_pfx_plan_t;
+
+/*
+ * Align bucket slot span to 32 tokens whenever 32-aligned buckets fit inside
+ * `num_buckets`, eliminating cross-bucket straddling on 64-token block rewinds!
+ */
+static inline uint32_t bucket_slot_span(uint32_t total_slots, uint32_t num_buckets) {
+    if (total_slots == 0u) return 1u;
+    uint32_t raw = (total_slots + num_buckets - 1u) / num_buckets;
+    uint32_t aligned32 = (raw + 31u) & ~31u;
+    if (aligned32 > 0u && (uint64_t)aligned32 * (uint64_t)num_buckets >= (uint64_t)total_slots) {
+        return aligned32;
+    }
+    return raw ? raw : 1u;
+}
+
+static inline void plan_append_seg(ik2_pfx_plan_t *plan, void *ptr, size_t len) {
+    if (len == 0u) return;
+    uint8_t *p   = (uint8_t *)ptr;
+    size_t   off = plan->payload_bytes;
+
+    if (plan->n_segs > 0u) {
+        ik2_pfx_seg_t *prev = &plan->segs[plan->n_segs - 1u];
+        if (prev->ptr + prev->len == p && prev->file_off + prev->len == off) {
+            prev->len += len;
+            plan->payload_bytes += len;
+            return;
+        }
+    }
+
+    ik2_pfx_seg_t *s = &plan->segs[plan->n_segs++];
+    s->ptr      = p;
+    s->file_off = off;
+    s->len      = len;
+    plan->payload_bytes += len;
+}
+
+static void plan_append_layer_kv(ik2_pfx_plan_t *plan,
+                                 const ik2_pfx_vlayer_bind_t *vb,
+                                 uint32_t live) {
+    const size_t k_head_stride = (size_t)vb->kv_cap * (size_t)IK2_HEAD_DIM;
+    const size_t s_head_stride = (size_t)vb->kv_cap * 2u * sizeof(float);
+    const size_t k_live_bytes  = (size_t)live * (size_t)IK2_HEAD_DIM;
+    const size_t s_live_bytes  = (size_t)live * 2u * sizeof(float);
+
+    if (live == vb->kv_cap) {
+        plan_append_seg(plan, vb->k_cache,  (size_t)IK2_KV_HEADS * k_live_bytes);
+        plan_append_seg(plan, vb->v_cache,  (size_t)IK2_KV_HEADS * k_live_bytes);
+        plan_append_seg(plan, vb->kv_scale, (size_t)IK2_KV_HEADS * s_live_bytes);
+    } else {
+        for (uint32_t h = 0; h < IK2_KV_HEADS; ++h) {
+            plan_append_seg(plan, (uint8_t *)vb->k_cache + (size_t)h * k_head_stride, k_live_bytes);
+        }
+        for (uint32_t h = 0; h < IK2_KV_HEADS; ++h) {
+            plan_append_seg(plan, (uint8_t *)vb->v_cache + (size_t)h * k_head_stride, k_live_bytes);
+        }
+        for (uint32_t h = 0; h < IK2_KV_HEADS; ++h) {
+            plan_append_seg(plan, (uint8_t *)vb->kv_scale + (size_t)h * s_head_stride, s_live_bytes);
+        }
+    }
+}
+
+static void build_plan_v2(ik2_pfx_plan_t *plan,
+                          const ik2_pfx_bind_t *bind,
+                          uint32_t n_tokens) {
+    memset(plan, 0, sizeof(*plan));
+    const size_t h_sconv_bytes = 3u * (size_t)IK2_HIDDEN_DIM * sizeof(float);
+    const size_t k_sconv_bytes = 3u * (size_t)(IK2_KV_HEADS * IK2_HEAD_DIM) * sizeof(float);
+
+    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
+        plan_append_seg(plan, vb->attn_sconv, h_sconv_bytes);
+        plan_append_seg(plan, vb->mlp_sconv,  h_sconv_bytes);
+        plan_append_seg(plan, vb->k_sconv,    k_sconv_bytes);
+        plan_append_seg(plan, vb->v_sconv,    k_sconv_bytes);
+    }
+    plan->hot_sconv_bytes = plan->payload_bytes;
+
+    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
+        if (vb->is_full_attn) continue;
+        uint32_t live = (n_tokens < vb->kv_cap) ? n_tokens : vb->kv_cap;
+        plan->swa_layer_off[vl]  = plan->payload_bytes;
+        plan->swa_layer_live[vl] = live;
+        plan_append_layer_kv(plan, vb, live);
+    }
+
+    plan->dflash_off = plan->payload_bytes;
+    if (bind->dflash_kv != NULL && bind->dflash_kv_bytes > 0u) {
+        plan_append_seg(plan, bind->dflash_kv, bind->dflash_kv_bytes);
+        plan->has_dflash_ring = resolve_dflash_ring(bind,
+                                                    &plan->df_cap,
+                                                    &plan->df_planes,
+                                                    &plan->df_stride_slots,
+                                                    &plan->df_tok_bytes);
+    }
+    plan->hot_delta_bytes = plan->payload_bytes;
+
+    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
+        if (!vb->is_full_attn) continue;
+        plan_append_layer_kv(plan, vb, n_tokens);
+    }
+}
+
+static void build_plan_v1(ik2_pfx_plan_t *plan,
+                          const ik2_pfx_bind_t *bind,
+                          uint32_t n_tokens) {
+    memset(plan, 0, sizeof(*plan));
+    const size_t h_sconv_bytes = 3u * (size_t)IK2_HIDDEN_DIM * sizeof(float);
+    const size_t k_sconv_bytes = 3u * (size_t)(IK2_KV_HEADS * IK2_HEAD_DIM) * sizeof(float);
+
+    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
+        uint32_t live = vb->is_full_attn ? n_tokens : ((n_tokens < vb->kv_cap) ? n_tokens : vb->kv_cap);
+        plan_append_layer_kv(plan, vb, live);
+        plan_append_seg(plan, vb->attn_sconv, h_sconv_bytes);
+        plan_append_seg(plan, vb->mlp_sconv,  h_sconv_bytes);
+        plan_append_seg(plan, vb->k_sconv,    k_sconv_bytes);
+        plan_append_seg(plan, vb->v_sconv,    k_sconv_bytes);
+    }
+    if (bind->dflash_kv != NULL && bind->dflash_kv_bytes > 0u) {
+        plan_append_seg(plan, bind->dflash_kv, bind->dflash_kv_bytes);
+    }
+}
+
+static size_t find_first_seg(const ik2_pfx_plan_t *plan, size_t byte_off) {
+    size_t lo = 0u, hi = plan->n_segs;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        if (plan->segs[mid].file_off + plan->segs[mid].len <= byte_off) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/* ============================================================================
+ * 5. Header Integrity, Parallel Stripe & Bucket Hashing, and Parallel Copy
+ * ============================================================================ */
+
+static uint64_t compute_header_mac_v2(const ik2_pfx_hdr_v2_t *hdr) {
+    return ik2_hash64_span(hdr, offsetof(ik2_pfx_hdr_v2_t, header_mac), IK2_SEED_HDR_MAC);
+}
+
+static uint64_t fold_stripe_root(const uint64_t stripe_hashes[IK2_PFX_NUM_STRIPES],
+                                 uint64_t payload_bytes) {
+    return ik2_hash64_span(stripe_hashes, IK2_PFX_NUM_STRIPES * sizeof(uint64_t),
+                           IK2_SEED_ROOT_FOLD ^ payload_bytes);
+}
+
+static inline void stripe_bounds(size_t total_bytes, uint32_t stripe_idx,
+                                 uint32_t num_stripes, size_t *b_out, size_t *e_out) {
+    size_t q = total_bytes / (size_t)num_stripes;
+    size_t r = total_bytes % (size_t)num_stripes;
+    *b_out = q * (size_t)stripe_idx + (r * (size_t)stripe_idx) / (size_t)num_stripes;
+    *e_out = q * (size_t)(stripe_idx + 1u) + (r * (size_t)(stripe_idx + 1u)) / (size_t)num_stripes;
+}
+
+static uint64_t hash_plan_range_src(const ik2_pfx_plan_t *plan,
+                                    size_t range_begin,
+                                    size_t range_end,
+                                    uint64_t seed) {
+    ik2_hash64_state_t st;
+    ik2_hash64_init(&st, seed);
+    if (range_begin >= range_end) return ik2_hash64_digest(&st);
+
+    size_t idx = find_first_seg(plan, range_begin);
+    size_t cur = range_begin;
+    while (cur < range_end && idx < plan->n_segs) {
+        const ik2_pfx_seg_t *seg = &plan->segs[idx];
+        size_t seg_off = cur - seg->file_off;
+        size_t avail   = seg->len - seg_off;
+        size_t take    = (range_end - cur < avail) ? (range_end - cur) : avail;
+        ik2_hash64_update(&st, seg->ptr + seg_off, take);
+        cur += take;
+        idx++;
+    }
+    return ik2_hash64_digest(&st);
+}
+
+static uint64_t compute_swa_bucket_hash(const ik2_pfx_plan_t *plan,
+                                        const ik2_pfx_bind_t *bind,
+                                        const uint8_t *mmap_payload,
+                                        uint32_t b,
+                                        size_t *bytes_hashed_out) {
+    ik2_hash64_state_t st;
+    ik2_hash64_init(&st, IK2_SEED_SWA_BKT ^ ((uint64_t)b * 0x9E3779B97F4A7C15ULL));
+    size_t total = 0u;
+
+    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
+        if (vb->is_full_attn) continue;
+
+        uint32_t live = plan->swa_layer_live[vl];
+        if (live == 0u) continue;
+        uint32_t span = bucket_slot_span(live, IK2_PFX_SWA_BUCKETS);
+        uint32_t s_lo = b * span;
+        if (s_lo >= live) continue;
+        uint32_t s_hi = s_lo + span;
+        if (s_hi > live) s_hi = live;
+        size_t cnt = (size_t)(s_hi - s_lo);
+
+        size_t k_bytes = cnt * (size_t)IK2_HEAD_DIM;
+        size_t s_bytes = cnt * 2u * sizeof(float);
+
+        if (mmap_payload != NULL) {
+            size_t base_k = plan->swa_layer_off[vl];
+            size_t base_v = base_k + (size_t)IK2_KV_HEADS * (size_t)live * (size_t)IK2_HEAD_DIM;
+            size_t base_s = base_v + (size_t)IK2_KV_HEADS * (size_t)live * (size_t)IK2_HEAD_DIM;
+            for (uint32_t h = 0; h < IK2_KV_HEADS; ++h) {
+                size_t ko = base_k + ((size_t)h * (size_t)live + (size_t)s_lo) * (size_t)IK2_HEAD_DIM;
+                size_t vo = base_v + ((size_t)h * (size_t)live + (size_t)s_lo) * (size_t)IK2_HEAD_DIM;
+                size_t so = base_s + ((size_t)h * (size_t)live + (size_t)s_lo) * 2u * sizeof(float);
+                ik2_hash64_update(&st, mmap_payload + ko, k_bytes);
+                ik2_hash64_update(&st, mmap_payload + vo, k_bytes);
+                ik2_hash64_update(&st, mmap_payload + so, s_bytes);
+            }
+        } else {
+            for (uint32_t h = 0; h < IK2_KV_HEADS; ++h) {
+                const uint8_t *kp = (uint8_t *)vb->k_cache + ((size_t)h * (size_t)vb->kv_cap + (size_t)s_lo) * (size_t)IK2_HEAD_DIM;
+                const uint8_t *vp = (uint8_t *)vb->v_cache + ((size_t)h * (size_t)vb->kv_cap + (size_t)s_lo) * (size_t)IK2_HEAD_DIM;
+                const uint8_t *sp = (const uint8_t *)vb->kv_scale +
+                                    ((size_t)h * (size_t)vb->kv_cap + (size_t)s_lo) * 2u * sizeof(float);
+                ik2_hash64_update(&st, kp, k_bytes);
+                ik2_hash64_update(&st, vp, k_bytes);
+                ik2_hash64_update(&st, sp, s_bytes);
+            }
+        }
+        total += (size_t)IK2_KV_HEADS * (2u * k_bytes + s_bytes);
+    }
+
+    if (bytes_hashed_out) *bytes_hashed_out = total;
+    return ik2_hash64_digest(&st);
+}
+
+static uint64_t compute_dflash_bucket_hash(const ik2_pfx_plan_t *plan,
+                                           const ik2_pfx_bind_t *bind,
+                                           const uint8_t *mmap_payload,
+                                           uint32_t b,
+                                           size_t *bytes_hashed_out) {
+    ik2_hash64_state_t st;
+    ik2_hash64_init(&st, IK2_SEED_DFLASH_BKT ^ ((uint64_t)b * 0x94D049BB133111EBULL));
+    size_t total = 0u;
+
+    if (bind->dflash_kv == NULL || bind->dflash_kv_bytes == 0u) {
+        if (bytes_hashed_out) *bytes_hashed_out = 0u;
+        return ik2_hash64_digest(&st);
+    }
+
+    const uint8_t *base = (mmap_payload != NULL)
+                              ? (mmap_payload + plan->dflash_off)
+                              : (const uint8_t *)bind->dflash_kv;
+
+    if (plan->has_dflash_ring) {
+        uint32_t span = bucket_slot_span(plan->df_cap, IK2_PFX_DFLASH_BUCKETS);
+        uint32_t s_lo = b * span;
+        if (s_lo < plan->df_cap) {
+            uint32_t s_hi = s_lo + span;
+            if (s_hi > plan->df_cap) s_hi = plan->df_cap;
+            size_t slice_bytes  = (size_t)(s_hi - s_lo) * (size_t)plan->df_tok_bytes;
+            size_t plane_stride = (size_t)plan->df_stride_slots * (size_t)plan->df_tok_bytes;
+            for (uint32_t p = 0; p < plan->df_planes; ++p) {
+                const uint8_t *src = base + (size_t)p * plane_stride + (size_t)s_lo * (size_t)plan->df_tok_bytes;
+                ik2_hash64_update(&st, src, slice_bytes);
+                total += slice_bytes;
+            }
+        }
+    } else {
+        size_t sb = 0u, se = 0u;
+        stripe_bounds(bind->dflash_kv_bytes, b, IK2_PFX_DFLASH_BUCKETS, &sb, &se);
+        if (se > sb) {
+            ik2_hash64_update(&st, base + sb, se - sb);
+            total += (se - sb);
+        }
+    }
+
+    if (bytes_hashed_out) *bytes_hashed_out = total;
+    return ik2_hash64_digest(&st);
+}
+
+static uint64_t compute_dflash_pad_hash(const ik2_pfx_plan_t *plan,
+                                        const ik2_pfx_bind_t *bind,
+                                        const uint8_t *mmap_payload,
+                                        size_t *bytes_hashed_out) {
+    ik2_hash64_state_t st;
+    ik2_hash64_init(&st, IK2_SEED_DFLASH_PAD);
+    size_t total = 0u;
+
+    if (bind->dflash_kv != NULL && bind->dflash_kv_bytes > 0u && plan->has_dflash_ring) {
+        const uint8_t *base = (mmap_payload != NULL)
+                                  ? (mmap_payload + plan->dflash_off)
+                                  : (const uint8_t *)bind->dflash_kv;
+        if (plan->df_stride_slots > plan->df_cap) {
+            size_t pad_b        = (size_t)(plan->df_stride_slots - plan->df_cap) * (size_t)plan->df_tok_bytes;
+            size_t plane_stride = (size_t)plan->df_stride_slots * (size_t)plan->df_tok_bytes;
+            for (uint32_t p = 0; p < plan->df_planes; ++p) {
+                const uint8_t *src = base + (size_t)p * plane_stride + (size_t)plan->df_cap * (size_t)plan->df_tok_bytes;
+                ik2_hash64_update(&st, src, pad_b);
+                total += pad_b;
+            }
+        }
+        size_t ring_used = (size_t)plan->df_planes * (size_t)plan->df_stride_slots * (size_t)plan->df_tok_bytes;
+        if (ring_used < bind->dflash_kv_bytes) {
+            size_t tail = bind->dflash_kv_bytes - ring_used;
+            ik2_hash64_update(&st, base + ring_used, tail);
+            total += tail;
+        }
+    }
+
+    if (bytes_hashed_out) *bytes_hashed_out = total;
+    return ik2_hash64_digest(&st);
+}
+
+typedef struct {
+    const ik2_pfx_plan_t *plan;
+    const ik2_pfx_bind_t *bind;
+    ik2_pfx_hdr_v2_t     *hdr;
+} ik2_save_hash_ctx_t;
+
+static void save_hash_worker(void *vctx, uint32_t task_idx) {
+    ik2_save_hash_ctx_t *ctx = (ik2_save_hash_ctx_t *)vctx;
+    const uint32_t b_sconv = IK2_PFX_NUM_STRIPES;
+    const uint32_t b_swa   = b_sconv + 1u;
+    const uint32_t b_df    = b_swa + IK2_PFX_SWA_BUCKETS;
+    const uint32_t b_dfpad = b_df + IK2_PFX_DFLASH_BUCKETS;
+
+    if (task_idx < b_sconv) {
+        size_t sb = 0u, se = 0u;
+        stripe_bounds(ctx->plan->payload_bytes, task_idx, IK2_PFX_NUM_STRIPES, &sb, &se);
+        uint64_t seed = IK2_SEED_STRIPE ^ ((uint64_t)task_idx * 0x9E3779B97F4A7C15ULL);
+        ctx->hdr->stripe_hashes[task_idx] = hash_plan_range_src(ctx->plan, sb, se, seed);
+    } else if (task_idx == b_sconv) {
+        ctx->hdr->hot_sconv_hash = hash_plan_range_src(ctx->plan, 0u, ctx->plan->hot_sconv_bytes, IK2_SEED_SCONV);
+    } else if (task_idx < b_df) {
+        uint32_t b = task_idx - b_swa;
+        ctx->hdr->swa_bucket_hashes[b] = compute_swa_bucket_hash(ctx->plan, ctx->bind, NULL, b, NULL);
+    } else if (task_idx < b_dfpad) {
+        uint32_t b = task_idx - b_df;
+        ctx->hdr->dflash_bucket_hashes[b] = compute_dflash_bucket_hash(ctx->plan, ctx->bind, NULL, b, NULL);
+    } else {
+        ctx->hdr->dflash_pad_hash = compute_dflash_pad_hash(ctx->plan, ctx->bind, NULL, NULL);
+    }
+}
+
+typedef struct {
+    const uint8_t          *payload_base;
+    size_t                  payload_bytes;
+    const ik2_pfx_hdr_v2_t *hdr;
+    atomic_int              any_bad;
+} ik2_verify_stripes_ctx_t;
+
+static void verify_stripe_worker(void *vctx, uint32_t stripe_idx) {
+    ik2_verify_stripes_ctx_t *ctx = (ik2_verify_stripes_ctx_t *)vctx;
+    if (atomic_load_explicit(&ctx->any_bad, memory_order_relaxed) != 0) return;
+
+    size_t sb = 0u, se = 0u;
+    stripe_bounds(ctx->payload_bytes, stripe_idx, IK2_PFX_NUM_STRIPES, &sb, &se);
+    uint64_t seed = IK2_SEED_STRIPE ^ ((uint64_t)stripe_idx * 0x9E3779B97F4A7C15ULL);
+    uint64_t got  = ik2_hash64_span(ctx->payload_base + sb, se - sb, seed);
+    if (got != ctx->hdr->stripe_hashes[stripe_idx]) {
+        atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+    }
+}
+
+typedef struct {
+    const ik2_pfx_plan_t *plan;
+    const uint8_t        *payload_base;
+    uint32_t              num_chunks;
+} ik2_scatter_copy_ctx_t;
+
+static void scatter_copy_worker(void *vctx, uint32_t chunk_idx) {
+    const ik2_scatter_copy_ctx_t *ctx = (const ik2_scatter_copy_ctx_t *)vctx;
+    size_t cb = 0u, ce = 0u;
+    stripe_bounds(ctx->plan->payload_bytes, chunk_idx, ctx->num_chunks, &cb, &ce);
+    if (cb >= ce) return;
+
+    size_t idx = find_first_seg(ctx->plan, cb);
+    size_t cur = cb;
+    while (cur < ce && idx < ctx->plan->n_segs) {
+        const ik2_pfx_seg_t *seg = &ctx->plan->segs[idx];
+        size_t seg_off = cur - seg->file_off;
+        size_t avail   = seg->len - seg_off;
+        size_t take    = (ce - cur < avail) ? (ce - cur) : avail;
+        memcpy(seg->ptr + seg_off, ctx->payload_base + cur, take);
+        cur += take;
+        idx++;
+    }
+}
+
+typedef struct {
+    const ik2_pfx_plan_t *plan;
+    int                   fd;
+    size_t                hdr_bytes;
+    uint32_t              num_chunks;
+    atomic_int            any_bad;
+} ik2_pread_scatter_ctx_t;
+
+static void pread_scatter_copy_worker(void *vctx, uint32_t chunk_idx) {
+    ik2_pread_scatter_ctx_t *ctx = (ik2_pread_scatter_ctx_t *)vctx;
+    if (atomic_load_explicit(&ctx->any_bad, memory_order_relaxed) != 0) return;
+    size_t cb = 0u, ce = 0u;
+    stripe_bounds(ctx->plan->payload_bytes, chunk_idx, ctx->num_chunks, &cb, &ce);
+    if (cb >= ce) return;
+
+    size_t idx = find_first_seg(ctx->plan, cb);
+    size_t cur = cb;
+    while (cur < ce && idx < ctx->plan->n_segs) {
+        const ik2_pfx_seg_t *seg = &ctx->plan->segs[idx];
+        size_t seg_off = cur - seg->file_off;
+        size_t avail   = seg->len - seg_off;
+        size_t take    = (ce - cur < avail) ? (ce - cur) : avail;
+        uint8_t *dst   = seg->ptr + seg_off;
+        size_t done    = 0u;
+        while (done < take) {
+            ssize_t nr = pread(ctx->fd, dst + done, take - done, (off_t)(ctx->hdr_bytes + cur + done));
+            if (nr < 0) {
+                if (errno == EINTR) continue;
+                atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+                return;
+            }
+            if (nr == 0) {
+                atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+                return;
+            }
+            done += (size_t)nr;
+        }
+        cur += take;
+        idx++;
+    }
+}
+
+/* ============================================================================
+ * 6. Atomic File Save (IK2PFX02) with Self-Healing Overwrite
+ * ============================================================================ */
+
+static void format_snapshot_path(char *out, size_t cap,
+                                 const char *cache_dir,
+                                 uint32_t n_tokens,
+                                 uint64_t hi, uint64_t lo) {
+    (void)snprintf(out, cap, "%s/ik2pfx_%u_%016" PRIx64 "%016" PRIx64 ".bin",
+                   cache_dir, n_tokens, hi, lo);
+}
+
+static int writev_all(int fd, struct iovec *iov, size_t n_iov) {
+    size_t idx = 0u;
+    while (idx < n_iov) {
+        size_t batch = n_iov - idx;
+        if (batch > IK2_PFX_IOV_CHUNK) batch = IK2_PFX_IOV_CHUNK;
+
+        ssize_t nw = writev(fd, iov + idx, (int)batch);
+        if (nw < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (nw == 0) return -EIO;
+
+        size_t rem = (size_t)nw;
+        while (rem > 0u && idx < n_iov) {
+            if (rem >= iov[idx].iov_len) {
+                rem -= iov[idx].iov_len;
+                idx++;
+            } else {
+                iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + rem;
+                iov[idx].iov_len -= rem;
+                rem = 0u;
+            }
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    int        fd;
+    uint8_t   *dst;
+    size_t     total_sz;
+    uint32_t   num_chunks;
+    atomic_int any_bad;
+} ik2_pread_blob_ctx_t;
+
+static void pread_blob_worker(void *arg, uint32_t idx) {
+    ik2_pread_blob_ctx_t *ctx = (ik2_pread_blob_ctx_t *)arg;
+    if (atomic_load_explicit(&ctx->any_bad, memory_order_relaxed) != 0) return;
+    size_t b = 0u, e = 0u;
+    stripe_bounds(ctx->total_sz, idx, ctx->num_chunks, &b, &e);
+    size_t cur = b;
+    while (cur < e) {
+        size_t want = e - cur;
+        if (want > (16ull * 1024ull * 1024ull)) want = (16ull * 1024ull * 1024ull);
+        ssize_t nr = pread(ctx->fd, ctx->dst + cur, want, (off_t)cur);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+            return;
+        }
+        if (nr == 0) {
+            atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+            return;
+        }
+        cur += (size_t)nr;
+    }
+}
+
+/* Reads entire snapshot into SIGBUS-immune MAP_ANONYMOUS pages via 4-thread parallel pread() */
+static void *map_snapshot_anonymous_pread(int fd, size_t map_sz) {
+    void *anon = malloc(map_sz > 0u ? map_sz : 1u);
+    if (!anon) return NULL;
+    bool use_par = (map_sz >= IK2_PFX_PARALLEL_MIN_BYTES);
+    uint32_t chunks = use_par ? IK2_PFX_NUM_STRIPES : 1u;
+    ik2_pread_blob_ctx_t pctx = {
+        .fd         = fd,
+        .dst        = (uint8_t *)anon,
+        .total_sz   = map_sz,
+        .num_chunks = chunks
+    };
+    atomic_init(&pctx.any_bad, 0);
+    pool_run_tasks(chunks, use_par, pread_blob_worker, &pctx);
+    if (atomic_load_explicit(&pctx.any_bad, memory_order_relaxed) != 0) {
+        free(anon);
+        return NULL;
+    }
+    return anon;
+}
+
+typedef struct {
+    int                     fd;
+    size_t                  payload_bytes;
+    const ik2_pfx_hdr_v2_t *hdr;
+    atomic_int              any_bad;
+} ik2_pread_verify_ctx_t;
+
+static void pread_verify_stripe_worker(void *arg, uint32_t s) {
+    ik2_pread_verify_ctx_t *ctx = (ik2_pread_verify_ctx_t *)arg;
+    if (atomic_load_explicit(&ctx->any_bad, memory_order_relaxed) != 0) return;
+    size_t b = 0u, e = 0u;
+    stripe_bounds(ctx->payload_bytes, s, IK2_PFX_NUM_STRIPES, &b, &e);
+    ik2_hash64_state_t st;
+    ik2_hash64_init(&st, IK2_SEED_STRIPE ^ ((uint64_t)s * 0x9E3779B97F4A7C15ULL));
+    uint8_t buf[65536];
+    size_t cur = b;
+    while (cur < e) {
+        size_t want = (e - cur < sizeof(buf)) ? (e - cur) : sizeof(buf);
+        ssize_t nr = pread(ctx->fd, buf, want, (off_t)(sizeof(ik2_pfx_hdr_v2_t) + cur));
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+            return;
+        }
+        if ((size_t)nr == 0u) {
+            atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+            return;
+        }
+        ik2_hash64_update(&st, buf, (size_t)nr);
+        cur += (size_t)nr;
+    }
+    if (ik2_hash64_digest(&st) != ctx->hdr->stripe_hashes[s]) {
+        atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+    }
+}
+
+static bool valid_dflash_ctx_v2(const ik2_pfx_hdr_v2_t *hdr) {
+    if (hdr->dflash_ctx_len > hdr->n_tokens) return false;
+    if ((hdr->flags & IK2_PFX_FLAG_HAS_DFLASH) == 0u && hdr->dflash_ctx_len != 0u) return false;
+    if (hdr->dflash_kv_cap > 0u && hdr->dflash_ctx_len > hdr->dflash_kv_cap) return false;
+    return true;
+}
+
+static bool existing_v2_snapshot_valid_header(const char *path,
+                                              uint32_t n_tokens,
+                                              uint64_t hi,
+                                              uint64_t lo,
+                                              uint64_t model_fp,
+                                              uint64_t layout_fp,
+                                              size_t want_payload) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0 ||
+        (size_t)st.st_size != sizeof(ik2_pfx_hdr_v2_t) + want_payload) {
+        close(fd);
+        (void)unlink(path);
+        return false;
+    }
+
+    ik2_pfx_hdr_v2_t hdr;
+    ssize_t nr = pread(fd, &hdr, sizeof(hdr), 0);
+    if (nr != (ssize_t)sizeof(hdr) ||
+        memcmp(hdr.magic, IK2_PFX_MAGIC_V2, 8) != 0 ||
+        hdr.version != IK2_PFX_VERSION || hdr.num_virt_layers != IK2_NUM_VIRT_LAYERS ||
+        hdr.num_stripes != IK2_PFX_NUM_STRIPES || hdr.n_tokens != n_tokens ||
+        hdr.merkle_hi != hi || hdr.merkle_lo != lo ||
+        hdr.model_fingerprint != model_fp || hdr.layout_fingerprint != layout_fp ||
+        hdr.payload_bytes != (uint64_t)want_payload ||
+        !valid_dflash_ctx_v2(&hdr) ||
+        hdr.header_mac != compute_header_mac_v2(&hdr) ||
+        hdr.payload_checksum != fold_stripe_root(hdr.stripe_hashes, hdr.payload_bytes)) {
+        close(fd);
+        (void)unlink(path);
+        return false;
+    }
+
+    /* Full 8-stripe payload integrity check via SIGBUS-proof parallel pread() so save self-heals bit-rot! */
+    ik2_pread_verify_ctx_t pv = {
+        .fd            = fd,
+        .payload_bytes = want_payload,
+        .hdr           = &hdr
+    };
+    atomic_init(&pv.any_bad, 0);
+    pool_run_tasks(IK2_PFX_NUM_STRIPES, (want_payload >= IK2_PFX_PARALLEL_MIN_BYTES),
+                   pread_verify_stripe_worker, &pv);
+    close(fd);
+    if (atomic_load_explicit(&pv.any_bad, memory_order_relaxed) != 0) {
+        (void)unlink(path);
+        return false;
+    }
+    return true;
+}
+
+int ik2_pfx_cache_save_v2(const char *cache_dir,
+                          const uint32_t *tokens,
+                          uint32_t n_tokens,
+                          const ik2_pfx_bind_t *bind) {
+    if (!cache_dir || !cache_dir[0] || !tokens || n_tokens == 0u) return -EINVAL;
+    int vr = validate_bind(bind, n_tokens);
+    if (vr != 0) return vr;
+
+    if (mkdir(cache_dir, 0755) != 0 && errno != EEXIST) {
+        return -errno;
+    }
+
+    ik2_pfx_plan_t *plan = (ik2_pfx_plan_t *)malloc(sizeof(ik2_pfx_plan_t));
+    if (!plan) return -ENOMEM;
+    build_plan_v2(plan, bind, n_tokens);
+
+    uint64_t hi = 0ULL, lo = 0ULL;
+    ik2_pfx_merkle128_v2(tokens, n_tokens, bind->model_fingerprint, &hi, &lo);
+    uint64_t layout_fp = compute_layout_fingerprint(bind);
+
+    char final_path[PATH_MAX];
+    format_snapshot_path(final_path, sizeof(final_path), cache_dir, n_tokens, hi, lo);
+
+    if (existing_v2_snapshot_valid_header(final_path, n_tokens, hi, lo,
+                                          bind->model_fingerprint, layout_fp,
+                                          plan->payload_bytes)) {
+        free(plan);
+        return 0;
+    }
+
+    ik2_pfx_hdr_v2_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, IK2_PFX_MAGIC_V2, 8);
+    hdr.version          = IK2_PFX_VERSION;
+    hdr.flags            = IK2_PFX_FLAG_SEGREGATED_HOT |
+                           ((bind->dflash_kv && bind->dflash_kv_bytes > 0u) ? IK2_PFX_FLAG_HAS_DFLASH : 0u) |
+                           (plan->has_dflash_ring ? IK2_PFX_FLAG_DFLASH_RING : 0u);
+    hdr.n_tokens               = n_tokens;
+    hdr.num_virt_layers        = IK2_NUM_VIRT_LAYERS;
+    uint32_t save_df_ctx       = (bind->dflash_kv && bind->dflash_kv_bytes > 0u)
+                                     ? ((bind->dflash_ctx_len <= n_tokens) ? bind->dflash_ctx_len : n_tokens) : 0u;
+    if (plan->df_cap > 0u && save_df_ctx > plan->df_cap) save_df_ctx = plan->df_cap;
+    hdr.dflash_ctx_len         = save_df_ctx;
+    hdr.num_stripes            = IK2_PFX_NUM_STRIPES;
+    hdr.dflash_kv_cap          = plan->df_cap;
+    hdr.dflash_kv_planes       = plan->df_planes;
+    hdr.dflash_kv_stride_slots = plan->df_stride_slots;
+    hdr.dflash_tok_bytes       = plan->df_tok_bytes;
+    hdr.merkle_hi              = hi;
+    hdr.merkle_lo              = lo;
+    hdr.model_fingerprint      = bind->model_fingerprint;
+    hdr.layout_fingerprint     = layout_fp;
+    hdr.payload_bytes          = (uint64_t)plan->payload_bytes;
+    hdr.dflash_kv_bytes        = (uint64_t)bind->dflash_kv_bytes;
+    hdr.hot_sconv_bytes        = (uint64_t)plan->hot_sconv_bytes;
+    hdr.hot_delta_bytes        = (uint64_t)plan->hot_delta_bytes;
+
+    ik2_save_hash_ctx_t hctx = { .plan = plan, .bind = bind, .hdr = &hdr };
+    bool use_par = (plan->payload_bytes >= IK2_PFX_PARALLEL_MIN_BYTES);
+    uint32_t total_hash_tasks = IK2_PFX_NUM_STRIPES + 1u + IK2_PFX_SWA_BUCKETS + IK2_PFX_DFLASH_BUCKETS + 1u;
+    pool_run_tasks(total_hash_tasks, use_par, save_hash_worker, &hctx);
+
+    hdr.payload_checksum = fold_stripe_root(hdr.stripe_hashes, hdr.payload_bytes);
+    hdr.header_mac       = compute_header_mac_v2(&hdr);
+
+    char tmp_path[PATH_MAX];
+    int n_fmt = snprintf(tmp_path, sizeof(tmp_path), "%s/.ik2pfx_tmp_%u_%d_XXXXXX",
+                         cache_dir, n_tokens, (int)getpid());
+    if (n_fmt <= 0 || (size_t)n_fmt >= sizeof(tmp_path)) {
+        free(plan);
+        return -ENAMETOOLONG;
+    }
+
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) {
+        int err = -errno;
+        free(plan);
+        return err;
+    }
+
+    size_t total_iov = 1u + plan->n_segs;
+    struct iovec *iov = (struct iovec *)malloc(total_iov * sizeof(struct iovec));
+    if (!iov) {
+        close(fd);
+        (void)unlink(tmp_path);
+        free(plan);
+        return -ENOMEM;
+    }
+
+    iov[0].iov_base = &hdr;
+    iov[0].iov_len  = sizeof(hdr);
+    for (size_t i = 0; i < plan->n_segs; ++i) {
+        iov[i + 1u].iov_base = plan->segs[i].ptr;
+        iov[i + 1u].iov_len  = plan->segs[i].len;
+    }
+
+    int rc = writev_all(fd, iov, total_iov);
+    free(iov);
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+
+    if (rc != 0) {
+        (void)unlink(tmp_path);
+        free(plan);
+        return rc;
+    }
+
+    if (rename(tmp_path, final_path) != 0) {
+        rc = -errno;
+        (void)unlink(tmp_path);
+        free(plan);
+        return rc;
+    }
+
+    free(plan);
+    return 0;
+}
+
+/* ============================================================================
+ * 7. Differential Ring Range Math & Parallel Pre-Commit Delta Restore
+ * ============================================================================ */
+
+static uint32_t compute_overwritten_ring_ranges(uint32_t target_tokens,
+                                                uint32_t cur_live_tokens,
+                                                uint32_t cap,
+                                                uint32_t out_lo[2],
+                                                uint32_t out_hi[2]) {
+    if (cur_live_tokens <= target_tokens || target_tokens == 0u || cap == 0u) return 0u;
+
+    if (target_tokens < cap) {
+        if (cur_live_tokens <= cap) return 0u;
+        uint32_t wrapped = cur_live_tokens - cap;
+        out_lo[0] = 0u;
+        out_hi[0] = (wrapped >= target_tokens) ? target_tokens : wrapped;
+        return 1u;
+    }
+
+    uint32_t delta = cur_live_tokens - target_tokens;
+    if (delta >= cap) {
+        out_lo[0] = 0u;
+        out_hi[0] = cap;
+        return 1u;
+    }
+
+    uint32_t s0  = target_tokens % cap;
+    uint32_t end = s0 + delta;
+    if (end <= cap) {
+        out_lo[0] = s0;
+        out_hi[0] = end;
+        return 1u;
+    }
+
+    out_lo[0] = s0;
+    out_hi[0] = cap;
+    out_lo[1] = 0u;
+    out_hi[1] = end - cap;
+    return 2u;
+}
+
+typedef struct {
+    uint8_t       *dst;
+    const uint8_t *src;
+    size_t         len;
+} ik2_copy_op_t;
+
+typedef struct {
+    ik2_copy_op_t *ops;
+    size_t         n_ops;
+    size_t         cap_ops;
+    size_t         total_bytes;
+} ik2_copy_list_t;
+
+static int push_copy_op(ik2_copy_list_t *list, uint8_t *dst, const uint8_t *src, size_t len) {
+    size_t off = 0u;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > IK2_PFX_DELTA_OP_MAX) chunk = IK2_PFX_DELTA_OP_MAX;
+
+        if (list->n_ops == list->cap_ops) {
+            size_t new_cap = list->cap_ops ? (list->cap_ops * 2u) : 2560u;
+            ik2_copy_op_t *grown = (ik2_copy_op_t *)realloc(list->ops, new_cap * sizeof(ik2_copy_op_t));
+            if (!grown) return -ENOMEM;
+            list->ops     = grown;
+            list->cap_ops = new_cap;
+        }
+        list->ops[list->n_ops++] = (ik2_copy_op_t){
+            .dst = dst + off,
+            .src = src + off,
+            .len = chunk
+        };
+        off += chunk;
+    }
+    list->total_bytes += len;
+    return 0;
+}
+
+typedef struct {
+    const ik2_pfx_plan_t   *plan;
+    const ik2_pfx_bind_t   *bind;
+    const ik2_pfx_hdr_v2_t *hdr;
+    const uint8_t          *payload_base;
+    uint32_t                swa_bkt_list[IK2_PFX_SWA_BUCKETS];
+    uint32_t                n_swa_bkts;
+    uint32_t                df_bkt_list[IK2_PFX_DFLASH_BUCKETS];
+    uint32_t                n_df_bkts;
+    bool                    need_df_pad;
+    atomic_size_t           bytes_hashed;
+    atomic_int              any_bad;
+} ik2_delta_verify_ctx_t;
+
+static void delta_verify_worker(void *vctx, uint32_t task_idx) {
+    ik2_delta_verify_ctx_t *ctx = (ik2_delta_verify_ctx_t *)vctx;
+    if (atomic_load_explicit(&ctx->any_bad, memory_order_relaxed) != 0) return;
+
+    if (task_idx == 0u) {
+        uint64_t got = ik2_hash64_span(ctx->payload_base, ctx->plan->hot_sconv_bytes, IK2_SEED_SCONV);
+        atomic_fetch_add_explicit(&ctx->bytes_hashed, ctx->plan->hot_sconv_bytes, memory_order_relaxed);
+        if (got != ctx->hdr->hot_sconv_hash) {
+            atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+        }
+        return;
+    }
+
+    uint32_t rem = task_idx - 1u;
+    if (rem < ctx->n_swa_bkts) {
+        uint32_t b   = ctx->swa_bkt_list[rem];
+        size_t   bh  = 0u;
+        uint64_t got = compute_swa_bucket_hash(ctx->plan, ctx->bind, ctx->payload_base, b, &bh);
+        atomic_fetch_add_explicit(&ctx->bytes_hashed, bh, memory_order_relaxed);
+        if (got != ctx->hdr->swa_bucket_hashes[b]) {
+            atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+        }
+        return;
+    }
+
+    rem -= ctx->n_swa_bkts;
+    if (rem < ctx->n_df_bkts) {
+        uint32_t b   = ctx->df_bkt_list[rem];
+        size_t   bh  = 0u;
+        uint64_t got = compute_dflash_bucket_hash(ctx->plan, ctx->bind, ctx->payload_base, b, &bh);
+        atomic_fetch_add_explicit(&ctx->bytes_hashed, bh, memory_order_relaxed);
+        if (got != ctx->hdr->dflash_bucket_hashes[b]) {
+            atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+        }
+        return;
+    }
+
+    if (ctx->need_df_pad) {
+        size_t   bh  = 0u;
+        uint64_t got = compute_dflash_pad_hash(ctx->plan, ctx->bind, ctx->payload_base, &bh);
+        atomic_fetch_add_explicit(&ctx->bytes_hashed, bh, memory_order_relaxed);
+        if (got != ctx->hdr->dflash_pad_hash) {
+            atomic_store_explicit(&ctx->any_bad, 1, memory_order_relaxed);
+        }
+    }
+}
+
+typedef struct {
+    const ik2_copy_op_t *ops;
+    size_t               n_ops;
+    uint32_t             num_chunks;
+} ik2_delta_copy_ctx_t;
+
+static void delta_copy_worker(void *vctx, uint32_t chunk_idx) {
+    const ik2_delta_copy_ctx_t *ctx = (const ik2_delta_copy_ctx_t *)vctx;
+    size_t b = 0u, e = 0u;
+    stripe_bounds(ctx->n_ops, chunk_idx, ctx->num_chunks, &b, &e);
+    for (size_t i = b; i < e; ++i) {
+        memcpy(ctx->ops[i].dst, ctx->ops[i].src, ctx->ops[i].len);
+    }
+}
+
+/* ============================================================================
+ * 8. Session Pinned VMA Helpers & Unified Pre-Commit mmap Restore Engine
+ * ============================================================================ */
+
+static void session_evict_pin_slot(ik2_prefix_session_t *sess, uint32_t slot) {
+    if (!sess || slot >= IK2_PFX_SESSION_MAX_PINS) return;
+    ik2_pfx_mmap_pin_t *pin = &sess->pins[slot];
+    if (pin->in_use && pin->map != NULL) {
+        free(pin->map);
+    }
+    memset(pin, 0, sizeof(*pin));
+}
+
+static ik2_pfx_mmap_pin_t *session_lookup_valid_pin(ik2_prefix_session_t *sess,
+                                                    uint32_t n_tokens,
+                                                    uint64_t hi,
+                                                    uint64_t lo,
+                                                    const struct stat *st,
+                                                    uint32_t *slot_out) {
+    if (!sess) return NULL;
+    for (uint32_t i = 0; i < IK2_PFX_SESSION_MAX_PINS; ++i) {
+        ik2_pfx_mmap_pin_t *pin = &sess->pins[i];
+        if (!pin->in_use) continue;
+        if (pin->n_tokens == n_tokens && pin->hi == hi && pin->lo == lo) {
+            if (pin->dev == (uint64_t)st->st_dev &&
+                pin->ino == (uint64_t)st->st_ino &&
+                pin->map_sz == (size_t)st->st_size) {
+                pin->lru_tick = ++sess->pin_clock;
+                if (slot_out) *slot_out = i;
+                return pin;
+            }
+            session_evict_pin_slot(sess, i);
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static void session_insert_pin(ik2_prefix_session_t *sess,
+                               uint32_t n_tokens,
+                               uint64_t hi,
+                               uint64_t lo,
+                               const struct stat *st,
+                               void *map,
+                               size_t map_sz,
+                               size_t alloc_sz) {
+    if (!sess || !map) return;
+    uint32_t victim   = 0u;
+    uint64_t best_lru = UINT64_MAX;
+    for (uint32_t i = 0; i < IK2_PFX_SESSION_MAX_PINS; ++i) {
+        if (!sess->pins[i].in_use) {
+            victim = i;
+            break;
+        }
+        if (sess->pins[i].lru_tick < best_lru) {
+            best_lru = sess->pins[i].lru_tick;
+            victim   = i;
+        }
+    }
+    session_evict_pin_slot(sess, victim);
+    sess->pins[victim] = (ik2_pfx_mmap_pin_t){
+        .in_use   = true,
+        .n_tokens = n_tokens,
+        .hi       = hi,
+        .lo       = lo,
+        .dev      = (uint64_t)st->st_dev,
+        .ino      = (uint64_t)st->st_ino,
+        .map_sz   = map_sz,
+        .alloc_sz = alloc_sz,
+        .map      = map,
+        .lru_tick = ++sess->pin_clock
+    };
+}
+
+static void release_or_pin_mapping(ik2_prefix_session_t *sess,
+                                   bool from_pin,
+                                   uint32_t pin_slot,
+                                   bool success_keep_pin,
+                                   uint32_t target_tokens,
+                                   uint64_t want_hi,
+                                   uint64_t want_lo,
+                                   const struct stat *st,
+                                   void *map,
+                                   size_t map_sz,
+                                   size_t alloc_sz) {
+    if (from_pin) {
+        if (!success_keep_pin) {
+            session_evict_pin_slot(sess, pin_slot);
+        }
+        return;
+    }
+    if (success_keep_pin && sess != NULL) {
+        session_insert_pin(sess, target_tokens, want_hi, want_lo, st, map, map_sz, alloc_sz);
+    } else {
+        free(map);
+    }
+}
+
+static ik2_pfx_plan_t *acquire_plan_buf(ik2_prefix_session_t *sess, bool *own_out) {
+    if (sess != NULL) {
+        if (sess->scratch_plan == NULL) {
+            sess->scratch_plan = malloc(sizeof(ik2_pfx_plan_t));
+        }
+        if (sess->scratch_plan != NULL) {
+            *own_out = false;
+            return (ik2_pfx_plan_t *)sess->scratch_plan;
+        }
+    }
+    *own_out = true;
+    return (ik2_pfx_plan_t *)malloc(sizeof(ik2_pfx_plan_t));
+}
+
+static int restore_from_snapshot_file(ik2_prefix_session_t *sess,
+                                      const char *path,
+                                      uint32_t target_tokens,
+                                      uint64_t want_hi,
+                                      uint64_t want_lo,
+                                      uint64_t want_layout_fp,
+                                      bool allow_delta,
+                                      uint32_t cur_live_tokens,
+                                      ik2_pfx_bind_t *bind,
+                                      ik2_pfx_restore_stats_t *stats_out) {
+    struct stat st;
+    void       *map      = NULL;
+    size_t      map_sz   = 0u;
+    size_t      alloc_sz = 0u;
+    bool        from_pin = false;
+    uint32_t    pin_slot = 0u;
+
+    if (sess != NULL) {
+        if (stat(path, &st) != 0) {
+            int err = -errno;
+            for (uint32_t i = 0; i < IK2_PFX_SESSION_MAX_PINS; ++i) {
+                if (sess->pins[i].in_use && sess->pins[i].n_tokens == target_tokens &&
+                    sess->pins[i].hi == want_hi && sess->pins[i].lo == want_lo) {
+                    session_evict_pin_slot(sess, i);
+                }
+            }
+            return err;
+        }
+        if (st.st_size < (off_t)sizeof(ik2_pfx_hdr_v1_t)) {
+            (void)unlink(path);
+            return -EBADMSG;
+        }
+        ik2_pfx_mmap_pin_t *pin = session_lookup_valid_pin(sess, target_tokens, want_hi, want_lo,
+                                                           &st, &pin_slot);
+        if (pin != NULL) {
+            map      = pin->map;
+            map_sz   = pin->map_sz;
+            alloc_sz = pin->alloc_sz;
+            from_pin = true;
+        }
+    }
+
+    if (!from_pin) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return -errno;
+        if (fstat(fd, &st) != 0) {
+            int err = -errno;
+            close(fd);
+            return err;
+        }
+        if (st.st_size < (off_t)sizeof(ik2_pfx_hdr_v1_t)) {
+            close(fd);
+            (void)unlink(path);
+            return -EBADMSG;
+        }
+        map_sz = (size_t)st.st_size;
+
+        /* Fast zero-bounce-buffer v2 path: read 1024B header first! */
+        if (map_sz >= sizeof(ik2_pfx_hdr_v2_t)) {
+            ik2_pfx_hdr_v2_t hdr0;
+            ssize_t hr = pread(fd, &hdr0, sizeof(hdr0), 0);
+            if (hr == (ssize_t)sizeof(hdr0) && memcmp(hdr0.magic, IK2_PFX_MAGIC_V2, 8) == 0) {
+                if (hdr0.header_mac != compute_header_mac_v2(&hdr0) ||
+                    hdr0.version != IK2_PFX_VERSION ||
+                    hdr0.num_virt_layers != IK2_NUM_VIRT_LAYERS ||
+                    hdr0.num_stripes != IK2_PFX_NUM_STRIPES ||
+                    hdr0.n_tokens != target_tokens ||
+                    hdr0.merkle_hi != want_hi ||
+                    hdr0.merkle_lo != want_lo ||
+                    !valid_dflash_ctx_v2(&hdr0) ||
+                    (bind->dflash_kv_cap > 0u && hdr0.dflash_ctx_len > bind->dflash_kv_cap) ||
+                    map_sz != sizeof(ik2_pfx_hdr_v2_t) + (size_t)hdr0.payload_bytes ||
+                    hdr0.payload_checksum != fold_stripe_root(hdr0.stripe_hashes, hdr0.payload_bytes)) {
+                    close(fd);
+                    (void)unlink(path);
+                    return -EBADMSG;
+                }
+                if (hdr0.model_fingerprint != bind->model_fingerprint ||
+                    hdr0.layout_fingerprint != want_layout_fp) {
+                    close(fd);
+                    return -ENOENT;
+                }
+                if (!(allow_delta && cur_live_tokens > target_tokens && (hdr0.flags & IK2_PFX_FLAG_SEGREGATED_HOT) != 0u)) {
+                    /* COLD v2 restore: 0-malloc 4-thread pread stripe verify + direct pread scatter into GPU BOs! */
+                    bool own_p = false;
+                    ik2_pfx_plan_t *pl = acquire_plan_buf(sess, &own_p);
+                    if (!pl) { close(fd); return -ENOMEM; }
+                    build_plan_v2(pl, bind, target_tokens);
+                    if ((uint64_t)pl->payload_bytes != hdr0.payload_bytes ||
+                        (uint64_t)pl->hot_sconv_bytes != hdr0.hot_sconv_bytes ||
+                        (uint64_t)pl->hot_delta_bytes != hdr0.hot_delta_bytes) {
+                        if (own_p) free(pl);
+                        close(fd);
+                        (void)unlink(path);
+                        return -EBADMSG;
+                    }
+                    bool use_par = (pl->payload_bytes >= IK2_PFX_PARALLEL_MIN_BYTES);
+                    ik2_pread_verify_ctx_t pv = { .fd = fd, .payload_bytes = pl->payload_bytes, .hdr = &hdr0 };
+                    atomic_init(&pv.any_bad, 0);
+                    pool_run_tasks(IK2_PFX_NUM_STRIPES, use_par, pread_verify_stripe_worker, &pv);
+                    if (atomic_load_explicit(&pv.any_bad, memory_order_relaxed) != 0) {
+                        if (own_p) free(pl);
+                        close(fd);
+                        (void)unlink(path);
+                        return -EBADMSG;
+                    }
+                    uint32_t cchunks = use_par ? IK2_PFX_COPY_CHUNKS : 1u;
+                    ik2_pread_scatter_ctx_t ps = { .plan = pl, .fd = fd, .hdr_bytes = sizeof(ik2_pfx_hdr_v2_t), .num_chunks = cchunks };
+                    atomic_init(&ps.any_bad, 0);
+                    pool_run_tasks(cchunks, use_par, pread_scatter_copy_worker, &ps);
+                    if (atomic_load_explicit(&ps.any_bad, memory_order_relaxed) != 0) {
+                        if (own_p) free(pl);
+                        close(fd);
+                        (void)unlink(path);
+                        return -EBADMSG;
+                    }
+                    /* If inside an active session, pin ONLY hot_delta_bytes (never 276MB+ Full-Attn KV)! */
+                    if (sess != NULL && (hdr0.flags & IK2_PFX_FLAG_SEGREGATED_HOT) != 0u) {
+                        size_t hot_pin_sz = sizeof(ik2_pfx_hdr_v2_t) + (size_t)hdr0.hot_delta_bytes;
+                        void *hot_buf = map_snapshot_anonymous_pread(fd, hot_pin_sz);
+                        if (hot_buf != NULL) {
+                            session_insert_pin(sess, target_tokens, want_hi, want_lo, &st, hot_buf, map_sz, hot_pin_sz);
+                        }
+                    }
+                    close(fd);
+                    bind->dflash_ctx_len = hdr0.dflash_ctx_len;
+                    if (stats_out) {
+                        stats_out->mode                   = IK2_PFX_MODE_COLD_MMAP;
+                        stats_out->prev_live_tokens       = cur_live_tokens;
+                        stats_out->restored_tokens        = target_tokens;
+                        stats_out->snapshot_payload_bytes = pl->payload_bytes;
+                        stats_out->bytes_checksummed      = pl->payload_bytes;
+                        stats_out->bytes_copied           = pl->payload_bytes;
+                    }
+                    if (own_p) free(pl);
+                    return 0;
+                } else {
+                    /* Unpinned DELTA_TAIL v2 restore: read & pin ONLY sizeof(hdr) + hot_delta_bytes! */
+                    size_t hot_pin_sz = sizeof(ik2_pfx_hdr_v2_t) + (size_t)hdr0.hot_delta_bytes;
+                    if (hot_pin_sz <= map_sz) {
+                        map = map_snapshot_anonymous_pread(fd, hot_pin_sz);
+                        close(fd);
+                        if (map == NULL) {
+                            (void)unlink(path);
+                            return -EBADMSG;
+                        }
+                        alloc_sz = hot_pin_sz;
+                        goto have_mapped_v2;
+                    }
+                }
+            }
+        }
+
+        map = map_snapshot_anonymous_pread(fd, map_sz);
+        close(fd);
+        if (map == NULL) {
+            (void)unlink(path);
+            return -EBADMSG;
+        }
+        alloc_sz = map_sz;
+    } else if (!(allow_delta && cur_live_tokens > target_tokens)) {
+        /* Pinned hot-only buffer cannot serve a full COLD restore on a divergent branch! Evict & re-run via direct pread! */
+        session_evict_pin_slot(sess, pin_slot);
+        from_pin = false;
+        return restore_from_snapshot_file(sess, path, target_tokens, want_hi, want_lo, want_layout_fp,
+                                          false, cur_live_tokens, bind, stats_out);
+    }
+have_mapped_v2:
+
+    const uint8_t *raw = (const uint8_t *)map;
+
+    /* ---- Branch A: IK2PFX02 (v2) ---- */
+    if (map_sz >= sizeof(ik2_pfx_hdr_v2_t) && memcmp(raw, IK2_PFX_MAGIC_V2, 8) == 0) {
+        ik2_pfx_hdr_v2_t hdr;
+        memcpy(&hdr, raw, sizeof(hdr));
+
+        if (hdr.header_mac != compute_header_mac_v2(&hdr) ||
+            hdr.version != IK2_PFX_VERSION ||
+            hdr.num_virt_layers != IK2_NUM_VIRT_LAYERS ||
+            hdr.num_stripes != IK2_PFX_NUM_STRIPES ||
+            hdr.n_tokens != target_tokens ||
+            hdr.merkle_hi != want_hi ||
+            hdr.merkle_lo != want_lo ||
+            !valid_dflash_ctx_v2(&hdr) ||
+            (bind->dflash_kv_cap > 0u && hdr.dflash_ctx_len > bind->dflash_kv_cap) ||
+            map_sz != sizeof(ik2_pfx_hdr_v2_t) + (size_t)hdr.payload_bytes ||
+            hdr.payload_checksum != fold_stripe_root(hdr.stripe_hashes, hdr.payload_bytes)) {
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            (void)unlink(path);
+            return -EBADMSG;
+        }
+
+        if (hdr.model_fingerprint != bind->model_fingerprint ||
+            hdr.layout_fingerprint != want_layout_fp) {
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            return -ENOENT;
+        }
+
+        bool own_plan = false;
+        ik2_pfx_plan_t *plan = acquire_plan_buf(sess, &own_plan);
+        if (!plan) {
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            return -ENOMEM;
+        }
+        build_plan_v2(plan, bind, target_tokens);
+
+        if ((uint64_t)plan->payload_bytes != hdr.payload_bytes ||
+            (uint64_t)plan->hot_sconv_bytes != hdr.hot_sconv_bytes ||
+            (uint64_t)plan->hot_delta_bytes != hdr.hot_delta_bytes) {
+            if (own_plan) free(plan);
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            (void)unlink(path);
+            return -EBADMSG;
+        }
+
+        const uint8_t *payload_base = raw + sizeof(ik2_pfx_hdr_v2_t);
+
+        /* ---- Sub-branch A1: Differential Tail-Only Delta Restore ---- */
+        if (allow_delta && cur_live_tokens > target_tokens &&
+            (hdr.flags & IK2_PFX_FLAG_SEGREGATED_HOT) != 0u) {
+
+            ik2_copy_list_t clist;
+            clist.ops         = sess ? (ik2_copy_op_t *)sess->scratch_ops : NULL;
+            clist.n_ops       = 0u;
+            clist.cap_ops     = sess ? sess->scratch_ops_cap : 0u;
+            clist.total_bytes = 0u;
+
+            uint64_t swa_bkt_mask = 0ULL;
+            uint64_t df_bkt_mask  = 0ULL;
+            bool     need_df_pad  = false;
+            int      op_rc        = 0;
+
+            size_t sc_cur = 0u;
+            for (size_t si = 0; si < plan->n_segs && sc_cur < plan->hot_sconv_bytes && op_rc == 0; ++si) {
+                const ik2_pfx_seg_t *seg = &plan->segs[si];
+                size_t take = plan->hot_sconv_bytes - sc_cur;
+                if (take > seg->len) take = seg->len;
+                op_rc   = push_copy_op(&clist, seg->ptr, payload_base + seg->file_off, take);
+                sc_cur += take;
+            }
+
+            for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS && op_rc == 0; ++vl) {
+                const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
+                if (vb->is_full_attn) continue;
+
+                uint32_t r_lo[2], r_hi[2];
+                uint32_t nr = compute_overwritten_ring_ranges(target_tokens, cur_live_tokens,
+                                                              vb->kv_cap, r_lo, r_hi);
+                if (nr == 0u) continue;
+
+                uint32_t live = plan->swa_layer_live[vl];
+                uint32_t span = bucket_slot_span(live, IK2_PFX_SWA_BUCKETS);
+                size_t base_k = plan->swa_layer_off[vl];
+                size_t base_v = base_k + (size_t)IK2_KV_HEADS * (size_t)live * (size_t)IK2_HEAD_DIM;
+                size_t base_s = base_v + (size_t)IK2_KV_HEADS * (size_t)live * (size_t)IK2_HEAD_DIM;
+
+                for (uint32_t ri = 0; ri < nr && op_rc == 0; ++ri) {
+                    uint32_t slo = r_lo[ri], shi = r_hi[ri];
+                    uint32_t cnt = shi - slo;
+                    for (uint32_t b = slo / span; b <= (shi - 1u) / span && b < IK2_PFX_SWA_BUCKETS; ++b) {
+                        swa_bkt_mask |= (1ULL << b);
+                    }
+
+                    size_t kb = (size_t)cnt * (size_t)IK2_HEAD_DIM;
+                    size_t sb = (size_t)cnt * 2u * sizeof(float);
+                    for (uint32_t h = 0; h < IK2_KV_HEADS && op_rc == 0; ++h) {
+                        op_rc = push_copy_op(&clist,
+                                             (uint8_t *)vb->k_cache + ((size_t)h * (size_t)vb->kv_cap + (size_t)slo) * (size_t)IK2_HEAD_DIM,
+                                             payload_base + base_k + ((size_t)h * (size_t)live + (size_t)slo) * (size_t)IK2_HEAD_DIM,
+                                             kb);
+                        if (op_rc != 0) break;
+                        op_rc = push_copy_op(&clist,
+                                             (uint8_t *)vb->v_cache + ((size_t)h * (size_t)vb->kv_cap + (size_t)slo) * (size_t)IK2_HEAD_DIM,
+                                             payload_base + base_v + ((size_t)h * (size_t)live + (size_t)slo) * (size_t)IK2_HEAD_DIM,
+                                             kb);
+                        if (op_rc != 0) break;
+                        op_rc = push_copy_op(&clist,
+                                             (uint8_t *)vb->kv_scale + ((size_t)h * (size_t)vb->kv_cap + (size_t)slo) * 2u * sizeof(float),
+                                             payload_base + base_s + ((size_t)h * (size_t)live + (size_t)slo) * 2u * sizeof(float),
+                                             sb);
+                    }
+                }
+            }
+
+            if (op_rc == 0 && bind->dflash_kv != NULL && bind->dflash_kv_bytes > 0u) {
+                if (plan->has_dflash_ring && (hdr.flags & IK2_PFX_FLAG_DFLASH_RING) != 0u) {
+                    uint32_t r_lo[2], r_hi[2];
+                    uint32_t nr = compute_overwritten_ring_ranges(target_tokens, cur_live_tokens,
+                                                                  plan->df_cap, r_lo, r_hi);
+                    uint32_t span = bucket_slot_span(plan->df_cap, IK2_PFX_DFLASH_BUCKETS);
+                    size_t plane_stride        = (size_t)plan->df_stride_slots * (size_t)plan->df_tok_bytes;
+                    uint8_t *df_dst_base       = (uint8_t *)bind->dflash_kv;
+                    const uint8_t *df_src_base = payload_base + plan->dflash_off;
+
+                    for (uint32_t ri = 0; ri < nr && op_rc == 0; ++ri) {
+                        uint32_t slo = r_lo[ri], shi = r_hi[ri];
+                        size_t slice_b = (size_t)(shi - slo) * (size_t)plan->df_tok_bytes;
+                        for (uint32_t b = slo / span; b <= (shi - 1u) / span && b < IK2_PFX_DFLASH_BUCKETS; ++b) {
+                            df_bkt_mask |= (1ULL << b);
+                        }
+                        for (uint32_t p = 0; p < plan->df_planes && op_rc == 0; ++p) {
+                            size_t off = (size_t)p * plane_stride + (size_t)slo * (size_t)plan->df_tok_bytes;
+                            op_rc = push_copy_op(&clist, df_dst_base + off, df_src_base + off, slice_b);
+                        }
+                    }
+
+                    size_t ring_used = (size_t)plan->df_planes * (size_t)plan->df_stride_slots * (size_t)plan->df_tok_bytes;
+                    if (plan->df_stride_slots > plan->df_cap || ring_used < bind->dflash_kv_bytes) {
+                        need_df_pad = true;
+                    }
+                    if (op_rc == 0 && plan->df_stride_slots > plan->df_cap) {
+                        size_t pad_b = (size_t)(plan->df_stride_slots - plan->df_cap) * (size_t)plan->df_tok_bytes;
+                        for (uint32_t p = 0; p < plan->df_planes && op_rc == 0; ++p) {
+                            size_t off = (size_t)p * plane_stride + (size_t)plan->df_cap * (size_t)plan->df_tok_bytes;
+                            op_rc = push_copy_op(&clist, df_dst_base + off, df_src_base + off, pad_b);
+                        }
+                    }
+                    if (op_rc == 0 && ring_used < bind->dflash_kv_bytes) {
+                        op_rc = push_copy_op(&clist, df_dst_base + ring_used, df_src_base + ring_used,
+                                             bind->dflash_kv_bytes - ring_used);
+                    }
+                } else {
+                    df_bkt_mask = UINT64_MAX;
+                    op_rc = push_copy_op(&clist, (uint8_t *)bind->dflash_kv,
+                                         payload_base + plan->dflash_off, bind->dflash_kv_bytes);
+                }
+            }
+
+            if (sess != NULL) {
+                sess->scratch_ops     = clist.ops;
+                sess->scratch_ops_cap = clist.cap_ops;
+            }
+
+            if (op_rc != 0) {
+                if (!sess) free(clist.ops);
+                if (own_plan) free(plan);
+                release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+                return op_rc;
+            }
+
+            /* PRE-COMMIT DELTA VERIFICATION: verify sconv4 + touched SWA & DFlash buckets BEFORE writing 1 byte! */
+            ik2_delta_verify_ctx_t vctx;
+            memset(&vctx, 0, sizeof(vctx));
+            vctx.plan         = plan;
+            vctx.bind         = bind;
+            vctx.hdr          = &hdr;
+            vctx.payload_base = payload_base;
+            vctx.need_df_pad  = need_df_pad;
+            atomic_init(&vctx.bytes_hashed, 0u);
+            atomic_init(&vctx.any_bad, 0);
+
+            for (uint32_t b = 0; b < IK2_PFX_SWA_BUCKETS; ++b) {
+                if (swa_bkt_mask & (1ULL << b)) vctx.swa_bkt_list[vctx.n_swa_bkts++] = b;
+            }
+            for (uint32_t b = 0; b < IK2_PFX_DFLASH_BUCKETS; ++b) {
+                if (df_bkt_mask & (1ULL << b)) vctx.df_bkt_list[vctx.n_df_bkts++] = b;
+            }
+
+            uint32_t n_vtasks = 1u + vctx.n_swa_bkts + vctx.n_df_bkts + (need_df_pad ? 1u : 0u);
+            pool_run_tasks(n_vtasks, (clist.total_bytes >= IK2_PFX_PARALLEL_MIN_BYTES || n_vtasks > 1u),
+                           delta_verify_worker, &vctx);
+
+            if (atomic_load_explicit(&vctx.any_bad, memory_order_relaxed) != 0) {
+                if (!sess) free(clist.ops);
+                if (own_plan) free(plan);
+                release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+                (void)unlink(path);
+                return -EBADMSG;
+            }
+
+            uint32_t copy_chunks = (clist.total_bytes >= IK2_PFX_PARALLEL_MIN_BYTES && clist.n_ops >= 16u)
+                                       ? IK2_PFX_COPY_CHUNKS : 1u;
+            ik2_delta_copy_ctx_t cctx = {
+                .ops        = clist.ops,
+                .n_ops      = clist.n_ops,
+                .num_chunks = copy_chunks
+            };
+            pool_run_tasks(copy_chunks, (copy_chunks > 1u), delta_copy_worker, &cctx);
+
+            bind->dflash_ctx_len = hdr.dflash_ctx_len;
+            if (stats_out) {
+                stats_out->mode                   = IK2_PFX_MODE_DELTA_TAIL;
+                stats_out->prev_live_tokens       = cur_live_tokens;
+                stats_out->restored_tokens        = target_tokens;
+                stats_out->snapshot_payload_bytes = plan->payload_bytes;
+                stats_out->bytes_checksummed      = atomic_load_explicit(&vctx.bytes_hashed, memory_order_relaxed);
+                stats_out->bytes_copied           = clist.total_bytes;
+            }
+
+            if (!sess) free(clist.ops);
+            if (own_plan) free(plan);
+            release_or_pin_mapping(sess, from_pin, pin_slot, true, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            return 0;
+        }
+
+        /* ---- Sub-branch A2: Cold Full Pre-Commit Parallel Restore ---- */
+        if (alloc_sz < map_sz) {
+            if (own_plan) free(plan);
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            return restore_from_snapshot_file(sess, path, target_tokens, want_hi, want_lo, want_layout_fp,
+                                              false, cur_live_tokens, bind, stats_out);
+        }
+        bool use_par = (plan->payload_bytes >= IK2_PFX_PARALLEL_MIN_BYTES);
+
+        ik2_verify_stripes_ctx_t vctx = {
+            .payload_base  = payload_base,
+            .payload_bytes = plan->payload_bytes,
+            .hdr           = &hdr
+        };
+        atomic_init(&vctx.any_bad, 0);
+        pool_run_tasks(IK2_PFX_NUM_STRIPES, use_par, verify_stripe_worker, &vctx);
+
+        if (atomic_load_explicit(&vctx.any_bad, memory_order_relaxed) != 0) {
+            if (own_plan) free(plan);
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            (void)unlink(path);
+            return -EBADMSG;
+        }
+
+        uint32_t copy_chunks = use_par ? IK2_PFX_COPY_CHUNKS : 1u;
+        ik2_scatter_copy_ctx_t cctx = {
+            .plan         = plan,
+            .payload_base = payload_base,
+            .num_chunks   = copy_chunks
+        };
+        pool_run_tasks(copy_chunks, use_par, scatter_copy_worker, &cctx);
+
+        bind->dflash_ctx_len = hdr.dflash_ctx_len;
+        if (stats_out) {
+            stats_out->mode                   = IK2_PFX_MODE_COLD_MMAP;
+            stats_out->prev_live_tokens       = cur_live_tokens;
+            stats_out->restored_tokens        = target_tokens;
+            stats_out->snapshot_payload_bytes = plan->payload_bytes;
+            stats_out->bytes_checksummed      = plan->payload_bytes;
+            stats_out->bytes_copied           = plan->payload_bytes;
+        }
+
+        if (own_plan) free(plan);
+        release_or_pin_mapping(sess, from_pin, pin_slot, true, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+        return 0;
+    }
+
+    /* ---- Branch B: Legacy IK2PFX01 Fallback (Pre-Commit mmap Checksum + Parallel Copy) ---- */
+    if (memcmp(raw, IK2_PFX_MAGIC_V1, 8) == 0) {
+        ik2_pfx_hdr_v1_t hdr1;
+        memcpy(&hdr1, raw, sizeof(hdr1));
+
+        if (hdr1.version != IK2_PFX_VERSION_V1 ||
+            hdr1.num_virt_layers != IK2_NUM_VIRT_LAYERS ||
+            hdr1.n_tokens != target_tokens ||
+            hdr1.dflash_ctx_len > hdr1.n_tokens ||
+            (bind->dflash_kv_cap > 0u && hdr1.dflash_ctx_len > bind->dflash_kv_cap) ||
+            hdr1.merkle_hi != want_hi ||
+            hdr1.merkle_lo != want_lo ||
+            map_sz != sizeof(ik2_pfx_hdr_v1_t) + (size_t)hdr1.payload_bytes) {
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            (void)unlink(path);
+            return -EBADMSG;
+        }
+        if (hdr1.model_fingerprint != bind->model_fingerprint) {
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            return -ENOENT;
+        }
+
+        bool own_plan1 = false;
+        ik2_pfx_plan_t *plan1 = acquire_plan_buf(sess, &own_plan1);
+        if (!plan1) {
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            return -ENOMEM;
+        }
+        build_plan_v1(plan1, bind, target_tokens);
+        if ((uint64_t)plan1->payload_bytes != hdr1.payload_bytes) {
+            if (own_plan1) free(plan1);
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            return -ENOENT;
+        }
+
+        const uint8_t *payload_base = raw + sizeof(ik2_pfx_hdr_v1_t);
+        uint64_t chk = ik2_v1_checksum_span(payload_base, plan1->payload_bytes);
+        if (chk != hdr1.payload_checksum) {
+            if (own_plan1) free(plan1);
+            release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+            (void)unlink(path);
+            return -EBADMSG;
+        }
+
+        bool use_par = (plan1->payload_bytes >= IK2_PFX_PARALLEL_MIN_BYTES);
+        uint32_t copy_chunks = use_par ? IK2_PFX_COPY_CHUNKS : 1u;
+        ik2_scatter_copy_ctx_t cctx = {
+            .plan         = plan1,
+            .payload_base = payload_base,
+            .num_chunks   = copy_chunks
+        };
+        pool_run_tasks(copy_chunks, use_par, scatter_copy_worker, &cctx);
+
+        bind->dflash_ctx_len = hdr1.dflash_ctx_len;
+        if (stats_out) {
+            stats_out->mode                   = IK2_PFX_MODE_COLD_MMAP;
+            stats_out->prev_live_tokens       = cur_live_tokens;
+            stats_out->restored_tokens        = target_tokens;
+            stats_out->snapshot_payload_bytes = plan1->payload_bytes;
+            stats_out->bytes_checksummed      = plan1->payload_bytes;
+            stats_out->bytes_copied           = plan1->payload_bytes;
+        }
+
+        if (own_plan1) free(plan1);
+        release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+        return 0;
+    }
+
+    release_or_pin_mapping(sess, from_pin, pin_slot, false, target_tokens, want_hi, want_lo, &st, map, map_sz, alloc_sz);
+    (void)unlink(path);
+    return -EBADMSG;
+}
+
+/* ============================================================================
+ * 9. Session Watermark Management & Lookup/Restore Entry Points
+ * ============================================================================ */
+
+void ik2_prefix_session_init(ik2_prefix_session_t *sess) {
+    if (!sess) return;
+    memset(sess, 0, sizeof(*sess));
+}
+
+void ik2_prefix_session_invalidate(ik2_prefix_session_t *sess) {
+    if (!sess) return;
+    sess->active             = false;
+    sess->cur_live_tokens    = 0u;
+    sess->cur_dflash_ctx_len = 0u;
+    sess->num_blocks         = 0u;
+    sess->num_exact_pts      = 0u;
+}
+
+void ik2_prefix_session_free(ik2_prefix_session_t *sess) {
+    if (!sess) return;
+    for (uint32_t i = 0; i < IK2_PFX_SESSION_MAX_PINS; ++i) {
+        session_evict_pin_slot(sess, i);
+    }
+    free(sess->scratch_plan);
+    free(sess->scratch_ops);
+    free(sess->blk_hi);
+    free(sess->blk_lo);
+    memset(sess, 0, sizeof(*sess));
+}
+
+static int session_ensure_blocks(ik2_prefix_session_t *sess, uint32_t want_blocks) {
+    if (want_blocks <= sess->cap_blocks) return 0;
+    uint32_t new_cap = sess->cap_blocks ? sess->cap_blocks : 256u;
+    while (new_cap < want_blocks) new_cap *= 2u;
+
+    uint64_t *nh = (uint64_t *)realloc(sess->blk_hi, (size_t)(new_cap + 1u) * sizeof(uint64_t));
+    if (!nh) return -ENOMEM;
+    sess->blk_hi = nh;
+
+    uint64_t *nl = (uint64_t *)realloc(sess->blk_lo, (size_t)(new_cap + 1u) * sizeof(uint64_t));
+    if (!nl) return -ENOMEM;
+    sess->blk_lo = nl;
+
+    sess->cap_blocks = new_cap;
+    return 0;
+}
+
+static void session_record_exact_pt(ik2_prefix_session_t *sess,
+                                    uint32_t n_tokens,
+                                    uint32_t dflash_ctx_len,
+                                    uint64_t hi,
+                                    uint64_t lo) {
+    for (uint32_t i = 0; i < sess->num_exact_pts; ++i) {
+        if (sess->exact_pts[i].n_tokens == n_tokens) {
+            sess->exact_pts[i].dflash_ctx_len = dflash_ctx_len;
+            sess->exact_pts[i].hi             = hi;
+            sess->exact_pts[i].lo             = lo;
+            return;
+        }
+    }
+    if (sess->num_exact_pts < IK2_PFX_SESSION_MAX_EXACT) {
+        sess->exact_pts[sess->num_exact_pts++] = (ik2_pfx_exact_pt_t){
+            .n_tokens = n_tokens, .dflash_ctx_len = dflash_ctx_len, .hi = hi, .lo = lo
+        };
+    } else {
+        memmove(&sess->exact_pts[0], &sess->exact_pts[1],
+                (IK2_PFX_SESSION_MAX_EXACT - 1u) * sizeof(ik2_pfx_exact_pt_t));
+        sess->exact_pts[IK2_PFX_SESSION_MAX_EXACT - 1u] = (ik2_pfx_exact_pt_t){
+            .n_tokens = n_tokens, .dflash_ctx_len = dflash_ctx_len, .hi = hi, .lo = lo
+        };
+    }
+}
+
+static bool session_matches_prefix(const ik2_prefix_session_t *sess,
+                                   const ik2_pfx_bind_t *bind,
+                                   uint64_t layout_fp,
+                                   uint64_t ptr_fp,
+                                   uint32_t target_tokens,
+                                   uint64_t want_hi,
+                                   uint64_t want_lo,
+                                   uint32_t *saved_df_ctx_out) {
+    if (!sess || !sess->active || target_tokens == 0u) return false;
+    if (sess->cur_live_tokens < target_tokens) return false;
+    if (sess->model_fingerprint != bind->model_fingerprint ||
+        sess->layout_fingerprint != layout_fp ||
+        sess->bind_ptr_fingerprint != ptr_fp) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < sess->num_exact_pts; ++i) {
+        const ik2_pfx_exact_pt_t *pt = &sess->exact_pts[i];
+        if (pt->n_tokens == target_tokens) {
+            if (pt->hi == want_hi && pt->lo == want_lo) {
+                if (saved_df_ctx_out) *saved_df_ctx_out = pt->dflash_ctx_len;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    if ((target_tokens % IK2_PFX_BLOCK_TOKENS) == 0u) {
+        uint32_t blk = target_tokens / IK2_PFX_BLOCK_TOKENS;
+        if (blk <= sess->num_blocks &&
+            sess->blk_hi[blk] == want_hi &&
+            sess->blk_lo[blk] == want_lo) {
+            if (saved_df_ctx_out) {
+                uint32_t df_cap = bind->dflash_kv_cap;
+                *saved_df_ctx_out = (df_cap > 0u && target_tokens > df_cap) ? df_cap : target_tokens;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Fast O(1) watermark update using already-computed block chains */
+static void session_commit_restored(ik2_prefix_session_t *sess,
+                                    const uint32_t *tokens,
+                                    const uint64_t *blk_hi_1idx,
+                                    const uint64_t *blk_lo_1idx,
+                                    uint32_t restored_tokens,
+                                    uint64_t tip_hi,
+                                    uint64_t tip_lo,
+                                    uint64_t layout_fp,
+                                    uint64_t ptr_fp,
+                                    const ik2_pfx_bind_t *bind) {
+    if (!sess) return;
+    uint32_t n_blocks = restored_tokens / IK2_PFX_BLOCK_TOKENS;
+    if (session_ensure_blocks(sess, n_blocks) != 0) return;
+
+    if (n_blocks > 0u && blk_hi_1idx && blk_lo_1idx) {
+        memcpy(sess->blk_hi + 1u, blk_hi_1idx + 1u, (size_t)n_blocks * sizeof(uint64_t));
+        memcpy(sess->blk_lo + 1u, blk_lo_1idx + 1u, (size_t)n_blocks * sizeof(uint64_t));
+    }
+
+    uint32_t w = 0u;
+    for (uint32_t r = 0; r < sess->num_exact_pts; ++r) {
+        ik2_pfx_exact_pt_t pt = sess->exact_pts[r];
+        if (pt.n_tokens < restored_tokens && tokens != NULL) {
+            uint64_t chk_hi = 0ULL, chk_lo = 0ULL;
+            if ((pt.n_tokens % IK2_PFX_BLOCK_TOKENS) == 0u && blk_hi_1idx && blk_lo_1idx) {
+                uint32_t b = pt.n_tokens / IK2_PFX_BLOCK_TOKENS;
+                chk_hi = blk_hi_1idx[b];
+                chk_lo = blk_lo_1idx[b];
+            } else {
+                ik2_pfx_merkle128_v2(tokens, pt.n_tokens, bind->model_fingerprint, &chk_hi, &chk_lo);
+            }
+            if (chk_hi == pt.hi && chk_lo == pt.lo) {
+                sess->exact_pts[w++] = pt;
+            }
+        }
+    }
+    sess->num_exact_pts = w;
+    session_record_exact_pt(sess, restored_tokens, bind->dflash_ctx_len, tip_hi, tip_lo);
+
+    sess->active               = true;
+    sess->model_fingerprint    = bind->model_fingerprint;
+    sess->layout_fingerprint   = layout_fp;
+    sess->bind_ptr_fingerprint = ptr_fp;
+    sess->cur_live_tokens      = restored_tokens;
+    sess->cur_dflash_ctx_len   = bind->dflash_ctx_len;
+    sess->num_blocks           = n_blocks;
+}
+
+int ik2_prefix_session_set_live(ik2_prefix_session_t *sess,
+                                const uint32_t *tokens,
+                                uint32_t live_tokens,
+                                const ik2_pfx_bind_t *bind) {
+    if (!sess || (!tokens && live_tokens > 0u)) return -EINVAL;
+    int vr = validate_bind(bind, live_tokens);
+    if (vr != 0) return vr;
+
+    if (live_tokens == 0u) {
+        ik2_prefix_session_invalidate(sess);
+        return 0;
+    }
+
+    uint32_t n_blocks = live_tokens / IK2_PFX_BLOCK_TOKENS;
+    int rc = session_ensure_blocks(sess, n_blocks);
+    if (rc != 0) return rc;
+
+    uint64_t layout_fp = compute_layout_fingerprint(bind);
+    uint64_t ptr_fp    = compute_bind_ptr_fingerprint(bind);
+    uint64_t tip_hi = 0ULL, tip_lo = 0ULL;
+    merkle_compute_chain(tokens, live_tokens, bind->model_fingerprint,
+                         sess->blk_hi, sess->blk_lo, &tip_hi, &tip_lo);
+
+    uint32_t w = 0u;
+    for (uint32_t r = 0; r < sess->num_exact_pts; ++r) {
+        ik2_pfx_exact_pt_t pt = sess->exact_pts[r];
+        if (pt.n_tokens < live_tokens) {
+            uint64_t chk_hi = 0ULL, chk_lo = 0ULL;
+            if ((pt.n_tokens % IK2_PFX_BLOCK_TOKENS) == 0u) {
+                uint32_t b = pt.n_tokens / IK2_PFX_BLOCK_TOKENS;
+                chk_hi = sess->blk_hi[b];
+                chk_lo = sess->blk_lo[b];
+            } else {
+                ik2_pfx_merkle128_v2(tokens, pt.n_tokens, bind->model_fingerprint, &chk_hi, &chk_lo);
+            }
+            if (chk_hi == pt.hi && chk_lo == pt.lo) {
+                sess->exact_pts[w++] = pt;
+            }
+        }
+    }
+    sess->num_exact_pts = w;
+    session_record_exact_pt(sess, live_tokens, bind->dflash_ctx_len, tip_hi, tip_lo);
+
+    sess->active               = true;
+    sess->model_fingerprint    = bind->model_fingerprint;
+    sess->layout_fingerprint   = layout_fp;
+    sess->bind_ptr_fingerprint = ptr_fp;
+    sess->cur_live_tokens      = live_tokens;
+    sess->cur_dflash_ctx_len   = bind->dflash_ctx_len;
+    sess->num_blocks           = n_blocks;
+    return 0;
+}
+
+int ik2_prefix_cache_save_session(ik2_prefix_session_t *sess,
+                                  const char *cache_dir,
+                                  const uint32_t *tokens,
+                                  uint32_t n_tokens,
+                                  const ik2_pfx_bind_t *bind) {
+    int rc = ik2_pfx_cache_save_v2(cache_dir, tokens, n_tokens, bind);
+    if (rc != 0) return rc;
+    if (sess) {
+        rc = ik2_prefix_session_set_live(sess, tokens, n_tokens, bind);
+    }
+    return rc;
+}
+
+static int lookup_and_restore_internal(ik2_prefix_session_t *sess,
+                                       const char *cache_dir,
+                                       const uint32_t *tokens,
+                                       uint32_t n_tokens,
+                                       ik2_pfx_bind_t *bind,
+                                       uint32_t *restored_tokens_out,
+                                       ik2_pfx_restore_stats_t *stats_out) {
+    if (restored_tokens_out) *restored_tokens_out = 0u;
+    if (stats_out) memset(stats_out, 0, sizeof(*stats_out));
+
+    if (!cache_dir || !cache_dir[0] || !tokens || !restored_tokens_out) return -EINVAL;
+    if (n_tokens == 0u) return -ENOENT;
+
+    int vr = validate_bind(bind, 0u);
+    if (vr != 0) return vr;
+
+    uint32_t full_blocks = n_tokens / IK2_PFX_BLOCK_TOKENS;
+    uint64_t stk_hi[IK2_PFX_STACK_BLOCKS + 1u];
+    uint64_t stk_lo[IK2_PFX_STACK_BLOCKS + 1u];
+    uint64_t *blk_hi   = stk_hi;
+    uint64_t *blk_lo   = stk_lo;
+    bool      heap_blk = false;
+
+    if (full_blocks > IK2_PFX_STACK_BLOCKS) {
+        blk_hi = (uint64_t *)malloc((size_t)(full_blocks + 1u) * sizeof(uint64_t));
+        blk_lo = (uint64_t *)malloc((size_t)(full_blocks + 1u) * sizeof(uint64_t));
+        if (!blk_hi || !blk_lo) {
+            free(blk_hi);
+            free(blk_lo);
+            return -ENOMEM;
+        }
+        heap_blk = true;
+    }
+
+    uint64_t tip_hi = 0ULL, tip_lo = 0ULL;
+    merkle_compute_chain(tokens, n_tokens, bind->model_fingerprint,
+                         blk_hi, blk_lo, &tip_hi, &tip_lo);
+
+    uint64_t layout_fp = compute_layout_fingerprint(bind);
+    uint64_t ptr_fp    = sess ? compute_bind_ptr_fingerprint(bind) : 0ULL;
+    char path[PATH_MAX];
+
+    /* 1. If n_tokens is not a 64-token multiple, probe exact n_tokens first */
+    if ((n_tokens % IK2_PFX_BLOCK_TOKENS) != 0u && validate_bind(bind, n_tokens) == 0) {
+        uint32_t saved_df = 0u;
+        bool pfx_match = session_matches_prefix(sess, bind, layout_fp, ptr_fp,
+                                                n_tokens, tip_hi, tip_lo, &saved_df);
+        if (pfx_match && sess->cur_live_tokens == n_tokens) {
+            bind->dflash_ctx_len = saved_df;
+            *restored_tokens_out = n_tokens;
+            if (stats_out) {
+                stats_out->mode             = IK2_PFX_MODE_EXACT_NOOP;
+                stats_out->prev_live_tokens = sess->cur_live_tokens;
+                stats_out->restored_tokens  = n_tokens;
+            }
+            if (heap_blk) { free(blk_hi); free(blk_lo); }
+            return 0;
+        }
+
+        format_snapshot_path(path, sizeof(path), cache_dir, n_tokens, tip_hi, tip_lo);
+        int rc = restore_from_snapshot_file(sess, path, n_tokens, tip_hi, tip_lo, layout_fp,
+                                            pfx_match, sess ? sess->cur_live_tokens : 0u,
+                                            bind, stats_out);
+        if (rc == 0) {
+            *restored_tokens_out = n_tokens;
+            session_commit_restored(sess, tokens, blk_hi, blk_lo, n_tokens, tip_hi, tip_lo, layout_fp, ptr_fp, bind);
+            if (heap_blk) { free(blk_hi); free(blk_lo); }
+            return 0;
+        }
+    }
+
+    /* 2. Probe 64-token Block-Merkle boundaries from longest (full_blocks * 64) down to 64 */
+    for (uint32_t b = full_blocks; b >= 1u; --b) {
+        uint32_t cand_tok = b * IK2_PFX_BLOCK_TOKENS;
+        if (validate_bind(bind, cand_tok) != 0) continue;
+
+        uint64_t hi = blk_hi[b];
+        uint64_t lo = blk_lo[b];
+        uint32_t saved_df = 0u;
+        bool pfx_match = session_matches_prefix(sess, bind, layout_fp, ptr_fp,
+                                                cand_tok, hi, lo, &saved_df);
+
+        if (pfx_match && sess->cur_live_tokens == cand_tok) {
+            bind->dflash_ctx_len = saved_df;
+            *restored_tokens_out = cand_tok;
+            if (stats_out) {
+                stats_out->mode             = IK2_PFX_MODE_EXACT_NOOP;
+                stats_out->prev_live_tokens = sess->cur_live_tokens;
+                stats_out->restored_tokens  = cand_tok;
+            }
+            if (heap_blk) { free(blk_hi); free(blk_lo); }
+            return 0;
+        }
+
+        format_snapshot_path(path, sizeof(path), cache_dir, cand_tok, hi, lo);
+        int rc = restore_from_snapshot_file(sess, path, cand_tok, hi, lo, layout_fp,
+                                            pfx_match, sess ? sess->cur_live_tokens : 0u,
+                                            bind, stats_out);
+        if (rc == 0) {
+            *restored_tokens_out = cand_tok;
+            session_commit_restored(sess, tokens, blk_hi, blk_lo, cand_tok, hi, lo, layout_fp, ptr_fp, bind);
+            if (heap_blk) { free(blk_hi); free(blk_lo); }
+            return 0;
+        }
+    }
+
+    if (heap_blk) { free(blk_hi); free(blk_lo); }
+    return -ENOENT;
+}
+
+int ik2_pfx_cache_lookup_and_restore_v2(const char *cache_dir,
+                                        const uint32_t *tokens,
+                                        uint32_t n_tokens,
+                                        ik2_pfx_bind_t *bind,
+                                        uint32_t *restored_tokens_out) {
+    return lookup_and_restore_internal(NULL, cache_dir, tokens, n_tokens,
+                                       bind, restored_tokens_out, NULL);
+}
+
+int ik2_prefix_cache_restore_session(ik2_prefix_session_t *sess,
+                                     const char *cache_dir,
+                                     const uint32_t *tokens,
+                                     uint32_t n_tokens,
+                                     ik2_pfx_bind_t *bind,
+                                     uint32_t *restored_tokens_out,
+                                     ik2_pfx_restore_stats_t *stats_out) {
+    return lookup_and_restore_internal(sess, cache_dir, tokens, n_tokens,
+                                       bind, restored_tokens_out, stats_out);
+}
+
+/* ============================================================================
+ * Round-1 Exact Signature Wrappers
+ * ============================================================================ */
 void ik2_prefix_merkle128(uint64_t model_fp, uint32_t loop_passes,
                           const uint32_t *tokens, uint32_t n_tokens,
                           uint64_t *hi_out, uint64_t *lo_out) {
-    uint64_t h0 = mix64(model_fp ^ ((uint64_t)loop_passes * 0x517CC1B727220A95ull));
-    uint64_t h1 = mix64(~model_fp ^ ((uint64_t)IK2_NUM_VIRT_LAYERS * 0x9E3779B97F4A7C15ull));
-    for (uint32_t i = 0; i < n_tokens; ++i) {
-        merkle_step_tok(&h0, &h1, tokens[i], i);
-        if (((i + 1u) & (IK2_PFX_BLOCK_TOKENS - 1u)) == 0u) {
-            h0 = mix64(h0 ^ h1 ^ (uint64_t)(i + 1u));
-            h1 = mix64(h1 + h0);
-        }
-    }
-    *hi_out = h0;
-    *lo_out = h1;
-}
-
-/* 4-way ILP unrolled 64-bit checksum over an array of scatter-gather iovecs (>25 GB/s in L2/DRAM) */
-static uint64_t checksum_iov_4way(const struct iovec *iov, size_t n_iov, size_t total_len, uint64_t seed) {
-    uint64_t a0 = seed ^ 0x9E3779B97F4A7C15ull;
-    uint64_t a1 = seed ^ 0xBF58476D1CE4E5B9ull;
-    uint64_t a2 = seed ^ 0x94D049BB133111EBull;
-    uint64_t a3 = seed ^ ((uint64_t)total_len * 0x517CC1B727220A95ull);
-
-    for (size_t v = 0; v < n_iov; ++v) {
-        const uint8_t *p = (const uint8_t *)iov[v].iov_base;
-        size_t len = iov[v].iov_len;
-        size_t n32 = len >> 5;
-        for (size_t i = 0; i < n32; ++i) {
-            uint64_t w0, w1, w2, w3;
-            const uint8_t *q = p + (i << 5);
-            memcpy(&w0, q +  0, 8);
-            memcpy(&w1, q +  8, 8);
-            memcpy(&w2, q + 16, 8);
-            memcpy(&w3, q + 24, 8);
-            a0 = (a0 ^ w0) * 0x9E3779B97F4A7C15ull;
-            a1 = (a1 ^ w1) * 0xBF58476D1CE4E5B9ull;
-            a2 = (a2 ^ w2) * 0x94D049BB133111EBull;
-            a3 = (a3 ^ w3) * 0xD6E8FEB86659FD93ull;
-        }
-        size_t off = n32 << 5;
-        while (off + 8u <= len) {
-            uint64_t w;
-            memcpy(&w, p + off, 8);
-            a0 = (a0 ^ w) * 0x9E3779B97F4A7C15ull;
-            off += 8u;
-        }
-        while (off < len) {
-            a1 = (a1 ^ (uint64_t)p[off]) * 0x100000001B3ull;
-            off++;
-        }
-    }
-    return mix64(mix64(a0) ^ mix64(a1) ^ mix64(a2) ^ mix64(a3));
-}
-
-/* Build exact scatter-gather iovec table (coalescing contiguous full-capacity heads!) */
-static int build_state_iovecs(const ik2_prefix_binding_t *bind, uint32_t n_tokens,
-                              struct iovec *iov, size_t max_iov,
-                              size_t *n_iov_out, size_t *payload_bytes_out) {
-    size_t n = 0;
-    size_t total = 0;
-    const size_t sc_hid_b = 3u * (size_t)IK2_HIDDEN_DIM * sizeof(float);
-    const size_t sc_kv_b  = 3u * 1024u * sizeof(float);
-
-    for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
-        const ik2_prefix_vlayer_bind_t *vb = &bind->vl[vl];
-        if (vb->is_full_attn && n_tokens > vb->kv_cap) return -ENOSPC;
-        uint32_t live = vb->is_full_attn ? n_tokens : ((n_tokens < vb->kv_cap) ? n_tokens : vb->kv_cap);
-        if (live > vb->kv_cap) live = vb->kv_cap;
-
-        size_t head_k_stride = (size_t)vb->kv_cap * 128u;
-        size_t head_s_stride = (size_t)vb->kv_cap * 8u;
-        size_t live_k_bytes  = (size_t)live * 128u;
-        size_t live_s_bytes  = (size_t)live * 8u;
-
-        if (live == vb->kv_cap) {
-            /* All 8 KV heads are 100% contiguous in memory: coalesce 24 iovecs -> 3 iovecs! */
-            if (n + 7u > max_iov) return -ENOSPC;
-            iov[n].iov_base = vb->k_cache;  iov[n].iov_len = IK2_KV_HEADS * live_k_bytes; n++;
-            iov[n].iov_base = vb->v_cache;  iov[n].iov_len = IK2_KV_HEADS * live_k_bytes; n++;
-            iov[n].iov_base = vb->kv_scale; iov[n].iov_len = IK2_KV_HEADS * live_s_bytes; n++;
-        } else {
-            if (n + 3u * IK2_KV_HEADS + 4u > max_iov) return -ENOSPC;
-            for (uint32_t h = 0; h < IK2_KV_HEADS; ++h) {
-                iov[n].iov_base = (uint8_t *)vb->k_cache + h * head_k_stride;
-                iov[n].iov_len  = live_k_bytes;
-                n++;
-            }
-            for (uint32_t h = 0; h < IK2_KV_HEADS; ++h) {
-                iov[n].iov_base = (uint8_t *)vb->v_cache + h * head_k_stride;
-                iov[n].iov_len  = live_k_bytes;
-                n++;
-            }
-            for (uint32_t h = 0; h < IK2_KV_HEADS; ++h) {
-                iov[n].iov_base = (uint8_t *)vb->kv_scale + h * head_s_stride;
-                iov[n].iov_len  = live_s_bytes;
-                n++;
-            }
-        }
-        total += (size_t)IK2_KV_HEADS * (2u * live_k_bytes + live_s_bytes);
-
-        iov[n].iov_base = vb->attn_sconv; iov[n].iov_len = sc_hid_b; n++;
-        iov[n].iov_base = vb->mlp_sconv;  iov[n].iov_len = sc_hid_b; n++;
-        iov[n].iov_base = vb->k_sconv;    iov[n].iov_len = sc_kv_b;  n++;
-        iov[n].iov_base = vb->v_sconv;    iov[n].iov_len = sc_kv_b;  n++;
-        total += 2u * sc_hid_b + 2u * sc_kv_b;
-    }
-
-    if (bind->dflash_kv && bind->dflash_kv_bytes > 0u) {
-        if (n + 1u > max_iov) return -ENOSPC;
-        iov[n].iov_base = bind->dflash_kv;
-        iov[n].iov_len  = bind->dflash_kv_bytes;
-        n++;
-        total += bind->dflash_kv_bytes;
-    }
-
-    *n_iov_out = n;
-    *payload_bytes_out = total;
-    return 0;
-}
-
-static int io_all_iov(int fd, struct iovec *iov, size_t n_iov, bool is_write) {
-    size_t idx = 0;
-    while (idx < n_iov) {
-        size_t cnt = n_iov - idx;
-        if (cnt > IK2_PFX_IOV_BATCH) cnt = IK2_PFX_IOV_BATCH;
-        ssize_t xfer = is_write ? writev(fd, &iov[idx], (int)cnt)
-                                : readv(fd, &iov[idx], (int)cnt);
-        if (xfer < 0) {
-            if (errno == EINTR) continue;
-            return -errno;
-        }
-        if (xfer == 0) return -EIO;
-        size_t rem = (size_t)xfer;
-        while (idx < n_iov && rem >= iov[idx].iov_len) {
-            rem -= iov[idx].iov_len;
-            idx++;
-        }
-        if (rem > 0u && idx < n_iov) {
-            iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + rem;
-            iov[idx].iov_len -= rem;
-        }
-    }
-    return 0;
-}
-
-static uint64_t effective_binding_fp(const ik2_prefix_binding_t *bind) {
-    uint64_t fp = bind->model_fingerprint ^ ((uint64_t)bind->dflash_kv_bytes * 0x9E3779B97F4A7C15ull);
-    for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
-        if (!bind->vl[vl].is_full_attn) {
-            fp = mix64(fp ^ (((uint64_t)vl << 32) | (uint64_t)bind->vl[vl].kv_cap));
-        }
-    }
-    return fp;
-}
-
-static int read_exact(int fd, void *buf, size_t n) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0u;
-    while (got < n) {
-        ssize_t r = read(fd, p + got, n - got);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -errno;
-        }
-        if (r == 0) return -EIO;
-        got += (size_t)r;
-    }
-    return 0;
-}
-
-static void format_cache_path(char *out, size_t cap, const char *dir,
-                              uint32_t n_tokens, uint64_t hi, uint64_t lo) {
-    snprintf(out, cap, "%s/ik2pfx_%u_%016llx%016llx.bin",
-             dir, n_tokens, (unsigned long long)hi, (unsigned long long)lo);
-}
-
-static int ensure_dir_exists(const char *dir) {
-    struct stat st;
-    if (stat(dir, &st) == 0) {
-        return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
-    }
-    if (mkdir(dir, 0755) == 0 || errno == EEXIST) return 0;
-    return -errno;
+    uint64_t eff = model_fp ^ ((uint64_t)loop_passes * 0x517CC1B727220A95ULL);
+    ik2_pfx_merkle128_v2(tokens, n_tokens, eff, hi_out, lo_out);
 }
 
 int ik2_prefix_cache_save(const char *cache_dir,
                           const ik2_prefix_binding_t *bind,
                           const uint32_t *tokens,
                           uint32_t n_tokens) {
-    if (!cache_dir || !bind || !tokens || n_tokens == 0u) return -EINVAL;
-    int rc = ensure_dir_exists(cache_dir);
-    if (rc != 0) return rc;
-
-    uint64_t eff_fp = effective_binding_fp(bind);
-    uint64_t hi = 0, lo = 0;
-    ik2_prefix_merkle128(eff_fp, bind->loop_passes, tokens, n_tokens, &hi, &lo);
-
-    char final_path[1024];
-    format_cache_path(final_path, sizeof(final_path), cache_dir, n_tokens, hi, lo);
-
-    struct iovec iov[1600];
-    size_t n_iov = 0, payload_sz = 0;
-    rc = build_state_iovecs(bind, n_tokens, &iov[1], 1599u, &n_iov, &payload_sz);
-    if (rc != 0) return rc;
-
-    struct stat st;
-    if (stat(final_path, &st) == 0 && (size_t)st.st_size == sizeof(ik2_pfx_header_t) + payload_sz) {
-        int efd = open(final_path, O_RDONLY);
-        if (efd >= 0) {
-            ik2_pfx_header_t eh;
-            bool ok = (read_exact(efd, &eh, sizeof(eh)) == 0 &&
-                       eh.magic == IK2_PFX_MAGIC && eh.version == IK2_PFX_VERSION &&
-                       eh.n_tokens == n_tokens && eh.model_fingerprint == eff_fp &&
-                       eh.merkle_hi == hi && eh.merkle_lo == lo &&
-                       eh.payload_bytes == (uint64_t)payload_sz);
-            close(efd);
-            if (ok) return 0;
-        }
-    }
-
-    ik2_pfx_header_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.magic             = IK2_PFX_MAGIC;
-    hdr.version           = IK2_PFX_VERSION;
-    hdr.n_tokens          = n_tokens;
-    hdr.model_fingerprint = eff_fp;
-    hdr.loop_passes       = bind->loop_passes;
-    hdr.dflash_ctx_len    = bind->dflash_ctx_len;
-    hdr.merkle_hi         = hi;
-    hdr.merkle_lo         = lo;
-    hdr.payload_bytes     = (uint64_t)payload_sz;
-    hdr.payload_checksum  = checksum_iov_4way(&iov[1], n_iov, payload_sz, hi ^ lo);
-
-    iov[0].iov_base = &hdr;
-    iov[0].iov_len  = sizeof(hdr);
-
-    char tmp_path[1088];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", final_path, (int)getpid());
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return -errno;
-
-    rc = io_all_iov(fd, iov, n_iov + 1u, true);
-    close(fd);
-    if (rc != 0) {
-        unlink(tmp_path);
-        return rc;
-    }
-    if (rename(tmp_path, final_path) != 0) {
-        int err = -errno;
-        unlink(tmp_path);
-        return err;
-    }
-    return 0;
-}
-
-static int try_restore_file(const char *path, ik2_prefix_binding_t *bind,
-                            uint32_t expected_tokens, uint64_t exp_hi, uint64_t exp_lo) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -ENOENT;
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(ik2_pfx_header_t)) {
-        close(fd);
-        return -EINVAL;
-    }
-
-    struct iovec iov[1600];
-    struct iovec iov_chk[1600];
-    size_t n_iov = 0, want_payload = 0;
-    if (build_state_iovecs(bind, expected_tokens, iov, 1600u, &n_iov, &want_payload) != 0) {
-        close(fd);
-        return -ENOSPC;
-    }
-    if ((size_t)st.st_size != sizeof(ik2_pfx_header_t) + want_payload) {
-        close(fd);
-        return -EINVAL;
-    }
-
-    uint64_t eff_fp = effective_binding_fp(bind);
-    ik2_pfx_header_t hdr;
-    if (read_exact(fd, &hdr, sizeof(hdr)) != 0 ||
-        hdr.magic != IK2_PFX_MAGIC ||
-        hdr.version != IK2_PFX_VERSION ||
-        hdr.n_tokens != expected_tokens ||
-        hdr.model_fingerprint != eff_fp ||
-        hdr.loop_passes != bind->loop_passes ||
-        hdr.merkle_hi != exp_hi ||
-        hdr.merkle_lo != exp_lo ||
-        hdr.payload_bytes != (uint64_t)want_payload) {
-        close(fd);
-        unlink(path);
-        return -EINVAL;
-    }
-
-    memcpy(iov_chk, iov, n_iov * sizeof(struct iovec));
-    int rc = io_all_iov(fd, iov, n_iov, false);
-    close(fd);
-    if (rc != 0) {
-        for (size_t k = 0; k < n_iov; ++k) memset(iov_chk[k].iov_base, 0, iov_chk[k].iov_len);
-        unlink(path);
-        return rc;
-    }
-
-    uint64_t chk = checksum_iov_4way(iov_chk, n_iov, want_payload, exp_hi ^ exp_lo);
-    if (chk != hdr.payload_checksum) {
-        for (size_t k = 0; k < n_iov; ++k) memset(iov_chk[k].iov_base, 0, iov_chk[k].iov_len);
-        unlink(path);
-        return -EIO;
-    }
-    if (bind->dflash_kv && bind->dflash_kv_bytes > 0u) {
-        bind->dflash_ctx_len = hdr.dflash_ctx_len;
-    }
-    return 0;
+    return ik2_pfx_cache_save_v2(cache_dir, tokens, n_tokens, bind);
 }
 
 int ik2_prefix_cache_lookup_and_restore(const char *cache_dir,
@@ -370,59 +2563,5 @@ int ik2_prefix_cache_lookup_and_restore(const char *cache_dir,
                                         const uint32_t *tokens,
                                         uint32_t max_restore_tokens,
                                         uint32_t *restored_tokens_out) {
-    if (restored_tokens_out) *restored_tokens_out = 0u;
-    if (!cache_dir || !bind || !tokens || max_restore_tokens == 0u) return -EINVAL;
-
-    uint32_t max_blocks = max_restore_tokens / IK2_PFX_BLOCK_TOKENS;
-    uint64_t *blk_hi = NULL;
-    uint64_t *blk_lo = NULL;
-    if (max_blocks > 0u) {
-        blk_hi = (uint64_t *)malloc((size_t)max_blocks * sizeof(uint64_t));
-        blk_lo = (uint64_t *)malloc((size_t)max_blocks * sizeof(uint64_t));
-        if (!blk_hi || !blk_lo) {
-            free(blk_hi);
-            free(blk_lo);
-            return -ENOMEM;
-        }
-    }
-
-    uint64_t eff_fp = effective_binding_fp(bind);
-    uint64_t h0 = mix64(eff_fp ^ ((uint64_t)bind->loop_passes * 0x517CC1B727220A95ull));
-    uint64_t h1 = mix64(~eff_fp ^ ((uint64_t)IK2_NUM_VIRT_LAYERS * 0x9E3779B97F4A7C15ull));
-    for (uint32_t i = 0; i < max_restore_tokens; ++i) {
-        merkle_step_tok(&h0, &h1, tokens[i], i);
-        if (((i + 1u) & (IK2_PFX_BLOCK_TOKENS - 1u)) == 0u) {
-            h0 = mix64(h0 ^ h1 ^ (uint64_t)(i + 1u));
-            h1 = mix64(h1 + h0);
-            uint32_t bi = (i + 1u) / IK2_PFX_BLOCK_TOKENS - 1u;
-            blk_hi[bi] = h0;
-            blk_lo[bi] = h1;
-        }
-    }
-
-    char path[1024];
-    if ((max_restore_tokens & (IK2_PFX_BLOCK_TOKENS - 1u)) != 0u) {
-        format_cache_path(path, sizeof(path), cache_dir, max_restore_tokens, h0, h1);
-        if (try_restore_file(path, bind, max_restore_tokens, h0, h1) == 0) {
-            free(blk_hi);
-            free(blk_lo);
-            if (restored_tokens_out) *restored_tokens_out = max_restore_tokens;
-            return 0;
-        }
-    }
-
-    for (uint32_t b = max_blocks; b > 0u; --b) {
-        uint32_t n_cand = b * IK2_PFX_BLOCK_TOKENS;
-        format_cache_path(path, sizeof(path), cache_dir, n_cand, blk_hi[b - 1u], blk_lo[b - 1u]);
-        if (try_restore_file(path, bind, n_cand, blk_hi[b - 1u], blk_lo[b - 1u]) == 0) {
-            free(blk_hi);
-            free(blk_lo);
-            if (restored_tokens_out) *restored_tokens_out = n_cand;
-            return 0;
-        }
-    }
-
-    free(blk_hi);
-    free(blk_lo);
-    return -ENOENT;
+    return ik2_pfx_cache_lookup_and_restore_v2(cache_dir, tokens, max_restore_tokens, bind, restored_tokens_out);
 }

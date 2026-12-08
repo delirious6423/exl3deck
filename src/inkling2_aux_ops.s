@@ -2379,10 +2379,11 @@ flash_attn_swa_gqa_rel_tree:
     s_or_b32        s54, s48, s49               ; has_tree_mask?
     s_cmp_eq_u32    s54, 0
     s_cbranch_scc0  .Lfat_ld_mask
-    ; Standard causal mask: bits 0..m set = (2 << m) - 1
-    s_mov_b32       s52, 2
+    ; Standard causal mask: bits 0..m set (safe for m == 31 where 2 << 31 wraps in 32-bit!)
+    s_mov_b32       s52, 1
     s_lshl_b32      s52, s52, s26
-    s_sub_u32       s52, s52, 1
+    s_sub_u32       s54, s52, 1
+    s_or_b32        s52, s52, s54
     s_branch        .Lfat_mask_ok
 .Lfat_ld_mask:
     s_lshl_b32      s30, s26, 1                 ; m * 2 B
@@ -2498,63 +2499,175 @@ flash_attn_swa_gqa_rel_tree:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
     FAR_COMPUTE     v6, v7, s60, s61, s62
 
-    ; --- Phase 2: Draft tree tokens j in 0..M-1 (attend ONLY if (tree_mask[m] >> j) & 1) ---
+    ; --- Phase 2: Draft tree tokens via s_ff1_i32_b32 active-bit iterator + vmcnt(1) K_next/V_cur pipeline ---
+    .macro FAT_POP_VALID s_j, s_dist, s_slot, lbl_none, tag
+    .Lfat_pop_\tag:
+        s_cmp_eq_u32    s52, 0
+        s_cbranch_scc1  \lbl_none
+        s_ff1_i32_b32   \s_j, s52               ; lowest active ancestor bit j in 0..15
+        s_sub_u32       s38, s52, 1
+        s_and_b32       s52, s52, s38           ; s52 &= (s52 - 1) clears bit j
+        s_cmp_eq_u32    s55, 0
+        s_cbranch_scc0  .Lfat_ldd_\tag
+        s_mov_b32       s58, \s_j
+        s_branch        .Lfat_dok_\tag
+    .Lfat_ldd_\tag:
+        s_lshl_b32      s30, \s_j, 1
+        s_and_b32       s31, s30, 0xFFFFFFFC
+        s_load_dword    s58, s[50:51], s31
+        s_waitcnt       lgkmcnt(0)
+        s_and_b32       s30, \s_j, 1
+        s_lshl_b32      s30, s30, 4
+        s_lshr_b32      s58, s58, s30
+        s_and_b32       s58, s58, 0xFFFF
+    .Lfat_dok_\tag:
+        s_sub_u32       \s_dist, s53, s58       ; dist = depth[m] - depth[j]
+        s_cmp_gt_u32    s23, 0
+        s_cbranch_scc0  .Lfat_wok_\tag
+        s_cmp_lt_u32    \s_dist, s23            ; SWA guard: dist < window
+        s_cbranch_scc0  .Lfat_pop_\tag
+    .Lfat_wok_\tag:
+        s_add_u32       \s_slot, s59, \s_j
+        s_sub_u32       s38, \s_slot, s24
+        s_cmp_ge_u32    \s_slot, s24
+        s_cselect_b32   \s_slot, s38, \s_slot   ; physical ring slot = (base_slot + j) % max_seq
+    .endm
+
 .Lfat_tree_phase:
-    s_mov_b32       s57, 0                      ; j = 0..M-1
-.Lfat_tree_loop:
-    s_lshr_b32      s38, s52, s57
-    s_and_b32       s38, s38, 1
-    s_cmp_eq_u32    s38, 0
-    s_cbranch_scc1  .Lfat_tree_next
+    ; Mask tree_mask[m] (s52) to valid range [0 .. M-1] (safe for M in 1..32!)
+    s_cmp_ge_u32    s25, 32
+    s_cbranch_scc1  .Lfat_mask32_ok
+    s_mov_b32       s38, 1
+    s_lshl_b32      s38, s38, s25
+    s_sub_u32       s38, s38, 1
+    s_and_b32       s52, s52, s38
+.Lfat_mask32_ok:
 
-    ; Compute dist = depth[m] - depth[j] (exact relative distance along tree path!)
-    s_cmp_eq_u32    s55, 0
-    s_cbranch_scc0  .Lfat_ld_dj
-    s_mov_b32       s58, s57                    ; depth[j] = j
-    s_branch        .Lfat_dj_ok
-.Lfat_ld_dj:
-    s_lshl_b32      s30, s57, 1
-    s_and_b32       s31, s30, 0xFFFFFFFC
-    s_load_dword    s58, s[50:51], s31
-    s_waitcnt       lgkmcnt(0)
-    s_and_b32       s30, s57, 1
-    s_lshl_b32      s30, s30, 4
-    s_lshr_b32      s58, s58, s30
-    s_and_b32       s58, s58, 0xFFFF
-.Lfat_dj_ok:
-    s_sub_u32       s40, s53, s58               ; dist = depth[m] - depth[j]
-    s_cmp_gt_u32    s23, 0
-    s_cbranch_scc0  .Lfat_tw_ok
-    s_cmp_lt_u32    s40, s23                    ; SWA guard: dist < window
-    s_cbranch_scc0  .Lfat_tree_next
-.Lfat_tw_ok:
-
-    ; Physical ring slot for draft node j: (base_seq % max_seq + j) % max_seq
-    s_add_u32       s37, s59, s57
-    s_sub_u32       s38, s37, s24
-    s_cmp_ge_u32    s37, s24
-    s_cselect_b32   s37, s38, s37
+    ; Prologue: Pop first valid ancestor j_0 -> issue K(j_0) (v4), scales(j_0) (s[44:45]), rel_bias(j_0) (s46)
+    FAT_POP_VALID   s57, s40, s37, .Lfat_fin, pro
     s_lshl_b32      s38, s37, 7
     v_add_nc_u32    v3, s38, v2
-    global_load_dword v4, v3, s[2:3]
-    global_load_dword v5, v3, s[4:5]
+    global_load_dword v4, v3, s[2:3]            ; K(j_0) -> v4 (vmcnt == 1)
     s_lshl_b32      s39, s37, 3
     s_load_dwordx2  s[44:45], s[6:7], s39
-
     s_mov_b32       s46, 0
     s_cmp_eq_u32    s42, 0
-    s_cbranch_scc1  .Lfat_tree_nb
+    s_cbranch_scc1  .Lfat_pro_nb
     s_cmp_lt_u32    s40, 1024
-    s_cbranch_scc0  .Lfat_tree_nb
+    s_cbranch_scc0  .Lfat_pro_nb
     s_lshl_b32      s40, s40, 2
     s_load_dword    s46, s[8:9], s40
-.Lfat_tree_nb:
-    s_waitcnt       vmcnt(0) lgkmcnt(0)
-    FAR_COMPUTE     v4, v5, s44, s45, s46
+.Lfat_pro_nb:
 
-.Lfat_tree_next:
-    s_add_u32       s57, s57, 1
-    s_cmp_lt_u32    s57, s25
+.Lfat_tree_loop:
+    ; 1. Issue V(j_cur) (v5) behind K(j_cur) (v4) -> FIFO: [K_cur(v4), V_cur(v5)] (vmcnt == 2)
+    global_load_dword v5, v3, s[4:5]
+
+    ; 2. Retire K(j_cur) (v4) & SMEM (s[44:45], s46); KEEP V(j_cur) (v5) IN FLIGHT (vmcnt == 1)!
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    v_mov_b32       v28, v4                     ; save retired K_cur in v28 (max_v = v28 <= 31!)
+    s_mov_b32       s60, s44                    ; k_sc_cur
+    s_mov_b32       s61, s45                    ; v_sc_cur
+    s_mov_b32       s62, s46                    ; rb_cur
+
+    ; 3. Pop next valid ancestor j_next (if any) and prefetch K(j_next) into v4!
+    s_mov_b32       s54, 1                      ; has_next = 1
+    FAT_POP_VALID   s57, s40, s37, .Lfat_no_jnext, step
+    s_lshl_b32      s38, s37, 7
+    v_add_nc_u32    v3, s38, v2
+    global_load_dword v4, v3, s[2:3]            ; K(j_next) -> FIFO: [V_cur(v5), K_next(v4)] (vmcnt == 2)
+    s_branch        .Lfat_k_dec
+.Lfat_no_jnext:
+    s_mov_b32       s54, 0                      ; has_next = 0 (FIFO: [V_cur(v5)], vmcnt == 1)
+
+.Lfat_k_dec:
+    ; 4. Decode K(j_cur) (v28) via 1 KB LDS LUT & compute Q·K + rel_bias while V_cur (+ K_next) stream!
+    v_and_b32       v16, 0xFF, v28
+    v_lshlrev_b32   v16, 2, v16
+    ds_read_b32     v16, v16
+    v_bfe_u32       v17, v28, 8, 8
+    v_lshlrev_b32   v17, 2, v17
+    ds_read_b32     v17, v17
+    v_bfe_u32       v18, v28, 16, 8
+    v_lshlrev_b32   v18, 2, v18
+    ds_read_b32     v18, v18
+    v_bfe_u32       v19, v28, 24, 8
+    v_lshlrev_b32   v19, 2, v19
+    ds_read_b32     v19, v19
+    s_waitcnt       lgkmcnt(0)
+
+    v_mul_f32       v24, v8,  v16
+    v_fma_f32       v24, v9,  v17, v24
+    v_fma_f32       v24, v10, v18, v24
+    v_fma_f32       v24, v11, v19, v24
+    v_mul_f32       v24, s60, v24
+    AUX_WAVE32_SUM  v24, v25
+    v_add_f32       v24, s62, v24               ; score = Q·K/sqrt(128) + rel_bias
+
+    ; 5. Retire V(j_cur) (v5) via vmcnt(1) (keeping K(j_next) in flight!) & issue V_cur's 4 LDS LUT reads
+    ;    BEFORE online softmax so LDS LUT latency hides 100% behind 2x v_exp_f32 + O rescale!
+    s_cmp_eq_u32    s54, 0
+    s_cbranch_scc1  .Lfat_v_drain_last
+    s_waitcnt       vmcnt(1)
+    s_branch        .Lfat_v_dec
+.Lfat_v_drain_last:
+    s_waitcnt       vmcnt(0)
+.Lfat_v_dec:
+    v_and_b32       v20, 0xFF, v5
+    v_lshlrev_b32   v20, 2, v20
+    ds_read_b32     v20, v20
+    v_bfe_u32       v21, v5, 8, 8
+    v_lshlrev_b32   v21, 2, v21
+    ds_read_b32     v21, v21
+    v_bfe_u32       v22, v5, 16, 8
+    v_lshlrev_b32   v22, 2, v22
+    ds_read_b32     v22, v22
+    v_bfe_u32       v23, v5, 24, 8
+    v_lshlrev_b32   v23, 2, v23
+    ds_read_b32     v23, v23
+
+    ; 6. Online softmax update overlapped with V(j_cur) LDS LUT reads (+ K(j_next) VMEM)!
+    v_max_f32       v25, s32, v24
+    v_sub_f32       v26, s32, v25
+    v_mul_f32       v26, s43, v26
+    v_exp_f32       v26, v26                    ; alpha
+    v_sub_f32       v24, v24, v25
+    v_mul_f32       v24, s43, v24
+    v_exp_f32       v24, v24                    ; p
+    v_fma_f32       v27, s33, v26, v24
+    v_readfirstlane_b32 s32, v25
+    v_readfirstlane_b32 s33, v27
+
+    v_cmp_neq_f32   vcc_lo, 1.0, v26
+    s_cbranch_vccz  .Lfat_skip_rs
+    v_mul_f32       v12, v12, v26
+    v_mul_f32       v13, v13, v26
+    v_mul_f32       v14, v14, v26
+    v_mul_f32       v15, v15, v26
+.Lfat_skip_rs:
+    v_mul_f32       v24, s61, v24               ; pv = p * v_sc_cur
+    s_waitcnt       lgkmcnt(0)                  ; 0-cycle stall: V_cur LUT reads already completed!
+
+    ; 7. Issue SMEM scales(j_next) & rel_bias(j_next) AFTER V_cur LDS LUT reads complete!
+    s_cmp_eq_u32    s54, 0
+    s_cbranch_scc1  .Lfat_v_fma
+    s_lshl_b32      s39, s37, 3
+    s_load_dwordx2  s[44:45], s[6:7], s39
+    s_mov_b32       s46, 0
+    s_cmp_eq_u32    s42, 0
+    s_cbranch_scc1  .Lfat_v_fma
+    s_cmp_lt_u32    s40, 1024
+    s_cbranch_scc0  .Lfat_v_fma
+    s_lshl_b32      s40, s40, 2
+    s_load_dword    s46, s[8:9], s40
+
+.Lfat_v_fma:
+    v_fma_f32       v12, v24, v20, v12
+    v_fma_f32       v13, v24, v21, v13
+    v_fma_f32       v14, v24, v22, v14
+    v_fma_f32       v15, v24, v23, v15
+
+    s_cmp_lg_u32    s54, 0
     s_cbranch_scc1  .Lfat_tree_loop
 
 .Lfat_fin:
@@ -8470,9 +8583,22 @@ flash_attn_swa_gqa_rel_3q_tree64:
     s_subb_u32      s73, s73, 0
     s_branch        .Lfat64_mask_ok
 .Lfat64_ld_mask:
-    s_lshl_b32      s38, s26, 3                 ; m * 8 B
+    s_cmp_gt_u32    s25, 16
+    s_cbranch_scc0  .Lfat64_ld_mask16
+    s_lshl_b32      s38, s26, 3                 ; M > 16: uint64_t[M] (m * 8 B)
     s_load_dwordx2  s[72:73], s[60:61], s38
     s_waitcnt       lgkmcnt(0)
+    s_branch        .Lfat64_mask_ok
+.Lfat64_ld_mask16:
+    s_lshl_b32      s38, s26, 1                 ; M <= 16: uint16_t[M] (m * 2 B)
+    s_and_b32       s39, s38, 0xFFFFFFFC
+    s_load_dword    s72, s[60:61], s39
+    s_waitcnt       lgkmcnt(0)
+    s_and_b32       s38, s26, 1
+    s_lshl_b32      s38, s38, 4
+    s_lshr_b32      s72, s72, s38
+    s_and_b32       s72, s72, 0xFFFF
+    s_mov_b32       s73, 0
 .Lfat64_mask_ok:
 
     s_or_b32        s66, s62, s63               ; has_tree_depth?

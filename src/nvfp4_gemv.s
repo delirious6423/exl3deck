@@ -99,12 +99,14 @@ nvfp4_gemv:
     ;   scale_row_bytes = K_groups       (1 FP8 byte per group)
     s_lshl_b32      s12, s8, 3
     s_mul_i32       s13, s11, s12
+    s_mul_hi_u32    s21, s11, s12
     s_add_u32       s14, s0, s13
-    s_addc_u32      s15, s1, 0
+    s_addc_u32      s15, s1, s21
 
     s_mul_i32       s13, s11, s8
+    s_mul_hi_u32    s21, s11, s8
     s_add_u32       s16, s2, s13
-    s_addc_u32      s17, s3, 0
+    s_addc_u32      s17, s3, s21
 
     ; Per-lane offsets inside a 256-element (16-group) chunk:
     ;   w_off     = lane * 4  (8 FP4 nibbles = 4 bytes)
@@ -118,30 +120,76 @@ nvfp4_gemv:
     s_mov_b32       s18, 0                  ; grp_idx = 0 (steps by 16)
     s_mov_b32       s19, 0                  ; w_chunk_off = 0 (steps by 128 B)
     s_mov_b32       s20, 0                  ; x_chunk_off = 0 (steps by 512 B)
+    s_cmp_lt_u32    s18, s8
+    s_cbranch_scc0  .Lchunk_done
+
+    ; Prologue: zero prefetch regs & mask lanes (grp_idx + (lane >> 1) < K_groups) so K_groups%16!=0 never reads OOB!
+    v_mov_b32       v25, 0
+    v_mov_b32       v26, 0
+    v_mov_b32       v28, 0
+    v_mov_b32       v29, 0
+    v_mov_b32       v30, 0
+    v_mov_b32       v31, 0
+    v_cmp_gt_u32    vcc_lo, s8, v2
+    s_and_saveexec_b32 s22, vcc_lo
+    v_add_co_u32    v4, vcc_lo, s14, v1
+    v_add_co_ci_u32 v5, vcc_lo, s15, 0, vcc_lo
+    global_load_dword v25, v[4:5], off
+    v_add_co_u32    v4, vcc_lo, s16, v2
+    v_add_co_ci_u32 v5, vcc_lo, s17, 0, vcc_lo
+    global_load_ubyte v26, v[4:5], off
+    v_add_co_u32    v4, vcc_lo, s4, v3
+    v_add_co_ci_u32 v5, vcc_lo, s5, 0, vcc_lo
+    global_load_dwordx4 v[28:31], v[4:5], off
+    s_mov_b32       exec_lo, s22
 
 .Lchunk_loop:
-    ; Load 8 packed FP4 weights (L2 cached — no slc for DFlash2 residency)
+    ; Retire current chunk (v25, v26, v[28:31]) first, move to active (v6, v7, v[8:11]), then prefetch NEXT chunk!
+    s_waitcnt       vmcnt(0)
+    v_mov_b32       v6,  v25
+    v_mov_b32       v7,  v26
+    v_mov_b32       v8,  v28
+    v_mov_b32       v9,  v29
+    v_mov_b32       v10, v30
+    v_mov_b32       v11, v31
+
+    s_add_u32       s18, s18, 16
+    s_add_u32       s19, s19, 128
+    s_add_u32       s20, s20, 512
+    s_cmp_lt_u32    s18, s8
+    s_cbranch_scc0  .Lchunk_compute_only
+
+    v_mov_b32       v25, 0
+    v_mov_b32       v26, 0
+    v_mov_b32       v28, 0
+    v_mov_b32       v29, 0
+    v_mov_b32       v30, 0
+    v_mov_b32       v31, 0
+    v_add_nc_u32    v4, s18, v2
+    v_cmp_gt_u32    vcc_lo, s8, v4
+    s_and_saveexec_b32 s22, vcc_lo
     v_add_co_u32    v4, vcc_lo, s14, v1
     v_add_co_ci_u32 v5, vcc_lo, s15, 0, vcc_lo
     v_add_co_u32    v4, vcc_lo, s19, v4
     v_add_co_ci_u32 v5, vcc_lo, 0, v5, vcc_lo
-    global_load_dword v6, v[4:5], off
+    global_load_dword v25, v[4:5], off
 
-    ; Load per-16-element FP8 E4M3 group scale
     v_add_co_u32    v4, vcc_lo, s16, v2
     v_add_co_ci_u32 v5, vcc_lo, s17, 0, vcc_lo
     v_add_co_u32    v4, vcc_lo, s18, v4
     v_add_co_ci_u32 v5, vcc_lo, 0, v5, vcc_lo
-    global_load_ubyte v7, v[4:5], off
+    global_load_ubyte v26, v[4:5], off
 
-    ; Load 8 FP16 activations (16 bytes = dwordx4)
     v_add_co_u32    v4, vcc_lo, s4, v3
     v_add_co_ci_u32 v5, vcc_lo, s5, 0, vcc_lo
     v_add_co_u32    v4, vcc_lo, s20, v4
     v_add_co_ci_u32 v5, vcc_lo, 0, v5, vcc_lo
-    global_load_dwordx4 v[8:11], v[4:5], off
+    global_load_dwordx4 v[28:31], v[4:5], off
+    s_mov_b32       exec_lo, s22
+    ; Keep all 3 next-chunk loads in flight (vmcnt(3)) across all 45+ VALU ops below!
+    s_waitcnt       vmcnt(3)
 
-    s_waitcnt       vmcnt(0)
+.Lchunk_compute_only:
 
     DECODE_FP8_SCALE v12, v7, v20, v21, v22
     v_mov_b32       v17, 0                  ; 8-element partial dot product
@@ -198,12 +246,10 @@ nvfp4_gemv:
     ; Multiply by per-16 group scale and accumulate
     v_fma_f32       v16, v17, v12, v16
 
-    s_add_u32       s18, s18, 16
-    s_add_u32       s19, s19, 128
-    s_add_u32       s20, s20, 512
     s_cmp_lt_u32    s18, s8
     s_cbranch_scc1  .Lchunk_loop
 
+.Lchunk_done:
     ; Wave32 reduction + global tensor_scale
     ds_swizzle_b32  v24, v16 offset:0x041F
     s_waitcnt       lgkmcnt(0)
@@ -345,30 +391,38 @@ nvfp4_gemv_4row:
     ;   S SRD in s[20:23] (num_records = N_dim * K_groups)
     ;   X SRD in s[24:27] (num_records = K_groups * 32)
     s_lshl_b32      s34, s8, 3              ; w_row_bytes = K_groups * 8
-    s_mov_b32       s16, s0
-    s_and_b32       s17, s1, 0x0000FFFF
-    s_mul_i32       s18, s9, s34
+    s_sub_u32       s33, s9, s12
+    s_min_u32       s33, s33, 4             ; rem_rows = min(4, N_dim - base_row)
+    s_mul_i32       s14, s12, s34
+    s_mul_hi_u32    s15, s12, s34
+    s_add_u32       s16, s0, s14
+    s_addc_u32      s17, s1, s15            ; 64-bit W base @ base_row
+    s_and_b32       s17, s17, 0x0000FFFF
+    s_mul_i32       s18, s33, s34           ; num_records = rem_rows * w_row_bytes (<= 4 rows!)
     s_mov_b32       s19, 0x31014000
 
-    s_mov_b32       s20, s2
-    s_and_b32       s21, s3, 0x0000FFFF
-    s_mul_i32       s22, s9, s8
+    s_mul_i32       s14, s12, s8
+    s_mul_hi_u32    s15, s12, s8
+    s_add_u32       s20, s2, s14
+    s_addc_u32      s21, s3, s15            ; 64-bit S base @ base_row
+    s_and_b32       s21, s21, 0x0000FFFF
+    s_mul_i32       s22, s33, s8
     s_mov_b32       s23, 0x31014000
 
     s_mov_b32       s24, s4
     s_and_b32       s25, s5, 0x0000FFFF
-    s_lshl_b32      s26, s8, 5              ; K * 2 B = K_groups * 32
+    s_lshl_b32      s26, s8, 5              ; K * 2 B = K_groups * 32 (OOB_SELECT=3 zeroes tail lanes!)
     s_mov_b32       s27, 0x31014000
 
-    ; 4 single-SGPR weight row offsets: s13, s14, s15, s28
-    s_mul_i32       s13, s12, s34
-    s_add_u32       s14, s13, s34
+    ; 4 local single-SGPR weight row offsets from base_row: 0, 1*stride, 2*stride, 3*stride
+    s_mov_b32       s13, 0
+    s_mov_b32       s14, s34
     s_add_u32       s15, s14, s34
     s_add_u32       s28, s15, s34
 
-    ; 4 single-SGPR scale row offsets: s29, s30, s31, s32
-    s_mul_i32       s29, s12, s8
-    s_add_u32       s30, s29, s8
+    ; 4 local single-SGPR scale row offsets from base_row: 0, 1*s8, 2*s8, 3*s8
+    s_mov_b32       s29, 0
+    s_mov_b32       s30, s8
     s_add_u32       s31, s30, s8
     s_add_u32       s32, s31, s8
     s_mov_b32       s33, 0                  ; x_blk_off = 0 (steps by 512 B)
@@ -466,6 +520,17 @@ nvfp4_gemv_4row:
 .Lnv4_tail_A:
     s_setprio       0
     s_waitcnt           vmcnt(0)
+    s_sub_u32           s34, s34, 16
+    v_add_nc_u32        v36, s34, v2
+    v_cmp_gt_u32        vcc_lo, s8, v36
+    v_cndmask_b32       v4,  0, v4,  vcc_lo
+    v_cndmask_b32       v5,  0, v5,  vcc_lo
+    v_cndmask_b32       v6,  0, v6,  vcc_lo
+    v_cndmask_b32       v7,  0, v7,  vcc_lo
+    v_cndmask_b32       v12, 0, v12, vcc_lo
+    v_cndmask_b32       v13, 0, v13, vcc_lo
+    v_cndmask_b32       v14, 0, v14, vcc_lo
+    v_cndmask_b32       v15, 0, v15, vcc_lo
     NVFP4_DOT8_LUT_PP   v16, v4, v12, v8, v9, v10, v11
     NVFP4_DOT8_LUT_PP   v17, v5, v13, v8, v9, v10, v11
     NVFP4_DOT8_LUT_PP   v18, v6, v14, v8, v9, v10, v11
@@ -475,6 +540,17 @@ nvfp4_gemv_4row:
 .Lnv4_tail_B:
     s_setprio       0
     s_waitcnt           vmcnt(0)
+    s_sub_u32           s34, s34, 16
+    v_add_nc_u32        v36, s34, v2
+    v_cmp_gt_u32        vcc_lo, s8, v36
+    v_cndmask_b32       v20, 0, v20, vcc_lo
+    v_cndmask_b32       v21, 0, v21, vcc_lo
+    v_cndmask_b32       v22, 0, v22, vcc_lo
+    v_cndmask_b32       v23, 0, v23, vcc_lo
+    v_cndmask_b32       v28, 0, v28, vcc_lo
+    v_cndmask_b32       v29, 0, v29, vcc_lo
+    v_cndmask_b32       v30, 0, v30, vcc_lo
+    v_cndmask_b32       v31, 0, v31, vcc_lo
     NVFP4_DOT8_LUT_PP   v16, v20, v28, v24, v25, v26, v27
     NVFP4_DOT8_LUT_PP   v17, v21, v29, v24, v25, v26, v27
     NVFP4_DOT8_LUT_PP   v18, v22, v30, v24, v25, v26, v27
@@ -643,14 +719,22 @@ nvfp4_gemm_m:
     ;   S SRD in s[20:23] (num_records = N_dim * K_groups)
     ;   X SRD in s[24:27] (num_records = M * K_groups * 32)
     s_lshl_b32      s34, s8, 3              ; w_row_bytes = K_groups * 8
-    s_mov_b32       s16, s0
-    s_and_b32       s17, s1, 0x0000FFFF
-    s_mul_i32       s18, s9, s34
+    s_sub_u32       s35, s9, s13
+    s_min_u32       s35, s35, 4             ; rem_rows = min(4, N_dim - base_row)
+    s_mul_i32       s14, s13, s34
+    s_mul_hi_u32    s15, s13, s34
+    s_add_u32       s16, s0, s14
+    s_addc_u32      s17, s1, s15            ; 64-bit W base @ base_row
+    s_and_b32       s17, s17, 0x0000FFFF
+    s_mul_i32       s18, s35, s34
     s_mov_b32       s19, 0x31014000
 
-    s_mov_b32       s20, s2
-    s_and_b32       s21, s3, 0x0000FFFF
-    s_mul_i32       s22, s9, s8
+    s_mul_i32       s14, s13, s8
+    s_mul_hi_u32    s15, s13, s8
+    s_add_u32       s20, s2, s14
+    s_addc_u32      s21, s3, s15            ; 64-bit S base @ base_row
+    s_and_b32       s21, s21, 0x0000FFFF
+    s_mul_i32       s22, s35, s8
     s_mov_b32       s23, 0x31014000
 
     s_lshl_b32      s32, s8, 5              ; x_tok_stride = K * 2 = K_groups * 32
@@ -659,15 +743,15 @@ nvfp4_gemm_m:
     s_mul_i32       s26, s11, s32           ; num_records = M * K * 2
     s_mov_b32       s27, 0x31014000
 
-    ; 4 single-SGPR 32-bit weight row offsets: s14, s15, s28, s29
-    s_mul_i32       s14, s13, s34
-    s_add_u32       s15, s14, s34
+    ; 4 local single-SGPR weight row offsets from base_row: 0, 1*stride, 2*stride, 3*stride
+    s_mov_b32       s14, 0
+    s_mov_b32       s15, s34
     s_add_u32       s28, s15, s34
     s_add_u32       s29, s28, s34
 
-    ; 4 single-SGPR 32-bit scale row offsets: s30, s31, s40, s41
-    s_mul_i32       s30, s13, s8
-    s_add_u32       s31, s30, s8
+    ; 4 local single-SGPR scale row offsets from base_row: 0, 1*s8, 2*s8, 3*s8
+    s_mov_b32       s30, 0
+    s_mov_b32       s31, s8
     s_add_u32       s40, s31, s8
     s_add_u32       s41, s40, s8
 
@@ -726,8 +810,14 @@ nvfp4_gemm_m:
     s_setprio       1
 
 .Lnvm_k_loop:
-    ; Wait ONLY for w0..w3 (sc0..sc3 remain in flight during all 16 LDS reads!)
+    ; Wait ONLY for w0..w3; mask tail lanes >= K_groups when K_groups % 16 != 0!
     s_waitcnt       vmcnt(4)
+    v_add_nc_u32    v4, s34, v2
+    v_cmp_gt_u32    vcc_lo, s8, v4
+    v_cndmask_b32   v24, 0, v24, vcc_lo
+    v_cndmask_b32   v25, 0, v25, vcc_lo
+    v_cndmask_b32   v26, 0, v26, vcc_lo
+    v_cndmask_b32   v27, 0, v27, vcc_lo
 
     ; Decode all 4 rows' weights via 1 KB LDS LUT -> v[4:19]
     NVFP4M_DECODE_ROW v24, v4,  v5,  v6,  v7
@@ -735,8 +825,12 @@ nvfp4_gemm_m:
     NVFP4M_DECODE_ROW v26, v12, v13, v14, v15
     NVFP4M_DECODE_ROW v27, v16, v17, v18, v19
 
-    ; Now wait for sc0..sc3 and look up f16vec2(sc, sc) from LDS[1024..2047] in parallel with weight LDS reads!
+    ; Now wait for sc0..sc3 (masking tail lanes >= K_groups against adjacent FP8 0x7F NaN) and look up f16vec2(sc, sc)!
     s_waitcnt       vmcnt(0)
+    v_cndmask_b32   v20, 0, v20, vcc_lo
+    v_cndmask_b32   v21, 0, v21, vcc_lo
+    v_cndmask_b32   v22, 0, v22, vcc_lo
+    v_cndmask_b32   v23, 0, v23, vcc_lo
     v_lshlrev_b32   v20, 2, v20
     ds_read_b32     v20, v20 offset:1024
     v_lshlrev_b32   v21, 2, v21
@@ -1120,40 +1214,51 @@ nvfp4_gate_up_swiglu_f16_m:
     s_cmp_lt_u32    s41, s13
     s_cbranch_scc0  .Lnvs_exit
 
-    ; Build 5 raw buffer SRDs in s[16:35] (OOB_SELECT=3, RESOURCE_LEVEL=1, FMT=0x14)
+    ; Build 5 raw buffer SRDs in s[16:35] with 64-bit per-WG base @ base_row (s41)
     s_lshl_b32      s42, s12, 3             ; w_row_bytes = K_groups * 8
-    s_mul_i32       s43, s13, s42           ; w_num_records = N_dim * w_row_bytes
-    s_mul_i32       s44, s13, s12           ; s_num_records = N_dim * K_groups
+    s_sub_u32       s45, s13, s41
+    s_min_u32       s45, s45, 2             ; rem_rows = min(2, N_dim - base_row)
+    s_mul_i32       s43, s45, s42           ; w_num_records = rem_rows * w_row_bytes
+    s_mul_i32       s44, s45, s12           ; s_num_records = rem_rows * K_groups
+
+    s_mul_i32       s36, s41, s42
+    s_mul_hi_u32    s37, s41, s42           ; 64-bit byte offset for W_gate & W_up
+    s_mul_i32       s38, s41, s12
+    s_mul_hi_u32    s39, s41, s12           ; 64-bit byte offset for S_gate & S_up
 
     ; W_gate SRD -> s[16:19]
-    s_mov_b32       s16, s0
-    s_and_b32       s17, s1, 0x0000FFFF
+    s_add_u32       s16, s0, s36
+    s_addc_u32      s17, s1, s37
+    s_and_b32       s17, s17, 0x0000FFFF
     s_mov_b32       s18, s43
     s_mov_b32       s19, 0x31014000
 
     ; S_gate SRD -> s[20:23]
-    s_mov_b32       s20, s2
-    s_and_b32       s21, s3, 0x0000FFFF
+    s_add_u32       s20, s2, s38
+    s_addc_u32      s21, s3, s39
+    s_and_b32       s21, s21, 0x0000FFFF
     s_mov_b32       s22, s44
     s_mov_b32       s23, 0x31014000
 
     ; W_up SRD -> s[24:27]
-    s_mov_b32       s24, s4
-    s_and_b32       s25, s5, 0x0000FFFF
+    s_add_u32       s24, s4, s36
+    s_addc_u32      s25, s5, s37
+    s_and_b32       s25, s25, 0x0000FFFF
     s_mov_b32       s26, s43
     s_mov_b32       s27, 0x31014000
 
     ; S_up SRD -> s[28:31]
-    s_mov_b32       s28, s6
-    s_and_b32       s29, s7, 0x0000FFFF
+    s_add_u32       s28, s6, s38
+    s_addc_u32      s29, s7, s39
+    s_and_b32       s29, s29, 0x0000FFFF
     s_mov_b32       s30, s44
     s_mov_b32       s31, 0x31014000
 
-    ; Shared 2-row offsets for BOTH gate and up: s36, s37 (weights), s38, s39 (scales)
-    s_mul_i32       s36, s41, s42
-    s_add_u32       s37, s36, s42
-    s_mul_i32       s38, s41, s12
-    s_add_u32       s39, s38, s12
+    ; Shared local 2-row offsets from base_row: 0, 1*stride
+    s_mov_b32       s36, 0
+    s_mov_b32       s37, s42
+    s_mov_b32       s38, 0
+    s_mov_b32       s39, s12
 
     ; X SRD -> s[32:35]
     s_lshl_b32      s42, s12, 5             ; x_tok_stride = K_groups * 32 = K * 2
@@ -1218,12 +1323,22 @@ nvfp4_gate_up_swiglu_f16_m:
 
 .Lnvs_k_loop:
     s_waitcnt       vmcnt(4)
+    v_add_nc_u32    v4, s45, v2
+    v_cmp_gt_u32    vcc_lo, s12, v4
+    v_cndmask_b32   v24, 0, v24, vcc_lo
+    v_cndmask_b32   v25, 0, v25, vcc_lo
+    v_cndmask_b32   v26, 0, v26, vcc_lo
+    v_cndmask_b32   v27, 0, v27, vcc_lo
     NVFP4M_DECODE_ROW v24, v4,  v5,  v6,  v7
     NVFP4M_DECODE_ROW v25, v8,  v9,  v10, v11
     NVFP4M_DECODE_ROW v26, v12, v13, v14, v15
     NVFP4M_DECODE_ROW v27, v16, v17, v18, v19
 
     s_waitcnt       vmcnt(0)
+    v_cndmask_b32   v20, 0, v20, vcc_lo
+    v_cndmask_b32   v21, 0, v21, vcc_lo
+    v_cndmask_b32   v22, 0, v22, vcc_lo
+    v_cndmask_b32   v23, 0, v23, vcc_lo
     v_lshlrev_b32   v20, 2, v20
     ds_read_b32     v20, v20 offset:1024
     v_lshlrev_b32   v21, 2, v21
@@ -1602,12 +1717,16 @@ nvfp4_qkvg_4desc_4row_m:
     s_mov_b32       s9,  s23
 
 .Lnvq_found:
-    ; Advance x_f16_ptr (s[4:5]) by x_slot (s15) * M_slot_stride (s24) * (K_groups * 32 B)
+    ; Advance x_f16_ptr (s[4:5]) by 64-bit x_slot (s15) * M_slot_stride (s24) * (K_groups * 32 B)
     s_lshl_b32      s14, s8, 5              ; K * 2 B
-    s_mul_i32       s14, s14, s24           ; M_slot * K * 2 B
-    s_mul_i32       s14, s14, s15           ; x_slot * M_slot * K * 2 B
+    s_mul_i32       s25, s14, s24
+    s_mul_hi_u32    s26, s14, s24
+    s_mul_i32       s14, s25, s15
+    s_mul_hi_u32    s25, s25, s15
+    s_mul_i32       s26, s26, s15
+    s_add_u32       s15, s25, s26
     s_add_u32       s4,  s4,  s14
-    s_addc_u32      s5,  s5,  0
+    s_addc_u32      s5,  s5,  s15
     s_load_dwordx8  s[24:31], s[0:1], s12
     s_waitcnt       lgkmcnt(0)
     s_mov_b64       s[0:1], s[24:25]        ; w_fp4_va

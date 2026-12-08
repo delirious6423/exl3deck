@@ -660,17 +660,21 @@ block_fp8_gemv_lut:
     s_cmp_lt_u32    s11, s9
     s_cbranch_scc0  .Lfp8_lut_exit
 
-    ; Build 4-SGPR GFX10 raw buffer SRD for W in s[12:15] (OOB_SELECT=3, RESOURCE_LEVEL=1, FMT=0x14)
-    ; num_records = N_dim * K_dim (clamps any partial tail row >= N_dim to 0 branchlessly!)
+    ; Build 4-SGPR GFX10 raw buffer SRD for W in s[12:15] with 64-bit per-tile base @ base_row (s11)
     s_lshl_b32      s26, s8, 7              ; K_dim = K_blocks * 128
-    s_mov_b32       s12, s0
-    s_and_b32       s13, s1, 0x0000FFFF
-    s_mul_i32       s14, s9, s26            ; num_records = N_dim * K_dim
+    s_sub_u32       s27, s9, s11
+    s_min_u32       s27, s27, 4             ; rem_rows = min(4, N_dim - base_row)
+    s_mul_i32       s16, s11, s26
+    s_mul_hi_u32    s17, s11, s26
+    s_add_u32       s12, s0, s16
+    s_addc_u32      s13, s1, s17
+    s_and_b32       s13, s13, 0x0000FFFF
+    s_mul_i32       s14, s27, s26           ; num_records = rem_rows * K_dim
     s_mov_b32       s15, 0x31014000
 
-    ; 4 single-SGPR 32-bit byte offsets for rows 0..3: s16, s17, s18, s19
-    s_mul_i32       s16, s11, s26
-    s_add_u32       s17, s16, s26
+    ; 4 local single-SGPR byte offsets for rows 0..3: 0, 1*K, 2*K, 3*K
+    s_mov_b32       s16, 0
+    s_mov_b32       s17, s26
     s_add_u32       s18, s17, s26
     s_add_u32       s19, s18, s26
 
@@ -1086,16 +1090,21 @@ block_fp8_gemm_4row_m:
     s_cbranch_scc0  .Lfp8m_exit
 
 .Lfp8m_body:
-    ; Build 4-SGPR GFX10 raw buffer SRD for W in s[16:19] (OOB_SELECT=3, RESOURCE_LEVEL=1, FMT=0x14)
+    ; Build 4-SGPR GFX10 raw buffer SRD for W in s[16:19] with 64-bit per-tile base @ base_row (s12)
     s_lshl_b32      s24, s8, 7              ; K_dim = K_blocks * 128
-    s_mov_b32       s16, s0
-    s_and_b32       s17, s1, 0x0000FFFF
-    s_mul_i32       s18, s9, s24            ; num_records = N_dim * K_dim
+    s_sub_u32       s35, s9, s12
+    s_min_u32       s35, s35, 4             ; rem_rows = min(4, N_dim - base_row)
+    s_mul_i32       s14, s12, s24
+    s_mul_hi_u32    s15, s12, s24
+    s_add_u32       s16, s0, s14
+    s_addc_u32      s17, s1, s15
+    s_and_b32       s17, s17, 0x0000FFFF
+    s_mul_i32       s18, s35, s24           ; num_records = rem_rows * K_dim
     s_mov_b32       s19, 0x31014000
 
-    ; 4 single-SGPR 32-bit byte offsets for rows 0..3: s14, s15, s36, s37
-    s_mul_i32       s14, s12, s24
-    s_add_u32       s15, s14, s24
+    ; 4 local single-SGPR byte offsets for rows 0..3: 0, 1*K, 2*K, 3*K
+    s_mov_b32       s14, 0
+    s_mov_b32       s15, s24
     s_add_u32       s36, s15, s24
     s_add_u32       s37, s36, s24
 
@@ -1430,12 +1439,16 @@ block_fp8_qkvg_4desc_4row_m:
     s_mov_b32       s9,  s23
 
 .Lqkvg_found:
-    ; Advance x_f16_ptr (s[4:5]) by x_slot (s15) * M_slot_stride (s24) * K * 2 B
+    ; Advance x_f16_ptr (s[4:5]) by 64-bit x_slot (s15) * M_slot_stride (s24) * K * 2 B
     s_lshl_b32      s14, s8, 8              ; K * 2 B
-    s_mul_i32       s14, s14, s24           ; M_slot * K * 2 B
-    s_mul_i32       s14, s14, s15           ; x_slot * M_slot * K * 2 B
+    s_mul_i32       s25, s14, s24
+    s_mul_hi_u32    s26, s14, s24
+    s_mul_i32       s14, s25, s15
+    s_mul_hi_u32    s25, s25, s15
+    s_mul_i32       s26, s26, s15
+    s_add_u32       s15, s25, s26
     s_add_u32       s4,  s4,  s14
-    s_addc_u32      s5,  s5,  0
+    s_addc_u32      s5,  s5,  s15
     ; Load selected 32-byte descriptor (w_va, scale_va, y_va, row_start, row_count)
     s_load_dwordx8  s[24:31], s[0:1], s13
     s_waitcnt       lgkmcnt(0)
@@ -1728,20 +1741,26 @@ d2_gemm_m:
     s_cmp_lt_u32    s13, s9
     s_cbranch_scc0  .Ld2m_exit
 
-    ; Build 3 GFX10 raw buffer SRDs (OOB_SELECT=3, RESOURCE_LEVEL=1, FMT=0x14):
-    ;   W_codes SRD in s[16:19] (num_records = N * K_groups * 8)
-    ;   Scales  SRD in s[20:23] (num_records = N * K_groups * 2)
-    ;   X       SRD in s[24:27] (num_records = M * K_groups * 64)
+    ; Build 3 GFX10 raw buffer SRDs with 64-bit per-tile base @ base_row (s13):
+    s_sub_u32       s37, s9, s13
+    s_min_u32       s37, s37, 4             ; rem_rows = min(4, N_dim - base_row)
+
     s_lshl_b32      s34, s8, 3              ; w_row_bytes = K_groups * 8
-    s_mov_b32       s16, s0
-    s_and_b32       s17, s1, 0x0000FFFF
-    s_mul_i32       s18, s9, s34
+    s_mul_i32       s14, s13, s34
+    s_mul_hi_u32    s15, s13, s34
+    s_add_u32       s16, s0, s14
+    s_addc_u32      s17, s1, s15
+    s_and_b32       s17, s17, 0x0000FFFF
+    s_mul_i32       s18, s37, s34           ; num_records = rem_rows * w_row_bytes
     s_mov_b32       s19, 0x31014000
 
     s_lshl_b32      s35, s8, 1              ; s_row_bytes = K_groups * 2
-    s_mov_b32       s20, s2
-    s_and_b32       s21, s3, 0x0000FFFF
-    s_mul_i32       s22, s9, s35
+    s_mul_i32       s14, s13, s35
+    s_mul_hi_u32    s15, s13, s35
+    s_add_u32       s20, s2, s14
+    s_addc_u32      s21, s3, s15
+    s_and_b32       s21, s21, 0x0000FFFF
+    s_mul_i32       s22, s37, s35           ; num_records = rem_rows * s_row_bytes
     s_mov_b32       s23, 0x31014000
 
     s_lshl_b32      s32, s8, 6              ; x_tok_stride = K * 2 = K_groups * 64
@@ -1750,15 +1769,15 @@ d2_gemm_m:
     s_mul_i32       s26, s10, s32           ; num_records = M * K * 2
     s_mov_b32       s27, 0x31014000
 
-    ; 4 single-SGPR 32-bit weight row offsets: s14, s15, s28, s29
-    s_mul_i32       s14, s13, s34
-    s_add_u32       s15, s14, s34
+    ; 4 local single-SGPR weight row offsets: 0, 1*w_stride, 2*w_stride, 3*w_stride
+    s_mov_b32       s14, 0
+    s_mov_b32       s15, s34
     s_add_u32       s28, s15, s34
     s_add_u32       s29, s28, s34
 
-    ; 4 single-SGPR 32-bit scale row offsets: s30, s31, s40, s41
-    s_mul_i32       s30, s13, s35
-    s_add_u32       s31, s30, s35
+    ; 4 local single-SGPR scale row offsets: 0, 1*s_stride, 2*s_stride, 3*s_stride
+    s_mov_b32       s30, 0
+    s_mov_b32       s31, s35
     s_add_u32       s40, s31, s35
     s_add_u32       s41, s40, s35
 

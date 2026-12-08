@@ -207,7 +207,7 @@ static void emit_tree_qkvg_fused_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
         }
         const gfx_kernel_t *kf = &k->k_block_fp8_qkvg_fused_m;
         uint32_t gx = 8192u;
-        if (M == 1u && k->k_block_fp8_qkvg_fused_4row_m.code_bo.bo_handle != NULL) {
+        if (k->k_block_fp8_qkvg_fused_4row_m.code_bo.bo_handle != NULL) {
             kf = &k->k_block_fp8_qkvg_fused_4row_m;
             gx = 8192u / 4u;
         }
@@ -3675,9 +3675,15 @@ int ik2_emit_spec_verify_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         }
 
         /* M-batched Split-K Flash-Attention + Merge (PK16MAX/PK16/Ultra M>=64, Roof M>=32, Tiled M>=16, GQA-3 M<16) */
-        uint32_t eff_seq_len = lw->is_full_attn ? (seq_pos + M) : (((seq_pos + M) < kv_cap) ? (seq_pos + M) : kv_cap);
-        if (eff_seq_len > kv_cap) eff_seq_len = kv_cap;
-        bool use_pk16max = (M >= 64u && M <= 255u && k->k_flash_attn_swa_gqa_3q_pk16max.code_bo.bo_handle != NULL);
+        bool swa_wrapped = (!lw->is_full_attn && (seq_pos + M) > kv_cap);
+        bool use_pk16max = (((M >= 64u) || swa_wrapped) && M >= 1u && M <= 255u &&
+                            k->k_flash_attn_swa_gqa_3q_pk16max.code_bo.bo_handle != NULL);
+        if (swa_wrapped && !use_pk16max) {
+            return -EINVAL; /* Non-pk16max legacy verify kernels require linear non-wrapped KV */
+        }
+        uint32_t eff_seq_len = (lw->is_full_attn || use_pk16max)
+                                   ? (seq_pos + M)
+                                   : (((seq_pos + M) < kv_cap) ? (seq_pos + M) : kv_cap);
         bool use_pk16    = (!use_pk16max && M >= 64u && M <= 255u && k->k_flash_attn_swa_gqa_3q_pk16.code_bo.bo_handle != NULL);
         bool use_ultra   = (!use_pk16max && !use_pk16 && M >= 64u && M <= 255u && k->k_flash_attn_swa_gqa_3q_ultra.code_bo.bo_handle != NULL);
         bool use_roof    = (!use_pk16max && !use_pk16 && !use_ultra && M >= 32u && M <= 127u && k->k_flash_attn_swa_gqa_3q_roof.code_bo.bo_handle != NULL);
@@ -4080,7 +4086,7 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
     uint64_t wk_dst = (has_k_dyn || has_kv_loc) ? k_raw_va : rt->k_buf_va;
     uint64_t wv_dst = (has_v_dyn || has_kv_loc) ? v_raw_va : rt->v_buf_va;
     uint32_t qkvg_max_m = (rt->tree_qkvg_bank_cap >= 2u)
-                              ? ((rt->tree_qkvg_bank_cap >= 4u) ? 32u : (rt->tree_qkvg_bank_cap * 8u))
+                              ? ((rt->tree_qkvg_bank_cap >= 8u) ? 64u : (rt->tree_qkvg_bank_cap * 8u))
                               : 8u;
     bool has_qkvg_m = ((M == 1u && (k->k_block_fp8_qkvg_fused_4row_m.code_bo.bo_handle != NULL ||
                                     k->k_block_fp8_qkvg_fused_m.code_bo.bo_handle != NULL)) ||
@@ -4391,8 +4397,11 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             S_splits | (M << 16) | 0x80000000u
         };
         pm4_dispatch_kernel(ib, &k->k_flash_attn_rel_merge_splitk, IK2_Q_HEADS, M, 1, 32, 1, 1, ud_mg, 11);
-    } else if (is_tree_attn && M > 16u && k->k_flash_attn_swa_gqa_rel_3q_tree64.code_bo.bo_handle) {
+    } else if (is_tree_attn && k->k_flash_attn_swa_gqa_rel_3q_tree64.code_bo.bo_handle) {
+        /* tree64 now decodes BOTH M<=16 uint16_t and M>16 uint64_t tree_mask buffers! */
         pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_tree64, IK2_KV_HEADS, M, 1, 32, 1, 1, ud_ar, 16);
+    } else if (is_tree_attn && M > 16u) {
+        return -EINVAL; /* Refuse silent 64-bit -> 16-bit tree_mask truncation when M > 16 */
     } else if (is_tree_attn && k->k_flash_attn_swa_gqa_rel_3q_tree.code_bo.bo_handle) {
         pm4_dispatch_kernel(ib, &k->k_flash_attn_swa_gqa_rel_3q_tree, IK2_KV_HEADS, M, 1, 32, 1, 1, ud_ar, 16);
     } else if (!is_tree_attn && M >= 4u && k->k_flash_attn_swa_gqa_rel_3q_prefill.code_bo.bo_handle) {

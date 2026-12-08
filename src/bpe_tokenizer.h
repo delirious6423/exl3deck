@@ -66,9 +66,10 @@ typedef struct {
     size_t             num_special;
     size_t             cap_special;
     uint8_t            special_first_mask[256];
-    uint16_t           special_bucket_off[257];
-    uint16_t          *special_sorted_idx;
-    uint32_t          *byte_pair_tok;     /* [65536] O(1) 2-byte chunk merged_id (UINT32_MAX if unmerged) */
+    uint32_t           special_bucket_off[257];
+    uint32_t          *special_sorted_idx;
+    uint32_t          *byte_pair_tok;
+    uint32_t          *byte_pair_rank;     /* [65536] O(1) 2-byte pair merge rank (UINT32_MAX if unmerged) */
     int16_t            special_single_ch; /* >=0 when all special tokens share 1 first byte (enables SIMD memchr) */
     uint64_t           instance_uid;      /* unique monotonic load ID preventing _Thread_local ABA memo hits */
 
@@ -83,6 +84,9 @@ int      bpe_encode(const bpe_tokenizer_t *tok, const char *text,
 
 size_t   bpe_decode_token(const bpe_tokenizer_t *tok, uint32_t id,
                           char *out_buf, size_t out_cap);
+
+size_t   bpe_decode_batch(const bpe_tokenizer_t *tok, const uint32_t *ids,
+                          size_t n_ids, char *out_buf, size_t out_cap);
 
 uint32_t bpe_lookup_id(const bpe_tokenizer_t *tok, const char *s, size_t len);
 

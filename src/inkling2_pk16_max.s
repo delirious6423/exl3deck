@@ -1106,9 +1106,8 @@ exl3_trellis_gemm_top8_pk16max:
     s_mov_b32       s40, -8192
 
 .Lexp_kloop:
-    ; 1. Issue BOTH k_tile0 & k_tile1 trellis loads + branchless SRD X(k_tile0) in parallel!
-    global_load_dword v76, v20, s[0:1] slc
-    global_load_dword v77, v20, s[2:3] slc
+    ; 1. Issue 4x L2-cached X(k_tile0) buffer loads FIRST, THEN 2x slc LPDDR5 W(k_tile0,1) loads!
+    ;    TCP FIFO = [X0_p0, X0_p1, X0_p2, X0_p3, W0(v76), W1(v77)] (vmcnt == 6).
     v_mov_b32       v14, v28
     .irp p, 0,1,2,3
         buffer_load_dwordx2 v[4+2*\p:5+2*\p], v14, s[44:47], 0 offen
@@ -1116,18 +1115,22 @@ exl3_trellis_gemm_top8_pk16max:
             v_add_nc_u32 v14, s38, v14
         .endif
     .endr
-    s_waitcnt       vmcnt(0)
+    global_load_dword v76, v20, s[0:1] slc
+    global_load_dword v77, v20, s[2:3] slc
+
+    ; 2. Retire 4x X(k_tile0) (v[4:11]) via vmcnt(2); keep W0(v76) & W1(v77) in flight!
+    s_waitcnt       vmcnt(2)
     v_cvt_pkrtz_f16_f32 v4, v5,  v4
     v_cvt_pkrtz_f16_f32 v5, v7,  v6
     v_cvt_pkrtz_f16_f32 v6, v9,  v8
     v_cvt_pkrtz_f16_f32 v7, v11, v10
-    v_xor_b32       v66, 64, v3
+    v_xor_b32       v16, 64, v3
     ds_write_b32    v3,  v4 offset:4096
-    ds_write_b32    v66, v5 offset:4096
+    ds_write_b32    v16, v5 offset:4096
     ds_write_b32    v3,  v6 offset:4224
-    ds_write_b32    v66, v7 offset:4224
+    ds_write_b32    v16, v7 offset:4224
 
-    ; Load X(k_tile1) (+64 B) branchlessly while decoding W(k_tile0)!
+    ; 3. Issue 4x X(k_tile1) (+64 B) into v[64:71] behind [W0, W1]!
     v_add_nc_u32    v14, 64, v28
     .irp p, 0,1,2,3
         buffer_load_dwordx2 v[64+2*\p:65+2*\p], v14, s[44:47], 0 offen
@@ -1136,15 +1139,19 @@ exl3_trellis_gemm_top8_pk16max:
         .endif
     .endr
 
-    ; Decode W(k_tile0) -> LDS[0..2047] & W(k_tile1) -> LDS[2048..4095] IN PARALLEL with X(k_tile1) load!
+    ; 4. Staggered vmcnt(5) -> decode W0 -> vmcnt(4) -> decode W1 while v[64:71] stay in flight!
     s_setprio       PRIO_COMPUTE
     s_cmp_eq_u32    s10, 2
     s_cbranch_scc0  .Lexp_dec_k3
+    s_waitcnt       vmcnt(5)
     PK16_EXL3_DECODE_K2 v76, 0
+    s_waitcnt       vmcnt(4)
     PK16_EXL3_DECODE_K2 v77, 2048
     s_branch        .Lexp_dec_done
 .Lexp_dec_k3:
+    s_waitcnt       vmcnt(5)
     PK16_EXL3_DECODE_K3 v76, 0
+    s_waitcnt       vmcnt(4)
     PK16_EXL3_DECODE_K3 v77, 2048
 .Lexp_dec_done:
     s_setprio       0
@@ -1154,11 +1161,10 @@ exl3_trellis_gemm_top8_pk16max:
     v_cvt_pkrtz_f16_f32 v5, v67, v66
     v_cvt_pkrtz_f16_f32 v6, v69, v68
     v_cvt_pkrtz_f16_f32 v7, v71, v70
-    v_xor_b32       v66, 64, v3
     ds_write_b32    v3,  v4 offset:6144
-    ds_write_b32    v66, v5 offset:6144
+    ds_write_b32    v16, v5 offset:6144
     ds_write_b32    v3,  v6 offset:6272
-    ds_write_b32    v66, v7 offset:6272
+    ds_write_b32    v16, v7 offset:6272
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
@@ -1706,7 +1712,7 @@ exl3_trellis_gemm_top8_pk16max:
     v_add_f32       v117, v117, v14
     v_mul_f32       v117, s46,  v117
 
-    ; Causal mask: mask t_k > (seq_len - M) + m  <=>  t_k + M > seq_len + m  to -inf (0xFF800000)!
+    ; Causal upper-bound (t_k + M > seq_len + m) AND SWA lower-bound (when s13 > 0: seq_len + m >= t_k + M + window)!
     s_add_u32       s28, s12, s59
     .if \m_off != 0
         s_add_u32   s28, s28, \m_off
@@ -1725,6 +1731,22 @@ exl3_trellis_gemm_top8_pk16max:
     s_add_u32       s29, s29, 1                 ; t3 + M
     v_cmp_gt_u32    vcc_lo, s29, v6
     v_cndmask_b32   v117, v117, v10, vcc_lo
+    s_cmp_gt_u32    s13, 0
+    s_cbranch_scc0  .Lmf_noswa_\lbl
+    s_add_u32       s29, s55, s50
+    s_add_u32       s29, s29, s13               ; t0 + M + window
+    v_cmp_ge_u32    vcc_lo, v6, s29
+    v_cndmask_b32   v12, v12, v10, vcc_lo
+    s_add_u32       s29, s29, 1
+    v_cmp_ge_u32    vcc_lo, v6, s29
+    v_cndmask_b32   v13, v13, v10, vcc_lo
+    s_add_u32       s29, s29, 1
+    v_cmp_ge_u32    vcc_lo, v6, s29
+    v_cndmask_b32   v116, v116, v10, vcc_lo
+    s_add_u32       s29, s29, 1
+    v_cmp_ge_u32    vcc_lo, v6, s29
+    v_cndmask_b32   v117, v117, v10, vcc_lo
+.Lmf_noswa_\lbl:
 
     MAX_SM4         \vm, \vl, \obase, v12, v13, v116, v117, \vp01, \vp23, s41, s43, s45, s47, \lbl
 .endm
@@ -1780,6 +1802,7 @@ flash_attn_swa_gqa_3q_pk16max:
 
     s_mov_b32       s26, 0x3FB8AA3B
     v_mul_f32       v10, s14, s26
+    v_max_f32       v10, 0xF1000000, v10
     v_readfirstlane_b32 s14, v10
 
     s_cmp_eq_u32    s58, 0
@@ -1856,12 +1879,15 @@ flash_attn_swa_gqa_3q_pk16max:
 .Lmf_q1_done:
     s_or_b32        exec_lo, exec_lo, s30
 
+    ; Earliest logical token needed by query m=0 (pos_0 = seq_len - M): max(0, seq_len - M + 1 - window)
     s_mov_b32       s18, 0
     s_cmp_gt_u32    s13, 0
     s_cbranch_scc0  .Lmf_full
-    s_cmp_gt_u32    s12, s13
+    s_add_u32       s28, s12, 1
+    s_add_u32       s29, s50, s13
+    s_cmp_gt_u32    s28, s29
     s_cbranch_scc0  .Lmf_full
-    s_sub_u32       s18, s12, s13
+    s_sub_u32       s18, s28, s29
 .Lmf_full:
 
     s_mul_i32       s20, s54, s52
@@ -1906,8 +1932,32 @@ flash_attn_swa_gqa_3q_pk16max:
     s_cmp_lt_u32    s56, s12
     s_cbranch_scc0  .Lmf_tail
 
-    ; Load 4 K + 4 V tokens + 4 scale pairs IN PARALLEL -> ONE vmcnt(0)!
-    s_lshl_b32      s28, s55, 7
+    ; Physical ring slot s30 = s55 % s52 (kv_cap); if slot + 3 >= s52 (straddles wrap), delegate 4-tok block to .Lmf_tail!
+    s_mov_b32       s30, s55
+    s_cmp_ge_u32    s30, s52
+    s_cbranch_scc0  .Lmf_b4_mod_ok
+    v_cvt_f32_u32   v6, s52
+    v_rcp_f32       v6, v6
+    v_cvt_f32_u32   v7, s30
+    v_mul_f32       v6, v7, v6
+    v_cvt_u32_f32   v6, v6
+    v_readfirstlane_b32 s28, v6
+    s_mul_i32       s29, s28, s52
+    s_cmp_gt_u32    s29, s30
+    s_cbranch_scc0  .Lmf_b4_m1
+    s_sub_u32       s29, s29, s52
+.Lmf_b4_m1:
+    s_sub_u32       s30, s30, s29
+    s_cmp_ge_u32    s30, s52
+    s_cbranch_scc0  .Lmf_b4_mod_ok
+    s_sub_u32       s30, s30, s52
+.Lmf_b4_mod_ok:
+    s_add_u32       s28, s30, 3
+    s_cmp_lt_u32    s28, s52
+    s_cbranch_scc0  .Lmf_tail
+
+    ; Load 4 contiguous ring-slot K + 4 V tokens + 4 scale pairs IN PARALLEL -> ONE vmcnt(0)!
+    s_lshl_b32      s28, s30, 7
     v_add_nc_u32    v14, s28, v1
     global_load_ubyte v6,   v14, s[2:3] offset:0
     global_load_ubyte v7,   v14, s[2:3] offset:128
@@ -1917,7 +1967,7 @@ flash_attn_swa_gqa_3q_pk16max:
     global_load_ubyte v119, v14, s[4:5] offset:128
     global_load_ubyte v120, v14, s[4:5] offset:256
     global_load_ubyte v121, v14, s[4:5] offset:384
-    s_lshl_b32      s29, s55, 3
+    s_lshl_b32      s29, s30, 3
     s_load_dwordx4  s[40:43], s[6:7], s29
     s_add_u32       s29, s29, 16
     s_load_dwordx4  s[44:47], s[6:7], s29
@@ -2023,14 +2073,35 @@ flash_attn_swa_gqa_3q_pk16max:
     s_branch        .Lmf_store
 
 .Lmf_tail:
+    s_mov_b32       s57, s55                    ; save block start for mid-sequence ring-wrap continuation
     s_add_u32       s48, s55, 4
     s_min_u32       s48, s48, s12
 .Lmf_t1:
-    s_lshl_b32      s28, s55, 7
+    ; Compute physical ring slot s30 = s55 % s52 for each single tail/wrap token
+    s_mov_b32       s30, s55
+    s_cmp_ge_u32    s30, s52
+    s_cbranch_scc0  .Lmf_t1_mod_ok
+    v_cvt_f32_u32   v6, s52
+    v_rcp_f32       v6, v6
+    v_cvt_f32_u32   v7, s30
+    v_mul_f32       v6, v7, v6
+    v_cvt_u32_f32   v6, v6
+    v_readfirstlane_b32 s28, v6
+    s_mul_i32       s29, s28, s52
+    s_cmp_gt_u32    s29, s30
+    s_cbranch_scc0  .Lmf_t1_m1
+    s_sub_u32       s29, s29, s52
+.Lmf_t1_m1:
+    s_sub_u32       s30, s30, s29
+    s_cmp_ge_u32    s30, s52
+    s_cbranch_scc0  .Lmf_t1_mod_ok
+    s_sub_u32       s30, s30, s52
+.Lmf_t1_mod_ok:
+    s_lshl_b32      s28, s30, 7
     v_add_nc_u32    v14, s28, v1
     global_load_ubyte v6, v14, s[2:3]
     global_load_ubyte v7, v14, s[4:5]
-    s_lshl_b32      s29, s55, 3
+    s_lshl_b32      s29, s30, 3
     s_load_dwordx2  s[40:41], s[6:7], s29
     s_waitcnt       vmcnt(0) lgkmcnt(0)
     v_lshlrev_b32   v10, 1, v6
@@ -2061,16 +2132,24 @@ flash_attn_swa_gqa_3q_pk16max:
     v_add_f32       v14,  v14,  v15
     v_add_f32       v116, v116, v14
     v_mul_f32       v116, s40,  v116
-    ; Causal mask for tail token t = s55: mask t + M > seq_len + m to -inf (0xFF800000)!
+    ; Causal upper-bound AND SWA lower-bound for tail/wrap token t = s55!
     s_add_u32       s28, s12, s59
     v_add_nc_u32    v6, s28, v1
     v_mov_b32       v10, 0xFF800000
     s_add_u32       s29, s55, s50
     v_cmp_gt_u32    vcc_lo, s29, v6
     v_cndmask_b32   v12, v12, v10, vcc_lo
-    v_add_nc_u32    v6, 32, v6
-    v_cmp_gt_u32    vcc_lo, s29, v6
+    v_add_nc_u32    v8, 32, v6
+    v_cmp_gt_u32    vcc_lo, s29, v8
     v_cndmask_b32   v116, v116, v10, vcc_lo
+    s_cmp_gt_u32    s13, 0
+    s_cbranch_scc0  .Lmf_t1_noswa
+    s_add_u32       s29, s29, s13
+    v_cmp_ge_u32    vcc_lo, v6, s29
+    v_cndmask_b32   v12, v12, v10, vcc_lo
+    v_cmp_ge_u32    vcc_lo, v8, s29
+    v_cndmask_b32   v116, v116, v10, vcc_lo
+.Lmf_t1_noswa:
     MAX_SM          v4,   v5,   48, v12,  v6, s41, 0, v6, t1_q0
     MAX_SM          v112, v113, 80, v116, v8, s41, 0, v8, t1_q1
     v_cvt_f32_f16   v7, v7
@@ -2087,6 +2166,10 @@ flash_attn_swa_gqa_3q_pk16max:
     s_add_u32       s55, s55, 1
     s_cmp_lt_u32    s55, s48
     s_cbranch_scc1  .Lmf_t1
+    ; Resume .Lmf_b4_loop if .Lmf_tail was entered mid-sequence due to ring wrap!
+    s_add_u32       s55, s57, s53
+    s_cmp_lt_u32    s55, s12
+    s_cbranch_scc1  .Lmf_b4_loop
 
 .Lmf_store:
     v_add_nc_u32    v8, s59, v1

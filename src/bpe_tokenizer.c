@@ -81,7 +81,7 @@ static size_t encode_utf8_cp(uint32_t cp, char out[4]) {
 }
 
 static char *arena_push(char **base_ptr, size_t *used, size_t *cap, const char *src, size_t len) {
-    if (*used + len + 1u > *cap) {
+    if (*used + len + 65u > *cap) {
         return NULL; /* Arena pre-sized generously from JSON file size */
     }
     char *dst = *base_ptr + *used;
@@ -92,6 +92,7 @@ static char *arena_push(char **base_ptr, size_t *used, size_t *cap, const char *
 }
 
 static int vocab_insert(bpe_tokenizer_t *tok, const char *s, size_t len, uint32_t id) {
+    if (id >= (1u << 24)) return -EINVAL;
     if (id >= tok->id_cap) {
         uint32_t new_cap = (tok->id_cap == 0u) ? 262144u : (tok->id_cap * 2u);
         while (new_cap <= id) new_cap *= 2u;
@@ -250,15 +251,18 @@ static int parse_json_str(const char **pp, const char *end, char *out, size_t ca
     return 0;
 }
 
-static inline uint32_t parse_u32_fast(const char **pp, const char *end) {
-    const char *p = *pp;
-    uint32_t v = 0u;
-    while (p < end && (unsigned)(*p - '0') < 10u) {
-        v = v * 10u + (uint32_t)(*p - '0');
-        p++;
+static inline uint32_t parse_u32_fast(const char **p, const char *end) {
+    const char *s = *p;
+    uint64_t v = 0ull;
+    while (s < end) {
+        unsigned d = (unsigned)(*s - '0');
+        if (d >= 10u) break;
+        v = v * 10ull + (uint64_t)d;
+        if (v >= (1ull << 24)) v = (1ull << 24);
+        s++;
     }
-    *pp = p;
-    return v;
+    *p = s;
+    return (uint32_t)v;
 }
 
 static void parse_added_tokens(bpe_tokenizer_t *tok, const char *buf, const char *end) {
@@ -302,7 +306,7 @@ static void parse_added_tokens(bpe_tokenizer_t *tok, const char *buf, const char
                 while (ap < end && *ap != ',' && *ap != '}') ap++;
             }
         }
-        if (has_id && has_content && clen > 0) {
+        if (has_id && has_content && clen > 0 && id < (1u << 24) && tok->num_special < (1u << 20)) {
             if (vocab_insert(tok, content, clen, id) == 0 && id < tok->vocab_size && tok->id_to_str[id]) {
                 if (tok->num_special == tok->cap_special) {
                     size_t ncap = tok->cap_special ? tok->cap_special * 2u : 64u;
@@ -375,33 +379,40 @@ static void build_fast_lookup_tables(bpe_tokenizer_t *tok) {
         tok->byte_tok_id[b] = (id != UINT32_MAX) ? id : 0u;
     }
 
-    /* 2. Pre-decode all ByteLevel pieces once for O(1) memcpy bpe_decode_token() */
-    tok->raw_cap   = tok->arena_used + 4096u;
-    tok->raw_arena = (char *)malloc(tok->raw_cap);
+    /* 2. Pre-decode all pieces into zeroed raw_arena (isolating id_to_raw from str_arena & supporting up to 64 KiB tokens) */
+    tok->raw_cap   = tok->arena_used + 8192u;
+    tok->raw_arena = (char *)calloc(1u, tok->raw_cap);
     tok->raw_used  = 0u;
     if (tok->raw_arena) {
-        char dec_tmp[2048];
-        for (uint32_t id = 0; id < tok->vocab_size; ++id) {
-            const char *s = tok->id_to_str[id];
-            if (!s) continue;
-            size_t slen = tok->id_to_len[id];
-            if (!tok->byte_level) {
-                tok->id_to_raw[id]     = tok->id_to_str[id];
-                tok->id_to_raw_len[id] = (uint16_t)slen;
-            } else if (slen < sizeof(dec_tmp)) {
-                size_t rlen = decode_bytelevel_piece(s, slen, dec_tmp, sizeof(dec_tmp));
-                char *rcopy = arena_push(&tok->raw_arena, &tok->raw_used, &tok->raw_cap, dec_tmp, rlen);
-                if (rcopy) {
-                    tok->id_to_raw[id]     = rcopy;
-                    tok->id_to_raw_len[id] = (uint16_t)rlen;
+        size_t dec_cap = 65536u;
+        char *dec_tmp = (char *)malloc(dec_cap);
+        if (dec_tmp) {
+            for (uint32_t id = 0; id < tok->vocab_size; ++id) {
+                const char *s = tok->id_to_str[id];
+                if (!s) continue;
+                size_t slen = tok->id_to_len[id];
+                if (!tok->byte_level) {
+                    char *rcopy = arena_push(&tok->raw_arena, &tok->raw_used, &tok->raw_cap, s, slen);
+                    if (rcopy) {
+                        tok->id_to_raw[id]     = rcopy;
+                        tok->id_to_raw_len[id] = (uint16_t)slen;
+                    }
+                } else if (slen + 1u < dec_cap) {
+                    size_t rlen = decode_bytelevel_piece(s, slen, dec_tmp, dec_cap);
+                    char *rcopy = arena_push(&tok->raw_arena, &tok->raw_used, &tok->raw_cap, dec_tmp, rlen);
+                    if (rcopy) {
+                        tok->id_to_raw[id]     = rcopy;
+                        tok->id_to_raw_len[id] = (uint16_t)rlen;
+                    }
                 }
             }
+            free(dec_tmp);
         }
     }
 
-    /* 3. 256-bucket first-byte index for special tokens (sorted longest-first per first byte) */
+    /* 3. 256-bucket 32-bit first-byte index for special tokens (no 16-bit wraparound on >=65536 added_tokens!) */
     memset(tok->special_first_mask, 0, sizeof(tok->special_first_mask));
-    uint16_t counts[256];
+    uint32_t counts[256];
     memset(counts, 0, sizeof(counts));
     for (size_t s = 0; s < tok->num_special; ++s) {
         if (tok->special_tokens[s].len > 0u) {
@@ -410,36 +421,36 @@ static void build_fast_lookup_tables(bpe_tokenizer_t *tok) {
             counts[c0]++;
         }
     }
-    uint16_t sum = 0u;
+    uint32_t sum = 0u;
     for (int b = 0; b < 256; ++b) {
         tok->special_bucket_off[b] = sum;
-        sum = (uint16_t)(sum + counts[b]);
+        sum += counts[b];
     }
     tok->special_bucket_off[256] = sum;
     if (sum > 0u) {
-        tok->special_sorted_idx = (uint16_t *)malloc((size_t)sum * sizeof(uint16_t));
+        tok->special_sorted_idx = (uint32_t *)malloc((size_t)sum * sizeof(uint32_t));
         if (tok->special_sorted_idx) {
-            uint16_t cur[256];
+            uint32_t cur[256];
             memcpy(cur, tok->special_bucket_off, sizeof(cur));
             for (size_t s = 0; s < tok->num_special; ++s) {
                 if (tok->special_tokens[s].len > 0u) {
                     uint8_t c0 = (uint8_t)tok->special_tokens[s].text[0];
-                    tok->special_sorted_idx[cur[c0]++] = (uint16_t)s;
+                    tok->special_sorted_idx[cur[c0]++] = (uint32_t)s;
                 }
             }
             /* Insertion-sort each bucket descending by token length for early longest-match exit */
             for (int b = 0; b < 256; ++b) {
-                uint16_t lo = tok->special_bucket_off[b];
-                uint16_t hi = tok->special_bucket_off[b + 1];
-                for (uint16_t i = lo + 1u; i < hi; ++i) {
-                    uint16_t key = tok->special_sorted_idx[i];
+                uint32_t lo = tok->special_bucket_off[b];
+                uint32_t hi = tok->special_bucket_off[b + 1];
+                for (uint32_t i = lo + 1u; i < hi; ++i) {
+                    uint32_t key = tok->special_sorted_idx[i];
                     uint32_t klen = tok->special_tokens[key].len;
-                    int j = (int)i - 1;
-                    while (j >= (int)lo && tok->special_tokens[tok->special_sorted_idx[j]].len < klen) {
-                        tok->special_sorted_idx[j + 1] = tok->special_sorted_idx[j];
+                    size_t j = (size_t)i;
+                    while (j > (size_t)lo && tok->special_tokens[tok->special_sorted_idx[j - 1u]].len < klen) {
+                        tok->special_sorted_idx[j] = tok->special_sorted_idx[j - 1u];
                         j--;
                     }
-                    tok->special_sorted_idx[j + 1] = key;
+                    tok->special_sorted_idx[j] = key;
                 }
             }
         }
@@ -453,15 +464,17 @@ static void build_fast_lookup_tables(bpe_tokenizer_t *tok) {
     }
     tok->special_single_ch = (active_fb == 1) ? (int16_t)single_ch : -1;
 
-    /* 4. Precompute 65,536-entry O(1) 2-byte chunk merge table (256 KiB) */
-    tok->byte_pair_tok = (uint32_t *)malloc(65536u * sizeof(uint32_t));
-    if (tok->byte_pair_tok) {
+    /* 4. Precompute 65,536-entry O(1) 2-byte chunk merge ID & rank tables (2 x 256 KiB) */
+    tok->byte_pair_tok  = (uint32_t *)malloc(65536u * sizeof(uint32_t));
+    tok->byte_pair_rank = (uint32_t *)malloc(65536u * sizeof(uint32_t));
+    if (tok->byte_pair_tok && tok->byte_pair_rank) {
         for (uint32_t b0 = 0; b0 < 256u; ++b0) {
             uint32_t id0 = tok->byte_tok_id[b0];
             uint32_t row = b0 << 8;
             for (uint32_t b1 = 0; b1 < 256u; ++b1) {
                 const bpe_merge_t *m = merge_lookup(tok, id0, tok->byte_tok_id[b1]);
-                tok->byte_pair_tok[row | b1] = m ? m->merged_id : UINT32_MAX;
+                tok->byte_pair_tok[row | b1]  = m ? m->merged_id : UINT32_MAX;
+                tok->byte_pair_rank[row | b1] = m ? m->rank      : UINT32_MAX;
             }
         }
     }
@@ -494,8 +507,8 @@ int bpe_load_json(bpe_tokenizer_t *tok, const char *path) {
     while (hcap < est_entries * 2u && hcap < (1u << 22)) hcap <<= 1;
     tok->hash_cap  = hcap;
     tok->merge_cap = hcap;
-    tok->arena_cap = (size_t)sz + 65536u;
-    tok->str_arena = (char *)malloc(tok->arena_cap);
+    tok->arena_cap = (size_t)sz * 2u + 65536u;
+    tok->str_arena = (char *)calloc(1u, tok->arena_cap);
     tok->str_to_id = (bpe_vocab_entry_t *)calloc(tok->hash_cap, sizeof(bpe_vocab_entry_t));
     tok->merge_table = (bpe_merge_t *)malloc(tok->merge_cap * sizeof(bpe_merge_t));
     if (!tok->str_arena || !tok->str_to_id || !tok->merge_table) {
@@ -504,8 +517,9 @@ int bpe_load_json(bpe_tokenizer_t *tok, const char *path) {
     for (size_t i = 0; i < tok->merge_cap; ++i) tok->merge_table[i].rank = UINT32_MAX;
 
     const char *end = buf + sz;
-    char tmp[1024];
-    char tmp2[1024];
+    size_t tmp_cap = 65536u;
+    char *tmp = (char *)malloc(tmp_cap), *tmp2 = (char *)malloc(tmp_cap);
+    if (!tmp || !tmp2) { free(tmp); free(tmp2); free(buf); bpe_free(tok); return -ENOMEM; }
     size_t tlen = 0, tlen2 = 0;
 
     const char *model_p = strstr(buf, "\"model\"");
@@ -517,12 +531,12 @@ int bpe_load_json(bpe_tokenizer_t *tok, const char *path) {
             while (vp < end) {
                 while (vp < end && ((unsigned char)*vp <= ' ' || *vp == ',')) vp++;
                 if (vp >= end || *vp == '}') break;
-                if (parse_json_str(&vp, end, tmp, sizeof(tmp), &tlen) != 0) break;
+                if (parse_json_str(&vp, end, tmp, tmp_cap, &tlen) != 0) break;
                 while (vp < end && ((unsigned char)*vp <= ' ' || *vp == ':')) vp++;
                 if (vp >= end || (unsigned)(*vp - '0') >= 10u) break;
                 uint32_t id = parse_u32_fast(&vp, end);
                 if (vocab_insert(tok, tmp, tlen, id) != 0) {
-                    free(buf); bpe_free(tok); return -ENOMEM;
+                    free(tmp); free(tmp2); free(buf); bpe_free(tok); return -ENOMEM;
                 }
             }
         }
@@ -546,15 +560,15 @@ int bpe_load_json(bpe_tokenizer_t *tok, const char *path) {
 
                 if (*mp == '[') {
                     mp++;
-                    if (parse_json_str(&mp, end, tmp, sizeof(tmp), &tlen) != 0) break;
+                    if (parse_json_str(&mp, end, tmp, tmp_cap, &tlen) != 0) break;
                     while (mp < end && ((unsigned char)*mp <= ' ' || *mp == ',')) mp++;
-                    if (parse_json_str(&mp, end, tmp2, sizeof(tmp2), &tlen2) != 0) break;
+                    if (parse_json_str(&mp, end, tmp2, tmp_cap, &tlen2) != 0) break;
                     while (mp < end && (unsigned char)*mp <= ' ') mp++;
                     if (mp < end && *mp == ']') mp++;
                     a_str = tmp;  la = tlen;
                     b_str = tmp2; lb = tlen2;
                 } else {
-                    if (parse_json_str(&mp, end, tmp, sizeof(tmp), &tlen) != 0) break;
+                    if (parse_json_str(&mp, end, tmp, tmp_cap, &tlen) != 0) break;
                     char *sp = (char *)memchr(tmp, ' ', tlen);
                     if (sp) {
                         a_str = tmp;
@@ -567,18 +581,9 @@ int bpe_load_json(bpe_tokenizer_t *tok, const char *path) {
                 if (a_str && b_str) {
                     uint32_t id_a = bpe_lookup_id(tok, a_str, la);
                     uint32_t id_b = bpe_lookup_id(tok, b_str, lb);
-                    if (id_a != UINT32_MAX && id_b != UINT32_MAX && la + lb < sizeof(tmp2)) {
-                        uint32_t id_m;
-                        if (a_str == tmp && b_str == tmp + la + 1u) {
-                            /* In-place shift over ' ' avoids copying `a_str`! */
-                            memmove(tmp + la, b_str, lb);
-                            id_m = bpe_lookup_id(tok, tmp, la + lb);
-                        } else {
-                            char merged_str[2048];
-                            memcpy(merged_str, a_str, la);
-                            memcpy(merged_str + la, b_str, lb);
-                            id_m = bpe_lookup_id(tok, merged_str, la + lb);
-                        }
+                    if (id_a != UINT32_MAX && id_b != UINT32_MAX && la + lb < tmp_cap) {
+                        memmove(tmp + la, b_str, lb);
+                        uint32_t id_m = bpe_lookup_id(tok, tmp, la + lb);
                         if (id_m != UINT32_MAX) {
                             merge_insert(tok, id_a, id_b, id_m, rank);
                         }
@@ -602,9 +607,15 @@ int bpe_load_json(bpe_tokenizer_t *tok, const char *path) {
     if (tok->bos_id == UINT32_MAX) tok->bos_id = bpe_lookup_id(tok, "<|endoftext|>", 13);
     if (tok->bos_id == UINT32_MAX) tok->bos_id = tok->eos_id;
 
-    build_fast_lookup_tables(tok);
+    free(tmp);
+    free(tmp2);
     free(buf);
-    return (tok->vocab_size > 0) ? 0 : -EINVAL;
+    if (tok->vocab_size == 0u) {
+        bpe_free(tok);
+        return -EINVAL;
+    }
+    build_fast_lookup_tables(tok);
+    return 0;
 }
 
 void bpe_free(bpe_tokenizer_t *tok) {
@@ -619,6 +630,7 @@ void bpe_free(bpe_tokenizer_t *tok) {
     free(tok->special_tokens);
     free(tok->special_sorted_idx);
     free(tok->byte_pair_tok);
+    free(tok->byte_pair_rank);
     memset(tok, 0, sizeof(*tok));
 }
 
@@ -676,7 +688,7 @@ static _Thread_local int32_t         g_tl_next[4096];
 static _Thread_local uint32_t        g_tl_gen[4096];
 static _Thread_local bpe_heap_item_t g_tl_heap[12288];
 
-static size_t bpe_merge_heap(const bpe_tokenizer_t *tok, uint32_t *syms, size_t n) {
+static size_t bpe_merge_heap(const bpe_tokenizer_t *tok, const uint8_t *raw_seg, uint32_t *syms, size_t n) {
     int32_t  *prev = (n <= 4096u) ? g_tl_prev : (int32_t  *)malloc(n * sizeof(int32_t));
     int32_t  *next = (n <= 4096u) ? g_tl_next : (int32_t  *)malloc(n * sizeof(int32_t));
     uint32_t *gen  = (n <= 4096u) ? g_tl_gen  : (uint32_t *)malloc(n * sizeof(uint32_t));
@@ -696,17 +708,34 @@ static size_t bpe_merge_heap(const bpe_tokenizer_t *tok, uint32_t *syms, size_t 
         gen[i]  = 1u;
     }
 
-    /* Collect initial mergeable adjacent pairs linearly, then O(n) Floyd bottom-up heapify! */
+    /* Collect initial mergeable adjacent pairs via O(1) 65K byte_pair_rank table (0 hash probes!), then O(n) Floyd heapify! */
     size_t hsz = 0u;
-    for (size_t i = 0; i + 1u < n; ++i) {
-        const bpe_merge_t *m = merge_lookup(tok, syms[i], syms[i + 1u]);
-        if (m) {
-            heap[hsz].key       = ((uint64_t)m->rank << 32) | (uint64_t)i;
-            heap[hsz].right     = (uint32_t)(i + 1u);
-            heap[hsz].merged_id = m->merged_id;
-            heap[hsz].left_gen  = 1u;
-            heap[hsz].right_gen = 1u;
-            hsz++;
+    if (raw_seg && tok->byte_pair_rank && tok->byte_pair_tok) {
+        const uint32_t *bpr = tok->byte_pair_rank;
+        const uint32_t *bpt = tok->byte_pair_tok;
+        for (size_t i = 0; i + 1u < n; ++i) {
+            uint32_t idx2 = ((uint32_t)raw_seg[i] << 8) | (uint32_t)raw_seg[i + 1u];
+            uint32_t rnk = bpr[idx2];
+            if (rnk != UINT32_MAX) {
+                heap[hsz].key       = ((uint64_t)rnk << 32) | (uint64_t)i;
+                heap[hsz].right     = (uint32_t)(i + 1u);
+                heap[hsz].merged_id = bpt[idx2];
+                heap[hsz].left_gen  = 1u;
+                heap[hsz].right_gen = 1u;
+                hsz++;
+            }
+        }
+    } else {
+        for (size_t i = 0; i + 1u < n; ++i) {
+            const bpe_merge_t *m = merge_lookup(tok, syms[i], syms[i + 1u]);
+            if (m) {
+                heap[hsz].key       = ((uint64_t)m->rank << 32) | (uint64_t)i;
+                heap[hsz].right     = (uint32_t)(i + 1u);
+                heap[hsz].merged_id = m->merged_id;
+                heap[hsz].left_gen  = 1u;
+                heap[hsz].right_gen = 1u;
+                hsz++;
+            }
         }
     }
     if (hsz > 1u) {
@@ -865,15 +894,43 @@ static size_t bpe_encode_chunk_ex(const bpe_tokenizer_t *tok, const char *seg, s
     if (len <= 30u) {
         uint64_t h = fast_word_hash(seg, len);
         mc = &g_word_memo[h & BPE_MEMO_MASK];
-        if (mc->tok_uid == tok->instance_uid &&
-            mc->in_len == (uint8_t)len && memcmp(mc->in_bytes, seg, len) == 0) {
-            size_t cnt = mc->out_len;
-            if (cnt > max_out) {
-                cnt = max_out;
-                if (truncated) *truncated = true;
+        if (mc->tok_uid == tok->instance_uid && mc->in_len == (uint8_t)len) {
+            bool eq;
+            if (len <= 8u) {
+                if (len >= 4u) {
+                    uint32_t a0, b0, a1, b1;
+                    memcpy(&a0, mc->in_bytes, 4);
+                    memcpy(&b0, seg, 4);
+                    memcpy(&a1, mc->in_bytes + len - 4u, 4);
+                    memcpy(&b1, seg + len - 4u, 4);
+                    eq = ((a0 ^ b0) | (a1 ^ b1)) == 0u;
+                } else {
+                    /* len == 3 (len 1 and 2 already returned above) */
+                    eq = (mc->in_bytes[0] == seg[0] && mc->in_bytes[1] == seg[1] && mc->in_bytes[2] == seg[2]);
+                }
+            } else if (len <= 16u) {
+                uint64_t a0, b0, a1, b1;
+                memcpy(&a0, mc->in_bytes, 8);
+                memcpy(&b0, seg, 8);
+                memcpy(&a1, mc->in_bytes + len - 8u, 8);
+                memcpy(&b1, seg + len - 8u, 8);
+                eq = ((a0 ^ b0) | (a1 ^ b1)) == 0ull;
+            } else {
+                eq = (memcmp(mc->in_bytes, seg, len) == 0);
             }
-            memcpy(out_ids, mc->out_ids, cnt * sizeof(uint32_t));
-            return cnt;
+            if (eq) {
+                size_t cnt = mc->out_len;
+                if (cnt == 1u) {
+                    out_ids[0] = mc->out_ids[0];
+                    return 1u;
+                }
+                if (cnt > max_out) {
+                    cnt = max_out;
+                    if (truncated) *truncated = true;
+                }
+                memcpy(out_ids, mc->out_ids, cnt * sizeof(uint32_t));
+                return cnt;
+            }
         }
     }
 
@@ -907,7 +964,7 @@ static size_t bpe_encode_chunk_ex(const bpe_tokenizer_t *tok, const char *seg, s
             n--;
         }
     } else {
-        n = bpe_merge_heap(tok, syms, n);
+        n = bpe_merge_heap(tok, (const uint8_t *)seg, syms, n);
     }
 
     if (mc && n <= 16u && len <= 30u) {
@@ -1031,9 +1088,9 @@ int bpe_encode(const bpe_tokenizer_t *tok, const char *text, uint32_t *out_ids, 
         uint8_t c0 = (uint8_t)text[pos];
         size_t best_slen = 0;
         uint32_t best_sid = UINT32_MAX;
-        uint16_t lo = tok->special_bucket_off[c0];
-        uint16_t hi = tok->special_bucket_off[(size_t)c0 + 1u];
-        for (uint16_t bi = lo; bi < hi; ++bi) {
+        uint32_t lo = tok->special_bucket_off[c0];
+        uint32_t hi = tok->special_bucket_off[(size_t)c0 + 1u];
+        for (uint32_t bi = lo; bi < hi; ++bi) {
             const bpe_vocab_entry_t *sp = &tok->special_tokens[tok->special_sorted_idx[bi]];
             size_t slen = sp->len;
             if (pos + slen <= len && memcmp(text + pos, sp->text, slen) == 0) {
@@ -1075,4 +1132,86 @@ size_t bpe_decode_token(const bpe_tokenizer_t *tok, uint32_t id, char *out_buf, 
     init_byte_level_tables();
     if (!tok->id_to_str || !tok->id_to_str[id]) return 0u;
     return decode_bytelevel_piece(tok->id_to_str[id], tok->id_to_len[id], out_buf, out_cap);
+}
+
+size_t bpe_decode_batch(const bpe_tokenizer_t *tok, const uint32_t *ids,
+                        size_t n_ids, char *out_buf, size_t out_cap) {
+    if (!tok || !ids || !out_buf || out_cap == 0u) return 0u;
+    if (n_ids == 0u) {
+        out_buf[0] = '\0';
+        return 0u;
+    }
+    if (!tok->id_to_raw || !tok->id_to_raw_len) {
+        size_t pos = 0u;
+        for (size_t i = 0; i < n_ids && pos + 1u < out_cap; ++i) {
+            pos += bpe_decode_token(tok, ids[i], out_buf + pos, out_cap - pos);
+        }
+        out_buf[pos] = '\0';
+        return pos;
+    }
+
+    char * const *raw_ptrs = tok->id_to_raw;
+    const uint16_t *raw_lens = tok->id_to_raw_len;
+    const uint32_t v_sz = tok->vocab_size;
+    size_t pos = 0u;
+    size_t i = 0u;
+
+    /* 4-way unrolled 16-byte register-move fast path (>99% of BPE tokens are <= 16 bytes;
+     * both raw_arena and str_arena reserve +64B trailing padding, and out_cap margin >= 80B
+     * guarantees overlapping 16B stores never exceed out_buf[0..out_cap-1]). */
+    while (i + 4u <= n_ids && pos + 80u <= out_cap) {
+        uint32_t id0 = ids[i], id1 = ids[i + 1u], id2 = ids[i + 2u], id3 = ids[i + 3u];
+        if ((id0 >= v_sz) | (id1 >= v_sz) | (id2 >= v_sz) | (id3 >= v_sz)) break;
+        uint16_t l0 = raw_lens[id0], l1 = raw_lens[id1], l2 = raw_lens[id2], l3 = raw_lens[id3];
+        const char *p0 = raw_ptrs[id0], *p1 = raw_ptrs[id1], *p2 = raw_ptrs[id2], *p3 = raw_ptrs[id3];
+        if (((l0 | l1 | l2 | l3) > 16u) || !p0 || !p1 || !p2 || !p3) {
+            if (!p0) {
+                pos += bpe_decode_token(tok, id0, out_buf + pos, out_cap - pos);
+                i++;
+                continue;
+            }
+            if (pos + (size_t)l0 < out_cap) {
+                memcpy(out_buf + pos, p0, l0);
+                pos += l0;
+                i++;
+                continue;
+            }
+            break;
+        }
+        uint64_t a, b;
+        memcpy(&a, p0, 8); memcpy(&b, p0 + 8, 8);
+        memcpy(out_buf + pos, &a, 8); memcpy(out_buf + pos + 8, &b, 8);
+        pos += l0;
+
+        memcpy(&a, p1, 8); memcpy(&b, p1 + 8, 8);
+        memcpy(out_buf + pos, &a, 8); memcpy(out_buf + pos + 8, &b, 8);
+        pos += l1;
+
+        memcpy(&a, p2, 8); memcpy(&b, p2 + 8, 8);
+        memcpy(out_buf + pos, &a, 8); memcpy(out_buf + pos + 8, &b, 8);
+        pos += l2;
+
+        memcpy(&a, p3, 8); memcpy(&b, p3 + 8, 8);
+        memcpy(out_buf + pos, &a, 8); memcpy(out_buf + pos + 8, &b, 8);
+        pos += l3;
+
+        i += 4u;
+    }
+
+    /* Exact bounds-checked tail (falls back to bpe_decode_token if id_to_raw[id] was not pre-cached) */
+    for (; i < n_ids && pos + 1u < out_cap; ++i) {
+        uint32_t id = ids[i];
+        if (id >= v_sz) continue;
+        const char *p = raw_ptrs[id];
+        if (!p) {
+            pos += bpe_decode_token(tok, id, out_buf + pos, out_cap - pos);
+            continue;
+        }
+        size_t rlen = raw_lens[id];
+        if (rlen >= out_cap - pos) rlen = (out_cap - pos) - 1u;
+        memcpy(out_buf + pos, p, rlen);
+        pos += rlen;
+    }
+    out_buf[pos] = '\0';
+    return pos;
 }

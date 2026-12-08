@@ -12,6 +12,7 @@ src/inkling2_cli
 src/pm4_bench
 src/test_loader
 src/test_e2e_runtime
+src/test_deck_hw_regressions
 
 # Generated CPU test fixtures
 src/test_shard.safetensors

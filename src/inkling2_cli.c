@@ -258,7 +258,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
 
     snprintf(p, sizeof(p), "%s/inkling2_fused_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_m",         32, 48,  7, 1024, &k->k_block_fp8_qkvg_fused_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_4row_m",    32, 48,  7, 1024, &k->k_block_fp8_qkvg_fused_4row_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_4row_m",    56, 56,  7, 1024, &k->k_block_fp8_qkvg_fused_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_h128_svh_swiglu_suh_m",     32, 40, 16,    0, &k->k_exl3_h128_svh_swiglu_suh_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "rmsnorm_bf16w_h128_f32_m",       28, 32, 12,  128, &k->k_rmsnorm_bf16w_h128_f32_m) != 0) return -1;
 
@@ -936,7 +936,7 @@ static uint32_t sample_token_gpu_fast(const float *logits_row, uint32_t vocab_si
             return 0u;
         }
         if (sane_out) *sane_out = true;
-        if (temperature <= 1e-5f) {
+        if (!(temperature > 1e-5f)) {
             return st->argmax_id;
         }
         /* NOTE: logits_topk_stats_m sets st->topk_ids[15] = UINT32_MAX whenever 64-slot overflow saturates! */
@@ -1065,9 +1065,13 @@ static void init_prefix_cache_binding(ik2_prefix_binding_t *bind,
     }
     if (rt->dflash_kv_va != 0ull && rt->dflash_kv_cap > 0u) {
         size_t elem_sz = rt->dflash_kv_is_f16 ? sizeof(uint16_t) : sizeof(float);
-        bind->dflash_kv       = (uint8_t *)scratch_bo->cpu_ptr + (rt->dflash_kv_va - scratch_bo->gpu_va);
-        bind->dflash_kv_bytes = (size_t)IK2_DFLASH2_LAYERS * 2u * (size_t)(rt->dflash_kv_cap + 8u) * 1024u * elem_sz;
-        bind->dflash_ctx_len  = (dflash_ctx_len < rt->dflash_kv_cap) ? dflash_ctx_len : rt->dflash_kv_cap;
+        bind->dflash_kv              = (uint8_t *)scratch_bo->cpu_ptr + (rt->dflash_kv_va - scratch_bo->gpu_va);
+        bind->dflash_kv_bytes        = (size_t)IK2_DFLASH2_LAYERS * 2u * (size_t)(rt->dflash_kv_cap + 8u) * 1024u * elem_sz;
+        bind->dflash_ctx_len         = (dflash_ctx_len < rt->dflash_kv_cap) ? dflash_ctx_len : rt->dflash_kv_cap;
+        bind->dflash_kv_cap          = rt->dflash_kv_cap;
+        bind->dflash_kv_planes       = IK2_DFLASH2_LAYERS * 2u;
+        bind->dflash_kv_stride_slots = rt->dflash_kv_cap + 8u;
+        bind->dflash_tok_bytes       = (uint32_t)(1024u * elem_sz);
     }
     uint64_t fp = 0xCBF29CE484222325ull;
     if (model_dir) {
@@ -1625,7 +1629,7 @@ static uint32_t sample_verified_tree_swor(const float *logits, uint32_t eff_voca
                                           const ik2_spec_tree_t *tree, uint32_t cur_node,
                                           uint32_t M_t, int *match_child_out) {
     *match_child_out = -1;
-    if (temperature <= 0.0f) {
+    if (!(temperature > 1e-5f)) {
         uint64_t dummy = seed;
         uint32_t s = ik2_sample_token(logits, eff_vocab, 0.0f, 1.0f, &dummy);
         uint32_t next_tok = (use_shortlist && shortlist_ids && s < shortlist_sz) ? shortlist_ids[s] : s;
@@ -2622,7 +2626,7 @@ int main(int argc, char **argv) {
     uint32_t max_layers = IK2_NUM_VIRT_LAYERS;
     uint32_t ecache_mb = 0u; /* 0 = auto from MemAvailable - 2.0 GiB */
     uint32_t spec_m = 8u;
-    uint32_t ngram_m = 32u;
+    uint32_t ngram_m = 64u;
     uint32_t turbo_topk = 8u;
     float    expert_top_p = 0.0f;  /* opt-in --expert-top-p <0..1> (0.0 = OFF exact) */
     uint32_t prefill_passes = 3u;  /* opt-in --prefill-passes <1|2|3> (3 = exact) */
@@ -2673,7 +2677,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--prefix-cache") == 0 && i + 1 < argc) { prefix_cache_dir = argv[++i]; }
         else if (strcmp(argv[i], "--debug-df2") == 0) debug_df2 = true;
         else if (strcmp(argv[i], "--ctx-len") == 0 && i + 1 < argc) ctx_len_override = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--spec-m") == 0 && i + 1 < argc) spec_m = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--spec-m") == 0 && i + 1 < argc) { unsigned long sm = strtoul(argv[++i], NULL, 10); spec_m = (sm < 1ul) ? 1u : ((sm > (unsigned long)IK2_SPEC_MAX_M) ? IK2_SPEC_MAX_M : (uint32_t)sm); }
         else if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) cfg.model_dir = argv[++i];
         else if (strcmp(argv[i], "--kernel-dir") == 0 && i + 1 < argc) cfg.kernel_dir = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
@@ -3015,6 +3019,8 @@ int main(int argc, char **argv) {
     memset(&df_ckpt, 0, sizeof(df_ckpt));
     ik2_ngram_index_t ngram;
     memset(&ngram, 0, sizeof(ngram));
+    ik2_prefix_session_t pfx_session;
+    ik2_prefix_session_init(&pfx_session);
     int32_t *vocab_to_shortlist = NULL;
     if (bench_spec_32k || cfg.use_dflash2) {
         if (ik2_dflash2_load(&df_ckpt, &dev, cfg.model_dir) == 0) {
@@ -3025,8 +3031,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    uint32_t M_spec = (bench_spec_32k || spec_decode)
-                          ? ((spec_m >= 1u && spec_m <= IK2_SPEC_MAX_M) ? spec_m : 8u)
+    uint32_t clamped_spec_m = (spec_m < 1u) ? 1u : ((spec_m > IK2_SPEC_MAX_M) ? IK2_SPEC_MAX_M : spec_m);
+    uint32_t M_spec = (bench_spec_32k || spec_decode || spec_tree || spec_adaptive)
+                          ? clamped_spec_m
                           : 1u;
     bool all_shared_gu = (kernels.k_rmsnorm_bf16w_h128_f32_m.code_bo.bo_handle != NULL);
     for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS && all_shared_gu; ++pl) {
@@ -3051,7 +3058,7 @@ int main(int argc, char **argv) {
     if (shrink_x_rot) {
         size_t xrot_half = align256(M_alloc * IK2_HIDDEN_DIM * sizeof(uint16_t));
         size_t xrot_tot  = 2u * xrot_half;
-        size_t min_xrot  = (M_alloc > 8u) ? (1056ull * 1024ull) : (512ull * 1024ull); /* headroom for M<=32 QKVG multi-slot */
+        size_t min_xrot  = (M_alloc > 32u) ? (2112ull * 1024ull) : ((M_alloc > 8u) ? (1056ull * 1024ull) : (512ull * 1024ull)); /* headroom for M<=64 QKVG multi-slot */
         if (xrot_tot < min_xrot) xrot_tot = min_xrot;
         off_x_rot_up = off_x_rot + xrot_half;
         scratch_off += align256(xrot_tot);
@@ -3099,7 +3106,7 @@ int main(int argc, char **argv) {
     size_t off_prev_pass_b = scratch_off; scratch_off += align256(3u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_dyn_sconv_w = scratch_off; scratch_off += align256(M_alloc * 32u * sizeof(float));
     size_t off_attn_rel_ex = scratch_off; scratch_off += align256(2u * IK2_NUM_VIRT_LAYERS * 64u);
-    size_t off_qkvg_desc   = scratch_off; scratch_off += align256(5u * IK2_NUM_VIRT_LAYERS * 128u);
+    size_t off_qkvg_desc   = scratch_off; scratch_off += align256(9u * IK2_NUM_VIRT_LAYERS * 128u);
     bool need_df_taps      = (spec_decode && df_ckpt.w.loaded);
     size_t off_df_taps     = scratch_off;
     if (need_df_taps) {
@@ -3124,15 +3131,18 @@ int main(int argc, char **argv) {
     size_t sconv_tot_bytes = IK2_NUM_VIRT_LAYERS * sconv_vl_bytes;
     scratch_off += sconv_tot_bytes;
     size_t off_tree_meta   = scratch_off; scratch_off += align256(2048u);
-    uint32_t tree_max_m    = (M_alloc <= 64u) ? M_alloc : 64u;
+    uint32_t tree_max_m    = (M_spec <= 64u) ? M_spec : 64u;
+    if (tree_max_m > M_alloc) tree_max_m = M_alloc;
     uint32_t sconv_save_m  = (spec_decode || spec_tree || spec_adaptive || bench_prefill)
                                  ? ((M_spec <= 64u) ? M_spec : 64u) : 0u;
+    if ((spec_decode || spec_tree || spec_adaptive) && sconv_save_m < tree_max_m) sconv_save_m = tree_max_m;
     size_t off_sconv_save  = scratch_off;
     size_t sconv_save_vl_bytes = align256((size_t)sconv_save_m * (size_t)IK2_SCONV_SAVE_ELEMS_PER_TOK * sizeof(float));
     if (sconv_save_m > 0u) {
         scratch_off += (size_t)IK2_NUM_VIRT_LAYERS * sconv_save_vl_bytes;
     }
     uint32_t M_logits      = bench_prefill ? M_alloc : ((M_spec > 1u) ? M_spec : 1u);
+    if (M_logits < tree_max_m) M_logits = tree_max_m;
     size_t off_logits_out  = scratch_off; scratch_off += align256((size_t)M_logits * (size_t)logits_cols * sizeof(float));
     size_t off_logits_stats = scratch_off; scratch_off += align256((size_t)M_logits * sizeof(ik2_logits_stats_t));
     size_t off_sconv_descs  = scratch_off; scratch_off += align256(576u * sizeof(ik2_sconv_copy_desc_t));
@@ -3322,7 +3332,7 @@ int main(int argc, char **argv) {
     rt.qkvg_desc_cpu       = (uint8_t *)scratch_bo.cpu_ptr + off_qkvg_desc;
     rt.tree_extra_bank_off = IK2_NUM_VIRT_LAYERS * 64u;
     rt.tree_qkvg_bank_off  = IK2_NUM_VIRT_LAYERS * 128u;
-    rt.tree_qkvg_bank_cap  = 4u;
+    rt.tree_qkvg_bank_cap  = 8u;
     rt.tree_splitk_max_m   = M_pout;
     rt.dflash_taps_va      = need_df_taps ? (sb + off_df_taps) : 0ull;
     rt.dflash_kv_va        = (df_kv_cap > 0u) ? (sb + off_df_kv) : 0ull;
@@ -4096,8 +4106,8 @@ int main(int argc, char **argv) {
                                   prefill_passes, fast_moe_lut, fast_dense_nvfp4,
                                   turbo_topk, pfx_max_target);
         double t_pf0 = wall_ms();
-        if (ik2_prefix_cache_lookup_and_restore(prefix_cache_dir, &pfx_bind, prompt_ids,
-                                                pfx_max_target, &pfx_restored) == 0 &&
+        if (ik2_prefix_cache_restore_session(&pfx_session, prefix_cache_dir, prompt_ids,
+                                             pfx_max_target, &pfx_bind, &pfx_restored, NULL) == 0 &&
             pfx_restored > 0u) {
             uint32_t need_df_ctx = (rt.dflash_kv_va != 0ull && rt.dflash_kv_cap > 0u)
                                        ? ((pfx_restored < rt.dflash_kv_cap) ? pfx_restored : rt.dflash_kv_cap)
@@ -4212,7 +4222,7 @@ int main(int argc, char **argv) {
             init_prefix_cache_binding(&pfx_bind, &rt, &kv_bo, &scratch_bo, cfg.model_dir,
                                       prefill_passes, fast_moe_lut, fast_dense_nvfp4,
                                       turbo_topk, seq_pos);
-            (void)ik2_prefix_cache_save(prefix_cache_dir, &pfx_bind, prompt_ids, seq_pos);
+            (void)ik2_prefix_cache_save_session(&pfx_session, prefix_cache_dir, prompt_ids, seq_pos, &pfx_bind);
         }
     }
 
@@ -4253,7 +4263,7 @@ int main(int argc, char **argv) {
 
     /* Switch loop_passes to decode setting (default 3 = exact) and enable 1-pass exact T==0 argmax */
     rt.loop_passes = loop_passes;
-    rt.greedy_argmax_only = (cfg.temperature <= 0.0f &&
+    rt.greedy_argmax_only = (!(cfg.temperature > 1e-5f) &&
                              kernels.k_logits_topk_stats_m.code_bo.bo_handle != NULL &&
                              rt.logits_stats_va != 0ull);
 
@@ -4261,17 +4271,27 @@ int main(int argc, char **argv) {
     const bool df_sl = df_sl_avail;
     const uint32_t df_vocab = df_sl ? rt.shortlist_size : ((eff_vocab > 200056u) ? 200056u : eff_vocab);
 
-    /* Wave 3 Confidence-Guided Online E(M)/T(M) Policy:
-     *   Verify buckets: 0=M4, 1=M8, 2=M16 (Retained+SplitK), 3=M24 (tree64+Retained).
-     *   Auto-rescales all unvisited buckets proportionally on Cycle 1! */
-    float    pol_v_ms[4]   = { 140.0f, 195.0f, 295.0f, 415.0f };
-    uint32_t pol_v_n[4]    = { 0u, 0u, 0u, 0u };
+    /* Calibrated 6-Bucket Online E(M)/T(M) Policy across M4/M8/M16/M24/M32/M64:
+     *   0=M4, 1=M8, 2=M16 (grouped_moe+SplitK), 3=M24, 4=M32, 5=M64 (grouped16_moe+pk16max).
+     *   Initialized to the active preset's Steam Deck OLED hardware scale (lossless vs --fast vs --turbo),
+     *   and multi-branch / M>10 (vb>=2) MoE fan-out NEVER globally rescales pol_v_ms[0..1] (M4/M8)! */
+    const float preset_v_scale = (loop_passes == 1u) ? 0.28f
+                               : ((loop_passes == 2u) ? 0.42f
+                               : ((fast_moe_lut >= 1) ? 0.58f : 1.00f));
+    float    pol_v_ms[6]   = {
+        145.0f * preset_v_scale, 200.0f * preset_v_scale, 298.0f * preset_v_scale,
+        420.0f * preset_v_scale, 555.0f * preset_v_scale, 820.0f * preset_v_scale
+    };
+    uint32_t pol_v_n[6]    = { 0u, 0u, 0u, 0u, 0u, 0u };
     bool     pol_v_scaled  = false;
-    float    pol_df2_ms    = 7.5f;
-    float    pol_m1_ms     = 66.5f;
+    bool     pol_m1_synced = false;
+    float    pol_df2_ms    = 8.6f;
+    const float pol_m1_init = (loop_passes == 2u) ? 33.5f : (67.4f * preset_v_scale);
+    float    pol_m1_ms     = pol_m1_init;
     uint32_t pol_m1_n      = 0u;
     float    pol_cal_ratio = 0.85f;
-    float    pol_df_rate   = 0.020f;
+    float    pol_df_rate   = (loop_passes <= 2u) ? 0.0260f
+                           : ((fast_moe_lut >= 1) ? 0.0255f : 0.0185f);
     uint32_t df_skip_rem   = 0u;
     uint32_t df_consec_loss = 0u;
     float    last_target_p1 = prefill_st ? prefill_st->p1 : 0.0f;
@@ -4306,6 +4326,8 @@ int main(int argc, char **argv) {
             uint32_t max_k = 0u;
             uint32_t ng_bucket = 0u;
             bool ng_had = false;
+            ik2_sam_tree_t cf_probe_tree;
+            memset(&cf_probe_tree, 0, sizeof(cf_probe_tree));
             double cyc_draft_ms = 0.0, cyc_draft1_ms = 0.0, cyc_commit_ms = 0.0;
             uint32_t chosen_arm = 1u;
             float    chosen_e_hat = 1.0f;
@@ -4313,57 +4335,177 @@ int main(int argc, char **argv) {
             uint32_t *bslots_gpu_cb = (uint32_t *)(tm_cpu_base + 416u);
             uint64_t  tm_va_base    = sb + off_tree_meta;
 
-            /* Priority 1 (Task 9 + Phase 2A): Counterfactual n-gram gate with affine T(M) = T0 + c*M cost model */
-            if (spec_adaptive) {
-                uint32_t max_ng_k = (ngram_m > 1u) ? (ngram_m - 1u) : 1u;
+            /* Priority 1 (Wave-2.1 Hardware-Calibrated SAM Prefix-Trie + Counterfactual Horizon Gate) */
+            if (spec_adaptive && use_ngram_index && ngram.tokens) {
+                uint32_t max_ng_k = (ngram_m > 1u) ? (ngram_m - 1u) : 0u;
                 if (max_ng_k >= tree_max_m) max_ng_k = (tree_max_m > 1u) ? (tree_max_m - 1u) : 0u;
                 if (gen_count + max_ng_k > max_tokens) max_ng_k = max_tokens - gen_count;
                 if (seq_pos + max_ng_k >= cfg.max_ctx) max_ng_k = (cfg.max_ctx > seq_pos + 1u) ? (cfg.max_ctx - seq_pos - 1u) : 0u;
-                uint32_t ng_draft[64];
-                uint32_t match_len = 0u;
-                double t_ng0 = wall_ms();
-                uint32_t n_ng = (max_ng_k > 0u) ? ik2_ngram_lookup_cf(&ngram, cur_tok, max_ng_k, ng_draft, &match_len, &ng_bucket) : 0u;
-                ng_had = (n_ng > 0u);
-                double t_ng = wall_ms() - t_ng0;
-                ng_lookup_ms += t_ng;
-                if (n_ng > 0u) {
-                    /* Dynamic confidence cap: avoid M=32 misfires on short/cold matches */
-                    uint32_t conf_cap = (match_len < 6u) ? 7u : ((match_len < 10u) ? 15u : max_ng_k);
-                    if (n_ng > conf_cap) n_ng = conf_cap;
-                    /* Affine verify cost T(M) = T0 + c*M fitted from Cycle-1-calibrated arm EMAs (M=4, 8, 16) */
-                    float c_slope = (pol_v_ms[2] - pol_v_ms[0]) / 12.0f;
-                    if (c_slope < 2.0f) c_slope = 2.0f;
-                    float t0_base = pol_v_ms[1] - 8.0f * c_slope;
-                    if (t0_base < 20.0f) t0_base = 20.0f;
-                    uint32_t ng_m   = n_ng + 1u;
-                    float    v_ms_e = t0_base + c_slope * (float)ng_m;
-                    if (v_ms_e < 1.0f) v_ms_e = 1.0f;
-                    float exp_ng_acc = ik2_ngram_expected_acc(&ngram, ng_bucket);
-                    if (exp_ng_acc > (float)n_ng) exp_ng_acc = (float)n_ng;
-                    float ng_exp_rate = (1.0f + exp_ng_acc) / v_ms_e;
-                    float df_exp_rate = pol_df_rate;
-                    if (ng_exp_rate > 1.05f * df_exp_rate) {
-                        used_ngram = true;
-                        ng_hits++;
-                        spec_cycles++;
-                        hist_m32++;
-                        decode_ms += t_ng;
-                        max_k = n_ng;
-                        tree.node_tok[0] = cur_tok;
-                        tree.parent[0]   = -1;
-                        tree.depth[0]    = 0;
-                        tree.child_q[0]  = 1.0f;
-                        tree.n_nodes     = 1u + n_ng;
-                        tree.is_linear   = true;
-                        for (uint32_t i = 0; i < n_ng; ++i) {
-                            tree.node_tok[1u + i] = ng_draft[i];
-                            tree.parent[1u + i]   = (int8_t)i;
-                            tree.depth[1u + i]    = (uint8_t)(1u + i);
-                            tree.child_q[1u + i]  = 1.0f;
+                if (max_ng_k > 0u) {
+                    const uint32_t probe_max_leaves = (spec_eps > 0.0f) ? 4u : 2u;
+                    double t_ng0 = wall_ms();
+                    uint32_t n_probe = ik2_ngram_draft_tree_ex(&ngram, cur_tok, 1u + max_ng_k,
+                                                               probe_max_leaves, &cf_probe_tree);
+                    double t_ng = wall_ms() - t_ng0;
+                    ng_lookup_ms += t_ng;
+                    if (n_probe > 0u) {
+                        uint32_t match_len = cf_probe_tree.root_match_len;
+                        ng_bucket = ik2_ngram_bucket(match_len);
+                        ng_had    = true;
+                        float    cf_acc     = ik2_ngram_expected_acc(&ngram, ng_bucket);
+                        uint32_t cf_n       = ngram.cf_samples[ng_bucket];
+
+                        /* 1. Match-length confidence & leaf caps (prevents 31..64-node misfires on short/cold matches!) */
+                        uint32_t conf_cap_m = 8u;
+                        uint32_t max_leaves = 1u;
+                        if (spec_eps > 0.0f) {
+                            /* Relaxed --turbo mode: multi-branch SAM trie thrives on fast 2-pass relaxed verify */
+                            conf_cap_m = (match_len < 3u) ? 10u
+                                       : ((match_len < 6u) ? 16u
+                                       : ((match_len < 14u) ? 24u : 64u));
+                            max_leaves = (match_len < 3u) ? 2u : ((match_len < 6u) ? 3u : 4u);
+                        } else {
+                            /* Exact lossless & --fast modes: keep short idioms linear M<=5..8;
+                             * two-stage M=16/24 -> M=32/64 unlock requires empirical cf_acc confirmation! */
+                            if (match_len < 10u && cf_probe_tree.root_has_alt) {
+                                /* Divergent phrase-end boundary (historical next tokens disagreed): skip doomed 1-branch tail verify! */
+                                conf_cap_m = 1u;
+                                max_leaves = 1u;
+                            } else if (match_len < 3u) {
+                                conf_cap_m = 7u;
+                                max_leaves = 1u;
+                            } else if (match_len < 6u) {
+                                conf_cap_m = 8u;
+                                max_leaves = 1u;
+                            } else if (match_len < 12u) {
+                                conf_cap_m = (cf_n == 0u) ? 10u : 16u;
+                                max_leaves = (cf_n >= 1u && match_len >= 10u && cf_acc >= 6.0f) ? 2u : 1u;
+                            } else if (match_len < 24u) {
+                                conf_cap_m = (cf_n == 0u) ? 10u : ((cf_acc >= 9.0f) ? 32u : 16u);
+                                max_leaves = (cf_n >= 1u && cf_acc >= 7.0f) ? 2u : 1u;
+                            } else {
+                                conf_cap_m = (cf_n == 0u) ? 16u : ((cf_acc >= 13.0f) ? 64u : 32u);
+                                max_leaves = (cf_n >= 1u && cf_acc >= 9.0f) ? 2u : 1u;
+                            }
                         }
-                        if (debug_df2 && spec_cycles <= 5u) {
-                            fprintf(stderr, "\n[debug-ngram] cycle=%llu seq_pos=%u match_len=%u bkt=%u drafted=%u est_ms=%.1f (%.3f ms)\n",
-                                    (unsigned long long)spec_cycles, seq_pos, match_len, ng_bucket, n_ng, v_ms_e, t_ng);
+
+                        /* 2. Online counterfactual horizon cap once empirical feedback exists */
+                        if (cf_n >= 1u) {
+                            if (cf_n >= 2u && cf_acc < 0.85f && spec_eps <= 0.0f) {
+                                conf_cap_m = 1u;
+                            } else {
+                                float mult = (spec_eps <= 0.0f && match_len >= 24u && cf_acc >= 12.0f) ? 3.20f : 2.15f;
+                                uint32_t cf_cap_m = 1u + (uint32_t)(mult * cf_acc + ((spec_eps > 0.0f) ? 5.0f : 3.0f));
+                                if (cf_cap_m < 4u) cf_cap_m = 4u;
+                                if (conf_cap_m > cf_cap_m) conf_cap_m = cf_cap_m;
+                            }
+                        }
+                        if (conf_cap_m > 1u + max_ng_k) conf_cap_m = 1u + max_ng_k;
+
+                        /* 3. Build live 65-entry hardware verify cost curve from pol_m1_ms & pol_v_ms[0..5] */
+                        float live_vg_costs[IK2_SAM_TREE_MAX_NODES + 1u];
+                        {
+                            const uint32_t km[7] = { 1u, 4u, 8u, 16u, 24u, 32u, 64u };
+                            const float    kv[7] = {
+                                pol_m1_ms, pol_v_ms[0], pol_v_ms[1], pol_v_ms[2],
+                                pol_v_ms[3], pol_v_ms[4], pol_v_ms[5]
+                            };
+                            live_vg_costs[0] = kv[0];
+                            for (uint32_t s = 0u; s < 6u; ++s) {
+                                uint32_t m0 = km[s], m1 = km[s + 1u];
+                                float c0 = kv[s], c1 = kv[s + 1u];
+                                for (uint32_t m = m0; m <= m1; ++m) {
+                                    float t = (float)(m - m0) / (float)(m1 - m0);
+                                    live_vg_costs[m] = c0 + t * (c1 - c0);
+                                }
+                            }
+                        }
+
+                        uint32_t probe_leaves = ik2_sam_tree_count_leaves(&cf_probe_tree);
+                        if (probe_leaves > max_leaves) probe_leaves = max_leaves;
+                        float    eff_p1 = (last_target_p1 > 0.05f) ? last_target_p1 : 0.72f;
+                        float    eff_p1_sam = (spec_eps > 0.0f)
+                                                  ? ((eff_p1 + 0.55f * spec_eps > 0.97f) ? 0.97f : (eff_p1 + 0.55f * spec_eps))
+                                                  : eff_p1;
+                        uint32_t opt_m  = (conf_cap_m >= 2u)
+                                              ? ik2_choose_tree_budget(match_len, probe_leaves ? probe_leaves : 1u,
+                                                                       eff_p1_sam, live_vg_costs)
+                                              : 1u;
+                        if (opt_m == 1u && conf_cap_m >= 5u && match_len <= 4u && pol_m1_ms > 1.0f) {
+                            float e5 = ik2_estimate_accepted_tokens(5u, match_len, 1u, eff_p1_sam);
+                            if (e5 / live_vg_costs[5u] > 1.015f / pol_m1_ms) opt_m = 5u;
+                        }
+                        if (opt_m > conf_cap_m) opt_m = conf_cap_m;
+
+                        if (opt_m >= 2u) {
+                            ik2_sam_tree_t sam_tree;
+                            (void)ik2_ngram_draft_tree_ex(&ngram, cur_tok, opt_m, max_leaves, &sam_tree);
+                            uint32_t n_leaves = ik2_sam_tree_count_leaves(&sam_tree);
+                            uint32_t n_ng     = (sam_tree.num_nodes > 1u) ? (sam_tree.num_nodes - 1u) : 0u;
+                            uint32_t sn       = (sam_tree.num_nodes <= IK2_SAM_TREE_MAX_NODES)
+                                                    ? sam_tree.num_nodes : IK2_SAM_TREE_MAX_NODES;
+                            float    v_ms_e   = live_vg_costs[sn];
+                            if (v_ms_e < 1.0f) v_ms_e = 1.0f;
+
+                            float est_tot = ik2_estimate_accepted_tokens(sn, match_len,
+                                                                         n_leaves ? n_leaves : 1u, eff_p1_sam);
+                            /* Anchor downward to empirical counterfactual EMA (NEVER take MAX over misfires!) */
+                            float cf_cap_tot;
+                            if (spec_eps > 0.0f) {
+                                cf_cap_tot = (cf_n == 0u) ? (1.0f + 1.35f * (cf_acc + 3.0f))
+                                                          : (1.0f + 1.45f * cf_acc + 1.5f);
+                            } else {
+                                cf_cap_tot = 1.0f + ((cf_n == 0u) ? (1.20f * cf_acc + 1.0f)
+                                                   : ((cf_n == 1u) ? (1.25f * cf_acc + 0.5f)
+                                                                   : (1.10f * cf_acc + 0.25f)));
+                            }
+                            if (est_tot > cf_cap_tot) est_tot = cf_cap_tot;
+                            if (est_tot > (float)sn)  est_tot = (float)sn;
+
+                            float ng_exp_rate   = est_tot / v_ms_e;
+                            float m1_floor_rate = (pol_m1_ms > 1.0f) ? (1.0f / pol_m1_ms) : 0.015f;
+                            float compete_rate  = (spec_eps > 0.0f && pol_m1_n == 0u)
+                                                      ? pol_df_rate
+                                                      : ((pol_df_rate > m1_floor_rate) ? pol_df_rate : m1_floor_rate);
+                            if (n_ng > 0u && ng_exp_rate > 1.05f * compete_rate) {
+                                used_ngram = true;
+                                ng_hits++;
+                                spec_cycles++;
+                                if (sn <= 5u)       hist_m4++;
+                                else if (sn <= 10u) hist_m8++;
+                                else if (sn <= 18u) hist_m16++;
+                                else                hist_m32++;
+                                decode_ms += t_ng;
+                                max_k = 0u;
+                                tree.n_nodes   = sn;
+                                tree.is_linear = (n_leaves <= 1u);
+                                uint8_t child_cnt[64] = {0};
+                                uint8_t child_seen[64] = {0};
+                                for (uint32_t i = 1u; i < sn; ++i) {
+                                    int32_t pi_n = sam_tree.parent[i];
+                                    if (pi_n >= 0 && pi_n < 64) child_cnt[pi_n]++;
+                                }
+                                for (uint32_t i = 0u; i < sn; ++i) {
+                                    tree.node_tok[i] = sam_tree.tokens[i];
+                                    tree.parent[i]   = (int8_t)sam_tree.parent[i];
+                                    tree.depth[i]    = (uint8_t)sam_tree.depth[i];
+                                    tree.mask[i]     = sam_tree.anc_mask[i];
+                                    if (tree.depth[i] > max_k) max_k = tree.depth[i];
+                                    if (i == 0u) {
+                                        tree.child_q[i] = 1.0f;
+                                    } else {
+                                        int32_t pi_n = sam_tree.parent[i];
+                                        uint8_t kc = (pi_n >= 0 && pi_n < 64) ? child_cnt[pi_n] : 1u;
+                                        uint8_t si = (pi_n >= 0 && pi_n < 64) ? child_seen[pi_n]++ : 0u;
+                                        tree.child_q[i] = (kc <= 1u) ? 1.0f
+                                                        : ((si == 0u) ? 0.58f : (0.42f / (float)(kc - 1u)));
+                                    }
+                                }
+                                if (debug_df2 && spec_cycles <= 5u) {
+                                    fprintf(stderr, "\n[debug-ngram-trie] cycle=%llu seq_pos=%u match_len=%u leaves=%u nodes=%u max_depth=%u est_tot=%.2f est_ms=%.1f (%.3f ms)\n",
+                                            (unsigned long long)spec_cycles, seq_pos, match_len, n_leaves, tree.n_nodes, max_k, est_tot, v_ms_e, t_ng);
+                                }
+                            }
                         }
                     }
                 }
@@ -4405,8 +4547,10 @@ int main(int argc, char **argv) {
 
             bool bypass_df2_to_m1 = false;
             if (!used_ngram && spec_adaptive && df_skip_rem > 0u) {
-                if (last_target_p1 >= 0.58f) {
-                    df_skip_rem = 0u; /* Wake immediately when target model enters predictable span! */
+                /* Once DFlash2 self-aborts >=3 times in a row, respect a 3-step cooldown instead of thrashing */
+                float wake_p1 = (df_consec_loss >= 3u) ? 1.01f : ((df_consec_loss == 2u) ? 0.82f : 0.58f);
+                if (last_target_p1 >= wake_p1) {
+                    df_skip_rem = 0u; /* Wake when target model enters high-confidence predictable span */
                 } else {
                     df_skip_rem--;
                     bypass_df2_to_m1 = true;
@@ -4675,7 +4819,7 @@ int main(int argc, char **argv) {
                         chosen_e_hat = 0.0f;
                         chain_k      = 0u;
                         df_consec_loss++;
-                        df_skip_rem  = (df_consec_loss >= 3u) ? 8u : ((df_consec_loss == 2u) ? 4u : 2u);
+                        df_skip_rem  = (df_consec_loss >= 3u) ? 3u : ((df_consec_loss == 2u) ? 2u : 1u);
                     } else {
                         chosen_arm   = best_arm;
                         chosen_e_hat = cand_e[best_arm];
@@ -4878,7 +5022,7 @@ int main(int argc, char **argv) {
 
                 /* Walk longest accepted branch from root 0 (O(1) GPU argmax when T<=0, SWOR when T>0) */
                 bool use_gpu_vstats = (kernels.k_logits_topk_stats_m.code_bo.bo_handle != NULL &&
-                                       rt.logits_stats_va != 0ull && cfg.temperature <= 0.0f);
+                                       rt.logits_stats_va != 0ull && !(cfg.temperature > 1e-5f));
                 uint32_t branch_slots[64];
                 uint32_t n_acc = 0u;
                 uint32_t cur_node = 0u;
@@ -5015,16 +5159,46 @@ int main(int argc, char **argv) {
                 }
                 if (spec_adaptive) {
                     uint32_t cyc_acc = (n_acc > 1u) ? (n_acc - 1u) : 0u;
-                    /* Counterfactual n-gram update runs even when DFlash2 won the draft. */
-                    if (ng_had) ik2_ngram_update_cf(&ngram, ng_bucket, cyc_acc);
+                    /* True counterfactual SAM evaluation: walk cf_probe_tree against actual verified tokens! */
+                    if (ng_had) {
+                        uint32_t true_ng_acc = cyc_acc;
+                        if (!used_ngram && cf_probe_tree.num_nodes > 1u) {
+                            true_ng_acc = 0u;
+                            uint32_t p_cur = 0u;
+                            for (uint32_t vi = 1u; vi <= n_acc; ++vi) {
+                                uint32_t vtok = (vi < n_acc) ? tree.node_tok[branch_slots[vi]] : next_tok;
+                                int found_c = -1;
+                                for (uint32_t ci = p_cur + 1u; ci < cf_probe_tree.num_nodes; ++ci) {
+                                    if (cf_probe_tree.parent[ci] == (int32_t)p_cur &&
+                                        cf_probe_tree.tokens[ci] == vtok) {
+                                        found_c = (int)ci;
+                                        break;
+                                    }
+                                }
+                                if (found_c >= 0) {
+                                    true_ng_acc++;
+                                    p_cur = (uint32_t)found_c;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        ik2_ngram_update_cf(&ngram, ng_bucket, true_ng_acc);
+                    }
                     ik2_ngram_commit_cf(&ngram, used_ngram ? 1 : 0, cyc_acc);
-                    /* Update calibrated online T_verify(M) buckets (with Cycle-1 global rescaling!) */
-                    uint32_t vb = (M_t <= 5u) ? 0u : ((M_t <= 10u) ? 1u : ((M_t <= 18u) ? 2u : 3u));
-                    if (!pol_v_scaled && vms > 1.0) {
+
+                    /* Update calibrated 6-bucket T_verify(M) (global rescale ONLY on linear vb <= 1 so
+                     * multi-branch or M>10 MoE fan-out NEVER poisons M=4/M=8 DFlash2 arm selection!) */
+                    uint32_t vb = (M_t <= 5u) ? 0u
+                                : ((M_t <= 10u) ? 1u
+                                : ((M_t <= 18u) ? 2u
+                                : ((M_t <= 26u) ? 3u
+                                : ((M_t <= 40u) ? 4u : 5u))));
+                    if (!pol_v_scaled && vb <= 1u && tree.is_linear && vms > 1.0) {
                         float sc = (float)vms / pol_v_ms[vb];
-                        if (sc < 0.25f) sc = 0.25f;
-                        if (sc > 2.50f) sc = 2.50f;
-                        for (uint32_t b = 0u; b < 4u; ++b) pol_v_ms[b] *= sc;
+                        if (sc < 0.50f) sc = 0.50f;
+                        if (sc > 1.45f) sc = 1.45f;
+                        for (uint32_t b = 0u; b < 6u; ++b) pol_v_ms[b] *= sc;
                         pol_v_scaled = true;
                     }
                     pol_v_n[vb]++;
@@ -5123,6 +5297,13 @@ int main(int argc, char **argv) {
                         float m1_obs = (float)(step_ms + m1_ctx_ms);
                         pol_m1_n++;
                         pol_m1_ms = (pol_m1_n == 1u) ? m1_obs : (0.75f * pol_m1_ms + 0.25f * m1_obs);
+                        if (!pol_v_scaled && !pol_m1_synced && pol_m1_init > 1.0f) {
+                            float sc1 = m1_obs / pol_m1_init;
+                            if (sc1 < 0.55f) sc1 = 0.55f;
+                            if (sc1 > 1.45f) sc1 = 1.45f;
+                            for (uint32_t b = 0u; b < 6u; ++b) pol_v_ms[b] *= sc1;
+                            pol_m1_synced = true;
+                        }
                     }
                     seq_pos++;
                     const ik2_logits_stats_t *m1_st = has_gpu_target_stats ? &logits_stats_cpu[0] : NULL;
@@ -5156,6 +5337,17 @@ int main(int argc, char **argv) {
                         tok_in = next_tok;
                         if (gen_count >= max_tokens) { hit_eos = true; break; }
                     } else {
+                        /* On M=1 step, if cf_probe_tree had a root match and missed even token #1, record 0! */
+                        if (m == 0u && spec_adaptive && ng_had && !used_ngram && cf_probe_tree.num_nodes > 1u) {
+                            bool root_hit = false;
+                            for (uint32_t ci = 1u; ci < cf_probe_tree.num_nodes; ++ci) {
+                                if (cf_probe_tree.parent[ci] == 0 && cf_probe_tree.tokens[ci] == next_tok) {
+                                    root_hit = true;
+                                    break;
+                                }
+                            }
+                            if (!root_hit) ik2_ngram_update_cf(&ngram, ng_bucket, 0u);
+                        }
                         cur_tok = next_tok;
                         break;
                     }
@@ -5215,6 +5407,7 @@ cleanup:
     pm4_profiler_free(&g_pm4_prof);
     g_pm4_prof_active = false;
     free(vocab_to_shortlist);
+    ik2_prefix_session_free(&pfx_session);
     ik2_ngram_free(&ngram);
     free(prompt_ids);
     free(prompt_file_buf);

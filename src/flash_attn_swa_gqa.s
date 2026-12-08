@@ -81,22 +81,24 @@ flash_attn_swa_gqa:
     v_mul_f32       v6, s22, v6
     v_mul_f32       v7, s22, v7
 
-    ; Base pointers for K/V cache of kv_head: offset = kv_head * max_seq * 128
-    s_mul_i32       s23, s17, s15           ; kv_head * max_seq
-    s_lshl_b32      s24, s23, 7             ; * 128 bytes
+    ; Base pointers for K/V cache of kv_head: 64-bit offset = kv_head * max_seq * 128
+    s_mul_i32       s22, s17, s15
+    s_mul_hi_u32    s23, s17, s15
+    s_lshl_b64      s[24:25], s[22:23], 7   ; * 128 bytes (full 64-bit)
     s_add_u32       s2, s2, s24
-    s_addc_u32      s3, s3, 0
+    s_addc_u32      s3, s3, s25
     s_add_u32       s4, s4, s24
-    s_addc_u32      s5, s5, 0
+    s_addc_u32      s5, s5, s25
 
-    ; Base pointer for kv_scale[kv_head, 0, 0]: offset = kv_head * max_seq * 8 B
-    s_lshl_b32      s24, s23, 3
+    ; Base pointer for kv_scale[kv_head, 0, 0]: 64-bit offset = kv_head * max_seq * 8 B
+    s_lshl_b64      s[24:25], s[22:23], 3
     s_add_u32       s6, s6, s24
-    s_addc_u32      s7, s7, 0
+    s_addc_u32      s7, s7, s25
 
-    ; Initialize online softmax state with learned attention sink:
-    ;   m = sink_logit, l = 1.0f, out_acc[0..3] = 0.0f
-    s_mov_b32       s25, s14                ; m = sink_logit
+    ; Initialize online softmax state with learned attention sink (clamped >= -2^99 against -Inf):
+    ;   m = max(sink_logit, -2^99), l = (sink_logit == -Inf ? 0.0f : 1.0f), out_acc[0..3] = 0.0f
+    s_cmp_eq_u32    s14, 0xFF800000
+    s_cselect_b32   s25, 0xF1000000, s14
     s_mov_b32       s26, 0x3F800000         ; l = 1.0f (exp(sink - sink))
     v_mov_b32       v16, 0
     v_mov_b32       v17, 0
@@ -110,60 +112,66 @@ flash_attn_swa_gqa:
     s_cmp_lt_u32    s28, s12
     s_cbranch_scc0  .Lpost_seq_loop
 
-.Lseq_loop:
-    ; Load K_fp8[t, lane*4..+3] and V_fp8[t, lane*4..+3]
-    s_lshl_b32      s29, s28, 7             ; t * 128 B
+    ; Prologue: Prefetch K[start_pos] (v8) & scales[start_pos] (s[22:23])
+    ; Loop Entry Invariant: VM_CNT == 1 ([K_cur -> v8]), LGKM_CNT == 1 ([scales_cur -> s[22:23]])
+    s_lshl_b32      s29, s28, 7             ; t0 * 128 B
     v_add_nc_u32    v3, s29, v2
-    global_load_dword v8, v3, s[2:3]        ; 4 FP8 K bytes
-    global_load_dword v9, v3, s[4:5]        ; 4 FP8 V bytes
+    global_load_dword v8, v3, s[2:3]        ; K_fp8[t0] (vmcnt -> 1)
+    s_lshl_b32      s30, s28, 3             ; t0 * 8 B
+    s_load_dwordx2  s[22:23], s[6:7], s30   ; (k_scale[t0], v_scale[t0]) (lgkmcnt -> 1)
 
-    ; Load per-token (k_scale, v_scale) via SMEM
-    s_lshl_b32      s30, s28, 3             ; t * 8 B
-    s_load_dwordx2  s[22:23], s[6:7], s30
+.Lseq_loop:
+    ; 1. Issue V[t_cur] (v9) right behind K[t_cur] (v8) -> FIFO: [K_cur(v8), V_cur(v9)] (vmcnt == 2)
+    global_load_dword v9, v3, s[4:5]
 
-    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    ; 2. Retire K[t_cur] (v8) & scales[t_cur] (s[22:23]); KEEP V[t_cur] (v9) IN FLIGHT (vmcnt == 1)!
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    v_mov_b32       v29, v8                 ; capture retired K_cur in v29 so v8 is free for K_next
+    s_mov_b32       s24, s23                ; preserve v_scale[t_cur] across scales[t_next] prefetch
 
-    ; Decode 4 K bytes and compute partial Q.K
-    v_and_b32       v10, 0xFF, v8
+    ; 3. Guard seq_len == 1 / final sequence step: only prefetch K[t_next] when t_cur + 1 < seq_len!
+    s_add_u32       s28, s28, 1             ; s28 = t_next = t_cur + 1
+    s_cmp_lt_u32    s28, s12
+    s_cbranch_scc0  .Lseq_no_knext
+    v_add_nc_u32    v3, 128, v3             ; v3 = t_next * 128 + lane * 4
+    global_load_dword v8, v3, s[2:3]        ; K[t_next] -> FIFO: [V_cur(v9), K_next(v8)] (vmcnt == 2)
+.Lseq_no_knext:
+
+    ; 4. Decode K[t_cur] (v29) & compute Q·K while V[t_cur] (+ K[t_next]) stream from memory!
+    v_and_b32       v10, 0xFF, v29
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_mul_f32       v12, v4, v11
 
-    v_bfe_u32       v10, v8, 8, 8
+    v_bfe_u32       v10, v29, 8, 8
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v12, v5, v11, v12
 
-    v_bfe_u32       v10, v8, 16, 8
+    v_bfe_u32       v10, v29, 16, 8
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v12, v6, v11, v12
 
-    v_bfe_u32       v10, v8, 24, 8
+    v_bfe_u32       v10, v29, 24, 8
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v12, v7, v11, v12
 
-    ; Apply k_scale
     v_mul_f32       v12, s22, v12
 
-    ; Wave32 reduction of Q.K dot product (BitMode XOR 0x041F..0x201F + cross-half)
-    ds_swizzle_b32  v13, v12 offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v12, v12, v13
-    ds_swizzle_b32  v13, v12 offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v12, v12, v13
-    ds_swizzle_b32  v13, v12 offset:0x101F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v12, v12, v13
-    ds_swizzle_b32  v13, v12 offset:0x201F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v12, v12, v13
+    ; Wave32 reduction of Q·K (no SMEM pending -> ds_swizzle lgkmcnt(0) never stalls on SMEM!)
+    v_add_f32_dpp   v12, v12, v12 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v12, v12, v12 row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v12, v12, v12 row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v12, v12, v12 row_xmask:8 row_mask:0xf bank_mask:0xf
     v_permlanex16_b32 v13, v12, 0, 0
-    v_add_f32       v12, v12, v13           ; v12 = score (uniform across wave)
+    v_add_f32       v12, v12, v13           ; v12 = score
 
-    ; Online softmax update:
-    ;   m_new = max(m, score)
-    ;   alpha = exp2((m - m_new) * log2e)
-    ;   p     = exp2((score - m_new) * log2e)
-    ;   l     = l * alpha + p
+    ; 5. Prefetch scales[t_next] via SMEM now (after ds_swizzle, overlaps softmax + V decode!)
+    s_cmp_lt_u32    s28, s12
+    s_cbranch_scc0  .Lseq_no_snext
+    s_lshl_b32      s30, s28, 3             ; t_next * 8 B
+    s_load_dwordx2  s[22:23], s[6:7], s30
+.Lseq_no_snext:
+
+    ; 6. Online softmax exp2(score - m_new) while V[t_cur] (+ K[t_next]) finish arriving!
     v_max_f32       v14, s25, v12           ; m_new
     v_sub_f32       v15, s25, v14           ; m - m_new
     v_mul_f32       v15, s27, v15
@@ -173,19 +181,24 @@ flash_attn_swa_gqa:
     v_mul_f32       v13, s27, v13
     v_exp_f32       v13, v13                ; p
 
-    ; Update m and l in SGPRs via lane 0 readfirstlane
     v_fma_f32       v25, s26, v15, v13      ; l_new = l * alpha + p
-    v_readfirstlane_b32 s25, v14            ; m <- m_new
-    v_readfirstlane_b32 s26, v25            ; l <- l_new
+    v_readfirstlane_b32 s25, v14
+    v_readfirstlane_b32 s26, v25
 
-    ; Scale running output accumulator by alpha, then add (p * v_scale) * V_fp8[t]
     v_mul_f32       v16, v16, v15
     v_mul_f32       v17, v17, v15
     v_mul_f32       v18, v18, v15
     v_mul_f32       v19, v19, v15
+    v_mul_f32       v13, s24, v13           ; pv = p * v_scale[t_cur]
 
-    v_mul_f32       v13, s23, v13           ; pv = p * v_scale
-
+    ; 7. Retire V[t_cur] (v9): vmcnt(1) keeps K[t_next] (v8) in flight; vmcnt(0) drains final step!
+    s_cmp_lt_u32    s28, s12
+    s_cbranch_scc0  .Lseq_drain_last
+    s_waitcnt       vmcnt(1)
+    s_branch        .Lseq_v_acc
+.Lseq_drain_last:
+    s_waitcnt       vmcnt(0)
+.Lseq_v_acc:
     v_and_b32       v10, 0xFF, v9
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v16, v13, v11, v16
@@ -202,7 +215,6 @@ flash_attn_swa_gqa:
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v19, v13, v11, v19
 
-    s_add_u32       s28, s28, 1
     s_cmp_lt_u32    s28, s12
     s_cbranch_scc1  .Lseq_loop
 
@@ -359,9 +371,11 @@ flash_attn_swa_gqa_splitk:
     s_add_u32       s6, s6, s24
     s_addc_u32      s7, s7, s25
 
-    ; Wave 0 starts with (m = sink_logit, l = 1.0f); waves 1..7 with (m = -2^99, l = 0.0f)
+    ; Wave 0 starts with (m = max(sink_logit, -2^99), l = 1.0f); waves 1..7 with (m = -2^99, l = 0.0f)
+    s_cmp_eq_u32    s14, 0xFF800000
+    s_cselect_b32   s24, 0xF1000000, s14
     s_cmp_eq_u32    s31, 0
-    s_cselect_b32   s25, s14, 0xF1000000    ; m (-2^99 = -6.34e29f)
+    s_cselect_b32   s25, s24, 0xF1000000    ; m (-2^99 = -6.34e29f)
     s_cselect_b32   s26, 0x3F800000, 0      ; l
 
     v_mov_b32       v16, 0
@@ -372,67 +386,80 @@ flash_attn_swa_gqa_splitk:
     s_mov_b32       s27, 0x3FB8AA3B         ; log2(e)
     v_lshlrev_b32   v2, 2, v30              ; lane * 4 B
 
-    ; t = start_pos + wave_id, stride 8
+    ; t = start_pos + wave_id, stride 8 (max VGPR = v31 = 32 VGPRs exact!)
     s_add_u32       s28, s18, s31
     s_cmp_lt_u32    s28, s12
     s_cbranch_scc0  .Lsk_post_loop
 
-.Lsk_seq_loop:
-    s_lshl_b32      s29, s28, 7             ; t * 128 B
+    ; Prologue: Prefetch K[t0] (v8) & scales[t0] (s[22:23])
+    s_lshl_b32      s29, s28, 7             ; t0 * 128 B
     v_add_nc_u32    v3, s29, v2
-    global_load_dword v8, v3, s[2:3]        ; 4 FP8 K bytes (L2-shared across 3 GQA Q heads!)
-    global_load_dword v9, v3, s[4:5]        ; 4 FP8 V bytes (L2-shared across 3 GQA Q heads!)
+    global_load_dword v8, v3, s[2:3]        ; K[t0] (vmcnt -> 1)
+    s_lshl_b32      s30, s28, 3             ; t0 * 8 B
+    s_load_dwordx2  s[22:23], s[6:7], s30   ; scales[t0] (lgkmcnt -> 1)
 
-    s_lshl_b32      s30, s28, 3             ; t * 8 B
-    s_load_dwordx2  s[22:23], s[6:7], s30
-    s_waitcnt       vmcnt(0) lgkmcnt(0)
+.Lsk_seq_loop:
+    ; 1. Issue V[t_cur] (v9) behind K[t_cur] (v8) -> FIFO: [K_cur(v8), V_cur(v9)] (vmcnt == 2)
+    global_load_dword v9, v3, s[4:5]
 
-    ; Decode 4 K bytes & dot with Q
-    v_and_b32       v10, 0xFF, v8
+    ; 2. Retire K[t_cur] (v8) & scales[t_cur] (s[22:23]); KEEP V[t_cur] (v9) IN FLIGHT (vmcnt == 1)!
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    v_mov_b32       v29, v8                 ; save retired K_cur in v29 (<= v31!)
+    s_mov_b32       s24, s23                ; save v_scale[t_cur]
+
+    ; 3. Guard single-step / final stride-8 token: prefetch K[t_cur + 8] only if t_cur + 8 < seq_len!
+    s_add_u32       s28, s28, 8             ; s28 = t_next = t_cur + 8
+    s_cmp_lt_u32    s28, s12
+    s_cbranch_scc0  .Lsk_no_knext
+    v_add_nc_u32    v3, 1024, v3            ; +8 * 128 B = +1024 B
+    global_load_dword v8, v3, s[2:3]        ; K[t_next] -> FIFO: [V_cur(v9), K_next(v8)] (vmcnt == 2)
+.Lsk_no_knext:
+
+    ; 4. Decode 4 K bytes (v29) & dot with Q while V[t_cur] (+ K[t_next]) stream!
+    v_and_b32       v10, 0xFF, v29
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_mul_f32       v12, v4, v11
 
-    v_bfe_u32       v10, v8, 8, 8
+    v_bfe_u32       v10, v29, 8, 8
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v12, v5, v11, v12
 
-    v_bfe_u32       v10, v8, 16, 8
+    v_bfe_u32       v10, v29, 16, 8
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v12, v6, v11, v12
 
-    v_bfe_u32       v10, v8, 24, 8
+    v_bfe_u32       v10, v29, 24, 8
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v12, v7, v11, v12
 
     v_mul_f32       v12, s22, v12
 
-    ; Wave32 reduction of Q.K
-    ds_swizzle_b32  v13, v12 offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v12, v12, v13
-    ds_swizzle_b32  v13, v12 offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v12, v12, v13
-    ds_swizzle_b32  v13, v12 offset:0x101F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v12, v12, v13
-    ds_swizzle_b32  v13, v12 offset:0x201F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v12, v12, v13
+    ; Wave32 reduction of Q·K
+    v_add_f32_dpp   v12, v12, v12 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v12, v12, v12 row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v12, v12, v12 row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v12, v12, v12 row_xmask:8 row_mask:0xf bank_mask:0xf
     v_permlanex16_b32 v13, v12, 0, 0
     v_add_f32       v12, v12, v13           ; score
 
-    ; Online softmax update
-    v_max_f32       v14, s25, v12           ; m_new
-    v_sub_f32       v15, s25, v14           ; m - m_new
+    ; 5. Prefetch scales[t_next] after ds_swizzle
+    s_cmp_lt_u32    s28, s12
+    s_cbranch_scc0  .Lsk_no_snext
+    s_lshl_b32      s30, s28, 3
+    s_load_dwordx2  s[22:23], s[6:7], s30
+.Lsk_no_snext:
+
+    ; 6. Online softmax update
+    v_max_f32       v14, s25, v12
+    v_sub_f32       v15, s25, v14
     v_mul_f32       v15, s27, v15
     v_exp_f32       v15, v15                ; alpha
 
-    v_sub_f32       v13, v12, v14           ; score - m_new
+    v_sub_f32       v13, v12, v14
     v_mul_f32       v13, s27, v13
     v_exp_f32       v13, v13                ; p
 
-    v_fma_f32       v25, s26, v15, v13      ; l_new = l * alpha + p
+    v_fma_f32       v25, s26, v15, v13
     v_readfirstlane_b32 s25, v14
     v_readfirstlane_b32 s26, v25
 
@@ -440,9 +467,16 @@ flash_attn_swa_gqa_splitk:
     v_mul_f32       v17, v17, v15
     v_mul_f32       v18, v18, v15
     v_mul_f32       v19, v19, v15
+    v_mul_f32       v13, s24, v13           ; p * v_scale[t_cur]
 
-    v_mul_f32       v13, s23, v13           ; p * v_scale
-
+    ; 7. Retire V[t_cur] (v9) via vmcnt(1) (or vmcnt(0) on final step)
+    s_cmp_lt_u32    s28, s12
+    s_cbranch_scc0  .Lsk_drain_last
+    s_waitcnt       vmcnt(1)
+    s_branch        .Lsk_v_acc
+.Lsk_drain_last:
+    s_waitcnt       vmcnt(0)
+.Lsk_v_acc:
     v_and_b32       v10, 0xFF, v9
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v16, v13, v11, v16
@@ -459,7 +493,6 @@ flash_attn_swa_gqa_splitk:
     DECODE_FP8_KV   v11, v10, v20, v21, v22
     v_fma_f32       v19, v13, v11, v19
 
-    s_add_u32       s28, s28, 8
     s_cmp_lt_u32    s28, s12
     s_cbranch_scc1  .Lsk_seq_loop
 

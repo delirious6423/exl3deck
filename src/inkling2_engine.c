@@ -1,12 +1,17 @@
 /*
- * inkling2_engine.c — Milestone 4 12 GB Memory Planner, Gaussian LUT, & Single-Pass Interval-Exact Nucleus Sampler
+ * inkling2_engine.c — Milestone 4 12 GB Memory Planner, Gaussian LUT, & AVX2 Karamata Sampler
  */
 
 #include "inkling2_engine.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 ik2_mem_plan_t ik2_plan_memory(uint32_t max_ctx, bool use_dflash2, bool use_vision) {
     ik2_mem_plan_t p;
@@ -14,25 +19,36 @@ ik2_mem_plan_t ik2_plan_memory(uint32_t max_ctx, bool use_dflash2, bool use_visi
 
     /* Static weights from grant-ai/Inkling-2-Mini-EXL3 (bytes) */
     size_t experts_and_dense = (size_t)(8.14 * 1e9 + 1.42 * 1e9 + 0.04 * 1e9); /* 9.60 GB */
-    size_t vision_b          = use_vision  ? (16ull * 1024ull * 1024ull) : 0u;
+    size_t vision_b          = use_vision  ? (16ull * 1024ull * 1024ull) : 0u; /* streamed layer-by-layer <= 16 MiB staging */
     size_t dflash2_b         = use_dflash2 ? (size_t)(0.30 * 1e9) : 0u;
     p.weights_bytes = experts_and_dense + vision_b + dflash2_b;
 
+    /*
+     * 48 virtual layers: 5 of every 6 layers are SWA (capped at 1024 tokens),
+     * 1 of every 6 layers is full attention (up to max_ctx tokens).
+     * -> 40 SWA virtual layers, 8 full-attention virtual layers.
+     * FP8 E4M3FN KV cache: K + V = 2 * 8 KV heads * 128 head_dim * 1 byte = 2048 B/tok/layer
+     * + per-token (k_scale, v_scale) = 8 KV heads * 8 B = 64 B/tok/layer -> 2112 B/tok/layer.
+     */
     uint32_t swa_toks = (max_ctx < IK2_SWA_WINDOW) ? max_ctx : IK2_SWA_WINDOW;
     size_t bytes_per_tok_layer = (size_t)(2u * IK2_KV_HEADS * IK2_HEAD_DIM + IK2_KV_HEADS * 8u);
     p.kv_cache_bytes = (size_t)40u * (size_t)swa_toks * bytes_per_tok_layer +
                        (size_t)8u  * (size_t)max_ctx  * bytes_per_tok_layer;
 
+    /* 8 full-attention virtual layers x 3-tap history x 2 (K,V) x 1024 FP32 + cross-pass residuals */
     p.conv_state_bytes = (size_t)8u * 3u * 2u * (IK2_KV_HEADS * IK2_HEAD_DIM) * sizeof(float) +
                          (size_t)4u * IK2_HIDDEN_DIM * sizeof(float);
 
-    p.scratch_bytes = 256ull * 1024ull * 1024ull;
+    /* Activation scratch + M=64 8-bank tree/batched-prefill buffers + DFlash2 KV + PM4 IB ring */
+    p.scratch_bytes = (use_dflash2 ? 384ull : 320ull) * 1024ull * 1024ull;
 
     p.total_bytes = p.weights_bytes + p.kv_cache_bytes + p.conv_state_bytes + p.scratch_bytes;
+    /* Leave at least 512 MiB headroom inside 12 GiB for kernel/DRM tables */
     p.fits_12gb = (p.total_bytes <= (IK2_MAX_RAM_BUDGET_BYTES - 512ull * 1024ull * 1024ull));
     return p;
 }
 
+/* Acklam inverse normal CDF (exact match to ref_milestone3.py) */
 void ik2_build_gauss_lut_256(float out_lut[IK2_GAUSS_LUT_SIZE]) {
     static const double a[6] = {
         -3.969683028665376e+01,  2.209460984245205e+02, -2.759285104469687e+02,
@@ -88,289 +104,568 @@ typedef struct {
     uint32_t id;
 } ik2_prob_idx_t;
 
-static inline bool prob_gt(ik2_prob_idx_t a, ik2_prob_idx_t b) {
-    return (a.prob > b.prob) || (a.prob == b.prob && a.id < b.id);
+/* Strict total order: (float prob DESC, uint32_t id ASC) */
+static int cmp_prob_desc(const void *a, const void *b) {
+    const ik2_prob_idx_t *pa = (const ik2_prob_idx_t *)a;
+    const ik2_prob_idx_t *pb = (const ik2_prob_idx_t *)b;
+    if (pb->prob > pa->prob) return 1;
+    if (pb->prob < pa->prob) return -1;
+    if (pa->id < pb->id) return -1;
+    if (pa->id > pb->id) return 1;
+    return 0;
 }
 
-/* Inline iterative quicksort + insertion sort (zero indirect comparator calls!) */
-static void sort_prob_desc_fast(ik2_prob_idx_t *arr, uint32_t n) {
-    if (n <= 1u) return;
-    int32_t stack_lo[64], stack_hi[64];
-    int sp = 0;
-    stack_lo[sp] = 0;
-    stack_hi[sp] = (int32_t)n - 1;
-    sp++;
-
-    while (sp > 0) {
-        sp--;
-        int32_t lo = stack_lo[sp];
-        int32_t hi = stack_hi[sp];
-        while (hi - lo > 16) {
-            int32_t mid = lo + ((hi - lo) >> 1);
-            ik2_prob_idx_t pivot = arr[mid];
-            int32_t i = lo, j = hi;
-            while (i <= j) {
-                while (prob_gt(arr[i], pivot)) i++;
-                while (prob_gt(pivot, arr[j])) j--;
-                if (i <= j) {
-                    ik2_prob_idx_t t = arr[i];
-                    arr[i] = arr[j];
-                    arr[j] = t;
-                    i++;
-                    j--;
+/* Inline Ciura Shell/insertion sort for compact survivor sets (m <= 2048) */
+static inline void ik2_sort_survivors_desc(ik2_prob_idx_t *arr, uint32_t n) {
+    static const uint32_t gaps[8] = { 701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u };
+    for (uint32_t gi = 0u; gi < 8u; ++gi) {
+        uint32_t gap = gaps[gi];
+        if (gap >= n) continue;
+        for (uint32_t i = gap; i < n; ++i) {
+            ik2_prob_idx_t cur = arr[i];
+            uint32_t j = i;
+            while (j >= gap) {
+                ik2_prob_idx_t prev = arr[j - gap];
+                if (cur.prob > prev.prob || (cur.prob == prev.prob && cur.id < prev.id)) {
+                    arr[j] = prev;
+                    j -= gap;
+                } else {
+                    break;
                 }
             }
-            if (j - lo < hi - i) {
-                if (i < hi) { stack_lo[sp] = i; stack_hi[sp] = hi; sp++; }
-                hi = j;
-            } else {
-                if (lo < j) { stack_lo[sp] = lo; stack_hi[sp] = j; sp++; }
-                lo = i;
-            }
-        }
-        for (int32_t i = lo + 1; i <= hi; ++i) {
-            ik2_prob_idx_t key = arr[i];
-            int32_t j = i - 1;
-            while (j >= lo && prob_gt(key, arr[j])) {
-                arr[j + 1] = arr[j];
-                j--;
-            }
-            arr[j + 1] = key;
+            arr[j] = cur;
         }
     }
 }
 
-static _Thread_local ik2_prob_idx_t *g_samp_buf = NULL;
-static _Thread_local uint32_t        g_samp_cap = 0u;
+/* Lock-free pooled scratch buffer for exact fallback (zero mmap thrash, zero LSan leaks) */
+typedef struct {
+    uint32_t       cap;
+    uint32_t       pad;
+    ik2_prob_idx_t items[];
+} ik2_sampler_scratch_t;
+
+static _Atomic(ik2_sampler_scratch_t *) g_sampler_scratch = NULL;
+
+__attribute__((destructor))
+static void ik2_free_sampler_scratch(void) {
+    ik2_sampler_scratch_t *b = atomic_exchange_explicit(&g_sampler_scratch, NULL, memory_order_acquire);
+    free(b);
+}
+
+static inline float ik2_load_f32(const float *p, size_t idx) {
+    float v;
+    memcpy(&v, (const char *)p + idx * sizeof(float), sizeof(float));
+    return v;
+}
+
+static uint32_t ik2_argmax_scalar(const float *logits, uint32_t vocab_size) {
+    float best_v = ik2_load_f32(logits, 0u);
+    if (__builtin_expect(best_v != best_v, 0)) return 0u;
+    uint32_t best = 0u;
+    for (size_t i = 1u; i < (size_t)vocab_size; ++i) {
+        float v = ik2_load_f32(logits, i);
+        if (v > best_v) {
+            best_v = v;
+            best = (uint32_t)i;
+        }
+    }
+    return best;
+}
+
+#define IK2_SURV_CAP 2048u
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static uint32_t ik2_argmax_avx2(const float *logits, uint32_t vocab_size) {
+    float best_v = ik2_load_f32(logits, 0u);
+    /* IEEE-754 exactness: if logits[0] is NaN, (logits[i] > best_v) is ALWAYS false -> returns 0 */
+    if (__builtin_expect(best_v != best_v, 0)) return 0u;
+
+    uint32_t best = 0u;
+    __m256 vmax = _mm256_set1_ps(best_v);
+    const size_t n = (size_t)vocab_size;
+    const size_t n32 = n & ~(size_t)31u;
+    size_t i = 0u;
+
+    for (; i < n32; i += 32u) {
+        __m256 v0 = _mm256_loadu_ps(logits + i);
+        __m256 v1 = _mm256_loadu_ps(logits + i + 8u);
+        __m256 v2 = _mm256_loadu_ps(logits + i + 16u);
+        __m256 v3 = _mm256_loadu_ps(logits + i + 24u);
+
+        __m256 c0 = _mm256_cmp_ps(v0, vmax, _CMP_GT_OQ);
+        __m256 c1 = _mm256_cmp_ps(v1, vmax, _CMP_GT_OQ);
+        __m256 c2 = _mm256_cmp_ps(v2, vmax, _CMP_GT_OQ);
+        __m256 c3 = _mm256_cmp_ps(v3, vmax, _CMP_GT_OQ);
+
+        __m256 any = _mm256_or_ps(_mm256_or_ps(c0, c1), _mm256_or_ps(c2, c3));
+        if (__builtin_expect(_mm256_movemask_ps(any) != 0, 0)) {
+            uint32_t mask = (uint32_t)_mm256_movemask_ps(c0)
+                          | ((uint32_t)_mm256_movemask_ps(c1) << 8)
+                          | ((uint32_t)_mm256_movemask_ps(c2) << 16)
+                          | ((uint32_t)_mm256_movemask_ps(c3) << 24);
+            while (mask) {
+                uint32_t bit = (uint32_t)__builtin_ctz(mask);
+                float val = ik2_load_f32(logits, i + bit);
+                if (val > best_v) {
+                    best_v = val;
+                    best = (uint32_t)(i + bit);
+                }
+                mask &= mask - 1u;
+            }
+            vmax = _mm256_set1_ps(best_v);
+        }
+    }
+    for (; i < n; ++i) {
+        float v = ik2_load_f32(logits, i);
+        if (v > best_v) {
+            best_v = v;
+            best = (uint32_t)i;
+        }
+    }
+    return best;
+}
 
 /*
- * Single-Pass 8-Wide Branch-Skipped Interval-Exact Nucleus (Top-P) & Greedy Sampler:
- *   - For T == 0 (greedy): 4-lane ILP max-reduction finds running threshold in L1/L2 bandwidth.
- *   - For 0 < top_p < 1: fuses `max_l` discovery and `l >= running_max_l - 18*T` candidate
- *     extraction into ONE single 8-wide branch-skipped streaming pass over `logits[0..V-1]`,
- *     calling `exp()` ONLY on the ~32-128 true post-filter survivors (0.03% of V)!
- *   - Certifies exact Top-P cutoff parity via `[sum_surv, sum_surv + tail_ub]`.
+ * Single-pass Online-Max AVX2 Karamata Interval-Certified Top-P filter with
+ * adaptive 3-tier dynamic survivor compaction:
+ *   - Tier 0 (default): delta = 18.001f -> per-discarded-token UB = 1.5229989e-08 (e^-18)
+ *   - Tier 1 (if dense shelf overflows 2048): delta = 13.501f -> UB = 1.37027e-06 (e^-13.5)
+ *   - Tier 2 (if still dense): delta = 9.501f -> UB = 7.48519e-05 (e^-9.5)
+ * Returns true and advances *rng_p once iff bit-exactness is mathematically certified.
  */
+__attribute__((target("avx2")))
+static bool ik2_try_topp_avx2(const float *logits, uint32_t vocab_size,
+                              float temperature, float top_p,
+                              uint64_t *rng_p, uint32_t *chosen_out) {
+    static const float  tier_delta[3]  = { 18.001f,      13.501f,     9.501f };
+    static const double tier_eps[3]    = { 1.5229989e-8, 1.37027e-6,  7.48519e-5 };
+    static const float  tier_fguard[3] = { 1.53e-8f,     1.38e-6f,    7.50e-5f };
+
+    float l0 = ik2_load_f32(logits, 0u);
+    if (__builtin_expect(l0 != l0, 0)) return false;
+
+    float inv_t = 1.0f / temperature;
+    uint32_t tier = 0u;
+    float delta_l = tier_delta[0] * temperature;
+    if (__builtin_expect(!(inv_t > 0.0f) || !isfinite(inv_t) || !isfinite(delta_l), 0)) {
+        return false;
+    }
+
+    /* L1D-hot 512-float (2 KiB) seed so run_cutoff starts near global max_l immediately */
+    const size_t n = (size_t)vocab_size;
+    const size_t seed_n = (n < 512u) ? n : 512u;
+    float run_max = l0;
+    size_t si = 0u;
+    __m256 vsmax = _mm256_set1_ps(run_max);
+    for (; si + 32u <= seed_n; si += 32u) {
+        __m256 v0 = _mm256_loadu_ps(logits + si);
+        __m256 v1 = _mm256_loadu_ps(logits + si + 8u);
+        __m256 v2 = _mm256_loadu_ps(logits + si + 16u);
+        __m256 v3 = _mm256_loadu_ps(logits + si + 24u);
+        __m256 c0 = _mm256_cmp_ps(v0, vsmax, _CMP_NLE_UQ);
+        __m256 c1 = _mm256_cmp_ps(v1, vsmax, _CMP_NLE_UQ);
+        __m256 c2 = _mm256_cmp_ps(v2, vsmax, _CMP_NLE_UQ);
+        __m256 c3 = _mm256_cmp_ps(v3, vsmax, _CMP_NLE_UQ);
+        __m256 any = _mm256_or_ps(_mm256_or_ps(c0, c1), _mm256_or_ps(c2, c3));
+        if (_mm256_movemask_ps(any) != 0) {
+            uint32_t mask = (uint32_t)_mm256_movemask_ps(c0)
+                          | ((uint32_t)_mm256_movemask_ps(c1) << 8)
+                          | ((uint32_t)_mm256_movemask_ps(c2) << 16)
+                          | ((uint32_t)_mm256_movemask_ps(c3) << 24);
+            while (mask) {
+                uint32_t bit = (uint32_t)__builtin_ctz(mask);
+                float val = ik2_load_f32(logits, si + bit);
+                if (__builtin_expect(val != val, 0)) return false;
+                if (val > run_max) run_max = val;
+                mask &= mask - 1u;
+            }
+            vsmax = _mm256_set1_ps(run_max);
+        }
+    }
+    for (; si < seed_n; ++si) {
+        float val = ik2_load_f32(logits, si);
+        if (__builtin_expect(val != val, 0)) return false;
+        if (val > run_max) run_max = val;
+    }
+    if (__builtin_expect(!isfinite(run_max), 0)) return false;
+
+    float run_cutoff = run_max - delta_l;
+    if (__builtin_expect(!isfinite(run_cutoff), 0)) return false;
+    __m256 vcutoff = _mm256_set1_ps(run_cutoff);
+
+    uint32_t surv_idx[IK2_SURV_CAP];
+    float    surv_val[IK2_SURV_CAP];
+    uint32_t n_surv = 0u;
+
+    /* Single-pass 32-float unrolled _CMP_NLT_UQ filter (true iff lane >= cutoff OR lane is NaN) */
+    const size_t n32 = n & ~(size_t)31u;
+    size_t i = 0u;
+    for (; i < n32; i += 32u) {
+        __m256 v0 = _mm256_loadu_ps(logits + i);
+        __m256 v1 = _mm256_loadu_ps(logits + i + 8u);
+        __m256 v2 = _mm256_loadu_ps(logits + i + 16u);
+        __m256 v3 = _mm256_loadu_ps(logits + i + 24u);
+
+        __m256 c0 = _mm256_cmp_ps(v0, vcutoff, _CMP_NLT_UQ);
+        __m256 c1 = _mm256_cmp_ps(v1, vcutoff, _CMP_NLT_UQ);
+        __m256 c2 = _mm256_cmp_ps(v2, vcutoff, _CMP_NLT_UQ);
+        __m256 c3 = _mm256_cmp_ps(v3, vcutoff, _CMP_NLT_UQ);
+
+        __m256 any = _mm256_or_ps(_mm256_or_ps(c0, c1), _mm256_or_ps(c2, c3));
+        if (__builtin_expect(_mm256_movemask_ps(any) != 0, 0)) {
+            uint32_t mask = (uint32_t)_mm256_movemask_ps(c0)
+                          | ((uint32_t)_mm256_movemask_ps(c1) << 8)
+                          | ((uint32_t)_mm256_movemask_ps(c2) << 16)
+                          | ((uint32_t)_mm256_movemask_ps(c3) << 24);
+            while (mask) {
+                uint32_t bit = (uint32_t)__builtin_ctz(mask);
+                uint32_t idx = (uint32_t)(i + bit);
+                float val = ik2_load_f32(logits, idx);
+                if (__builtin_expect(val != val, 0)) return false;
+                if (val > run_max) {
+                    if (__builtin_expect(!isfinite(val), 0)) return false;
+                    run_max = val;
+                    run_cutoff = run_max - delta_l;
+                    if (__builtin_expect(!isfinite(run_cutoff), 0)) return false;
+                    vcutoff = _mm256_set1_ps(run_cutoff);
+                }
+                if (val >= run_cutoff) {
+                    if (__builtin_expect(n_surv >= IK2_SURV_CAP, 0)) {
+                        /* Dynamic L1D compaction to next tighter Karamata tier */
+                        while (n_surv >= IK2_SURV_CAP) {
+                            if (tier + 1u >= 3u) return false;
+                            tier++;
+                            delta_l = tier_delta[tier] * temperature;
+                            run_cutoff = run_max - delta_l;
+                            if (!isfinite(run_cutoff)) return false;
+                            vcutoff = _mm256_set1_ps(run_cutoff);
+                            uint32_t dst = 0u;
+                            for (uint32_t s = 0u; s < n_surv; ++s) {
+                                if (surv_val[s] >= run_cutoff) {
+                                    surv_idx[dst] = surv_idx[s];
+                                    surv_val[dst] = surv_val[s];
+                                    dst++;
+                                }
+                            }
+                            n_surv = dst;
+                        }
+                        if (val < run_cutoff) {
+                            mask &= mask - 1u;
+                            continue;
+                        }
+                    }
+                    surv_idx[n_surv] = idx;
+                    surv_val[n_surv] = val;
+                    n_surv++;
+                }
+                mask &= mask - 1u;
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        float val = ik2_load_f32(logits, i);
+        if (__builtin_expect(val != val, 0)) return false;
+        if (val > run_max) {
+            if (__builtin_expect(!isfinite(val), 0)) return false;
+            run_max = val;
+            run_cutoff = run_max - delta_l;
+            if (__builtin_expect(!isfinite(run_cutoff), 0)) return false;
+        }
+        if (val >= run_cutoff) {
+            if (__builtin_expect(n_surv >= IK2_SURV_CAP, 0)) return false;
+            surv_idx[n_surv] = (uint32_t)i;
+            surv_val[n_surv] = val;
+            n_surv++;
+        }
+    }
+
+    const float max_l = run_max;
+    const float final_cutoff = run_cutoff;
+    ik2_prob_idx_t surv_items[IK2_SURV_CAP];
+    uint32_t m = 0u;
+    double sum_surv = 0.0;
+    for (uint32_t k = 0u; k < n_surv; ++k) {
+        float lv = surv_val[k];
+        if (lv >= final_cutoff) {
+            double p = exp((double)((lv - max_l) * inv_t));
+            sum_surv += p;
+            surv_items[m].prob = (float)p;
+            surv_items[m].id   = surv_idx[k];
+            m++;
+        }
+    }
+    if (__builtin_expect(m == 0u || !(sum_surv > 0.0) || !isfinite(sum_surv), 0)) {
+        return false;
+    }
+
+    ik2_sort_survivors_desc(surv_items, m);
+
+    /* Exact Karamata interval certification for the active tier */
+    const double tail_ub = (double)(vocab_size - m) * tier_eps[tier];
+    const double round_slack = ((double)vocab_size * 2.2204460492503131e-16) * (sum_surv + tail_ub);
+    const double sum_lo = (sum_surv > round_slack) ? (sum_surv - round_slack) : 0.0;
+    const double sum_hi = sum_surv + tail_ub + round_slack;
+    const double target_lo = (double)top_p * sum_lo;
+    const double target_hi = (double)top_p * sum_hi;
+    const float  fguard = tier_fguard[tier];
+
+    double cum = 0.0;
+    uint32_t limit = 0u;
+    bool certified = false;
+    for (uint32_t k = 0u; k < m; ++k) {
+        double prev_cum = cum;
+        if (surv_items[k].prob <= fguard) break;
+        cum += (double)surv_items[k].prob;
+        if (cum >= target_lo) {
+            if (prev_cum < target_lo && cum >= target_hi) {
+                limit = k + 1u;
+                certified = true;
+            }
+            break;
+        }
+    }
+    if (!certified) return false;
+
+    double u = ((double)(xorshift64(rng_p) >> 11) * (1.0 / 9007199254740992.0)) * cum;
+    double cdf = 0.0;
+    uint32_t chosen = surv_items[limit - 1u].id;
+    for (uint32_t k = 0u; k < limit; ++k) {
+        cdf += (double)surv_items[k].prob;
+        if (cdf >= u) {
+            chosen = surv_items[k].id;
+            break;
+        }
+    }
+    *chosen_out = chosen;
+    return true;
+}
+#endif /* __x86_64__ */
+
+/* Portable scalar Karamata fast-path for non-x86 targets */
+static bool ik2_try_topp_scalar(const float *logits, uint32_t vocab_size,
+                                float temperature, float top_p,
+                                uint64_t *rng_p, uint32_t *chosen_out) {
+    float max_l = ik2_load_f32(logits, 0u);
+    if (max_l != max_l) return false;
+    for (uint32_t i = 1u; i < vocab_size; ++i) {
+        float v = ik2_load_f32(logits, i);
+        if (v != v) return false;
+        if (v > max_l) max_l = v;
+    }
+    float inv_t = 1.0f / temperature;
+    float delta_l = 18.001f * temperature;
+    if (!(inv_t > 0.0f) || !isfinite(inv_t) || !isfinite(max_l) || !isfinite(delta_l)) {
+        return false;
+    }
+    float cutoff = max_l - delta_l;
+    if (!isfinite(cutoff)) return false;
+
+    ik2_prob_idx_t surv_items[IK2_SURV_CAP];
+    uint32_t m = 0u;
+    double sum_surv = 0.0;
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        float lv = ik2_load_f32(logits, i);
+        if (lv >= cutoff) {
+            if (m >= IK2_SURV_CAP) return false;
+            double p = exp((double)((lv - max_l) * inv_t));
+            sum_surv += p;
+            surv_items[m].prob = (float)p;
+            surv_items[m].id   = i;
+            m++;
+        }
+    }
+    if (m == 0u || !(sum_surv > 0.0) || !isfinite(sum_surv)) return false;
+
+    ik2_sort_survivors_desc(surv_items, m);
+
+    const double tail_ub = (double)(vocab_size - m) * 1.5229989e-08;
+    const double round_slack = ((double)vocab_size * 2.2204460492503131e-16) * (sum_surv + tail_ub);
+    const double sum_lo = (sum_surv > round_slack) ? (sum_surv - round_slack) : 0.0;
+    const double sum_hi = sum_surv + tail_ub + round_slack;
+    const double target_lo = (double)top_p * sum_lo;
+    const double target_hi = (double)top_p * sum_hi;
+
+    double cum = 0.0;
+    uint32_t limit = 0u;
+    bool certified = false;
+    for (uint32_t k = 0u; k < m; ++k) {
+        double prev_cum = cum;
+        if (surv_items[k].prob <= 1.53e-08f) break;
+        cum += (double)surv_items[k].prob;
+        if (cum >= target_lo) {
+            if (prev_cum < target_lo && cum >= target_hi) {
+                limit = k + 1u;
+                certified = true;
+            }
+            break;
+        }
+    }
+    if (!certified) return false;
+
+    double u = ((double)(xorshift64(rng_p) >> 11) * (1.0 / 9007199254740992.0)) * cum;
+    double cdf = 0.0;
+    uint32_t chosen = surv_items[limit - 1u].id;
+    for (uint32_t k = 0u; k < limit; ++k) {
+        cdf += (double)surv_items[k].prob;
+        if (cdf >= u) {
+            chosen = surv_items[k].id;
+            break;
+        }
+    }
+    *chosen_out = chosen;
+    return true;
+}
+
 uint32_t ik2_sample_token(const float *logits, uint32_t vocab_size,
                           float temperature, float top_p, uint64_t *rng_state) {
     if (!logits || vocab_size == 0u) return 0u;
 
-    if (temperature <= 1e-5f) {
-        float max_l = logits[0];
-        uint32_t best = 0u;
-        uint32_t i = 0u;
-        uint32_t v8 = vocab_size & ~7u;
-        for (; i < v8; i += 8u) {
-            float l0 = logits[i + 0u], l1 = logits[i + 1u], l2 = logits[i + 2u], l3 = logits[i + 3u];
-            float l4 = logits[i + 4u], l5 = logits[i + 5u], l6 = logits[i + 6u], l7 = logits[i + 7u];
-            float m01 = (l0 > l1) ? l0 : l1;
-            float m23 = (l2 > l3) ? l2 : l3;
-            float m45 = (l4 > l5) ? l4 : l5;
-            float m67 = (l6 > l7) ? l6 : l7;
-            float m03 = (m01 > m23) ? m01 : m23;
-            float m47 = (m45 > m67) ? m45 : m67;
-            float mb  = (m03 > m47) ? m03 : m47;
-            float s8  = ((l0 + l1) + (l2 + l3)) + ((l4 + l5) + (l6 + l7));
-            /* If any lane is NaN, s8 != s8 triggers exact per-element loop (preventing NaN right-operand poisoning!) */
-            if (__builtin_expect(!(mb <= max_l) || (s8 != s8) || (max_l != max_l), 0)) {
-                for (uint32_t k = 0u; k < 8u; ++k) {
-                    if (logits[i + k] > max_l) {
-                        max_l = logits[i + k];
-                        best  = i + k;
-                    }
-                }
-            }
+    /* 1. Greedy fast path (temperature <= 1e-5f) — 100% IEEE-754 NaN & tie-break exact */
+    if (!(temperature > 1e-5f)) {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (__builtin_expect(__builtin_cpu_supports("avx2") != 0, 1)) {
+            return ik2_argmax_avx2(logits, vocab_size);
         }
-        for (; i < vocab_size; ++i) {
-            if (logits[i] > max_l) {
-                max_l = logits[i];
-                best  = i;
-            }
-        }
-        return best;
+#endif
+        return ik2_argmax_scalar(logits, vocab_size);
     }
 
-    if (vocab_size > g_samp_cap) {
-        uint32_t ncap = (vocab_size < 262144u) ? 262144u : vocab_size;
-        ik2_prob_idx_t *nb = (ik2_prob_idx_t *)realloc(g_samp_buf, (size_t)ncap * sizeof(ik2_prob_idx_t));
-        if (!nb) return 0u;
-        g_samp_buf = nb;
-        g_samp_cap = ncap;
-    }
-
-    const float inv_t = 1.0f / temperature;
     uint64_t fallback_rng = 0x9E3779B97F4A7C15ull;
     uint64_t *rng_p = rng_state ? rng_state : &fallback_rng;
-    ik2_prob_idx_t *items = g_samp_buf;
 
+    /* 2. Single-pass AVX2 Karamata interval-certified Top-P fast path (0 < top_p < 1) */
     if (top_p > 0.0f && top_p < 1.0f) {
-        const float margin = 18.0f * temperature;
-        float max_l = logits[0];
-        bool saw_nan = (max_l != max_l);
-        for (uint32_t s = 1u; s < 32u; ++s) {
-            uint32_t idx = (s * 6283u) % vocab_size;
-            float lv = logits[idx];
-            if (lv != lv) saw_nan = true;
+        uint32_t chosen = 0u;
+#if defined(__x86_64__) || defined(_M_X64)
+        if (__builtin_expect(__builtin_cpu_supports("avx2") != 0, 1)) {
+            if (__builtin_expect(ik2_try_topp_avx2(logits, vocab_size, temperature, top_p, rng_p, &chosen), 1)) {
+                return chosen;
+            }
+        } else
+#endif
+        {
+            if (ik2_try_topp_scalar(logits, vocab_size, temperature, top_p, rng_p, &chosen)) {
+                return chosen;
+            }
+        }
+    }
+
+    /* 3. Exact full-vocabulary reference fallback (handles flat/uniform, NaN, Inf, top_p>=1, or boundary) */
+    float max_l = -INFINITY;
+    uint32_t n_pinf = 0u;
+    uint32_t n_finite = 0u;
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        float lv = ik2_load_f32(logits, i);
+        if (lv == lv) {
             if (lv > max_l) max_l = lv;
-        }
-        if (!saw_nan && isfinite(max_l)) {
-            float cutoff_l = nextafterf(max_l - margin, -INFINITY);
-            uint32_t n_cand = 0u;
-            uint32_t i = 0u;
-            uint32_t v8 = vocab_size & ~7u;
-
-            for (; i < v8; i += 8u) {
-                float l0 = logits[i + 0u], l1 = logits[i + 1u], l2 = logits[i + 2u], l3 = logits[i + 3u];
-                float l4 = logits[i + 4u], l5 = logits[i + 5u], l6 = logits[i + 6u], l7 = logits[i + 7u];
-                float m01 = (l0 > l1) ? l0 : l1;
-                float m23 = (l2 > l3) ? l2 : l3;
-                float m45 = (l4 > l5) ? l4 : l5;
-                float m67 = (l6 > l7) ? l6 : l7;
-                float m03 = (m01 > m23) ? m01 : m23;
-                float m47 = (m45 > m67) ? m45 : m67;
-                float mb  = (m03 > m47) ? m03 : m47;
-                float s8  = ((l0 + l1) + (l2 + l3)) + ((l4 + l5) + (l6 + l7));
-                if (__builtin_expect(!(mb < cutoff_l) || (s8 != s8), 0)) {
-                    for (uint32_t k = 0u; k < 8u; ++k) {
-                        float lk = logits[i + k];
-                        if (lk != lk) { saw_nan = true; }
-                        if (lk >= cutoff_l) {
-                            if (lk > max_l) {
-                                max_l    = lk;
-                                cutoff_l = nextafterf(max_l - margin, -INFINITY);
-                            }
-                            items[n_cand].prob = lk;
-                            items[n_cand].id   = i + k;
-                            n_cand++;
-                        }
-                    }
-                }
-            }
-            for (; i < vocab_size; ++i) {
-                float lk = logits[i];
-                if (lk != lk) { saw_nan = true; }
-                if (lk >= cutoff_l) {
-                    if (lk > max_l) {
-                        max_l    = lk;
-                        cutoff_l = nextafterf(max_l - margin, -INFINITY);
-                    }
-                    items[n_cand].prob = lk;
-                    items[n_cand].id   = i;
-                    n_cand++;
-                }
-            }
-
-            if (!saw_nan && isfinite(max_l)) {
-                const float final_cutoff = nextafterf(max_l - margin, -INFINITY);
-                const double exp_m18 = 1.5229989e-08; /* conservative bound including 1-ULP float round-up */
-                uint32_t n_surv = 0u;
-                double sum_surv_f = 0.0;
-                double sum_surv_d = 0.0;
-                for (uint32_t c_i = 0u; c_i < n_cand; ++c_i) {
-                    float lk = items[c_i].prob;
-                    if (lk >= final_cutoff) {
-                        double pd = exp((double)((lk - max_l) * inv_t));
-                        float  pf = (float)pd;
-                        items[n_surv].prob = pf;
-                        items[n_surv].id   = items[c_i].id;
-                        n_surv++;
-                        sum_surv_f += (double)pf;
-                        sum_surv_d += pd;
-                    }
-                }
-
-                double tail_ub   = (double)(vocab_size - n_surv) * exp_m18;
-                double target_lo = (double)top_p * sum_surv_d;
-                double target_hi = (double)top_p * (sum_surv_d + tail_ub);
-
-                /* Require float-quantized cumulative mass `sum_surv_f` >= target_hi so `cum` cannot fall short! */
-                if (n_surv > 0u && sum_surv_f >= target_hi) {
-                    sort_prob_desc_fast(items, n_surv);
-                    double cum = 0.0, sample_sum = 0.0;
-                    uint32_t limit_lo = 0u, limit_hi = 0u;
-                    for (uint32_t k = 0u; k < n_surv; ++k) {
-                        cum += (double)items[k].prob;
-                        if (limit_lo == 0u && cum >= target_lo) {
-                            limit_lo   = k + 1u;
-                            sample_sum = cum;
-                        }
-                        if (cum >= target_hi) {
-                            limit_hi = k + 1u;
-                            break;
-                        }
-                    }
-                    if (limit_lo > 0u && limit_lo == limit_hi) {
-                        double u = ((double)(xorshift64(rng_p) >> 11) * (1.0 / 9007199254740992.0)) * sample_sum;
-                        double cdf = 0.0;
-                        uint32_t chosen = items[limit_lo - 1u].id;
-                        for (uint32_t k = 0u; k < limit_lo; ++k) {
-                            cdf += (double)items[k].prob;
-                            if (cdf >= u) { chosen = items[k].id; break; }
-                        }
-                        return chosen;
-                    }
-                    double exact_tail = 0.0;
-                    for (uint32_t v = 0u; v < vocab_size; ++v) {
-                        float lv = logits[v];
-                        if (lv < final_cutoff) {
-                            exact_tail += exp((double)((lv - max_l) * inv_t));
-                        }
-                    }
-                    double exact_target = (double)top_p * (sum_surv_d + exact_tail);
-                    if (sum_surv_f >= exact_target) {
-                        cum = 0.0;
-                        uint32_t limit = 0u;
-                        for (uint32_t k = 0u; k < n_surv; ++k) {
-                            cum += (double)items[k].prob;
-                            if (cum >= exact_target) { limit = k + 1u; break; }
-                        }
-                        if (limit > 0u) {
-                            double u = ((double)(xorshift64(rng_p) >> 11) * (1.0 / 9007199254740992.0)) * cum;
-                            double cdf = 0.0;
-                            uint32_t chosen = items[limit - 1u].id;
-                            for (uint32_t k = 0u; k < limit; ++k) {
-                                cdf += (double)items[k].prob;
-                                if (cdf >= u) { chosen = items[k].id; break; }
-                            }
-                            return chosen;
-                        }
-                    }
-                }
-            }
+            if (lv == INFINITY) n_pinf++;
+            else if (lv > -INFINITY) n_finite++;
         }
     }
 
-    /* Exact baseline-equivalent full-vocab fallback (covers NaN, top_p >= 1.0, or tail-spanning nucleus) */
-    float max_l = logits[0];
-    for (uint32_t v = 1u; v < vocab_size; ++v) {
-        if (logits[v] > max_l) max_l = logits[v];
+    if (n_pinf > 0u || n_finite == 0u) {
+        double u01 = (double)(xorshift64(rng_p) >> 11) * (1.0 / 9007199254740992.0);
+        uint32_t chosen_inf = 0u;
+        if (n_pinf > 0u) {
+            uint32_t pick = (uint32_t)(u01 * (double)n_pinf);
+            if (pick >= n_pinf) pick = n_pinf - 1u;
+            uint32_t seen = 0u;
+            for (uint32_t i = 0u; i < vocab_size; ++i) {
+                if (ik2_load_f32(logits, i) == INFINITY) {
+                    if (seen == pick) { chosen_inf = i; break; }
+                    seen++;
+                }
+            }
+        } else {
+            /* All -Inf or all-NaN logits -> uniform draw over [0, vocab_size) */
+            chosen_inf = (uint32_t)(u01 * (double)vocab_size);
+            if (chosen_inf >= vocab_size) chosen_inf = vocab_size - 1u;
+        }
+        return chosen_inf;
     }
+
+    ik2_sampler_scratch_t *scratch = atomic_exchange_explicit(&g_sampler_scratch, NULL, memory_order_acquire);
+    if (!scratch || scratch->cap < vocab_size) {
+        free(scratch);
+        scratch = (ik2_sampler_scratch_t *)malloc(sizeof(ik2_sampler_scratch_t) +
+                                                  (size_t)vocab_size * sizeof(ik2_prob_idx_t));
+        if (!scratch) {
+            return ik2_argmax_scalar(logits, vocab_size);
+        }
+        scratch->cap = vocab_size;
+        scratch->pad = 0u;
+    }
+    ik2_prob_idx_t *items = scratch->items;
+
     double sum = 0.0;
-    for (uint32_t v = 0u; v < vocab_size; ++v) {
-        double p = exp((double)((logits[v] - max_l) * inv_t));
-        items[v].prob = (float)p;
-        items[v].id   = v;
+    float inv_t = 1.0f / temperature;
+    float pf0 = -1.0f;
+    bool all_equal = true;
+
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        float lv = ik2_load_f32(logits, i);
+        double p;
+        if (!(lv == lv) || lv == -INFINITY) {
+            p = 0.0;
+        } else if (inv_t == 0.0f) {
+            p = 1.0;
+        } else {
+            p = exp((double)((lv - max_l) * inv_t));
+        }
+        float pf = (float)p;
+        items[i].prob = pf;
+        items[i].id   = i;
         sum += p;
+        if (i == 0u) pf0 = pf;
+        else if (pf != pf0) all_equal = false;
     }
+
+    if (!(sum > 0.0)) {
+        double u01 = (double)(xorshift64(rng_p) >> 11) * (1.0 / 9007199254740992.0);
+        uint32_t chosen_u = (uint32_t)(u01 * (double)vocab_size);
+        if (chosen_u >= vocab_size) chosen_u = vocab_size - 1u;
+        ik2_sampler_scratch_t *old_u = atomic_exchange_explicit(&g_sampler_scratch, scratch, memory_order_release);
+        free(old_u);
+        return chosen_u;
+    }
+
     uint32_t limit = vocab_size;
     double sample_sum = sum;
     if (top_p > 0.0f && top_p < 1.0f && sum > 0.0) {
-        sort_prob_desc_fast(items, vocab_size);
+        if (!all_equal) {
+            qsort(items, (size_t)vocab_size, sizeof(ik2_prob_idx_t), cmp_prob_desc);
+        }
         double target = (double)top_p * sum;
         double cum = 0.0;
-        for (uint32_t v = 0u; v < vocab_size; ++v) {
-            cum += (double)items[v].prob;
-            limit = v + 1u;
+        limit = 0u;
+        for (uint32_t i = 0u; i < vocab_size; ++i) {
+            cum += (double)items[i].prob;
+            limit = i + 1u;
             if (cum >= target) break;
         }
         sample_sum = cum;
     }
+
     double u = ((double)(xorshift64(rng_p) >> 11) * (1.0 / 9007199254740992.0)) * sample_sum;
     double cdf = 0.0;
-    uint32_t chosen = items[limit - 1u].id;
-    for (uint32_t v = 0u; v < limit; ++v) {
-        cdf += (double)items[v].prob;
-        if (cdf >= u) { chosen = items[v].id; break; }
+    uint32_t chosen = items[0].id;
+    for (uint32_t i = limit; i > 0u; --i) {
+        if (items[i - 1u].prob > 0.0f) {
+            chosen = items[i - 1u].id;
+            break;
+        }
     }
+    for (uint32_t i = 0u; i < limit; ++i) {
+        cdf += (double)items[i].prob;
+        if (cdf >= u) {
+            chosen = items[i].id;
+            break;
+        }
+    }
+
+    ik2_sampler_scratch_t *old = atomic_exchange_explicit(&g_sampler_scratch, scratch, memory_order_release);
+    free(old);
     return chosen;
 }
