@@ -54,8 +54,11 @@ extern "C" {
 #define IK2_PFX_BLOCK_TOKENS       64u
 #define IK2_PFX_VERSION_V1         1u
 #define IK2_PFX_VERSION            2u
+#define IK2_PFX_VERSION_V3         3u
 #define IK2_PFX_MAGIC_V1           "IK2PFX01"
 #define IK2_PFX_MAGIC_V2           "IK2PFX02"
+#define IK2_PFX_MAGIC_V3           "IK2PFX03"
+#define IK2_PFX_MAX_DELTA_TOKENS   2048u
 #define IK2_PFX_NUM_STRIPES        8u
 #define IK2_PFX_SWA_BUCKETS        36u
 #define IK2_PFX_DFLASH_BUCKETS     64u
@@ -177,8 +180,52 @@ typedef enum {
     IK2_PFX_MODE_MISS       = 0,
     IK2_PFX_MODE_COLD_MMAP  = 1, /* Full 4-thread pre-commit mmap checksum + scatter copy */
     IK2_PFX_MODE_DELTA_TAIL = 2, /* Differential tail-only delta restore from mmap */
-    IK2_PFX_MODE_EXACT_NOOP = 3  /* 0-byte instant in-RAM watermark match */
+    IK2_PFX_MODE_EXACT_NOOP = 3, /* 0-byte instant in-RAM watermark match */
+    IK2_PFX_MODE_DELTA_FWD  = 4  /* Incremental forward IK2PFX03 delta applied onto live base */
 } ik2_pfx_restore_mode_t;
+
+/*
+ * On-disk 512-byte v3 incremental delta header ("IK2PFX03").
+ * Stores 1-hop append-only diff from a verified IK2PFX02 base snapshot:
+ *   sconv4 (3.83 MB) + modified SWA ring slices + modified DFlash2 ring slices +
+ *   appended Full-Attn KV slices [base_tokens .. n_tokens).
+ */
+typedef struct {
+    char     magic[8];                               /* "IK2PFX03" */
+    uint32_t version;                                /* 3u */
+    uint32_t flags;                                  /* IK2_PFX_FLAG_* */
+    uint32_t n_tokens;
+    uint32_t base_tokens;
+    uint32_t num_virt_layers;                        /* 48u */
+    uint32_t dflash_ctx_len;
+    uint32_t num_stripes;                            /* 8u */
+    uint32_t dflash_kv_cap;
+    uint32_t dflash_kv_planes;
+    uint32_t dflash_kv_stride_slots;
+    uint32_t dflash_tok_bytes;
+    uint32_t swa_nr;
+    uint32_t swa_lo[2];
+    uint32_t swa_hi[2];
+    uint32_t df_nr;
+    uint32_t df_lo[2];
+    uint32_t df_hi[2];
+    uint32_t has_df_pad;
+
+    uint64_t merkle_hi;
+    uint64_t merkle_lo;
+    uint64_t base_merkle_hi;
+    uint64_t base_merkle_lo;
+    uint64_t model_fingerprint;
+    uint64_t layout_fingerprint;
+    uint64_t payload_bytes;
+    uint64_t dflash_kv_bytes;
+    uint64_t hot_sconv_bytes;
+    uint64_t hot_sconv_hash;
+    uint64_t payload_checksum;
+    uint64_t stripe_hashes[IK2_PFX_NUM_STRIPES];
+    uint64_t reserved[27];
+    uint64_t header_mac;                             /* 64-bit MAC over header bytes [0..503] */
+} ik2_pfx_hdr_v3_t;
 
 typedef struct {
     ik2_pfx_restore_mode_t mode;
@@ -233,10 +280,18 @@ typedef struct {
     ik2_pfx_mmap_pin_t pins[IK2_PFX_SESSION_MAX_PINS];
     uint64_t           pin_clock;
 
-    /* Reusable scratch buffers eliminating per-rewind malloc/free syscalls */
+    /* Anchor to latest verified IK2PFX02 base snapshot for 1-hop IK2PFX03 incremental saves */
+    bool               has_last_base;
+    uint32_t           last_base_tokens;
+    uint64_t           last_base_hi;
+    uint64_t           last_base_lo;
+
+    /* Reusable scratch buffers & sparse VMA eliminating per-rewind munmap TLB shootdowns */
     void              *scratch_plan;
     void              *scratch_ops;
     size_t             scratch_ops_cap;
+    void              *sparse_vma;
+    size_t             sparse_vma_cap;
 } ik2_prefix_session_t;
 
 /* ============================================================================
@@ -305,6 +360,35 @@ int ik2_prefix_cache_restore_session(ik2_prefix_session_t *sess,
                                      ik2_pfx_restore_stats_t *stats_out);
 
 void ik2_prefix_cache_shutdown_pool(void);
+
+/* ============================================================================
+ * Wave-3: IK2MEMO1 MAC-Certified Deterministic Continuation Ledger
+ * ============================================================================ */
+#define IK2_MEMO_MAGIC     "IK2MEMO1"
+#define IK2_MEMO_VERSION   1u
+#define IK2_MEMO_FLAG_EOS  (1u << 0)
+
+uint64_t ik2_prefix_memo_fingerprint(uint64_t model_fingerprint,
+                                     uint32_t prefill_passes,
+                                     uint32_t decode_passes,
+                                     bool     use_shortlist);
+
+int ik2_prefix_memo_save(const char *cache_dir,
+                         uint64_t memo_fingerprint,
+                         const uint32_t *prompt_tokens,
+                         uint32_t n_prompt,
+                         const uint32_t *gen_tokens,
+                         uint32_t n_gen,
+                         bool hit_eos);
+
+int ik2_prefix_memo_lookup(const char *cache_dir,
+                           uint64_t memo_fingerprint,
+                           const uint32_t *prompt_tokens,
+                           uint32_t n_prompt,
+                           uint32_t *out_gen_tokens,
+                           uint32_t max_out_tokens,
+                           uint32_t *n_restored_out,
+                           bool *hit_eos_out);
 
 #ifdef __cplusplus
 }

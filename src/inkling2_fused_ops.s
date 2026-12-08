@@ -704,17 +704,33 @@ rmsnorm_bf16w_h128_f32_m:
     s_lshl_b32      s21, s10, 2                 ; D * 4 B
     s_cmp_lt_u32    s20, s21
     s_cbranch_scc0  .Lrmh_p1_done
-.Lrmh_p1:
     v_add_nc_u32    v10, s20, v1
     global_load_dwordx4 v[4:7], v10, s[0:1]
     s_waitcnt       vmcnt(0)
+.Lrmh_p1:
+    s_add_u32       s30, s20, 4096
+    s_cmp_lt_u32    s30, s21
+    s_cbranch_scc0  .Lrmh_p1_last
+    v_add_nc_u32    v10, s30, v1
+    global_load_dwordx4 v[8:11], v10, s[0:1]
+    s_setprio       1
     v_fma_f32       v3, v4, v4, v3
     v_fma_f32       v3, v5, v5, v3
     v_fma_f32       v3, v6, v6, v3
     v_fma_f32       v3, v7, v7, v3
-    s_add_u32       s20, s20, 4096
-    s_cmp_lt_u32    s20, s21
-    s_cbranch_scc1  .Lrmh_p1
+    s_setprio       0
+    s_waitcnt       vmcnt(0)
+    v_mov_b32       v4, v8
+    v_mov_b32       v5, v9
+    v_mov_b32       v6, v10
+    v_mov_b32       v7, v11
+    s_mov_b32       s20, s30
+    s_branch        .Lrmh_p1
+.Lrmh_p1_last:
+    v_fma_f32       v3, v4, v4, v3
+    v_fma_f32       v3, v5, v5, v3
+    v_fma_f32       v3, v6, v6, v3
+    v_fma_f32       v3, v7, v7, v3
 .Lrmh_p1_done:
 
     FUSED_WAVE32_SUM v3, v4
@@ -755,12 +771,14 @@ rmsnorm_bf16w_h128_f32_m:
     s_mov_b32       s24, 0xFEDCBA98
     s_mov_b32       s25, 0x3DB504F3             ; 1/sqrt(128)
 
-    ; Pass 2: 8-wave parallel over 128-elem blocks (stride 8*512=4096 B / 8*256=2048 B!)
+    ; Pass 2: Software-pipelined 8-wave parallel over 128-elem blocks (vmcnt(4) suh overlap
+    ;         + next-block x/w prefetch across 52-insn WHT128 butterfly!)
     s_lshl_b32      s20, s26, 9                 ; off_f32 = wave_id * 512 B
     s_lshl_b32      s26, s26, 8                 ; off_16  = wave_id * 256 B
     s_cmp_lt_u32    s20, s21
     s_cbranch_scc0  .Lrmh_exit
-.Lrmh_p2:
+
+    ; Prologue prefetch of block 0's x[0..3] and w[0..3]
     v_add_nc_u32    v10, s20, v1
     v_add_nc_u32    v11, s26, v2
     global_load_dword  v4,  v10, s[0:1] offset:0
@@ -771,6 +789,14 @@ rmsnorm_bf16w_h128_f32_m:
     global_load_ushort v9,  v11, s[2:3] offset:64
     global_load_ushort v12, v11, s[2:3] offset:128
     global_load_ushort v13, v11, s[2:3] offset:192
+
+.Lrmh_p2:
+    v_add_nc_u32    v10, s20, v1
+    v_add_nc_u32    v11, s26, v2
+    s_add_u32       s30, s20, 4096
+    s_add_u32       s31, s26, 2048
+
+    ; Issue suh[0..3] loads NOW so they overlap x*inv_rms*w + y_norm store under vmcnt(4)!
     s_cmp_eq_u32    s18, 0
     s_cbranch_scc1  .Lrmh_no_suh_ld
     s_bitcmp1_b32   s14, 1                      ; dual_f16 mode skips suh load!
@@ -779,9 +805,12 @@ rmsnorm_bf16w_h128_f32_m:
     global_load_ushort v15, v11, s[4:5] offset:64
     global_load_ushort v16, v11, s[4:5] offset:128
     global_load_ushort v17, v11, s[4:5] offset:192
+    s_waitcnt       vmcnt(4)                    ; x & w ready while suh[0..3] stay in flight!
+    s_branch        .Lrmh_norm_comp
 .Lrmh_no_suh_ld:
     s_waitcnt       vmcnt(0)
 
+.Lrmh_norm_comp:
     v_lshlrev_b32   v8,  16, v8
     v_lshlrev_b32   v9,  16, v9
     v_lshlrev_b32   v12, 16, v12
@@ -817,7 +846,7 @@ rmsnorm_bf16w_h128_f32_m:
 
 .Lrmh_st_rot:
     s_cmp_eq_u32    s18, 0
-    s_cbranch_scc1  .Lrmh_p2_next
+    s_cbranch_scc1  .Lrmh_no_h128_pf
     s_bitcmp1_b32   s14, 1                      ; dual_f16 mode: write FP16 y_norm to s[8:9]
     s_cbranch_scc0  .Lrmh_do_h128
     v_cvt_f16_f32   v18, v4
@@ -828,12 +857,28 @@ rmsnorm_bf16w_h128_f32_m:
     global_store_short v11, v19, s[8:9] offset:64
     global_store_short v11, v20, s[8:9] offset:128
     global_store_short v11, v21, s[8:9] offset:192
-    s_branch        .Lrmh_p2_next
+.Lrmh_no_h128_pf:
+    s_cmp_lt_u32    s30, s21
+    s_cbranch_scc0  .Lrmh_exit
+    v_add_nc_u32    v10, s30, v1
+    v_add_nc_u32    v11, s31, v2
+    global_load_dword  v4,  v10, s[0:1] offset:0
+    global_load_dword  v5,  v10, s[0:1] offset:128
+    global_load_dword  v6,  v10, s[0:1] offset:256
+    global_load_dword  v7,  v10, s[0:1] offset:384
+    global_load_ushort v8,  v11, s[2:3] offset:0
+    global_load_ushort v9,  v11, s[2:3] offset:64
+    global_load_ushort v12, v11, s[2:3] offset:128
+    global_load_ushort v13, v11, s[2:3] offset:192
+    s_mov_b32       s20, s30
+    s_mov_b32       s26, s31
+    s_branch        .Lrmh_p2
 
 .Lrmh_do_h128:
-    ; If flags & 8 (dual shared-suh): save y_norm -> v[22:25] and prefetch up_suh -> v8,v9,v12,v13!
+    ; Drain suh[0..3] before gate WHT128; if flags & 8, prefetch up_suh -> v8,v9,v12,v13!
+    s_waitcnt       vmcnt(0)
     s_bitcmp1_b32   s14, 3
-    s_cbranch_scc0  .Lrmh_h128_g
+    s_cbranch_scc0  .Lrmh_h128_single_pf
     v_mov_b32       v22, v4
     v_mov_b32       v23, v5
     v_mov_b32       v24, v6
@@ -842,8 +887,26 @@ rmsnorm_bf16w_h128_f32_m:
     global_load_ushort v9,  v11, s[16:17] offset:64
     global_load_ushort v12, v11, s[16:17] offset:128
     global_load_ushort v13, v11, s[16:17] offset:192
+    s_branch        .Lrmh_h128_g
+
+.Lrmh_h128_single_pf:
+    ; Single-suh mode: prefetch next block's x[0..3] -> v[28:31] & w[0..3] -> v8,v9,v12,v13
+    ; BEFORE the 52-instruction gate WHT128 butterfly!
+    s_cmp_lt_u32    s30, s21
+    s_cbranch_scc0  .Lrmh_h128_g
+    v_add_nc_u32    v27, s30, v1
+    v_add_nc_u32    v32, s31, v2
+    global_load_dword  v28, v27, s[0:1] offset:0
+    global_load_dword  v29, v27, s[0:1] offset:128
+    global_load_dword  v30, v27, s[0:1] offset:256
+    global_load_dword  v31, v27, s[0:1] offset:384
+    global_load_ushort v8,  v32, s[2:3] offset:0
+    global_load_ushort v9,  v32, s[2:3] offset:64
+    global_load_ushort v12, v32, s[2:3] offset:128
+    global_load_ushort v13, v32, s[2:3] offset:192
 
 .Lrmh_h128_g:
+    s_setprio       1
     v_cvt_f32_f16   v14, v14
     v_cvt_f32_f16   v15, v15
     v_cvt_f32_f16   v16, v16
@@ -853,6 +916,7 @@ rmsnorm_bf16w_h128_f32_m:
     v_mul_f32       v6, v6, v16
     v_mul_f32       v7, v7, v17
     FUSED_WHT128_B4 v4, v5, v6, v7, v18, v19, v20, v21, v26, s23, s24, s25
+    s_setprio       0
     s_bitcmp1_b32   s14, 2                      ; flags & 4 -> FP16 y_rot store
     s_cbranch_scc1  .Lrmh_g_st_f16
     global_store_dword v10, v4, s[8:9] offset:0
@@ -872,24 +936,42 @@ rmsnorm_bf16w_h128_f32_m:
 
 .Lrmh_check_u:
     s_bitcmp1_b32   s14, 3
-    s_cbranch_scc0  .Lrmh_p2_next
+    s_cbranch_scc0  .Lrmh_single_next
     s_waitcnt       vmcnt(0)                    ; up_suh loads overlapped with gate WHT128!
-    v_cvt_f32_f16   v8,  v8
-    v_cvt_f32_f16   v9,  v9
-    v_cvt_f32_f16   v12, v12
-    v_cvt_f32_f16   v13, v13
-    v_mul_f32       v22, v22, v8
-    v_mul_f32       v23, v23, v9
-    v_mul_f32       v24, v24, v12
-    v_mul_f32       v25, v25, v13
+    v_cvt_f32_f16   v14, v8
+    v_cvt_f32_f16   v15, v9
+    v_cvt_f32_f16   v16, v12
+    v_cvt_f32_f16   v17, v13
+
+    ; Prefetch next block's x[0..3] -> v4..v7 & w[0..3] -> v8,v9,v12,v13 BEFORE 52-insn up WHT128!
+    s_cmp_lt_u32    s30, s21
+    s_cbranch_scc0  .Lrmh_u_comp
+    v_add_nc_u32    v27, s30, v1
+    v_add_nc_u32    v32, s31, v2
+    global_load_dword  v4,  v27, s[0:1] offset:0
+    global_load_dword  v5,  v27, s[0:1] offset:128
+    global_load_dword  v6,  v27, s[0:1] offset:256
+    global_load_dword  v7,  v27, s[0:1] offset:384
+    global_load_ushort v8,  v32, s[2:3] offset:0
+    global_load_ushort v9,  v32, s[2:3] offset:64
+    global_load_ushort v12, v32, s[2:3] offset:128
+    global_load_ushort v13, v32, s[2:3] offset:192
+
+.Lrmh_u_comp:
+    s_setprio       1
+    v_mul_f32       v22, v22, v14
+    v_mul_f32       v23, v23, v15
+    v_mul_f32       v24, v24, v16
+    v_mul_f32       v25, v25, v17
     FUSED_WHT128_B4 v22, v23, v24, v25, v18, v19, v20, v21, v26, s23, s24, s25
+    s_setprio       0
     s_bitcmp1_b32   s14, 2
     s_cbranch_scc1  .Lrmh_u_st_f16
     global_store_dword v10, v22, s[28:29] offset:0
     global_store_dword v10, v23, s[28:29] offset:128
     global_store_dword v10, v24, s[28:29] offset:256
     global_store_dword v10, v25, s[28:29] offset:384
-    s_branch        .Lrmh_p2_next
+    s_branch        .Lrmh_dual_next
 .Lrmh_u_st_f16:
     v_cvt_f16_f32   v18, v22
     v_cvt_f16_f32   v19, v23
@@ -899,12 +981,24 @@ rmsnorm_bf16w_h128_f32_m:
     global_store_short v11, v19, s[28:29] offset:64
     global_store_short v11, v20, s[28:29] offset:128
     global_store_short v11, v21, s[28:29] offset:192
+.Lrmh_dual_next:
+    s_cmp_lt_u32    s30, s21
+    s_cbranch_scc0  .Lrmh_exit
+    s_mov_b32       s20, s30
+    s_mov_b32       s26, s31
+    s_branch        .Lrmh_p2
 
-.Lrmh_p2_next:
-    s_add_u32       s20, s20, 4096
-    s_add_u32       s26, s26, 2048
-    s_cmp_lt_u32    s20, s21
-    s_cbranch_scc1  .Lrmh_p2
+.Lrmh_single_next:
+    s_cmp_lt_u32    s30, s21
+    s_cbranch_scc0  .Lrmh_exit
+    s_waitcnt       vmcnt(4)                    ; drain v28..v31 while v8,v9,v12,v13 stay in flight!
+    v_mov_b32       v4, v28
+    v_mov_b32       v5, v29
+    v_mov_b32       v6, v30
+    v_mov_b32       v7, v31
+    s_mov_b32       s20, s30
+    s_mov_b32       s26, s31
+    s_branch        .Lrmh_p2
 
 .Lrmh_exit:
     s_endpgm

@@ -444,8 +444,17 @@ sconv4_dynamic_kv_m:
     global_load_dword   v10, v2, s[6:7]         ; t-1
     global_load_dword   v13, v3, s[0:1]         ; prefetch x[0, c]
     global_load_dwordx4 v[16:19], v11, s[4:5]   ; prefetch dyn_w[0, kv_head, 0..3]
+    s_cmp_gt_u32    s11, 1
+    s_cbranch_scc0  .Lscd_p0_wait0
+    v_add_nc_u32    v30, s16, v3
+    v_add_nc_u32    v31, 128, v11
+    global_load_dword   v20, v30, s[0:1]        ; stage-1 prefetch x[1, c]
+    global_load_dwordx4 v[21:24], v31, s[4:5]   ; stage-1 prefetch dyn_w[1]
+    s_waitcnt       vmcnt(2)
+    s_branch        .Lscd_p0_ready
+.Lscd_p0_wait0:
     s_waitcnt       vmcnt(0)
-
+.Lscd_p0_ready:
     v_lshlrev_b32   v4, 16, v4                  ; sw0 (lag0)
     v_lshlrev_b32   v5, 16, v5                  ; sw1 (lag1)
     v_lshlrev_b32   v6, 16, v6                  ; sw2 (lag2)
@@ -454,14 +463,9 @@ sconv4_dynamic_kv_m:
     v_mov_b32       v12, v3                     ; x/y byte offset for token m
     s_mov_b32       s17, 0x3EAAAAAB             ; 1.0 / 3.0 = 0.33333334f
     s_mov_b32       s18, 0                      ; m = 0..M-1
-    s_branch        .Lscd_comp
 
 .Lscd_loop:
-    global_load_dword   v13, v12, s[0:1]        ; x[m, c]
-    global_load_dwordx4 v[16:19], v11, s[4:5]   ; dyn_w[m, kv_head, 0..3]
-    s_waitcnt       vmcnt(0)
-.Lscd_comp:
-
+    s_setprio       1
     v_add_f32       v16, v4, v16                ; w_lag0
     v_add_f32       v17, v5, v17                ; w_lag1
     v_add_f32       v18, v6, v18                ; w_lag2
@@ -473,16 +477,62 @@ sconv4_dynamic_kv_m:
     v_fma_f32       v14, v19, v8,  v14          ; + w3 * x[m-3]
     v_add_f32       v14, v14, v13               ; + residual x[m]
     v_mul_f32       v14, s17, v14               ; / 3.0
-    global_store_dword v12, v14, s[8:9]
-
     v_mov_b32       v8,  v9
     v_mov_b32       v9,  v10
     v_mov_b32       v10, v13
+    s_setprio       0
+    global_store_dword v12, v14, s[8:9]
+
     v_add_nc_u32    v12, s16, v12
     v_add_nc_u32    v11, 128, v11               ; next token: 8 * 4 * 4 = 128 B
     s_add_u32       s18, s18, 1
     s_cmp_lt_u32    s18, s11
-    s_cbranch_scc1  .Lscd_loop
+    s_cbranch_scc0  .Lscd_done
+
+    s_add_u32       s19, s18, 1
+    s_cmp_lt_u32    s19, s11
+    s_cbranch_scc0  .Lscd_last
+    v_add_nc_u32    v30, s16, v12
+    v_add_nc_u32    v31, 128, v11
+    s_bitcmp1_b32   s18, 0                      ; s18 odd -> stage A (v20..24) ready, prefetch into B (v25..29)
+    s_cbranch_scc0  .Lscd_even_pf
+    global_load_dword   v25, v30, s[0:1]
+    global_load_dwordx4 v[26:29], v31, s[4:5]
+    s_waitcnt       vmcnt(2)
+    v_mov_b32       v13, v20
+    v_mov_b32       v16, v21
+    v_mov_b32       v17, v22
+    v_mov_b32       v18, v23
+    v_mov_b32       v19, v24
+    s_branch        .Lscd_loop
+.Lscd_even_pf:
+    global_load_dword   v20, v30, s[0:1]
+    global_load_dwordx4 v[21:24], v31, s[4:5]
+    s_waitcnt       vmcnt(2)
+    v_mov_b32       v13, v25
+    v_mov_b32       v16, v26
+    v_mov_b32       v17, v27
+    v_mov_b32       v18, v28
+    v_mov_b32       v19, v29
+    s_branch        .Lscd_loop
+.Lscd_last:
+    s_waitcnt       vmcnt(0)
+    s_bitcmp1_b32   s18, 0
+    s_cbranch_scc0  .Lscd_last_even
+    v_mov_b32       v13, v20
+    v_mov_b32       v16, v21
+    v_mov_b32       v17, v22
+    v_mov_b32       v18, v23
+    v_mov_b32       v19, v24
+    s_branch        .Lscd_loop
+.Lscd_last_even:
+    v_mov_b32       v13, v25
+    v_mov_b32       v16, v26
+    v_mov_b32       v17, v27
+    v_mov_b32       v18, v28
+    v_mov_b32       v19, v29
+    s_branch        .Lscd_loop
+.Lscd_done:
 
     global_store_dword v3, v8, s[6:7]
     v_add_nc_u32    v2, s16, v3
@@ -3582,22 +3632,45 @@ df2_conv2_m:
     v_lshlrev_b32   v10, 1, v1                  ; out_f16 byte offset = c * 2
     s_mov_b32       s21, 0                      ; t = 0..blk-1
 
+    ; Prefetch t = 0 (x[0], optional dt0/dt1[0], optional out_f32[0]) in ONE batch!
+    global_load_dword v11, v9, s[0:1]
+    s_cmp_eq_u32    s15, 0
+    s_cbranch_scc1  .Ldfc_p0_nodt
+    global_load_dword v14, v6, s[2:3]
+    global_load_dword v15, v7, s[2:3]
+.Ldfc_p0_nodt:
+    s_cmp_eq_u32    s10, 0
+    s_cbranch_scc1  .Ldfc_p0_noout
+    global_load_dword v16, v9, s[6:7]
+.Ldfc_p0_noout:
+    s_waitcnt       vmcnt(0)
+
 .Ldfc_loop:
-    global_load_dword v11, v9, s[0:1]           ; x[t, c]
+    ; Issue prefetch for t + 1 (if s21 + 1 < s9) BEFORE t's VALU & store!
+    s_add_u32       s22, s21, 1
+    s_cmp_lt_u32    s22, s9
+    s_cbranch_scc0  .Ldfc_no_pf
+    v_add_nc_u32    v21, s16, v9
+    global_load_dword v17, v21, s[0:1]          ; x[t+1, c]
+    s_cmp_eq_u32    s15, 0
+    s_cbranch_scc1  .Ldfc_pf_nodt
+    v_add_nc_u32    v6, s19, v6
+    v_add_nc_u32    v7, s19, v7
+    global_load_dword v18, v6, s[2:3]           ; dt0[t+1]
+    global_load_dword v19, v7, s[2:3]           ; dt1[t+1]
+.Ldfc_pf_nodt:
+    s_cmp_eq_u32    s10, 0
+    s_cbranch_scc1  .Ldfc_no_pf
+    global_load_dword v20, v21, s[6:7]          ; out_f32[t+1, c]
+.Ldfc_no_pf:
+
+    s_setprio       1
     v_mov_b32       v12, v4                     ; w0 = w0_base
     v_mov_b32       v13, v5                     ; w1 = w1_base
     s_cmp_eq_u32    s15, 0
-    s_cbranch_scc1  .Ldfc_no_dt
-    global_load_dword v14, v6, s[2:3]           ; dt0
-    global_load_dword v15, v7, s[2:3]           ; dt1
-    s_waitcnt       vmcnt(0)
+    s_cbranch_scc1  .Ldfc_comp
     v_add_f32       v12, v12, v14
     v_add_f32       v13, v13, v15
-    v_add_nc_u32    v6, s19, v6
-    v_add_nc_u32    v7, s19, v7
-    s_branch        .Ldfc_comp
-.Ldfc_no_dt:
-    s_waitcnt       vmcnt(0)
 .Ldfc_comp:
     v_mul_f32       v14, v12, v11               ; w0 * x[t, c]
     s_cmp_gt_u32    s21, 0
@@ -3606,6 +3679,7 @@ df2_conv2_m:
 
 .Ldfc_store:
     v_mov_b32       v8, v11                     ; x_prev = x[t, c]
+    s_setprio       0
     s_cmp_eq_u32    s10, 0
     s_cbranch_scc0  .Ldfc_add
     v_cvt_f16_f32   v14, v14
@@ -3613,16 +3687,20 @@ df2_conv2_m:
     v_add_nc_u32    v10, s17, v10
     s_branch        .Ldfc_next
 .Ldfc_add:
-    global_load_dword v15, v9, s[6:7]
-    s_waitcnt       vmcnt(0)
-    v_add_f32       v15, v15, v14
-    global_store_dword v9, v15, s[6:7]
+    v_add_f32       v16, v16, v14
+    global_store_dword v9, v16, s[6:7]
 
 .Ldfc_next:
-    v_add_nc_u32    v9, s16, v9
-    s_add_u32       s21, s21, 1
-    s_cmp_lt_u32    s21, s9
-    s_cbranch_scc1  .Ldfc_loop
+    s_cmp_lt_u32    s22, s9
+    s_cbranch_scc0  .Ldfc_exit
+    v_mov_b32       v9, v21
+    s_mov_b32       s21, s22
+    s_waitcnt       vmcnt(0)
+    v_mov_b32       v11, v17
+    v_mov_b32       v14, v18
+    v_mov_b32       v15, v19
+    v_mov_b32       v16, v20
+    s_branch        .Ldfc_loop
 
 .Ldfc_exit:
     s_endpgm
@@ -3681,22 +3759,30 @@ message_gate_r64_down_m:
     v_mov_b32       v21, 0                      ; acc_m
     v_lshlrev_b32   v1, 2, v0                   ; lane * 4 (elements)
 
-    ; Vectorized 4 elems/lane (128 elems/iter -> 18 iters for D=2304, 2x wider loads!)
-    s_setprio       1
-    s_mov_b32       s22, 0                      ; d_base = 0, 128, 256, ...
-.Lmgd_loop:
-    v_add_nc_u32    v2, s22, v1                 ; d = d_base + lane*4
-    v_cmp_lt_u32    vcc_lo, v2, s8
-    s_and_saveexec_b32 s23, vcc_lo
-    s_cbranch_execz .Lmgd_next
+    ; Fast software-pipelined vmcnt(2) path when D >= 128 & D % 128 == 0 (true for D=1024, 2304!)
+    s_and_b32       s25, s8, 127
+    s_cmp_eq_u32    s25, 0
+    s_cbranch_scc0  .Lmgd_tail_init
+    s_cmp_eq_u32    s8, 0
+    s_cbranch_scc1  .Lmgd_after_loop
 
-    v_lshlrev_b32   v3, 2, v2                   ; d * 4 B (FP32)
-    v_lshlrev_b32   v4, 1, v2                   ; d * 2 B (BF16)
-    global_load_dwordx4 v[6:9],   v3, s[0:1]    ; h[d..d+3]
-    global_load_dwordx4 v[10:13], v3, s[2:3]    ; msg[d..d+3]
-    global_load_dwordx2 v[14:15], v4, s[18:19]     ; down_w[r, d..d+3] (L2-shared across M!)
-    global_load_dwordx2 v[16:17], v4, s[20:21]     ; down_w[r, D+d..D+d+3]
-    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v3, 2, v1                   ; d * 4 B
+    v_lshlrev_b32   v4, 1, v1                   ; d * 2 B
+    global_load_dwordx4 v[6:9],   v3, s[0:1]    ; h[0]
+    global_load_dwordx4 v[10:13], v3, s[2:3]    ; msg[0]
+    global_load_dwordx2 v[14:15], v4, s[18:19]  ; w_h[0]
+    global_load_dwordx2 v[16:17], v4, s[20:21]  ; w_m[0]
+    s_mov_b32       s22, 0
+    s_setprio       1
+.Lmgd_pipe_loop:
+    s_waitcnt       vmcnt(2)                    ; h & msg ready while w_h, w_m remain in flight!
+    s_add_u32       s25, s22, 128
+    s_cmp_lt_u32    s25, s8
+    s_cbranch_scc0  .Lmgd_pipe_last
+    v_add_nc_u32    v3, 512, v3
+    v_add_nc_u32    v4, 256, v4
+    global_load_dwordx4 v[24:27], v3, s[0:1]    ; prefetch next h
+    global_load_dwordx4 v[28:31], v3, s[2:3]    ; prefetch next msg
 
     v_fma_f32       v18, v6,  v6,  v18
     v_fma_f32       v18, v7,  v7,  v18
@@ -3707,6 +3793,7 @@ message_gate_r64_down_m:
     v_fma_f32       v19, v12, v12, v19
     v_fma_f32       v19, v13, v13, v19
 
+    s_waitcnt       vmcnt(2)                    ; w_h, w_m ready while next h, msg remain in flight!
     v_lshlrev_b32   v22, 16, v14
     v_and_b32       v23, 0xFFFF0000, v14
     v_fma_f32       v20, v22, v6, v20
@@ -3725,12 +3812,95 @@ message_gate_r64_down_m:
     v_fma_f32       v21, v22, v12, v21
     v_fma_f32       v21, v23, v13, v21
 
+    global_load_dwordx2 v[14:15], v4, s[18:19]  ; prefetch next w_h
+    global_load_dwordx2 v[16:17], v4, s[20:21]  ; prefetch next w_m
+    s_waitcnt       vmcnt(2)                    ; drain v[24:31] while next w_h, w_m stay in flight!
+    v_mov_b32       v6,  v24
+    v_mov_b32       v7,  v25
+    v_mov_b32       v8,  v26
+    v_mov_b32       v9,  v27
+    v_mov_b32       v10, v28
+    v_mov_b32       v11, v29
+    v_mov_b32       v12, v30
+    v_mov_b32       v13, v31
+    s_mov_b32       s22, s25
+    s_branch        .Lmgd_pipe_loop
+
+.Lmgd_pipe_last:
+    v_fma_f32       v18, v6,  v6,  v18
+    v_fma_f32       v18, v7,  v7,  v18
+    v_fma_f32       v18, v8,  v8,  v18
+    v_fma_f32       v18, v9,  v9,  v18
+    v_fma_f32       v19, v10, v10, v19
+    v_fma_f32       v19, v11, v11, v19
+    v_fma_f32       v19, v12, v12, v19
+    v_fma_f32       v19, v13, v13, v19
+    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v22, 16, v14
+    v_and_b32       v23, 0xFFFF0000, v14
+    v_fma_f32       v20, v22, v6, v20
+    v_fma_f32       v20, v23, v7, v20
+    v_lshlrev_b32   v22, 16, v15
+    v_and_b32       v23, 0xFFFF0000, v15
+    v_fma_f32       v20, v22, v8, v20
+    v_fma_f32       v20, v23, v9, v20
+    v_lshlrev_b32   v22, 16, v16
+    v_and_b32       v23, 0xFFFF0000, v16
+    v_fma_f32       v21, v22, v10, v21
+    v_fma_f32       v21, v23, v11, v21
+    v_lshlrev_b32   v22, 16, v17
+    v_and_b32       v23, 0xFFFF0000, v17
+    v_fma_f32       v21, v22, v12, v21
+    v_fma_f32       v21, v23, v13, v21
+    s_setprio       0
+    s_branch        .Lmgd_after_loop
+
+.Lmgd_tail_init:
+    s_setprio       1
+    s_mov_b32       s22, 0
+.Lmgd_loop:
+    v_add_nc_u32    v2, s22, v1
+    v_cmp_lt_u32    vcc_lo, v2, s8
+    s_and_saveexec_b32 s23, vcc_lo
+    s_cbranch_execz .Lmgd_next
+    v_lshlrev_b32   v3, 2, v2
+    v_lshlrev_b32   v4, 1, v2
+    global_load_dwordx4 v[6:9],   v3, s[0:1]
+    global_load_dwordx4 v[10:13], v3, s[2:3]
+    global_load_dwordx2 v[14:15], v4, s[18:19]
+    global_load_dwordx2 v[16:17], v4, s[20:21]
+    s_waitcnt       vmcnt(0)
+    v_fma_f32       v18, v6,  v6,  v18
+    v_fma_f32       v18, v7,  v7,  v18
+    v_fma_f32       v18, v8,  v8,  v18
+    v_fma_f32       v18, v9,  v9,  v18
+    v_fma_f32       v19, v10, v10, v19
+    v_fma_f32       v19, v11, v11, v19
+    v_fma_f32       v19, v12, v12, v19
+    v_fma_f32       v19, v13, v13, v19
+    v_lshlrev_b32   v22, 16, v14
+    v_and_b32       v23, 0xFFFF0000, v14
+    v_fma_f32       v20, v22, v6, v20
+    v_fma_f32       v20, v23, v7, v20
+    v_lshlrev_b32   v22, 16, v15
+    v_and_b32       v23, 0xFFFF0000, v15
+    v_fma_f32       v20, v22, v8, v20
+    v_fma_f32       v20, v23, v9, v20
+    v_lshlrev_b32   v22, 16, v16
+    v_and_b32       v23, 0xFFFF0000, v16
+    v_fma_f32       v21, v22, v10, v21
+    v_fma_f32       v21, v23, v11, v21
+    v_lshlrev_b32   v22, 16, v17
+    v_and_b32       v23, 0xFFFF0000, v17
+    v_fma_f32       v21, v22, v12, v21
+    v_fma_f32       v21, v23, v13, v21
 .Lmgd_next:
     s_or_b32        exec_lo, exec_lo, s23
     s_add_u32       s22, s22, 128
     s_cmp_lt_u32    s22, s8
     s_cbranch_scc1  .Lmgd_loop
     s_setprio       0
+.Lmgd_after_loop:
 
     AUX_WAVE32_SUM  v18, v22
     AUX_WAVE32_SUM  v19, v22
@@ -3850,6 +4020,17 @@ message_gate_r64_up_m:
         v_fma_f32     v[20+\k], v25, v5, v[20+\k]
     .endr
 
+    ; Prefetch h[d_base + (lane&3)] & msg[d_base + (lane&3)] BEFORE 72-insn reduction + tanh!
+    s_mul_i32       s22, s16, s12
+    s_add_u32       s22, s22, s18               ; m * D + d_base
+    s_lshl_b32      s22, s22, 2                 ; byte offset
+    v_and_b32       v3, 3, v0
+    v_lshlrev_b32   v3, 2, v3
+    v_add_nc_u32    v3, s22, v3
+    global_load_dword v6, v3, s[0:1]            ; h[d_base + (lane&3)]
+    global_load_dword v7, v3, s[2:3]            ; msg[d_base + (lane&3)]
+
+    s_setprio       1
     .irp r, 16,17,18,19,20,21,22,23
         AUX_WAVE32_SUM v\r, v24
     .endr
@@ -3873,18 +4054,12 @@ message_gate_r64_up_m:
 
     AUX_TANH_F32    v24, v24, v25, v26
     v_mov_b32_dpp   v25, v24 row_xmask:4 row_mask:0xf bank_mask:0xf
+    s_setprio       0
 
+    s_waitcnt       vmcnt(0)
     v_cmp_gt_u32    vcc_lo, 4, v0
     s_and_saveexec_b32 s21, vcc_lo
     s_cbranch_execz .Lmgu_exit
-    s_mul_i32       s22, s16, s12
-    s_add_u32       s22, s22, s18               ; m * D + d_base
-    s_lshl_b32      s22, s22, 2                 ; byte offset
-    v_lshlrev_b32   v3, 2, v0
-    v_add_nc_u32    v3, s22, v3
-    global_load_dword v6, v3, s[0:1]            ; h[d_base + lane]
-    global_load_dword v7, v3, s[2:3]            ; msg[d_base + lane]
-    s_waitcnt       vmcnt(0)
     v_sub_f32       v24, 1.0, v24
     v_mul_f32       v24, v24, v6
     v_fma_f32       v24, v25, v7, v24
@@ -4324,8 +4499,24 @@ attn_res_mix_1wg_m:
     v_lshlrev_b32   v3, 2, v3                   ; d * 4 B
     global_load_dwordx4 v[4:7],  v3, s[22:23]   ; state[b, m, d..d+3]
     global_load_dwordx4 v[8:11], v3, s[4:5]     ; query[0, d..d+3]
+    s_cmp_gt_u32    s9, 1
+    s_cbranch_scc1  .Lar1_d1_mq
     s_waitcnt       vmcnt(0)
+    v_fma_f32       v12, v4, v4, v12
+    v_fma_f32       v12, v5, v5, v12
+    v_fma_f32       v12, v6, v6, v12
+    v_fma_f32       v12, v7, v7, v12
+    v_fma_f32       v13, v4, v8,  v13
+    v_fma_f32       v13, v5, v9,  v13
+    v_fma_f32       v13, v6, v10, v13
+    v_fma_f32       v13, v7, v11, v13
+    s_branch        .Lar1_d1_next
 
+.Lar1_d1_mq:
+    s_add_u32       s28, s4, s16
+    s_addc_u32      s29, s5, 0
+    global_load_dwordx4 v[28:31], v3, s[28:29]  ; prefetch query[1]
+    s_waitcnt       vmcnt(1)                    ; state & query[0] ready while query[1] flies!
     v_fma_f32       v12, v4, v4, v12
     v_fma_f32       v12, v5, v5, v12
     v_fma_f32       v12, v6, v6, v12
@@ -4335,24 +4526,48 @@ attn_res_mix_1wg_m:
     v_fma_f32       v13, v6, v10, v13
     v_fma_f32       v13, v7, v11, v13
 
-    s_cmp_gt_u32    s9, 1
-    s_cbranch_scc0  .Lar1_d1_next
-    s_mov_b32       s28, s4
-    s_mov_b32       s29, s5
-    .irp q, 1,2,3
-        .if \q > 1
-            s_cmp_gt_u32 s9, \q
-            s_cbranch_scc0 .Lar1_d1_next
-        .endif
-        s_add_u32       s28, s28, s16
-        s_addc_u32      s29, s29, 0
-        global_load_dwordx4 v[8:11], v3, s[28:29]
-        s_waitcnt       vmcnt(0)
-        v_fma_f32       v[13+\q], v4, v8,  v[13+\q]
-        v_fma_f32       v[13+\q], v5, v9,  v[13+\q]
-        v_fma_f32       v[13+\q], v6, v10, v[13+\q]
-        v_fma_f32       v[13+\q], v7, v11, v[13+\q]
-    .endr
+    s_cmp_gt_u32    s9, 2
+    s_cbranch_scc1  .Lar1_d1_pf2
+    s_waitcnt       vmcnt(0)
+    v_fma_f32       v14, v4, v28, v14
+    v_fma_f32       v14, v5, v29, v14
+    v_fma_f32       v14, v6, v30, v14
+    v_fma_f32       v14, v7, v31, v14
+    s_branch        .Lar1_d1_next
+
+.Lar1_d1_pf2:
+    s_add_u32       s28, s28, s16
+    s_addc_u32      s29, s29, 0
+    global_load_dwordx4 v[8:11], v3, s[28:29]   ; prefetch query[2]
+    s_waitcnt       vmcnt(1)                    ; query[1] ready while query[2] flies!
+    v_fma_f32       v14, v4, v28, v14
+    v_fma_f32       v14, v5, v29, v14
+    v_fma_f32       v14, v6, v30, v14
+    v_fma_f32       v14, v7, v31, v14
+
+    s_cmp_gt_u32    s9, 3
+    s_cbranch_scc1  .Lar1_d1_pf3
+    s_waitcnt       vmcnt(0)
+    v_fma_f32       v15, v4, v8,  v15
+    v_fma_f32       v15, v5, v9,  v15
+    v_fma_f32       v15, v6, v10, v15
+    v_fma_f32       v15, v7, v11, v15
+    s_branch        .Lar1_d1_next
+
+.Lar1_d1_pf3:
+    s_add_u32       s28, s28, s16
+    s_addc_u32      s29, s29, 0
+    global_load_dwordx4 v[28:31], v3, s[28:29]  ; prefetch query[3]
+    s_waitcnt       vmcnt(1)                    ; query[2] ready while query[3] flies!
+    v_fma_f32       v15, v4, v8,  v15
+    v_fma_f32       v15, v5, v9,  v15
+    v_fma_f32       v15, v6, v10, v15
+    v_fma_f32       v15, v7, v11, v15
+    s_waitcnt       vmcnt(0)
+    v_fma_f32       v16, v4, v28, v16
+    v_fma_f32       v16, v5, v29, v16
+    v_fma_f32       v16, v6, v30, v16
+    v_fma_f32       v16, v7, v31, v16
 
 .Lar1_d1_next:
     s_or_b32        exec_lo, exec_lo, s26
@@ -4501,29 +4716,62 @@ attn_res_mix_1wg_m:
         v_mov_b32   v\a, 0
     .endr
 
-    s_mov_b32       s21, 0                      ; b = 0..B
-.Lar1_d3_b:
-    s_cmp_lt_u32    s21, s8
-    s_cbranch_scc0  .Lar1_d3_part
-    s_mul_i32       s24, s21, s15
-    s_add_u32       s24, s24, s14
-    s_add_u32       s22, s0, s24
+    ; Prefetch state[b=0] into v[4:7] before entering pipelined .Lar1_d3_b loop!
+    s_cmp_gt_u32    s8, 0
+    s_cbranch_scc0  .Lar1_d3_p0_part
+    s_add_u32       s22, s0, s14
     s_addc_u32      s23, s1, 0
-    s_branch        .Lar1_d3_ld
-.Lar1_d3_part:
+    s_branch        .Lar1_d3_p0_ld
+.Lar1_d3_p0_part:
     s_add_u32       s22, s2, s14
     s_addc_u32      s23, s3, 0
-.Lar1_d3_ld:
+.Lar1_d3_p0_ld:
     global_load_dwordx4 v[4:7], v3, s[22:23]
+    s_mov_b32       s21, 0                      ; b = 0..B
+
+.Lar1_d3_b:
     s_lshl_b32      s27, s21, 2
-    v_mov_b32       v28, s27
-    ds_read_b32     v8,  v28 offset:64
+    v_mov_b32       v8, s27
+    ds_read_b32     v8, v8 offset:64
     s_cmp_gt_u32    s9, 1
-    s_cbranch_scc0  .Lar1_d3_q1
-    ds_read_b32     v9,  v28 offset:128
-    ds_read_b32     v10, v28 offset:192
-    ds_read_b32     v11, v28 offset:256
+    s_cbranch_scc0  .Lar1_d3_lds_done
+    v_mov_b32       v9, s27
+    ds_read_b32     v10, v9 offset:192
+    ds_read_b32     v11, v9 offset:256
+    ds_read_b32     v9,  v9 offset:128
+.Lar1_d3_lds_done:
+    ; Prefetch state[b+1] into v[28:31] if b + 1 < s17, then wait vmcnt(1)!
+    s_add_u32       s30, s21, 1
+    s_cmp_lt_u32    s30, s17
+    s_cbranch_scc0  .Lar1_d3_wait0
+    s_cmp_lt_u32    s30, s8
+    s_cbranch_scc0  .Lar1_d3_pf_part
+    s_mul_i32       s24, s30, s15
+    s_add_u32       s24, s24, s14
+    s_add_u32       s28, s0, s24
+    s_addc_u32      s29, s1, 0
+    s_branch        .Lar1_d3_pf_ld
+.Lar1_d3_pf_part:
+    s_add_u32       s28, s2, s14
+    s_addc_u32      s29, s3, 0
+.Lar1_d3_pf_ld:
+    s_bitcmp1_b32   s21, 0                      ; b odd -> cur in v[28:31], prefetch next into v[4:7]
+    s_cbranch_scc1  .Lar1_d3_pf_into_a
+    global_load_dwordx4 v[28:31], v3, s[28:29]
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    s_branch        .Lar1_d3_fma_a
+.Lar1_d3_pf_into_a:
+    global_load_dwordx4 v[4:7], v3, s[28:29]
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    s_branch        .Lar1_d3_fma_b
+.Lar1_d3_wait0:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
+    s_bitcmp1_b32   s21, 0
+    s_cbranch_scc1  .Lar1_d3_fma_b
+.Lar1_d3_fma_a:
+    s_setprio       1
+    s_cmp_gt_u32    s9, 1
+    s_cbranch_scc0  .Lar1_d3_q1_a
     .irp k, 0,1,2,3
         v_fma_f32 v[12+\k], v8,  v[4+\k], v[12+\k]
         v_fma_f32 v[16+\k], v9,  v[4+\k], v[16+\k]
@@ -4531,15 +4779,33 @@ attn_res_mix_1wg_m:
         v_fma_f32 v[24+\k], v11, v[4+\k], v[24+\k]
     .endr
     s_branch        .Lar1_d3_bn
-.Lar1_d3_q1:
-    s_waitcnt       vmcnt(0) lgkmcnt(0)
+.Lar1_d3_q1_a:
     .irp k, 0,1,2,3
         v_fma_f32 v[12+\k], v8,  v[4+\k], v[12+\k]
     .endr
+    s_branch        .Lar1_d3_bn
+.Lar1_d3_fma_b:
+    s_setprio       1
+    s_cmp_gt_u32    s9, 1
+    s_cbranch_scc0  .Lar1_d3_q1_b
+    .irp k, 0,1,2,3
+        v_fma_f32 v[12+\k], v8,  v[28+\k], v[12+\k]
+        v_fma_f32 v[16+\k], v9,  v[28+\k], v[16+\k]
+        v_fma_f32 v[20+\k], v10, v[28+\k], v[20+\k]
+        v_fma_f32 v[24+\k], v11, v[28+\k], v[24+\k]
+    .endr
+    s_branch        .Lar1_d3_bn
+.Lar1_d3_q1_b:
+    .irp k, 0,1,2,3
+        v_fma_f32 v[12+\k], v8,  v[28+\k], v[12+\k]
+    .endr
 .Lar1_d3_bn:
-    s_add_u32       s21, s21, 1
-    s_cmp_lt_u32    s21, s17
-    s_cbranch_scc1  .Lar1_d3_b
+    s_setprio       0
+    s_cmp_lt_u32    s30, s17
+    s_cbranch_scc0  .Lar1_d3_st
+    s_mov_b32       s21, s30
+    s_branch        .Lar1_d3_b
+.Lar1_d3_st:
 
     s_add_u32       s22, s6, s14
     s_addc_u32      s23, s7, 0
@@ -4675,7 +4941,8 @@ message_gate_r64_1wg_m:
     v_readfirstlane_b32 s22, v12                ; inv_rms_h
     v_readfirstlane_b32 s23, v13                ; inv_rms_m
 
-    ; Step 2: 8 waves compute 64 down_proj rows (8 rows/wave) -> LDS[0..255]
+    ; Step 2: 8 waves compute 64 down_proj rows in 2 batched 4-row passes (4x fewer h/m global loads
+    ;         + vmcnt(2) overlapped weight streaming -> 0-ULP bit-exact!)
     s_lshl_b32      s24, s12, 2                 ; D * 4 B (row stride of down_w[64, 2*D])
     s_lshl_b32      s25, s12, 1                 ; D * 2 B (second half offset)
     s_lshl_b32      s26, s15, 3                 ; r_start = wave * 8
@@ -4686,12 +4953,19 @@ message_gate_r64_1wg_m:
     s_mul_i32       s28, s26, s24
     s_mul_hi_u32    s29, s26, s24
     s_add_u32       s30, s4, s28
-    s_addc_u32      s31, s5, s29                ; down_w[r, 0]
+    s_addc_u32      s31, s5, s29                ; down_w[r+0, 0]
     s_add_u32       s32, s30, s25
-    s_addc_u32      s33, s31, 0                 ; down_w[r, D]
+    s_addc_u32      s33, s31, 0                 ; down_w[r+0, D]
 
-    v_mov_b32       v18, 0                      ; acc_h
-    v_mov_b32       v19, 0                      ; acc_m
+    v_mov_b32       v24, 0                      ; acc_h0
+    v_mov_b32       v25, 0                      ; acc_m0
+    v_mov_b32       v26, 0                      ; acc_h1
+    v_mov_b32       v27, 0                      ; acc_m1
+    v_mov_b32       v28, 0                      ; acc_h2
+    v_mov_b32       v29, 0                      ; acc_m2
+    v_mov_b32       v30, 0                      ; acc_h3
+    v_mov_b32       v31, 0                      ; acc_m3
+
     s_mov_b32       s18, 0                      ; d_base = 0, 128, ...
 .Lmg1_d_loop:
     v_add_nc_u32    v3, s18, v2
@@ -4700,55 +4974,148 @@ message_gate_r64_1wg_m:
     s_cbranch_execz .Lmg1_d_next
     v_lshlrev_b32   v20, 2, v3                  ; d * 4 B
     v_lshlrev_b32   v21, 1, v3                  ; d * 2 B
+
+    ; Load h & m ONCE for all 4 rows, plus row 0 and row 1 weights!
     global_load_dwordx4 v[6:9],   v20, s[0:1]
     global_load_dwordx4 v[10:13], v20, s[2:3]
     global_load_dwordx2 v[14:15], v21, s[30:31]
     global_load_dwordx2 v[16:17], v21, s[32:33]
-    s_waitcnt       vmcnt(0)
+    s_add_u32       s34, s30, s24
+    s_addc_u32      s35, s31, 0                 ; down_w[r+1, 0]
+    s_add_u32       s36, s32, s24
+    s_addc_u32      s37, s33, 0                 ; down_w[r+1, D]
+    global_load_dwordx2 v[32:33], v21, s[34:35]
+    global_load_dwordx2 v[34:35], v21, s[36:37]
+    s_waitcnt       vmcnt(2)                    ; h, m & row 0 ready while row 1 flies!
 
+    ; Prefetch row 2 while computing row 0 FMAs!
+    s_add_u32       s34, s34, s24
+    s_addc_u32      s35, s35, 0                 ; down_w[r+2, 0]
+    s_add_u32       s36, s36, s24
+    s_addc_u32      s37, s37, 0                 ; down_w[r+2, D]
+    global_load_dwordx2 v[36:37], v21, s[34:35]
+    global_load_dwordx2 v[38:39], v21, s[36:37]
+
+    s_setprio       1
     v_lshlrev_b32   v22, 16, v14
     v_and_b32       v23, 0xFFFF0000, v14
-    v_fma_f32       v18, v22, v6, v18
-    v_fma_f32       v18, v23, v7, v18
+    v_fma_f32       v24, v22, v6, v24
+    v_fma_f32       v24, v23, v7, v24
     v_lshlrev_b32   v22, 16, v15
     v_and_b32       v23, 0xFFFF0000, v15
-    v_fma_f32       v18, v22, v8, v18
-    v_fma_f32       v18, v23, v9, v18
-
+    v_fma_f32       v24, v22, v8, v24
+    v_fma_f32       v24, v23, v9, v24
     v_lshlrev_b32   v22, 16, v16
     v_and_b32       v23, 0xFFFF0000, v16
-    v_fma_f32       v19, v22, v10, v19
-    v_fma_f32       v19, v23, v11, v19
+    v_fma_f32       v25, v22, v10, v25
+    v_fma_f32       v25, v23, v11, v25
     v_lshlrev_b32   v22, 16, v17
     v_and_b32       v23, 0xFFFF0000, v17
-    v_fma_f32       v19, v22, v12, v19
-    v_fma_f32       v19, v23, v13, v19
+    v_fma_f32       v25, v22, v12, v25
+    v_fma_f32       v25, v23, v13, v25
+    s_setprio       0
+
+    ; Wait for row 1 while row 2 stays in flight, then prefetch row 3 into v[14:17]!
+    s_waitcnt       vmcnt(2)
+    s_add_u32       s34, s34, s24
+    s_addc_u32      s35, s35, 0                 ; down_w[r+3, 0]
+    s_add_u32       s36, s36, s24
+    s_addc_u32      s37, s37, 0                 ; down_w[r+3, D]
+    global_load_dwordx2 v[14:15], v21, s[34:35]
+    global_load_dwordx2 v[16:17], v21, s[36:37]
+
+    s_setprio       1
+    v_lshlrev_b32   v22, 16, v32
+    v_and_b32       v23, 0xFFFF0000, v32
+    v_fma_f32       v26, v22, v6, v26
+    v_fma_f32       v26, v23, v7, v26
+    v_lshlrev_b32   v22, 16, v33
+    v_and_b32       v23, 0xFFFF0000, v33
+    v_fma_f32       v26, v22, v8, v26
+    v_fma_f32       v26, v23, v9, v26
+    v_lshlrev_b32   v22, 16, v34
+    v_and_b32       v23, 0xFFFF0000, v34
+    v_fma_f32       v27, v22, v10, v27
+    v_fma_f32       v27, v23, v11, v27
+    v_lshlrev_b32   v22, 16, v35
+    v_and_b32       v23, 0xFFFF0000, v35
+    v_fma_f32       v27, v22, v12, v27
+    v_fma_f32       v27, v23, v13, v27
+
+    ; Wait for row 2 while row 3 stays in flight!
+    s_waitcnt       vmcnt(2)
+    v_lshlrev_b32   v22, 16, v36
+    v_and_b32       v23, 0xFFFF0000, v36
+    v_fma_f32       v28, v22, v6, v28
+    v_fma_f32       v28, v23, v7, v28
+    v_lshlrev_b32   v22, 16, v37
+    v_and_b32       v23, 0xFFFF0000, v37
+    v_fma_f32       v28, v22, v8, v28
+    v_fma_f32       v28, v23, v9, v28
+    v_lshlrev_b32   v22, 16, v38
+    v_and_b32       v23, 0xFFFF0000, v38
+    v_fma_f32       v29, v22, v10, v29
+    v_fma_f32       v29, v23, v11, v29
+    v_lshlrev_b32   v22, 16, v39
+    v_and_b32       v23, 0xFFFF0000, v39
+    v_fma_f32       v29, v22, v12, v29
+    v_fma_f32       v29, v23, v13, v29
+
+    ; Drain row 3 and compute row 3 FMAs!
+    s_waitcnt       vmcnt(0)
+    v_lshlrev_b32   v22, 16, v14
+    v_and_b32       v23, 0xFFFF0000, v14
+    v_fma_f32       v30, v22, v6, v30
+    v_fma_f32       v30, v23, v7, v30
+    v_lshlrev_b32   v22, 16, v15
+    v_and_b32       v23, 0xFFFF0000, v15
+    v_fma_f32       v30, v22, v8, v30
+    v_fma_f32       v30, v23, v9, v30
+    v_lshlrev_b32   v22, 16, v16
+    v_and_b32       v23, 0xFFFF0000, v16
+    v_fma_f32       v31, v22, v10, v31
+    v_fma_f32       v31, v23, v11, v31
+    v_lshlrev_b32   v22, 16, v17
+    v_and_b32       v23, 0xFFFF0000, v17
+    v_fma_f32       v31, v22, v12, v31
+    v_fma_f32       v31, v23, v13, v31
+    s_setprio       0
 .Lmg1_d_next:
     s_or_b32        exec_lo, exec_lo, s19
     s_add_u32       s18, s18, 128
     s_cmp_lt_u32    s18, s12
     s_cbranch_scc1  .Lmg1_d_loop
 
-    AUX_WAVE32_SUM  v18, v22
-    AUX_WAVE32_SUM  v19, v22
-    v_mul_f32       v18, s22, v18
-    v_fma_f32       v18, s23, v19, v18          ; z[r]
+    .irp r, 24,25,26,27,28,29,30,31
+        AUX_WAVE32_SUM v\r, v22
+    .endr
+    v_mul_f32       v24, s22, v24
+    v_fma_f32       v24, s23, v25, v24
+    v_mul_f32       v26, s22, v26
+    v_fma_f32       v26, s23, v27, v26
+    v_mul_f32       v28, s22, v28
+    v_fma_f32       v28, s23, v29, v28
+    v_mul_f32       v30, s22, v30
+    v_fma_f32       v30, s23, v31, v30
 
     v_cmp_eq_u32    vcc_lo, 0, v1
     s_and_saveexec_b32 s19, vcc_lo
     s_lshl_b32      s28, s26, 2                 ; r * 4 B
     v_mov_b32       v3, s28
-    ds_write_b32    v3, v18                     ; LDS[r*4] = z[r]
+    v_mov_b32       v25, v26
+    v_mov_b32       v26, v28
+    v_mov_b32       v27, v30
+    ds_write_b128   v3, v[24:27]                ; LDS[r*4 .. (r+3)*4] = z[r..r+3]
     s_or_b32        exec_lo, exec_lo, s19
 
-    s_add_u32       s26, s26, 1
+    s_add_u32       s26, s26, 4
     s_cmp_lt_u32    s26, s27
     s_cbranch_scc1  .Lmg1_r_loop
 
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
-    ; Step 3: All 8 waves load z[lane*2..+1] from LDS once, then stride q = wave, wave+8, ... < D/4!
+    ; Step 3: Software-pipelined vmcnt(8) across q = wave, wave+8, ... < D/4!
     v_lshlrev_b32   v2, 3, v1                   ; lane * 8 B
     ds_read_b64     v[4:5], v2                  ; z[lane*2], z[lane*2+1]
     s_waitcnt       lgkmcnt(0)
@@ -4756,16 +5123,15 @@ message_gate_r64_1wg_m:
 
     s_lshr_b32      s24, s12, 2                 ; n_q = D / 4
     s_mov_b32       s26, s15                    ; q = wave
-.Lmg1_q_loop:
     s_cmp_lt_u32    s26, s24
     s_cbranch_scc0  .Lmg1_exit
 
-    s_lshl_b32      s28, s26, 9                 ; q * 512 B (4 rows * 64 BF16)
+    ; Prologue prefetch for initial q = wave
+    s_lshl_b32      s28, s26, 9
     s_add_u32       s30, s6, s28
     s_addc_u32      s31, s7, 0
     s_add_u32       s32, s8, s28
     s_addc_u32      s33, s9, 0
-
     global_load_dword   v6,  v2, s[30:31] offset:0
     global_load_dword   v7,  v2, s[30:31] offset:128
     global_load_dword   v8,  v2, s[30:31] offset:256
@@ -4776,6 +5142,7 @@ message_gate_r64_1wg_m:
     global_load_dword   v13, v2, s[32:33] offset:384
     s_waitcnt       vmcnt(0)
 
+.Lmg1_q_loop:
     .irp k, 0,1,2,3
         v_lshlrev_b32 v24, 16, v[6+\k]
         v_and_b32     v25, 0xFFFF0000, v[6+\k]
@@ -4788,6 +5155,34 @@ message_gate_r64_1wg_m:
         v_fma_f32     v[20+\k], v25, v5, v[20+\k]
     .endr
 
+    ; Issue current q's h & m loads (2 loads, clamped in-bounds across all 32 lanes)
+    ; AND next (q+8)'s 8 forget_w/gain_w loads directly into v[6:13] BEFORE 72-insn reduction+tanh!
+    s_lshl_b32      s28, s26, 4                 ; q * 16 B
+    v_and_b32       v3, 3, v1
+    v_lshlrev_b32   v3, 2, v3
+    v_add_nc_u32    v3, s28, v3
+    global_load_dword v34, v3, s[0:1]           ; h[q*4 + (lane&3)]
+    global_load_dword v35, v3, s[2:3]           ; m[q*4 + (lane&3)]
+
+    s_add_u32       s27, s26, 8                 ; next_q = q + 8
+    s_cmp_lt_u32    s27, s24
+    s_cbranch_scc0  .Lmg1_q_nopf
+    s_lshl_b32      s29, s27, 9                 ; next_q * 512 B
+    s_add_u32       s30, s6, s29
+    s_addc_u32      s31, s7, 0
+    s_add_u32       s32, s8, s29
+    s_addc_u32      s33, s9, 0
+    global_load_dword   v6,  v2, s[30:31] offset:0
+    global_load_dword   v7,  v2, s[30:31] offset:128
+    global_load_dword   v8,  v2, s[30:31] offset:256
+    global_load_dword   v9,  v2, s[30:31] offset:384
+    global_load_dword   v10, v2, s[32:33] offset:0
+    global_load_dword   v11, v2, s[32:33] offset:128
+    global_load_dword   v12, v2, s[32:33] offset:256
+    global_load_dword   v13, v2, s[32:33] offset:384
+.Lmg1_q_nopf:
+
+    s_setprio       1
     .irp r, 16,17,18,19,20,21,22,23
         AUX_WAVE32_SUM v\r, v24
     .endr
@@ -4811,22 +5206,28 @@ message_gate_r64_1wg_m:
 
     AUX_TANH_F32    v24, v24, v25, v26
     v_mov_b32_dpp   v25, v24 row_xmask:4 row_mask:0xf bank_mask:0xf
+    s_setprio       0
 
+    ; Drain v34, v35 while keeping next_q's 8 weight loads in flight (vmcnt(8))!
+    s_cmp_lt_u32    s27, s24
+    s_cbranch_scc0  .Lmg1_q_w0
+    s_waitcnt       vmcnt(8)
+    s_branch        .Lmg1_q_st
+.Lmg1_q_w0:
+    s_waitcnt       vmcnt(0)
+.Lmg1_q_st:
     v_cmp_gt_u32    vcc_lo, 4, v1
     s_and_saveexec_b32 s19, vcc_lo
-    s_lshl_b32      s28, s26, 4                 ; q * 16 B (d_base * 4 B)
-    v_lshlrev_b32   v3, 2, v1
-    v_add_nc_u32    v3, s28, v3
-    global_load_dword v6, v3, s[0:1]
-    global_load_dword v7, v3, s[2:3]
-    s_waitcnt       vmcnt(0)
     v_sub_f32       v24, 1.0, v24
-    v_mul_f32       v24, v24, v6
-    v_fma_f32       v24, v25, v7, v24
+    v_mul_f32       v24, v24, v34
+    v_fma_f32       v24, v25, v35, v24
     global_store_dword v3, v24, s[10:11]
     s_or_b32        exec_lo, exec_lo, s19
 
-    s_add_u32       s26, s26, 8
+    s_cmp_lt_u32    s27, s24
+    s_cbranch_scc0  .Lmg1_exit
+    s_mov_b32       s26, s27
+    s_waitcnt       vmcnt(0)
     s_branch        .Lmg1_q_loop
 
 .Lmg1_exit:
@@ -6321,8 +6722,16 @@ sconv4_static_res_m:
     global_load_dword v10, v2, s[4:5]
     global_load_dword v13, v3, s[0:1]           ; prefetch x[0, c]
     global_load_dword v15, v3, s[6:7]           ; prefetch res_io[0, c]
+    s_cmp_gt_u32    s9, 1
+    s_cbranch_scc0  .Lsc4r_p0_wait0
+    v_add_nc_u32    v20, s13, v3
+    global_load_dword v16, v20, s[0:1]          ; stage-1 prefetch x[1, c]
+    global_load_dword v17, v20, s[6:7]          ; stage-1 prefetch res_io[1, c]
+    s_waitcnt       vmcnt(2)
+    s_branch        .Lsc4r_p0_ready
+.Lsc4r_p0_wait0:
     s_waitcnt       vmcnt(0)
-
+.Lsc4r_p0_ready:
     v_and_b32       v7, 0xFFFF0000, v5
     v_lshlrev_b32   v6, 16, v5
     v_and_b32       v5, 0xFFFF0000, v4
@@ -6331,27 +6740,56 @@ sconv4_static_res_m:
     s_mov_b32       s14, 0x3EE4F92E             ; 1 / sqrt(5)
     s_mov_b32       s15, 0                      ; m = 0..M-1
     v_mov_b32       v12, v3
-    s_branch        .Lsc4r_comp
 
 .Lsc4r_loop:
-    global_load_dword v13, v12, s[0:1]
-    global_load_dword v15, v12, s[6:7]
-    s_waitcnt       vmcnt(0)
-.Lsc4r_comp:
+    s_setprio       1
     v_mul_f32       v14, v4, v8
     v_fma_f32       v14, v5, v9,  v14
     v_fma_f32       v14, v6, v10, v14
     v_fma_f32       v14, v7, v13, v14
     v_add_f32       v14, v14, v13
     v_fma_f32       v14, s14, v14, v15          ; res_io + (conv + x) / sqrt(5)
-    global_store_dword v12, v14, s[6:7]
     v_mov_b32       v8,  v9
     v_mov_b32       v9,  v10
     v_mov_b32       v10, v13
+    s_setprio       0
+    global_store_dword v12, v14, s[6:7]
     v_add_nc_u32    v12, s13, v12
     s_add_u32       s15, s15, 1
     s_cmp_lt_u32    s15, s9
-    s_cbranch_scc1  .Lsc4r_loop
+    s_cbranch_scc0  .Lsc4r_done
+
+    s_add_u32       s16, s15, 1
+    s_cmp_lt_u32    s16, s9
+    s_cbranch_scc0  .Lsc4r_last
+    v_add_nc_u32    v20, s13, v12
+    s_bitcmp1_b32   s15, 0                      ; s15 odd -> A (v16,v17) ready, prefetch B (v18,v19)
+    s_cbranch_scc0  .Lsc4r_even_pf
+    global_load_dword v18, v20, s[0:1]
+    global_load_dword v19, v20, s[6:7]
+    s_waitcnt       vmcnt(2)
+    v_mov_b32       v13, v16
+    v_mov_b32       v15, v17
+    s_branch        .Lsc4r_loop
+.Lsc4r_even_pf:
+    global_load_dword v16, v20, s[0:1]
+    global_load_dword v17, v20, s[6:7]
+    s_waitcnt       vmcnt(2)
+    v_mov_b32       v13, v18
+    v_mov_b32       v15, v19
+    s_branch        .Lsc4r_loop
+.Lsc4r_last:
+    s_waitcnt       vmcnt(0)
+    s_bitcmp1_b32   s15, 0
+    s_cbranch_scc0  .Lsc4r_last_even
+    v_mov_b32       v13, v16
+    v_mov_b32       v15, v17
+    s_branch        .Lsc4r_loop
+.Lsc4r_last_even:
+    v_mov_b32       v13, v18
+    v_mov_b32       v15, v19
+    s_branch        .Lsc4r_loop
+.Lsc4r_done:
 
     global_store_dword v3, v8, s[4:5]
     v_add_nc_u32    v2, s13, v3

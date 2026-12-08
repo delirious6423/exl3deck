@@ -1,3 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <unistd.h>
 /*
  * test_e2e_runtime.c — End-to-end C11 integration test (no GPU required)
  *
@@ -85,6 +88,38 @@ void pm4_cs_partial_flush_vmem(pm4_ib_t *ib) {
     } else {
         ib->overflow = true;
     }
+}
+
+void pm4_cs_partial_flush_gl2_wb(pm4_ib_t *ib) {
+    if (ib->count + 2u <= ib->capacity) {
+        ib->dwords[ib->count++] = 0xF1050001u;
+        ib->dwords[ib->count++] = 0x00008380u;
+    } else {
+        ib->overflow = true;
+    }
+}
+
+size_t pm4_emit_cond_exec_begin(pm4_ib_t *ib, uint64_t cond_gpu_va) {
+    if (ib->count + 5u <= ib->capacity) {
+        ib->dwords[ib->count++] = PM4_TYPE3_HEADER(PKT3_COND_EXEC, 3);
+        ib->dwords[ib->count++] = (uint32_t)(cond_gpu_va & 0xFFFFFFFFu);
+        ib->dwords[ib->count++] = (uint32_t)(cond_gpu_va >> 32);
+        ib->dwords[ib->count++] = 0u;
+        size_t off = ib->count;
+        ib->dwords[ib->count++] = 0u;
+        ib->state_init = false;
+        return off;
+    }
+    ib->overflow = true;
+    return ib->count;
+}
+
+void pm4_emit_cond_exec_end(pm4_ib_t *ib, size_t count_dw_offset) {
+    if (!ib || ib->overflow) return;
+    if (count_dw_offset < ib->count) {
+        ib->dwords[count_dw_offset] = (uint32_t)(ib->count - (count_dw_offset + 1u));
+    }
+    ib->state_init = false;
 }
 void pm4_ib_attach_active_profiler(pm4_ib_t *ib) {
     (void)ib;
@@ -654,6 +689,294 @@ int main(int argc, char **argv) {
         ik2_prefix_cache_shutdown_pool();
         free(sc_gold); free(sc_buf); free(kv_buf);
         printf("[e2e] Wave-2 M=64 SAM Trie + 8-Bank QKVG IB + Differential Session Restore + Batch BPE PASS\n");
+    }
+
+    /* 11. Wave-3 "Kilofold" Adversarial & Bit-Exactness Suite (All 5 Pillars) */
+    {
+        /* 11a: Pillar 2 — Retained-Tree-IB with moe_cond_exec=true emits PKT3_COND_EXEC (0x44) & patches bit-identically */
+        ik2_kernels_t tk3;
+        memset(&tk3, 0, sizeof(tk3));
+        gfx_kernel_t *all_tk3 = (gfx_kernel_t *)&tk3;
+        for (size_t ki = 0; ki < sizeof(tk3) / sizeof(gfx_kernel_t); ++ki) {
+            all_tk3[ki].code_bo.bo_handle = (void *)(uintptr_t)(0x300u + ki);
+        }
+        uint8_t *ex_a = (uint8_t *)calloc(2u, IK2_NUM_VIRT_LAYERS * 64u);
+        uint8_t *qk_a = (uint8_t *)calloc(9u, IK2_NUM_VIRT_LAYERS * 128u);
+        uint8_t *ex_b = (uint8_t *)calloc(2u, IK2_NUM_VIRT_LAYERS * 64u);
+        uint8_t *qk_b = (uint8_t *)calloc(9u, IK2_NUM_VIRT_LAYERS * 128u);
+        ik2_runtime_t rt3 = rt;
+        rt3.vocab_size = 201088u;
+        rt3.max_seq = 4096u;
+        rt3.greedy_argmax_only = true;
+        rt3.moe_cond_exec = true;
+        rt3.moe_group_meta_va = 0x55000000ull;
+        rt3.logits_stats_va = 0x50000000ull;
+        rt3.attn_rel_extra_va = 0x60000000ull;
+        rt3.qkvg_desc_va = 0x61000000ull;
+        rt3.attn_partial_out_va = 0x62000000ull;
+        rt3.attn_partial_ml_va  = 0x63000000ull;
+        rt3.x_rot_va = 0x64000000ull;
+        rt3.tree_extra_bank_off = IK2_NUM_VIRT_LAYERS * 64u;
+        rt3.tree_qkvg_bank_off  = IK2_NUM_VIRT_LAYERS * 128u;
+        rt3.tree_qkvg_bank_cap  = 8u;
+        rt3.tree_splitk_max_m   = 64u;
+        for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+            rt3.phys_layers[pl].is_full_attn = ((pl % 6u) == 5u);
+            rt3.phys_layers[pl].wr_fp8_va = 0x70000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].rel_logits_proj_va = 0x71000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].wq_fp8_va = 0x72000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].wk_fp8_va = 0x73000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].wv_fp8_va = 0x74000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].gate_attn_fp8_va = 0x75000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].k_sconv_w_va = 0x76000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].v_sconv_w_va = 0x77000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].gate_trellis_ptrs_va = 0x78000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].up_trellis_ptrs_va   = 0x79000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].down_trellis_ptrs_va = 0x7A000000ull + pl * 0x1000ull;
+            rt3.phys_layers[pl].k_bits_gate_up = 3u;
+            rt3.phys_layers[pl].k_bits_down    = 3u;
+        }
+        for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            rt3.virt_state[vl].kv_cap = ((vl % 6u) == 5u) ? 4096u : 1024u;
+        }
+        uint32_t *ib_a = (uint32_t *)calloc(262144u, sizeof(uint32_t));
+        uint32_t *ib_b = (uint32_t *)calloc(262144u, sizeof(uint32_t));
+        uint32_t t16_0[16], t16_1[16];
+        for (uint32_t i = 0; i < 16u; ++i) { t16_0[i] = 10u + i; t16_1[i] = 90u + i; }
+        rt3.attn_rel_extra_cpu = ex_a; rt3.qkvg_desc_cpu = qk_a;
+        ik2_retained_tree_ib_t rta, rtb;
+        assert(ik2_build_retained_tree_ib(&rta, ib_a, 262144u, &tk3, &rt3, t16_0, 16u, 128u,
+                                          48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
+        uint32_t cond_pkts = 0u;
+        for (size_t di = 0; di < rta.ib.count; ++di) {
+            if (ib_a[di] == PM4_TYPE3_HEADER(PKT3_COND_EXEC, 3)) cond_pkts++;
+        }
+        assert(cond_pkts >= 2u * IK2_NUM_VIRT_LAYERS);
+        ik2_patch_retained_tree_ib(&rta, &rt3, t16_1, 320u, NULL);
+        rt3.attn_rel_extra_cpu = ex_b; rt3.qkvg_desc_cpu = qk_b;
+        assert(ik2_build_retained_tree_ib(&rtb, ib_b, 262144u, &tk3, &rt3, t16_1, 16u, 320u,
+                                          48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
+        assert(rta.ib.count == rtb.ib.count && memcmp(ib_a, ib_b, rta.ib.count * sizeof(uint32_t)) == 0);
+        free(ib_a); free(ib_b); free(ex_a); free(qk_a); free(ex_b); free(qk_b);
+
+        /* 11b: Pillar 3 — IK2BPE02 zero-copy mmap sidecar roundtrip + 1-bit tamper rejection + O(V) radix sampler */
+        {
+            const char *sc_path = "test_tok_wave3.ik2bpe";
+            unlink(sc_path);
+            assert(bpe_save_compiled(&tok, sc_path, 12345ull, 100, 200, 0xABCDEF01ull) == 0);
+            bpe_tokenizer_t tok_mm;
+            assert(bpe_load_compiled(&tok_mm, sc_path, 12345ull, 100, 200, 0xABCDEF01ull) == 0);
+            assert(tok_mm.mmap_base != NULL);
+            uint32_t ids_a[32], ids_b[32];
+            int na = bpe_encode(&tok, "hello world hello world", ids_a, 32);
+            int nb2 = bpe_encode(&tok_mm, "hello world hello world", ids_b, 32);
+            assert(na == nb2 && na > 0 && memcmp(ids_a, ids_b, (size_t)na * sizeof(uint32_t)) == 0);
+            bpe_free(&tok_mm);
+            /* Stale source fingerprint must return -ESTALE */
+            assert(bpe_load_compiled(&tok_mm, sc_path, 12346ull, 100, 200, 0xABCDEF01ull) != 0);
+            /* 1-bit payload corruption must fail pre-commit MAC and self-unlink */
+            FILE *sf = fopen(sc_path, "r+b");
+            assert(sf != NULL);
+            fseek(sf, -16, SEEK_END);
+            uint8_t byte_flip = 0;
+            assert(fread(&byte_flip, 1, 1, sf) == 1);
+            byte_flip ^= 0x01u;
+            fseek(sf, -16, SEEK_END);
+            assert(fwrite(&byte_flip, 1, 1, sf) == 1);
+            fclose(sf);
+            assert(bpe_load_compiled(&tok_mm, sc_path, 12345ull, 100, 200, 0xABCDEF01ull) == -EBADMSG);
+            unlink(sc_path);
+
+            /* O(V) 3-pass IEEE-754 radix sampler stress: flat + exact ties + NaN safety */
+            const uint32_t V_test = 4096u;
+            float *flat_l = (float *)malloc(V_test * sizeof(float));
+            for (uint32_t i = 0; i < V_test; ++i) flat_l[i] = (float)(i & 15u) * 0.05f;
+            uint64_t rstate = 987654321ull;
+            for (int it = 0; it < 32; ++it) {
+                uint32_t pick = ik2_sample_token(flat_l, V_test, 5.0f, 0.995f, &rstate);
+                assert(pick < V_test);
+            }
+            flat_l[5] = (float)NAN;
+            flat_l[77] = 12.5f;
+            assert(ik2_sample_token(flat_l, V_test, 0.0f, 1.0f, &rstate) == 77u);
+            flat_l[0] = (float)NAN;
+            assert(ik2_sample_token(flat_l, V_test, 0.0f, 1.0f, &rstate) == 0u);
+            free(flat_l);
+        }
+
+        /* 11c: Pillar 4 — IK2SAM01 binary SAM snapshot + MAC tamper self-healing + Leaf-Anchored SAM+DFlash2 relay */
+        {
+            const char *sam_snap = "test_sam_wave3.ik2sam";
+            unlink(sam_snap);
+            ik2_ngram_index_t s1, s2;
+            assert(ik2_ngram_init(&s1) == 0 && ik2_ngram_init(&s2) == 0);
+            uint32_t repo_span[64];
+            for (uint32_t i = 0; i < 64u; ++i) repo_span[i] = 7000u + i;
+            ik2_ngram_seed_tokens(&s1, repo_span, 64u);
+            assert(ik2_ngram_save_snapshot(&s1, sam_snap, 0xCAFEBABE12345678ull) == 0);
+            assert(ik2_ngram_load_snapshot(&s2, sam_snap, 0xCAFEBABE12345678ull) == 0);
+            assert(s2.len == s1.len && s2.sam_sz == s1.sam_sz && s2.edge_sz == s1.edge_sz);
+
+            /* Novel bridge cur_tok=99999 -> DFlash2 drafts [99998, 7010, 7011, 7012, 7013, 88888(low conf)] */
+            uint32_t dtoks[14] = { 99998u, 7010u, 7011u, 7012u, 7013u, 88888u, 88889u };
+            float    dprobs[14] = { 0.92f, 0.91f, 0.90f, 0.90f, 0.89f, 0.45f, 0.40f };
+            ik2_sam_relay_info_t rinfo;
+            uint32_t out_k = ik2_ngram_relay_linear_chain(&s2, 99999u, dtoks, dprobs, 7u, 13u, true, &rinfo);
+            assert(rinfo.repaired_slots == 2u && out_k == 13u);
+            for (uint32_t k = 1u; k < out_k; ++k) {
+                assert(dtoks[k] == 7010u + (k - 1u));
+            }
+            /* Stale fingerprint returns -ENOENT without deleting valid snapshot */
+            assert(ik2_ngram_load_snapshot(&s2, sam_snap, 0xDEADBEEFull) == -ENOENT);
+            /* 1-bit tamper in snapshot payload must return -EBADMSG and unlink */
+            FILE *sf = fopen(sam_snap, "r+b");
+            assert(sf != NULL);
+            fseek(sf, 200, SEEK_SET);
+            uint8_t b = 0;
+            assert(fread(&b, 1, 1, sf) == 1);
+            b ^= 0x80u;
+            fseek(sf, 200, SEEK_SET);
+            assert(fwrite(&b, 1, 1, sf) == 1);
+            fclose(sf);
+            assert(ik2_ngram_load_snapshot(&s2, sam_snap, 0xCAFEBABE12345678ull) == -EBADMSG);
+            unlink(sam_snap);
+            ik2_ngram_free(&s1);
+            ik2_ngram_free(&s2);
+        }
+
+        /* 11d: Pillar 5 — IK2PFX03 incremental delta save/restore (bit-exact across all 48 vlayers + pre-commit tamper guard) + IK2MEMO1 */
+        {
+            const char *pdir = "test_pfx_v3_tmp";
+            uint32_t ptoks[320];
+            for (uint32_t i = 0; i < 320u; ++i) ptoks[i] = 100u + i * 7u;
+            const uint32_t f_cap = 512u, s_cap = 128u;
+            size_t sconv_sz = (6u * IK2_HIDDEN_DIM + 6u * 1024u) * sizeof(float);
+            size_t df_bytes = 10ull * 136ull * 2048ull;
+            uint8_t *sc_live = (uint8_t *)calloc(IK2_NUM_VIRT_LAYERS, sconv_sz);
+            uint8_t *sc_exp  = (uint8_t *)malloc(IK2_NUM_VIRT_LAYERS * sconv_sz);
+            uint8_t *df_live = (uint8_t *)calloc(1u, df_bytes);
+            uint8_t *df_exp  = (uint8_t *)malloc(df_bytes);
+
+            ik2_prefix_binding_t b3;
+            memset(&b3, 0, sizeof(b3));
+            b3.model_fingerprint = 0x777788889999AAAAull;
+            b3.loop_passes = 3u;
+            b3.dflash_kv = df_live;
+            b3.dflash_kv_bytes = df_bytes;
+            b3.dflash_kv_cap = 128u;
+            b3.dflash_kv_planes = 10u;
+            b3.dflash_kv_stride_slots = 136u;
+            b3.dflash_tok_bytes = 2048u;
+            b3.dflash_ctx_len = 128u;
+
+            uint8_t *kv_live[IK2_NUM_VIRT_LAYERS], *kv_exp[IK2_NUM_VIRT_LAYERS];
+            size_t   kv_bytes[IK2_NUM_VIRT_LAYERS];
+            for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+                bool is_f = ((vl % 6u) == 5u);
+                uint32_t cap = is_f ? f_cap : s_cap;
+                size_t ke = 8ull * cap * 128ull, se = 8ull * cap * 8ull;
+                kv_bytes[vl] = 2u * ke + se;
+                kv_live[vl] = (uint8_t *)calloc(1u, kv_bytes[vl]);
+                kv_exp[vl]  = (uint8_t *)malloc(kv_bytes[vl]);
+                for (size_t j = 0; j < kv_bytes[vl]; ++j) kv_live[vl][j] = (uint8_t)((vl * 17u + j * 31u) & 0xFFu);
+                uint8_t *sb = sc_live + (size_t)vl * sconv_sz;
+                b3.vl[vl].is_full_attn = is_f;
+                b3.vl[vl].kv_cap = cap;
+                b3.vl[vl].k_cache = kv_live[vl];
+                b3.vl[vl].v_cache = kv_live[vl] + ke;
+                b3.vl[vl].kv_scale = kv_live[vl] + 2u * ke;
+                b3.vl[vl].attn_sconv = sb;
+                b3.vl[vl].mlp_sconv  = sb + 3u * IK2_HIDDEN_DIM * sizeof(float);
+                b3.vl[vl].k_sconv    = sb + 6u * IK2_HIDDEN_DIM * sizeof(float);
+                b3.vl[vl].v_sconv    = sb + (6u * IK2_HIDDEN_DIM + 3u * 1024u) * sizeof(float);
+            }
+            for (size_t j = 0; j < IK2_NUM_VIRT_LAYERS * sconv_sz; ++j) sc_live[j] = (uint8_t)(j * 13u + 3u);
+            for (size_t j = 0; j < df_bytes; ++j) df_live[j] = (uint8_t)(j * 7u + 11u);
+
+            ik2_prefix_session_t ps;
+            ik2_prefix_session_init(&ps);
+            /* Save IK2PFX02 base at 256 tokens */
+            assert(ik2_prefix_cache_save_session(&ps, pdir, ptoks, 256u, &b3) == 0);
+
+            /* Advance 256 -> 320 (+64 tokens): mutate sconv4, wrapped SWA [0..64), wrapped DFlash2 [0..64), and Full-Attn [256..320) */
+            for (size_t j = 0; j < IK2_NUM_VIRT_LAYERS * sconv_sz; ++j) sc_live[j] ^= 0x55u;
+            for (uint32_t p = 0; p < 10u; ++p) {
+                memset(df_live + (size_t)p * 136u * 2048u, (int)(0xA0u + p), 64u * 2048u);
+            }
+            for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+                bool is_f = b3.vl[vl].is_full_attn;
+                uint32_t cap = b3.vl[vl].kv_cap;
+                uint32_t slo = is_f ? 256u : 0u;
+                for (uint32_t h = 0; h < 8u; ++h) {
+                    memset((uint8_t *)b3.vl[vl].k_cache + ((size_t)h * cap + slo) * 128u, 0xC3, 64u * 128u);
+                    memset((uint8_t *)b3.vl[vl].v_cache + ((size_t)h * cap + slo) * 128u, 0xD4, 64u * 128u);
+                    memset((uint8_t *)b3.vl[vl].kv_scale + ((size_t)h * cap + slo) * 8u,  0x3F, 64u * 8u);
+                }
+                memcpy(kv_exp[vl], kv_live[vl], kv_bytes[vl]);
+            }
+            memcpy(sc_exp, sc_live, IK2_NUM_VIRT_LAYERS * sconv_sz);
+            memcpy(df_exp, df_live, df_bytes);
+
+            /* Save +64-token IK2PFX03 incremental delta at 320 tokens */
+            assert(ik2_prefix_cache_save_session(&ps, pdir, ptoks, 320u, &b3) == 0);
+
+            /* Rewind 320 -> 256 via selective sparse-VMA bucket pread, then forward-apply 256 -> 320 (DELTA_FWD)! */
+            ik2_pfx_restore_stats_t rst;
+            uint32_t r_n = 0u;
+            assert(ik2_prefix_cache_restore_session(&ps, pdir, ptoks, 256u, &b3, &r_n, &rst) == 0);
+            assert(r_n == 256u && rst.mode == IK2_PFX_MODE_DELTA_TAIL);
+            assert(ik2_prefix_cache_restore_session(&ps, pdir, ptoks, 320u, &b3, &r_n, &rst) == 0);
+            assert(r_n == 320u && rst.mode == IK2_PFX_MODE_DELTA_FWD);
+            assert(memcmp(sc_live, sc_exp, IK2_NUM_VIRT_LAYERS * sconv_sz) == 0);
+            assert(memcmp(df_live, df_exp, df_bytes) == 0);
+
+            /* Wipe all buffers to 0x00 and test COLD restore of 320 (base IK2PFX02 + IK2PFX03 delta chain)! */
+            ik2_prefix_session_free(&ps);
+            ik2_prefix_session_init(&ps);
+            memset(sc_live, 0, IK2_NUM_VIRT_LAYERS * sconv_sz);
+            memset(df_live, 0, df_bytes);
+            for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) memset(kv_live[vl], 0, kv_bytes[vl]);
+
+            assert(ik2_prefix_cache_restore_session(&ps, pdir, ptoks, 320u, &b3, &r_n, &rst) == 0);
+            assert(r_n == 320u && rst.mode == IK2_PFX_MODE_COLD_MMAP);
+            assert(memcmp(sc_live, sc_exp, IK2_NUM_VIRT_LAYERS * sconv_sz) == 0);
+            assert(memcmp(df_live, df_exp, df_bytes) == 0);
+            for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+                if (b3.vl[vl].is_full_attn) {
+                    size_t ke = 8ull * f_cap * 128ull;
+                    for (uint32_t h = 0; h < 8u; ++h) {
+                        assert(memcmp(kv_live[vl] + (size_t)h * f_cap * 128u,
+                                      kv_exp[vl]  + (size_t)h * f_cap * 128u, 320u * 128u) == 0);
+                        assert(memcmp(kv_live[vl] + ke + (size_t)h * f_cap * 128u,
+                                      kv_exp[vl]  + ke + (size_t)h * f_cap * 128u, 320u * 128u) == 0);
+                    }
+                } else {
+                    assert(memcmp(kv_live[vl], kv_exp[vl], kv_bytes[vl]) == 0);
+                }
+            }
+
+            /* IK2MEMO1 MAC-certified deterministic continuation save, lookup, & tamper rejection */
+            uint64_t mfp = ik2_prefix_memo_fingerprint(b3.model_fingerprint, 3u, 3u, false);
+            uint32_t gtoks[64], got_g[64];
+            for (uint32_t i = 0; i < 64u; ++i) gtoks[i] = 9000u + i;
+            assert(ik2_prefix_memo_save(pdir, mfp, ptoks, 128u, gtoks, 64u, true) == 0);
+            uint32_t got_n = 0u;
+            bool got_eos = false;
+            assert(ik2_prefix_memo_lookup(pdir, mfp, ptoks, 128u, got_g, 64u, &got_n, &got_eos) == 0);
+            assert(got_n == 64u && got_eos && memcmp(gtoks, got_g, sizeof(gtoks)) == 0);
+            /* Different loop_passes fingerprint must miss (-ENOENT) */
+            uint64_t mfp2 = ik2_prefix_memo_fingerprint(b3.model_fingerprint, 3u, 2u, false);
+            assert(ik2_prefix_memo_lookup(pdir, mfp2, ptoks, 128u, got_g, 64u, &got_n, &got_eos) == -ENOENT);
+
+            ik2_prefix_session_free(&ps);
+            ik2_prefix_cache_shutdown_pool();
+            for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+                free(kv_live[vl]);
+                free(kv_exp[vl]);
+            }
+            free(sc_live); free(sc_exp); free(df_live); free(df_exp);
+        }
+        printf("[e2e] Wave-3 Kilofold Suite (COND_EXEC Retained-IB + IK2BPE02 + O(V) Radix + IK2SAM01/Relay + IK2PFX03 + IK2MEMO1) PASS\n");
     }
 
     ik2_checkpoint_free(&ckpt);

@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 static double wall_ms(void) {
@@ -238,12 +239,12 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_splitk",  32, 56, 16, 1024, &k->k_flash_attn_swa_gqa_rel_splitk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_rel_merge_splitk",    24, 32, 11,    0, &k->k_flash_attn_rel_merge_splitk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "df2_conv2_m",                    24, 32, 11,    0, &k->k_df2_conv2_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "message_gate_r64_down_m",        24, 32, 10,    0, &k->k_message_gate_r64_down_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "message_gate_r64_down_m",        32, 32, 10,    0, &k->k_message_gate_r64_down_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "message_gate_r64_up_m",          32, 32, 14,    0, &k->k_message_gate_r64_up_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "attn_res_mix_scores_m",          24, 32, 12,    0, &k->k_attn_res_mix_scores_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "attn_res_mix_apply_m",           32, 32, 12,  256, &k->k_attn_res_mix_apply_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "attn_res_mix_1wg_m",             32, 48, 12, 1024, &k->k_attn_res_mix_1wg_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "message_gate_r64_1wg_m",         32, 48, 14,  512, &k->k_message_gate_r64_1wg_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "message_gate_r64_1wg_m",         40, 48, 14,  512, &k->k_message_gate_r64_1wg_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q",      40, 64, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_splitk", 40, 72, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_splitk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_tree", 40, 80, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_tree) != 0) return -1;
@@ -260,7 +261,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_m",         32, 48,  7, 1024, &k->k_block_fp8_qkvg_fused_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_4row_m",    56, 56,  7, 1024, &k->k_block_fp8_qkvg_fused_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_h128_svh_swiglu_suh_m",     32, 40, 16,    0, &k->k_exl3_h128_svh_swiglu_suh_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "rmsnorm_bf16w_h128_f32_m",       28, 32, 12,  128, &k->k_rmsnorm_bf16w_h128_f32_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "rmsnorm_bf16w_h128_f32_m",       36, 40, 12,  128, &k->k_rmsnorm_bf16w_h128_f32_m) != 0) return -1;
 
     /* Mark every kernel that reads hardware tgid_y so RSRC2.TGID_Y_EN is ALWAYS active even when grid_y == 1 */
     k->k_flash_attn_swa_gqa_rel_splitk.needs_tgid_y = true;
@@ -2008,6 +2009,48 @@ static void extend_spec_tree_chain2(ik2_spec_tree_t *tree, uint32_t leaf_idx,
  * Graft multi-branch n-gram continuations onto an existing DFlash2 tree (sharing any
  * matching prefix nodes already present in the tree). Returns number of new nodes added.
  */
+static uint32_t graft_ngram_branches_at_node(ik2_spec_tree_t *tree,
+                                             uint32_t anchor_node,
+                                             const ik2_ngram_branch_t *branches,
+                                             uint32_t n_branches,
+                                             uint32_t max_total_depth,
+                                             uint32_t target_m) {
+    if (!tree || !branches || n_branches == 0u || anchor_node >= tree->n_nodes || target_m > 64u) return 0u;
+    uint32_t added = 0u;
+    for (uint32_t b = 0u; b < n_branches && tree->n_nodes < target_m; ++b) {
+        if (branches[b].match_len < 4u || branches[b].len == 0u) continue;
+        uint32_t cur_p = anchor_node;
+        uint32_t b_cap = (branches[b].match_len >= 8u) ? branches[b].len
+                                                       : ((branches[b].len < 8u) ? branches[b].len : 8u);
+        for (uint32_t k = 0u; k < b_cap && tree->n_nodes < target_m; ++k) {
+            if ((uint32_t)tree->depth[cur_p] + 1u > max_total_depth) break;
+            uint32_t tok = branches[b].tokens[k];
+            int existing = -1;
+            for (uint32_t c = cur_p + 1u; c < tree->n_nodes; ++c) {
+                if (tree->parent[c] == (int8_t)cur_p && tree->node_tok[c] == tok) {
+                    existing = (int)c;
+                    break;
+                }
+            }
+            if (existing >= 0) {
+                cur_p = (uint32_t)existing;
+                continue;
+            }
+            uint32_t idx = tree->n_nodes++;
+            tree->node_tok[idx]   = tok;
+            tree->parent[idx]     = (int8_t)cur_p;
+            tree->depth[idx]      = tree->depth[cur_p] + 1u;
+            tree->mask[idx]       = tree->mask[cur_p] | (1ull << idx);
+            tree->child_q[idx]    = 0.5f;
+            tree->node_score[idx] = tree->node_score[cur_p] - 0.5f;
+            cur_p = idx;
+            added++;
+        }
+    }
+    if (added > 0u) tree->is_linear = false;
+    return added;
+}
+
 static uint32_t graft_ngram_branches_onto_tree(ik2_spec_tree_t *tree,
                                                const ik2_ngram_branch_t *branches,
                                                uint32_t n_branches,
@@ -2579,6 +2622,7 @@ static void print_usage(const char *prog) {
     printf("  --ngram-m <2..64>          Hybrid grafted Suffix Automaton draft length (default: 32)\n");
     printf("  --ngram-seed <file>        Pre-seed Suffix Automaton co-drafter from file/corpus\n");
     printf("  --prefix-cache <dir>       Persistent Block-Merkle 48-vlayer prefix state cache\n");
+    printf("  --memo-cache <0|1>         MAC-verified deterministic greedy continuation cache (default: auto with --prefix-cache)\n");
     printf("  --d2-draft <0|1>           Enable lossless D2 2.5-bpw drafter LM head (default: auto ON with spec)\n");
     printf("  --draft-shortlist <0|1>    Use 32K shortlist in drafter head (default: 1)\n");
     printf("  --spec-eps <float>         Relaxed acceptance threshold, 0.0 = exact (default: 0.0)\n\n");
@@ -2621,6 +2665,7 @@ int main(int argc, char **argv) {
     const char *prompt_file = NULL;
     const char *ngram_seed_file = NULL;
     const char *prefix_cache_dir = NULL;
+    int memo_cache_opt = -1;
     char *prompt_file_buf = NULL;
     uint32_t max_tokens = 8u;
     uint32_t max_layers = IK2_NUM_VIRT_LAYERS;
@@ -2675,6 +2720,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ngram-m") == 0 && i + 1 < argc) { ngram_m = (uint32_t)strtoul(argv[++i], NULL, 10); if (ngram_m < 2u) ngram_m = 2u; if (ngram_m > 64u) ngram_m = 64u; }
         else if (strcmp(argv[i], "--ngram-seed") == 0 && i + 1 < argc) { ngram_seed_file = argv[++i]; }
         else if (strcmp(argv[i], "--prefix-cache") == 0 && i + 1 < argc) { prefix_cache_dir = argv[++i]; }
+        else if (strcmp(argv[i], "--memo-cache") == 0 && i + 1 < argc) { memo_cache_opt = atoi(argv[++i]) ? 1 : 0; }
         else if (strcmp(argv[i], "--debug-df2") == 0) debug_df2 = true;
         else if (strcmp(argv[i], "--ctx-len") == 0 && i + 1 < argc) ctx_len_override = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--spec-m") == 0 && i + 1 < argc) { unsigned long sm = strtoul(argv[++i], NULL, 10); spec_m = (sm < 1ul) ? 1u : ((sm > (unsigned long)IK2_SPEC_MAX_M) ? IK2_SPEC_MAX_M : (uint32_t)sm); }
@@ -3022,6 +3068,7 @@ int main(int argc, char **argv) {
     ik2_prefix_session_t pfx_session;
     ik2_prefix_session_init(&pfx_session);
     int32_t *vocab_to_shortlist = NULL;
+    uint32_t *memo_gen_buf = NULL;
     if (bench_spec_32k || cfg.use_dflash2) {
         if (ik2_dflash2_load(&df_ckpt, &dev, cfg.model_dir) == 0) {
             printf("[inkling2] Loaded DFlash2 r4 NVFP4 drafter (5 layers, %.1f MiB slab BO)\n",
@@ -3121,8 +3168,8 @@ int main(int argc, char **argv) {
     }
     size_t off_ctrl_tmp    = scratch_off; scratch_off += align256(M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_aux_scratch = scratch_off; scratch_off += align256(M_alloc * 1024u);
-    size_t gmeta_bytes     = ((size_t)M_alloc * IK2_TOP_K * 64u > (16384u + 256u * 512u))
-                                 ? ((size_t)M_alloc * IK2_TOP_K * 64u) : (16384u + 256u * 512u);
+    size_t gmeta_bytes     = (((size_t)M_alloc * IK2_TOP_K * 64u > (16384u + 256u * 512u))
+                                 ? ((size_t)M_alloc * IK2_TOP_K * 64u) : (16384u + 256u * 512u)) + 256u;
     size_t off_moe_gmeta   = scratch_off; scratch_off += align256(gmeta_bytes);
     size_t off_rtr_cnt     = scratch_off; scratch_off += 256u;
     size_t off_sconv_all   = scratch_off;
@@ -3356,6 +3403,7 @@ int main(int argc, char **argv) {
     rt.ctrl_tmp_va         = sb + off_ctrl_tmp;
     rt.aux_scratch_va      = sb + off_aux_scratch;
     rt.moe_group_meta_va   = sb + off_moe_gmeta;
+    rt.moe_cond_exec       = (getenv("IK2_MOE_COND_EXEC") == NULL || atoi(getenv("IK2_MOE_COND_EXEC")) != 0);
     rt.router_counter_va   = sb + off_rtr_cnt;
     rt.logits_out_va       = sb + off_logits_out;
     rt.logits_stats_va     = sb + off_logits_stats;
@@ -4071,20 +4119,93 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
     if (use_ngram_index && ngram_seed_file && has_tok) {
-        char *seed_buf = read_entire_file(ngram_seed_file);
-        if (seed_buf) {
-            (void)ik2_ngram_normalize_crlf(seed_buf, strlen(seed_buf));
-            const uint32_t max_seed_toks = IK2_NGRAM_MAX_HIST - 4096u;
-            uint32_t *seed_toks = (uint32_t *)malloc((size_t)max_seed_toks * sizeof(uint32_t));
-            if (seed_toks) {
-                int n_seed = bpe_encode(&tok, seed_buf, seed_toks, max_seed_toks);
-                if (n_seed > 0) {
-                    ik2_ngram_seed_tokens(&ngram, seed_toks, (uint32_t)n_seed);
-                    printf("[inkling2] Seeded Suffix Automaton with %d tokens from %s\n", n_seed, ngram_seed_file);
-                }
-                free(seed_toks);
+        double t_sam0 = wall_ms();
+        uint64_t vocab_fp = ((uint64_t)tok.vocab_size << 32) ^ (uint64_t)tok.num_merges ^
+                            ((uint64_t)tok.eos_id << 1) ^ (tok.byte_level ? 1ULL : 0ULL);
+        uint64_t seed_fp = 0ULL;
+        bool sam_loaded = false;
+        char sam_snap_path[1024];
+        sam_snap_path[0] = '\0';
+        if (ik2_ngram_file_fingerprint(ngram_seed_file, vocab_fp, &seed_fp) == 0) {
+            if (prefix_cache_dir && prefix_cache_dir[0]) {
+                snprintf(sam_snap_path, sizeof(sam_snap_path), "%s/ik2sam_%016llx.bin",
+                         prefix_cache_dir, (unsigned long long)seed_fp);
+            } else {
+                snprintf(sam_snap_path, sizeof(sam_snap_path), "%s.ik2sam", ngram_seed_file);
             }
-            free(seed_buf);
+            if (ik2_ngram_load_snapshot(&ngram, sam_snap_path, seed_fp) == 0 && ngram.len > 0u) {
+                sam_loaded = true;
+                printf("[inkling2] Restored IK2SAM01 Suffix Automaton (%u tokens, %u states) from %s in %.2f ms\n",
+                       ngram.len, ngram.sam_sz, sam_snap_path, wall_ms() - t_sam0);
+            }
+        }
+        if (!sam_loaded) {
+            char *seed_buf = read_entire_file(ngram_seed_file);
+            if (seed_buf) {
+                (void)ik2_ngram_normalize_crlf(seed_buf, strlen(seed_buf));
+                const uint32_t max_seed_toks = IK2_NGRAM_MAX_HIST - 4096u;
+                uint32_t *seed_toks = (uint32_t *)malloc((size_t)max_seed_toks * sizeof(uint32_t));
+                if (seed_toks) {
+                    int n_seed = bpe_encode(&tok, seed_buf, seed_toks, max_seed_toks);
+                    if (n_seed > 0) {
+                        ik2_ngram_seed_tokens(&ngram, seed_toks, (uint32_t)n_seed);
+                        if (seed_fp != 0ULL && sam_snap_path[0] != '\0') {
+                            if (prefix_cache_dir && prefix_cache_dir[0]) {
+                                (void)mkdir(prefix_cache_dir, 0700);
+                            }
+                            (void)ik2_ngram_save_snapshot(&ngram, sam_snap_path, seed_fp);
+                        }
+                        printf("[inkling2] Seeded Suffix Automaton with %d tokens from %s in %.2f ms\n",
+                               n_seed, ngram_seed_file, wall_ms() - t_sam0);
+                    }
+                    free(seed_toks);
+                }
+                free(seed_buf);
+            }
+        }
+    }
+
+    const bool use_memo_cache = (prefix_cache_dir != NULL && prefix_cache_dir[0] != '\0' &&
+                                 n_prompt > 0 && max_tokens > 0u &&
+                                 !(cfg.temperature > 1e-5f) && spec_eps <= 0.0f &&
+                                 memo_cache_opt != 0);
+    uint64_t active_memo_fp = 0ULL;
+    if (use_memo_cache) {
+        ik2_prefix_binding_t mbind;
+        init_prefix_cache_binding(&mbind, &rt, &kv_bo, &scratch_bo, cfg.model_dir,
+                                  prefill_passes, fast_moe_lut, fast_dense_nvfp4,
+                                  turbo_topk, (uint32_t)n_prompt);
+        active_memo_fp = ik2_prefix_memo_fingerprint(mbind.model_fingerprint,
+                                                     prefill_passes, loop_passes, use_shortlist);
+        memo_gen_buf = (uint32_t *)malloc((size_t)max_tokens * sizeof(uint32_t));
+        if (memo_gen_buf) {
+            uint32_t memo_got = 0u;
+            bool memo_eos = false;
+            double t_m0 = wall_ms();
+            if (ik2_prefix_memo_lookup(prefix_cache_dir, active_memo_fp, prompt_ids, (uint32_t)n_prompt,
+                                       memo_gen_buf, max_tokens, &memo_got, &memo_eos) == 0 &&
+                (memo_got >= max_tokens || memo_eos)) {
+                if (prompt_file && strlen(prompt) > 200u) printf("[inkling2] Output (gen): ");
+                else                                      printf("[inkling2] Output: %s", prompt);
+                for (uint32_t mi = 0u; mi < memo_got; ++mi) {
+                    uint32_t mtok = memo_gen_buf[mi];
+                    if (has_tok) {
+                        if (mtok == tok.eos_id) break;
+                        char piece[256];
+                        size_t plen = bpe_decode_token(&tok, mtok, piece, sizeof(piece));
+                        if (plen > 0) fwrite(piece, 1, plen, stdout);
+                    } else {
+                        printf(" [%u]", mtok);
+                    }
+                }
+                double m_ms = wall_ms() - t_m0;
+                printf("\n[inkling2] Memo-Cache HIT (IK2MEMO1 MAC-verified): replayed %u deterministic tokens in %.3f ms (%.0f tok/s)\n",
+                       memo_got, m_ms, (m_ms > 1e-6) ? ((double)memo_got / (m_ms / 1e3)) : 0.0);
+                free(memo_gen_buf);
+                memo_gen_buf = NULL;
+                r = 0;
+                goto cleanup;
+            }
         }
     }
 
@@ -4316,6 +4437,7 @@ int main(int argc, char **argv) {
         } else {
             printf(" [%u]", cur_tok); fflush(stdout);
         }
+        if (memo_gen_buf && gen_count < max_tokens) memo_gen_buf[gen_count] = cur_tok;
         gen_count++;
         if (gen_count >= max_tokens || seq_pos >= cfg.max_ctx) break;
 
@@ -4701,8 +4823,9 @@ int main(int argc, char **argv) {
                 uint32_t tree_target_m = 16u;
                 uint32_t p1_m_override = 0u;
                 uint32_t chain_k = max_k;
-                uint32_t pre_chain_tok[8];
-                float    pre_chain_p[8];
+                uint32_t pre_chain_tok[16];
+                float    pre_chain_p[16];
+                uint32_t relay_chain_k = 0u;
                 ik2_spec_tree_t cand_tree16;
 
                 if (spec_adaptive) {
@@ -4745,6 +4868,26 @@ int main(int argc, char **argv) {
                         e_hat_m8 += p_cum;
                     }
                     have_precomp_chain = true;
+                    ik2_sam_relay_info_t relay_info;
+                    memset(&relay_info, 0, sizeof(relay_info));
+                    uint32_t cand_relay_k = max_d;
+                    if (use_ngram_index && ngram.tokens && max_d >= 2u) {
+                        uint32_t max_rel = (max_tot_depth < 15u) ? max_tot_depth : 15u;
+                        if (max_rel >= tree_max_m) max_rel = tree_max_m - 1u;
+                        if (max_rel >= M_alloc)    max_rel = M_alloc - 1u;
+                        double t_rl0 = wall_ms();
+                        cand_relay_k = ik2_ngram_relay_linear_chain(&ngram, cur_tok, pre_chain_tok, pre_chain_p,
+                                                                    max_d, max_rel, true, &relay_info);
+                        ng_lookup_ms += (wall_ms() - t_rl0);
+                        if (relay_info.repaired_slots > 0u) {
+                            e_hat_m4 = 0.0f; e_hat_m8 = 0.0f; p_cum = 1.0f;
+                            for (uint32_t m = 0u; m < max_d; ++m) {
+                                p_cum *= pre_chain_p[m];
+                                if (m < 3u) e_hat_m4 += p_cum;
+                                e_hat_m8 += p_cum;
+                            }
+                        }
+                    }
                     float p_leaf7 = (max_d >= 5u) ? p_cum : 0.0f;
 
                     float e_hat_t16 = e_hat_m8;
@@ -4849,7 +4992,21 @@ int main(int argc, char **argv) {
                         hist_m4++;
                     } else {
                         chain_k = (max_k < 7u) ? max_k : 7u;
-                        hist_m8++;
+                        if (cand_relay_k > chain_k && relay_info.est_extra_acc > 0.05f) {
+                            float t_rel = (float)(1u + cand_relay_k - 8u) / 8.0f;
+                            if (t_rel < 0.0f) t_rel = 0.0f;
+                            if (t_rel > 1.0f) t_rel = 1.0f;
+                            float v_rel = pol_v_ms[1] + t_rel * (pol_v_ms[2] - pol_v_ms[1]);
+                            float r_m8  = (1.0f + pol_cal_ratio * e_hat_m8) / (pol_df2_ms + pol_v_ms[1]);
+                            float r_rel = (1.0f + pol_cal_ratio * e_hat_m8 + relay_info.est_extra_acc) / (pol_df2_ms + v_rel);
+                            if (r_rel > 1.015f * r_m8) {
+                                relay_chain_k = cand_relay_k;
+                                chain_k       = cand_relay_k;
+                                chosen_e_hat  = e_hat_m8 + relay_info.est_extra_acc;
+                            }
+                        }
+                        if (1u + chain_k <= 10u) hist_m8++;
+                        else                     hist_m16++;
                     }
                 } else if (spec_tree && M_alloc >= 16u) {
                     do_tree = true;
@@ -4920,15 +5077,39 @@ int main(int argc, char **argv) {
                         }
                     }
 
-                    /* Hybrid Grafted N-Gram + DFlash2 Tree: always check O(0.05 ms) multi-branch n-gram! */
+                    /* Hybrid Leaf-Anchored SAM + DFlash2 Tree: check root AND deepest high-confidence DFlash2 leaf! */
                     if (use_ngram_index && ngram.tokens && tree.n_nodes < tree_target_m && max_tot_depth >= 2u) {
                         ik2_ngram_branch_t ng_br[2];
                         double t_ng0 = wall_ms();
                         uint32_t nb = ik2_ngram_lookup_branches(&ngram, cur_tok, 12u, 2u, ng_br);
-                        ng_lookup_ms += (wall_ms() - t_ng0);
                         if (nb > 0u) {
                             (void)graft_ngram_branches_onto_tree(&tree, ng_br, nb, max_tot_depth, tree_target_m);
                         }
+                        if (tree.n_nodes < tree_target_m) {
+                            int best_u = -1;
+                            float best_usc = -1.35f;
+                            for (uint32_t ui = 1u; ui < tree.n_nodes; ++ui) {
+                                if (tree.depth[ui] >= 2u && tree.depth[ui] <= 4u && tree.node_score[ui] > best_usc) {
+                                    best_usc = tree.node_score[ui];
+                                    best_u   = (int)ui;
+                                }
+                            }
+                            if (best_u > 0) {
+                                uint32_t path_rev[8], path_fwd[8], plen = 0u;
+                                int cur_u = best_u;
+                                while (cur_u >= 0 && plen < 8u) {
+                                    path_rev[plen++] = tree.node_tok[cur_u];
+                                    cur_u = tree.parent[cur_u];
+                                }
+                                for (uint32_t pi2 = 0u; pi2 < plen; ++pi2) path_fwd[pi2] = path_rev[plen - 1u - pi2];
+                                uint32_t nb_leaf = ik2_ngram_lookup_branches_seq(&ngram, path_fwd, plen, 10u, 2u, ng_br);
+                                if (nb_leaf > 0u) {
+                                    (void)graft_ngram_branches_at_node(&tree, (uint32_t)best_u, ng_br, nb_leaf,
+                                                                       max_tot_depth, tree_target_m);
+                                }
+                            }
+                        }
+                        ng_lookup_ms += (wall_ms() - t_ng0);
                     }
                 } else {
                     tree.node_tok[0]   = cur_tok;
@@ -4943,7 +5124,7 @@ int main(int argc, char **argv) {
                     for (uint32_t m = 0; m < chain_k; ++m) {
                         uint32_t dt = 0u;
                         float dq = 1.0f;
-                        if (have_precomp_chain && m < 7u) {
+                        if (have_precomp_chain && (m < 7u || m < relay_chain_k)) {
                             dt = pre_chain_tok[m];
                             dq = pre_chain_p[m];
                         } else {
@@ -5110,6 +5291,7 @@ int main(int argc, char **argv) {
                         } else {
                             printf(" [%u]", next_tok); fflush(stdout);
                         }
+                        if (memo_gen_buf && gen_count < max_tokens) memo_gen_buf[gen_count] = next_tok;
                         gen_count++;
                         if (gen_count >= max_tokens) { hit_eos = true; break; }
                         cur_node = (uint32_t)match_child;
@@ -5332,6 +5514,7 @@ int main(int argc, char **argv) {
                         } else {
                             printf(" [%u]", next_tok); fflush(stdout);
                         }
+                        if (memo_gen_buf && gen_count < max_tokens) memo_gen_buf[gen_count] = next_tok;
                         gen_count++;
                         cur_node = (uint32_t)match_child;
                         tok_in = next_tok;
@@ -5379,6 +5562,13 @@ int main(int argc, char **argv) {
     }
     printf("\n");
 
+    if (use_memo_cache && memo_gen_buf && r == 0 && logits_sane && gen_count > 0u) {
+        bool ended_eos = (has_tok && cur_tok == tok.eos_id) || (gen_count < max_tokens && seq_pos < cfg.max_ctx);
+        (void)ik2_prefix_memo_save(prefix_cache_dir, active_memo_fp,
+                                   prompt_ids, (uint32_t)n_prompt,
+                                   memo_gen_buf, gen_count, ended_eos);
+    }
+
     double tok_per_s = (gen_count > 1 && decode_ms > 0.0)
                            ? ((double)(gen_count - 1u) / (decode_ms / 1e3))
                            : ((gen_count == 1 && prefill_ms > 0.0) ? (1000.0 / prefill_ms) : 0.0);
@@ -5406,6 +5596,7 @@ cleanup:
     }
     pm4_profiler_free(&g_pm4_prof);
     g_pm4_prof_active = false;
+    free(memo_gen_buf);
     free(vocab_to_shortlist);
     ik2_prefix_session_free(&pfx_session);
     ik2_ngram_free(&ngram);

@@ -165,6 +165,54 @@ uint32_t ik2_ngram_lookup_branches(const ik2_ngram_index_t *idx, uint32_t cur_to
                                    uint32_t max_draft, uint32_t max_branches,
                                    ik2_ngram_branch_t *out_branches);
 
+/* ============================================================================
+ * Wave-3: IK2SAM01 Pre-Indexed Binary SAM Snapshot & Leaf-Anchored SAM+DFlash2
+ * ============================================================================ */
+#define IK2_SAM_SNAP_MAGIC   "IK2SAM01"
+#define IK2_SAM_SNAP_VERSION 1u
+
+typedef struct {
+    uint32_t anchor_step;    /* 1..in_draft_k where SAM match locked (0 if no relay) */
+    uint32_t anchor_ml;      /* SAM match length at anchor_step */
+    uint32_t repaired_slots; /* low-confidence draft slots repaired in-place by SAM */
+    uint32_t extended_slots; /* new tail continuation slots appended past in_draft_k */
+    float    est_extra_acc;  /* analytical expected extra accepted tokens from extension */
+} ik2_sam_relay_info_t;
+
+/* Compute a fast 64-bit fingerprint over seed_path metadata + head/tail bytes + vocab_fp */
+int      ik2_ngram_file_fingerprint(const char *seed_path, uint64_t vocab_fp, uint64_t *fp_out);
+
+/* Save / Load MAC-authenticated IK2SAM01 binary SAM snapshot (pre-commit verified) */
+int      ik2_ngram_save_snapshot(const ik2_ngram_index_t *idx, const char *snap_path,
+                                 uint64_t source_fingerprint);
+int      ik2_ngram_load_snapshot(ik2_ngram_index_t *idx, const char *snap_path,
+                                 uint64_t expected_source_fp);
+
+/*
+ * Leaf-Anchored Hybrid SAM + DFlash2 Linear Tail-Relay:
+ *   Walks the SAM state machine across [cur_tok, draft_toks_io[0..in_draft_k-1]].
+ *   Whenever the drafted suffix locks onto an unambiguous >=4-token (or >=8-token)
+ *   historical trajectory (and passes empirical counterfactual gating):
+ *     1. Optionally repairs downstream low-confidence DFlash2 slots (<0.88) in-place, and
+ *     2. Appends exact linear SAM continuation tokens up to max_draft_k (stopping at
+ *        sentinels/EOF or divergent short-context branch points).
+ *   Returns the updated draft length (in_draft_k .. max_draft_k).
+ */
+uint32_t ik2_ngram_relay_linear_chain(const ik2_ngram_index_t *idx,
+                                      uint32_t cur_tok,
+                                      uint32_t *draft_toks_io,
+                                      float    *draft_probs_io,
+                                      uint32_t  in_draft_k,
+                                      uint32_t  max_draft_k,
+                                      bool      allow_repair,
+                                      ik2_sam_relay_info_t *info_out);
+
+/* Multi-token path branch lookup for grafting SAM continuations onto deep DFlash2 tree leaves */
+uint32_t ik2_ngram_lookup_branches_seq(const ik2_ngram_index_t *idx,
+                                       const uint32_t *path_toks, uint32_t path_len,
+                                       uint32_t max_draft, uint32_t max_branches,
+                                       ik2_ngram_branch_t *out_branches);
+
 #ifdef __cplusplus
 }
 #endif

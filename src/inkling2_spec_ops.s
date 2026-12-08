@@ -2343,6 +2343,8 @@ flash_attn_swa_gqa_3q_splitk_m:
 .type moe_group_route_m,@function
 
 moe_group_route_m:
+    s_and_b32       s20, s4, 0x40000000         ; Wave-3: emit PKT3_COND_EXEC flag @ +0x24080 if bit 30 set
+    s_and_b32       s4,  s4, 0x3FFFFFFF
     s_cmp_eq_u32    s4, 0
     s_cbranch_scc1  .Lmgr_exit
     s_lshl_b32      s6, s4, 3                   ; total = M * 8 (<= 128)
@@ -2436,6 +2438,18 @@ moe_group_route_m:
 
 .Lmgr_zero_unused:
     s_or_b32        exec_lo, exec_lo, s19       ; restore all 32 lanes
+    s_cmp_eq_u32    s20, 0
+    s_cbranch_scc1  .Lmgr_no_cond
+    s_lshl_b32      s15, s4, 2                  ; half = M * 4
+    s_cmp_gt_u32    s7, s15                     ; num_groups > M * 4 ?
+    s_cselect_b32   s15, 1, 0
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s18, vcc_lo
+    v_mov_b32       v4, 0x24080                 ; 64B-aligned cond[2] offset = 147,584 B
+    v_mov_b32       v5, s15
+    global_store_dword v4, v5, s[2:3]
+    s_or_b32        exec_lo, exec_lo, s18
+.Lmgr_no_cond:
     v_mov_b32       v3, 0
 .Lmgr_zloop:
     s_cmp_lt_u32    s7, s6
@@ -4745,6 +4759,8 @@ l2clip_kv_append_fp8_m:
 ;   Launch: vgprs<=32, sgprs<=32, user_sgprs=6, lds_bytes=1536, grid=(1,1,1), block=(32,1,1)
 ; ============================================================================
 moe_group_route_128_m:
+    s_and_b32       s22, s4, 0x40000000         ; Wave-3: emit PKT3_COND_EXEC flags @ +0x24000/+0x24040 if bit 30 set
+    s_and_b32       s4,  s4, 0x3FFFFFFF
     s_cmp_eq_u32    s4, 0
     s_cbranch_scc1  .Lmgr128_exit
     s_lshl_b32      s7, s4, 3                   ; total = M * 8
@@ -4875,7 +4891,22 @@ moe_group_route_128_m:
     s_cmp_lt_u32    s8, s7
     s_cbranch_scc1  .Lmgr128_scat
 
-    ; Phase 5: Parallel zero-count tail for unused groups u in [num_groups .. max_groups-1]
+    ; Phase 5: Emit optional PKT3_COND_EXEC flag + zero-count tail for unused groups
+    s_cmp_eq_u32    s22, 0
+    s_cbranch_scc1  .Lmgr128_no_cond_std
+    s_lshr_b32      s23, s5, 1                  ; half = max_groups / 2
+    s_cmp_gt_u32    s9, s23
+    s_cselect_b32   s23, 1, 0
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s18, vcc_lo
+    v_mov_b32       v4, 0x24000
+    v_mov_b32       v5, 0
+    global_store_dword v4, v5, s[2:3]           ; cond_has_big = 0
+    v_mov_b32       v4, 0x24040
+    v_mov_b32       v5, s23
+    global_store_dword v4, v5, s[2:3]           ; cond_has_upper = (num_groups > max_groups/2)
+    s_or_b32        exec_lo, exec_lo, s18
+.Lmgr128_no_cond_std:
     v_mov_b32       v3, 0
 .Lmgr128_zloop:
     s_cmp_lt_u32    s9, s5
@@ -5044,7 +5075,23 @@ moe_group_route_128_m:
     s_cmp_lt_u32    s8, s7
     s_cbranch_scc1  .Lmgr128_hyb_scat
 
-    ; Phase 5 (Hybrid): Zero-count tails for small_meta[num_small..127] and big_meta[num_big..max_big-1]
+    ; Phase 5 (Hybrid): Emit optional PKT3_COND_EXEC flags + zero-count tails
+    s_cmp_eq_u32    s22, 0
+    s_cbranch_scc1  .Lmgr128_no_cond_hyb
+    s_cmp_gt_u32    s16, 0                      ; num_big > 0 ?
+    s_cselect_b32   s23, 1, 0
+    s_cmp_gt_u32    s9, 64                      ; num_small > 64 ?
+    s_cselect_b32   s17, 1, 0
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s18, vcc_lo
+    v_mov_b32       v4, 0x24000
+    v_mov_b32       v5, s23
+    global_store_dword v4, v5, s[2:3]           ; cond_has_big @ +0x24000
+    v_mov_b32       v4, 0x24040
+    v_mov_b32       v5, s17
+    global_store_dword v4, v5, s[2:3]           ; cond_has_small_hi @ +0x24040
+    s_or_b32        exec_lo, exec_lo, s18
+.Lmgr128_no_cond_hyb:
     v_mov_b32       v3, 0
 .Lmgr128_hyb_zsm:
     s_cmp_lt_u32    s9, 128

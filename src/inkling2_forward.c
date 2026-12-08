@@ -4581,23 +4581,32 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
     bool use_shared_gu = (ik2_use_shared_gu_suh(k, rt, lw) &&
                           (use_grouped_moe || use_grouped16_moe ||
                            (M == 1u && k_top8 == &k->k_exl3_trellis_gemv_top8_v3)));
+    bool do_cond_moe = (rt->moe_cond_exec && rt->moe_group_meta_va != 0ull &&
+                        (use_grouped16_moe || (use_grouped_moe && M >= 6u)));
+    uint32_t m_route_arg = do_cond_moe ? (M | 0x40000000u) : M;
     if (use_grouped16_moe) {
         uint32_t route_s5 = use_hybrid_pk16 ? (hyb_max_big | 0x80000000u) : grp16_max;
         uint32_t ud_gr16[6] = {
             (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),     (uint32_t)(rt->router_idx_va >> 32),
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu), (uint32_t)(rt->moe_group_meta_va >> 32),
-            M, route_s5
+            m_route_arg, route_s5
         };
-        if (use_shared_gu) pm4_dispatch_kernel(ib, &k->k_moe_group_route_128_m, 1, 1, 1, 32, 1, 1, ud_gr16, 6);
-        else               pm4_dispatch_kernel_nobarrier(ib, &k->k_moe_group_route_128_m, 1, 1, 1, 32, 1, 1, ud_gr16, 6);
+        pm4_dispatch_kernel_nobarrier(ib, &k->k_moe_group_route_128_m, 1, 1, 1, 32, 1, 1, ud_gr16, 6);
+        if (use_shared_gu) {
+            if (do_cond_moe) pm4_cs_partial_flush_gl2_wb(ib);
+            else             pm4_cs_partial_flush_vmem(ib);
+        }
     } else if (use_grouped_moe) {
         uint32_t ud_gr[5] = {
             (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),     (uint32_t)(rt->router_idx_va >> 32),
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu), (uint32_t)(rt->moe_group_meta_va >> 32),
-            M
+            m_route_arg
         };
-        if (use_shared_gu) pm4_dispatch_kernel(ib, &k->k_moe_group_route_m, 1, 1, 1, 32, 1, 1, ud_gr, 5);
-        else               pm4_dispatch_kernel_nobarrier(ib, &k->k_moe_group_route_m, 1, 1, 1, 32, 1, 1, ud_gr, 5);
+        pm4_dispatch_kernel_nobarrier(ib, &k->k_moe_group_route_m, 1, 1, 1, 32, 1, 1, ud_gr, 5);
+        if (use_shared_gu) {
+            if (do_cond_moe) pm4_cs_partial_flush_gl2_wb(ib);
+            else             pm4_cs_partial_flush_vmem(ib);
+        }
     }
     if (!use_shared_gu) {
         uint32_t h128_flags = 1u | 0x40000000u | (use_xrot_f16 ? 0x80000000u : 0u);
@@ -4617,8 +4626,14 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),  (uint32_t)(rt->router_idx_va >> 32),
             IK2_HIDDEN_DIM, h128_flags, 0u
         };
-        pm4_dispatch_kernel(ib, &k->k_exl3_hadamard128_scale_top8,
-                            IK2_HIDDEN_DIM / 128u, M * IK2_TOP_K, 1, 32, 1, 1, ud_hu, 11);
+        if (do_cond_moe) {
+            pm4_dispatch_kernel_nobarrier(ib, &k->k_exl3_hadamard128_scale_top8,
+                                          IK2_HIDDEN_DIM / 128u, M * IK2_TOP_K, 1, 32, 1, 1, ud_hu, 11);
+            pm4_cs_partial_flush_gl2_wb(ib);
+        } else {
+            pm4_dispatch_kernel(ib, &k->k_exl3_hadamard128_scale_top8,
+                                IK2_HIDDEN_DIM / 128u, M * IK2_TOP_K, 1, 32, 1, 1, ud_hu, 11);
+        }
     }
 
     /* Phase 2: EXL3 (or opt-in LUT3 / LUT2) gate_proj + up_proj (4-wave block=128 grouped + hybrid 64-tok coop pk16!) */
@@ -4642,6 +4657,12 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         uint64_t xrot_up_va_eff = use_shared_gu
                                       ? (rt->x_rot_va + (uint64_t)M * (uint64_t)IK2_HIDDEN_DIM * sizeof(uint16_t))
                                       : rt->x_rot_up_va;
+        uint64_t cond_big_va = rt->moe_group_meta_va + 0x24000ull;
+        uint64_t cond_hi_va  = rt->moe_group_meta_va + (use_grouped16_moe ? 0x24040ull : 0x24080ull);
+        uint32_t gy_lo       = do_cond_moe ? (use_hybrid_pk16 ? 64u : (gy_grp / 2u)) : gy_grp;
+        uint32_t gy_hi       = (gy_grp > gy_lo) ? (gy_grp - gy_lo) : 0u;
+        uint64_t meta_hi_va  = rt->moe_group_meta_va + (uint64_t)gy_lo * (use_grouped16_moe ? 128ull : 64ull);
+
         uint32_t ud_g[11] = {
             (uint32_t)(lw->gate_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->gate_trellis_ptrs_va >> 32),
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu),    (uint32_t)(rt->moe_group_meta_va >> 32),
@@ -4649,7 +4670,16 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),          (uint32_t)(rt->ffn_gate_va >> 32),
             IK2_HIDDEN_DIM / 16u, n_tiles, kb_gu_grp
         };
-        pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_g, 11);
+        pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_lo, 1, 128, 1, 1, ud_g, 11);
+        if (do_cond_moe && gy_hi > 0u) {
+            uint32_t ud_g_hi[11];
+            memcpy(ud_g_hi, ud_g, sizeof(ud_g));
+            ud_g_hi[2] = (uint32_t)(meta_hi_va & 0xFFFFFFFFu);
+            ud_g_hi[3] = (uint32_t)(meta_hi_va >> 32);
+            size_t ce_ghi = pm4_emit_cond_exec_begin(ib, cond_hi_va);
+            pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_hi, 1, 128, 1, 1, ud_g_hi, 11);
+            pm4_emit_cond_exec_end(ib, ce_ghi);
+        }
         if (use_hybrid_pk16) {
             const gfx_kernel_t *k_big = use_lut3_gu ? &k->k_exl3_lut3_gemm_pk16
                                                     : (use_lut2_gu ? &k->k_exl3_lut2_gemm_pk16
@@ -4662,8 +4692,13 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),          (uint32_t)(rt->ffn_gate_va >> 32),
                 IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp | 0x20000000u, 0u, hyb_max_big
             };
-            pm4_dispatch_kernel_nobarrier(ib, k_big,
-                                          n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_gb, 13);
+            if (do_cond_moe) {
+                size_t ce_gb = pm4_emit_cond_exec_begin(ib, cond_big_va);
+                pm4_dispatch_kernel_nobarrier(ib, k_big, n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_gb, 13);
+                pm4_emit_cond_exec_end(ib, ce_gb);
+            } else {
+                pm4_dispatch_kernel_nobarrier(ib, k_big, n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_gb, 13);
+            }
         }
         uint32_t ud_u[11] = {
             (uint32_t)(lw->up_trellis_ptrs_va & 0xFFFFFFFFu),   (uint32_t)(lw->up_trellis_ptrs_va >> 32),
@@ -4672,11 +4707,20 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),            (uint32_t)(rt->ffn_up_va >> 32),
             IK2_HIDDEN_DIM / 16u, n_tiles, kb_gu_grp
         };
+        pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_lo, 1, 128, 1, 1, ud_u, 11);
+        if (do_cond_moe && gy_hi > 0u) {
+            uint32_t ud_u_hi[11];
+            memcpy(ud_u_hi, ud_u, sizeof(ud_u));
+            ud_u_hi[2] = (uint32_t)(meta_hi_va & 0xFFFFFFFFu);
+            ud_u_hi[3] = (uint32_t)(meta_hi_va >> 32);
+            size_t ce_uhi = pm4_emit_cond_exec_begin(ib, cond_hi_va);
+            pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_hi, 1, 128, 1, 1, ud_u_hi, 11);
+            pm4_emit_cond_exec_end(ib, ce_uhi);
+        }
         if (use_hybrid_pk16) {
             const gfx_kernel_t *k_big = use_lut3_gu ? &k->k_exl3_lut3_gemm_pk16
                                                     : (use_lut2_gu ? &k->k_exl3_lut2_gemm_pk16
                                                                    : &k->k_exl3_trellis_gemm_top8_pk16max);
-            pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_u, 11);
             uint64_t big_va = rt->moe_group_meta_va + 16384ull;
             uint32_t ud_ub[13] = {
                 (uint32_t)(lw->up_trellis_ptrs_va & 0xFFFFFFFFu),   (uint32_t)(lw->up_trellis_ptrs_va >> 32),
@@ -4685,11 +4729,15 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),            (uint32_t)(rt->ffn_up_va >> 32),
                 IK2_HIDDEN_DIM / 16u, n_tiles, kb_grp | 0x20000000u, 0u, hyb_max_big
             };
-            pm4_dispatch_kernel(ib, k_big,
-                                n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_ub, 13);
-        } else {
-            pm4_dispatch_kernel(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_u, 11);
+            if (do_cond_moe) {
+                size_t ce_ub = pm4_emit_cond_exec_begin(ib, cond_big_va);
+                pm4_dispatch_kernel_nobarrier(ib, k_big, n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_ub, 13);
+                pm4_emit_cond_exec_end(ib, ce_ub);
+            } else {
+                pm4_dispatch_kernel_nobarrier(ib, k_big, n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_ub, 13);
+            }
         }
+        pm4_cs_partial_flush_vmem(ib);
     } else {
         const gfx_kernel_t *k_gu = use_lut3_gu ? &k->k_exl3_lut3_gemv_top8
                                                : (use_lut2_gu ? &k->k_exl3_lut2_gemv_top8 : k_top8);
@@ -4770,6 +4818,12 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
         uint32_t gy_grp = use_grouped16_moe ? grp16_max : (M * IK2_TOP_K);
         uint32_t n_tiles = IK2_HIDDEN_DIM / 16u;
         uint32_t gx_grp  = (n_tiles + 3u) / 4u;
+        uint64_t cond_big_va = rt->moe_group_meta_va + 0x24000ull;
+        uint64_t cond_hi_va  = rt->moe_group_meta_va + (use_grouped16_moe ? 0x24040ull : 0x24080ull);
+        uint32_t gy_lo       = do_cond_moe ? (use_hybrid_pk16 ? 64u : (gy_grp / 2u)) : gy_grp;
+        uint32_t gy_hi       = (gy_grp > gy_lo) ? (gy_grp - gy_lo) : 0u;
+        uint64_t meta_hi_va  = rt->moe_group_meta_va + (uint64_t)gy_lo * (use_grouped16_moe ? 128ull : 64ull);
+
         uint32_t ud_d[11] = {
             (uint32_t)(lw->down_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->down_trellis_ptrs_va >> 32),
             (uint32_t)(rt->moe_group_meta_va & 0xFFFFFFFFu),    (uint32_t)(rt->moe_group_meta_va >> 32),
@@ -4777,10 +4831,19 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
             (uint32_t)(rt->exp_out8_va & 0xFFFFFFFFu),          (uint32_t)(rt->exp_out8_va >> 32),
             IK2_EXPERT_INTER_DIM / 16u, n_tiles, kb_dn_grp
         };
+        pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_lo, 1, 128, 1, 1, ud_d, 11);
+        if (do_cond_moe && gy_hi > 0u) {
+            uint32_t ud_d_hi[11];
+            memcpy(ud_d_hi, ud_d, sizeof(ud_d));
+            ud_d_hi[2] = (uint32_t)(meta_hi_va & 0xFFFFFFFFu);
+            ud_d_hi[3] = (uint32_t)(meta_hi_va >> 32);
+            size_t ce_dhi = pm4_emit_cond_exec_begin(ib, cond_hi_va);
+            pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_hi, 1, 128, 1, 1, ud_d_hi, 11);
+            pm4_emit_cond_exec_end(ib, ce_dhi);
+        }
         if (use_hybrid_pk16) {
             const gfx_kernel_t *k_big = use_lut3_dn ? &k->k_exl3_lut3_gemm_pk16
                                                     : &k->k_exl3_trellis_gemm_top8_pk16max;
-            pm4_dispatch_kernel_nobarrier(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_d, 11);
             uint64_t big_va = rt->moe_group_meta_va + 16384ull;
             uint32_t ud_db[13] = {
                 (uint32_t)(lw->down_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->down_trellis_ptrs_va >> 32),
@@ -4789,11 +4852,15 @@ int ik2_emit_tree_moe_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                 (uint32_t)(rt->exp_out8_va & 0xFFFFFFFFu),          (uint32_t)(rt->exp_out8_va >> 32),
                 IK2_EXPERT_INTER_DIM / 16u, n_tiles, kb_dn | 0x20000000u, 0u, hyb_max_big
             };
-            pm4_dispatch_kernel(ib, k_big,
-                                n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_db, 13);
-        } else {
-            pm4_dispatch_kernel(ib, k_grp, gx_grp, gy_grp, 1, 128, 1, 1, ud_d, 11);
+            if (do_cond_moe) {
+                size_t ce_db = pm4_emit_cond_exec_begin(ib, cond_big_va);
+                pm4_dispatch_kernel_nobarrier(ib, k_big, n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_db, 13);
+                pm4_emit_cond_exec_end(ib, ce_db);
+            } else {
+                pm4_dispatch_kernel_nobarrier(ib, k_big, n_tiles / 4u, hyb_max_big, 1, 128, 1, 1, ud_db, 13);
+            }
         }
+        pm4_cs_partial_flush_vmem(ib);
     } else {
         const gfx_kernel_t *k_dn = use_lut3_dn ? &k->k_exl3_lut3_gemv_top8 : k_top8;
         bool is_v3 = (k_top8 == &k->k_exl3_trellis_gemv_top8_v3 || use_lut3_dn);

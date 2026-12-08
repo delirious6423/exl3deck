@@ -73,10 +73,16 @@ typedef struct {
     int16_t            special_single_ch; /* >=0 when all special tokens share 1 first byte (enables SIMD memchr) */
     uint64_t           instance_uid;      /* unique monotonic load ID preventing _Thread_local ABA memo hits */
 
+    void              *mmap_base;
+    size_t             mmap_size;
     bool               byte_level;
 } bpe_tokenizer_t;
 
 int      bpe_load_json(bpe_tokenizer_t *tok, const char *tokenizer_json_path);
+int      bpe_save_compiled(const bpe_tokenizer_t *tok, const char *bin_path,
+                           uint64_t src_size, int64_t mtime_sec, int64_t mtime_nsec, uint64_t sample_hash);
+int      bpe_load_compiled(bpe_tokenizer_t *tok, const char *bin_path,
+                           uint64_t exp_size, int64_t exp_mtime_sec, int64_t exp_mtime_nsec, uint64_t exp_sample_hash);
 void     bpe_free(bpe_tokenizer_t *tok);
 
 int      bpe_encode(const bpe_tokenizer_t *tok, const char *text,

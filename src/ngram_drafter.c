@@ -6,11 +6,16 @@
  * Standard: C11 (-O2 -Wall -Wextra -std=c11)
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include "ngram_drafter.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* ============================================================================
  * 1. Generation-Tagged Open-Addressed SAM Transition Hash Table
@@ -977,6 +982,606 @@ uint32_t ik2_ngram_lookup_branches(const ik2_ngram_index_t *idx, uint32_t cur_to
     if (ml == 2u && idx->sam_alt_pos[q] >= 0) return 0u;
 
     int32_t starts[2] = { idx->sam_ready_pos[q], (ml >= 3u) ? idx->sam_alt_pos[q] : -1 };
+    uint32_t nb = 0u;
+    for (int s = 0; s < 2 && nb < max_branches; ++s) {
+        int32_t p = starts[s];
+        if (p < 0 || (uint32_t)p + 1u >= idx->len) continue;
+        uint32_t first_tok = idx->tokens[(uint32_t)p + 1u];
+        if (first_tok == IK2_NGRAM_SENTINEL) continue;
+        if (nb > 0u && out_branches[0].tokens[0] == first_tok) continue;
+        uint32_t d = 0u;
+        while (d < max_draft && (uint32_t)p + 1u + d < idx->len) {
+            uint32_t t = idx->tokens[(uint32_t)p + 1u + d];
+            if (t == IK2_NGRAM_SENTINEL) break;
+            out_branches[nb].tokens[d++] = t;
+        }
+        if (d > 0u) {
+            out_branches[nb].len       = d;
+            out_branches[nb].match_len = ml;
+            nb++;
+        }
+    }
+    return nb;
+}
+
+
+/* ============================================================================
+ * 5. Wave-3: IK2SAM01 Pre-Indexed Binary SAM Snapshot & Leaf-Anchored Relay
+ * ============================================================================ */
+
+static inline uint64_t sam_rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+static inline uint64_t sam_read_u64_le(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint64_t sam_wymum(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+    __uint128_t r = (__uint128_t)a * (__uint128_t)b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+#else
+    uint64_t ha = a >> 32, la = (uint32_t)a;
+    uint64_t hb = b >> 32, lb = (uint32_t)b;
+    uint64_t rh = ha * hb, rm0 = ha * lb, rm1 = hb * la, rl = la * lb;
+    uint64_t t = rl + (rm0 << 32);
+    uint64_t c = (t < rl);
+    uint64_t lo = t + (rm1 << 32);
+    c += (lo < t);
+    uint64_t hi = rh + (rm0 >> 32) + (rm1 >> 32) + c;
+    return lo ^ hi;
+#endif
+}
+
+static uint64_t sam_wyhash64(const void *data, size_t len, uint64_t seed) {
+    static const uint64_t P0 = 0xa0761d6478bd642full;
+    static const uint64_t P1 = 0xe7037ed1a0b428dbull;
+    static const uint64_t P2 = 0x8ebc6af09c88c6e3ull;
+    static const uint64_t P3 = 0x589965cc75374cc3ull;
+    const uint8_t *p = (const uint8_t *)data;
+    seed ^= sam_wymum(seed ^ P0, P1);
+    uint64_t a = 0ull, b = 0ull;
+    size_t i = len;
+    if (i > 64u) {
+        uint64_t see1 = seed, see2 = seed;
+        do {
+            seed = sam_wymum(sam_read_u64_le(p +  0) ^ P1, sam_read_u64_le(p +  8) ^ seed);
+            see1 = sam_wymum(sam_read_u64_le(p + 16) ^ P2, sam_read_u64_le(p + 24) ^ see1);
+            see2 = sam_wymum(sam_read_u64_le(p + 32) ^ P3, sam_read_u64_le(p + 40) ^ see2);
+            seed = sam_wymum(sam_read_u64_le(p + 48) ^ P0, sam_read_u64_le(p + 56) ^ seed);
+            p += 64;
+            i -= 64;
+        } while (i > 64u);
+        seed ^= see1 ^ see2;
+    }
+    while (i > 16u) {
+        seed = sam_wymum(sam_read_u64_le(p) ^ P1, sam_read_u64_le(p + 8) ^ seed);
+        p += 16;
+        i -= 16;
+    }
+    if (i >= 8u) {
+        a = sam_read_u64_le(p);
+        b = sam_read_u64_le(p + i - 8u);
+    } else if (i > 0u) {
+        a = ((uint64_t)p[0] << 16) | ((uint64_t)p[i >> 1] << 8) | (uint64_t)p[i - 1u];
+        b = 0ull;
+    }
+    a ^= P1;
+    b ^= seed;
+    return sam_wymum(sam_wymum(a, b) ^ P0 ^ (uint64_t)len, P1);
+}
+
+typedef struct {
+    char     magic[8];          /* "IK2SAM01" */
+    uint32_t version;           /* 1u */
+    uint32_t flags;             /* 0u */
+    uint32_t len;
+    uint32_t sam_sz;
+    uint32_t edge_sz;
+    uint32_t ht_count;
+    int32_t  sam_last;
+    int32_t  pending_last;
+    uint32_t unary_run_len;
+    uint32_t reserved0;
+    uint64_t source_fingerprint;
+    uint64_t payload_bytes;
+    uint64_t payload_mac;
+    uint64_t reserved1[5];
+    uint64_t header_mac;
+} ik2_sam_snap_hdr_t;
+
+typedef struct {
+    uint32_t slot;
+    int32_t  dst;
+    uint64_t key;
+} ik2_sam_ht_entry_t;
+
+static inline size_t sam_align8(size_t x) {
+    return (x + 7u) & ~(size_t)7u;
+}
+
+static size_t sam_compute_payload_layout(uint32_t len, uint32_t sam_sz,
+                                         uint32_t edge_sz, uint32_t ht_count,
+                                         size_t offs[11]) {
+    size_t cur = 0u;
+    offs[0]  = cur; cur += sam_align8((size_t)len      * sizeof(uint32_t));           /* tokens */
+    offs[1]  = cur; cur += sam_align8((size_t)sam_sz   * sizeof(uint32_t));           /* sam_len */
+    offs[2]  = cur; cur += sam_align8((size_t)sam_sz   * sizeof(int32_t));            /* sam_link */
+    offs[3]  = cur; cur += sam_align8((size_t)sam_sz   * sizeof(int32_t));            /* sam_first_pos */
+    offs[4]  = cur; cur += sam_align8((size_t)sam_sz   * sizeof(int32_t));            /* sam_ready_pos */
+    offs[5]  = cur; cur += sam_align8((size_t)sam_sz   * sizeof(int32_t));            /* sam_alt_pos */
+    offs[6]  = cur; cur += sam_align8((size_t)sam_sz   * sizeof(uint16_t));           /* sam_occ */
+    offs[7]  = cur; cur += sam_align8((size_t)sam_sz   * sizeof(int32_t));            /* sam_edge_head */
+    offs[8]  = cur; cur += sam_align8((size_t)edge_sz  * sizeof(uint32_t));           /* edge_tok */
+    offs[9]  = cur; cur += sam_align8((size_t)edge_sz  * sizeof(int32_t));            /* edge_next */
+    offs[10] = cur; cur += sam_align8((size_t)ht_count * sizeof(ik2_sam_ht_entry_t)); /* ht_entries */
+    return cur;
+}
+
+int ik2_ngram_file_fingerprint(const char *seed_path, uint64_t vocab_fp, uint64_t *fp_out) {
+    if (!seed_path || !fp_out) return -EINVAL;
+    int fd = open(seed_path, O_RDONLY);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        int err = errno ? -errno : -EIO;
+        close(fd);
+        return err;
+    }
+    uint8_t sample[8192];
+    size_t n_sample = 0u;
+    size_t fsz = (size_t)st.st_size;
+    if (fsz <= sizeof(sample)) {
+        ssize_t nr = pread(fd, sample, fsz, 0);
+        if (nr < 0) { close(fd); return -EIO; }
+        n_sample = (size_t)nr;
+    } else {
+        ssize_t nr1 = pread(fd, sample, 4096u, 0);
+        ssize_t nr2 = pread(fd, sample + 4096u, 4096u, (off_t)(fsz - 4096u));
+        if (nr1 != 4096 || nr2 != 4096) { close(fd); return -EIO; }
+        n_sample = 8192u;
+    }
+    close(fd);
+
+    uint64_t meta[4] = {
+        vocab_fp,
+        (uint64_t)fsz,
+        (uint64_t)st.st_mtim.tv_sec,
+        (uint64_t)st.st_mtim.tv_nsec
+    };
+    uint64_t h_meta = sam_wyhash64(meta, sizeof(meta), 0x494B3253414D4650ull);
+    *fp_out = sam_wyhash64(sample, n_sample, h_meta);
+    if (*fp_out == 0ull) *fp_out = 1ull;
+    return 0;
+}
+
+int ik2_ngram_save_snapshot(const ik2_ngram_index_t *idx, const char *snap_path,
+                            uint64_t source_fingerprint) {
+    if (!idx || !idx->tokens || !idx->ht || !snap_path || !snap_path[0]) return -EINVAL;
+    if (idx->len > IK2_NGRAM_MAX_HIST || idx->sam_sz == 0u ||
+        idx->sam_sz > IK2_SAM_MAX_STATES || idx->edge_sz > IK2_SAM_MAX_EDGES) {
+        return -EINVAL;
+    }
+
+    const uint32_t gen = idx->ht_gen;
+    uint32_t ht_count = 0u;
+    for (uint32_t s = 0u; s < IK2_SAM_HT_SIZE; ++s) {
+        if (idx->ht[s].gen == gen) ht_count++;
+    }
+
+    size_t offs[11];
+    size_t payload_sz = sam_compute_payload_layout(idx->len, idx->sam_sz, idx->edge_sz, ht_count, offs);
+    size_t total_sz   = sizeof(ik2_sam_snap_hdr_t) + payload_sz;
+    uint8_t *buf = (uint8_t *)calloc(1u, total_sz);
+    if (!buf) return -ENOMEM;
+
+    uint8_t *pl = buf + sizeof(ik2_sam_snap_hdr_t);
+    if (idx->len > 0u) {
+        memcpy(pl + offs[0], idx->tokens, (size_t)idx->len * sizeof(uint32_t));
+    }
+    memcpy(pl + offs[1], idx->sam_len,       (size_t)idx->sam_sz * sizeof(uint32_t));
+    memcpy(pl + offs[2], idx->sam_link,      (size_t)idx->sam_sz * sizeof(int32_t));
+    memcpy(pl + offs[3], idx->sam_first_pos, (size_t)idx->sam_sz * sizeof(int32_t));
+    memcpy(pl + offs[4], idx->sam_ready_pos, (size_t)idx->sam_sz * sizeof(int32_t));
+    memcpy(pl + offs[5], idx->sam_alt_pos,   (size_t)idx->sam_sz * sizeof(int32_t));
+    memcpy(pl + offs[6], idx->sam_occ,       (size_t)idx->sam_sz * sizeof(uint16_t));
+    memcpy(pl + offs[7], idx->sam_edge_head, (size_t)idx->sam_sz * sizeof(int32_t));
+    if (idx->edge_sz > 0u) {
+        memcpy(pl + offs[8], idx->edge_tok,  (size_t)idx->edge_sz * sizeof(uint32_t));
+        memcpy(pl + offs[9], idx->edge_next, (size_t)idx->edge_sz * sizeof(int32_t));
+    }
+
+    ik2_sam_ht_entry_t *hte = (ik2_sam_ht_entry_t *)(pl + offs[10]);
+    uint32_t w = 0u;
+    for (uint32_t s = 0u; s < IK2_SAM_HT_SIZE; ++s) {
+        if (idx->ht[s].gen == gen) {
+            hte[w].slot = s;
+            hte[w].dst  = idx->ht[s].dst;
+            hte[w].key  = idx->ht[s].key;
+            w++;
+        }
+    }
+
+    ik2_sam_snap_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, IK2_SAM_SNAP_MAGIC, 8);
+    hdr.version            = IK2_SAM_SNAP_VERSION;
+    hdr.len                = idx->len;
+    hdr.sam_sz             = idx->sam_sz;
+    hdr.edge_sz            = idx->edge_sz;
+    hdr.ht_count           = ht_count;
+    hdr.sam_last           = idx->sam_last;
+    hdr.pending_last       = idx->pending_last;
+    hdr.unary_run_len      = idx->unary_run_len;
+    hdr.source_fingerprint = source_fingerprint;
+    hdr.payload_bytes      = (uint64_t)payload_sz;
+    hdr.payload_mac        = sam_wyhash64(pl, payload_sz, 0x53414D5041594C44ull);
+    hdr.header_mac         = sam_wyhash64(&hdr, offsetof(ik2_sam_snap_hdr_t, header_mac), 0x53414D4844524D41ull);
+    memcpy(buf, &hdr, sizeof(hdr));
+
+    char tmp_path[1024];
+    int n_fmt = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d.XXXXXX", snap_path, (int)getpid());
+    if (n_fmt <= 0 || (size_t)n_fmt >= sizeof(tmp_path)) {
+        free(buf);
+        return -ENAMETOOLONG;
+    }
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) {
+        int err = -errno;
+        free(buf);
+        return err;
+    }
+
+    size_t done = 0u;
+    int rc = 0;
+    while (done < total_sz) {
+        ssize_t nw = write(fd, buf + done, total_sz - done);
+        if (nw < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            break;
+        }
+        if (nw == 0) { rc = -EIO; break; }
+        done += (size_t)nw;
+    }
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    free(buf);
+
+    if (rc != 0) {
+        (void)unlink(tmp_path);
+        return rc;
+    }
+    if (rename(tmp_path, snap_path) != 0) {
+        rc = -errno;
+        (void)unlink(tmp_path);
+        return rc;
+    }
+    return 0;
+}
+
+int ik2_ngram_load_snapshot(ik2_ngram_index_t *idx, const char *snap_path,
+                            uint64_t expected_source_fp) {
+    if (!idx || !idx->tokens || !idx->ht || !snap_path || !snap_path[0]) return -EINVAL;
+
+    int fd = open(snap_path, O_RDONLY);
+    if (fd < 0) return -errno;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(ik2_sam_snap_hdr_t)) {
+        close(fd);
+        (void)unlink(snap_path);
+        return -EBADMSG;
+    }
+
+    ik2_sam_snap_hdr_t hdr;
+    if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+        close(fd);
+        (void)unlink(snap_path);
+        return -EBADMSG;
+    }
+
+    uint64_t want_hmac = sam_wyhash64(&hdr, offsetof(ik2_sam_snap_hdr_t, header_mac), 0x53414D4844524D41ull);
+    if (memcmp(hdr.magic, IK2_SAM_SNAP_MAGIC, 8) != 0 ||
+        hdr.version != IK2_SAM_SNAP_VERSION ||
+        hdr.header_mac != want_hmac ||
+        hdr.len > IK2_NGRAM_MAX_HIST ||
+        hdr.sam_sz == 0u || hdr.sam_sz > IK2_SAM_MAX_STATES ||
+        hdr.edge_sz > IK2_SAM_MAX_EDGES ||
+        hdr.ht_count > IK2_SAM_HT_SIZE ||
+        hdr.sam_last < 0 || (uint32_t)hdr.sam_last >= hdr.sam_sz ||
+        hdr.pending_last < -1 || (hdr.pending_last >= 0 && (uint32_t)hdr.pending_last >= hdr.sam_sz)) {
+        close(fd);
+        (void)unlink(snap_path);
+        return -EBADMSG;
+    }
+
+    if (expected_source_fp != 0ull && hdr.source_fingerprint != expected_source_fp) {
+        close(fd);
+        return -ENOENT;
+    }
+
+    size_t offs[11];
+    size_t want_payload = sam_compute_payload_layout(hdr.len, hdr.sam_sz, hdr.edge_sz, hdr.ht_count, offs);
+    if (hdr.payload_bytes != (uint64_t)want_payload ||
+        (size_t)st.st_size != sizeof(ik2_sam_snap_hdr_t) + want_payload) {
+        close(fd);
+        (void)unlink(snap_path);
+        return -EBADMSG;
+    }
+
+    uint8_t *pl = (uint8_t *)malloc(want_payload > 0u ? want_payload : 1u);
+    if (!pl) {
+        close(fd);
+        return -ENOMEM;
+    }
+
+    size_t got = 0u;
+    while (got < want_payload) {
+        ssize_t nr = pread(fd, pl + got, want_payload - got, (off_t)(sizeof(ik2_sam_snap_hdr_t) + got));
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            free(pl);
+            close(fd);
+            (void)unlink(snap_path);
+            return -EBADMSG;
+        }
+        if (nr == 0) {
+            free(pl);
+            close(fd);
+            (void)unlink(snap_path);
+            return -EBADMSG;
+        }
+        got += (size_t)nr;
+    }
+    close(fd);
+
+    /* Pre-commit payload MAC & index invariant check BEFORE touching idx! */
+    if (sam_wyhash64(pl, want_payload, 0x53414D5041594C44ull) != hdr.payload_mac) {
+        free(pl);
+        (void)unlink(snap_path);
+        return -EBADMSG;
+    }
+
+    const int32_t *s_link  = (const int32_t *)(pl + offs[2]);
+    const int32_t *s_rpos  = (const int32_t *)(pl + offs[4]);
+    const int32_t *s_apos  = (const int32_t *)(pl + offs[5]);
+    const int32_t *s_ehead = (const int32_t *)(pl + offs[7]);
+    const int32_t *e_next  = (const int32_t *)(pl + offs[9]);
+    const ik2_sam_ht_entry_t *hte = (const ik2_sam_ht_entry_t *)(pl + offs[10]);
+
+    if (s_link[0] != -1) {
+        free(pl);
+        (void)unlink(snap_path);
+        return -EBADMSG;
+    }
+    for (uint32_t u = 1u; u < hdr.sam_sz; ++u) {
+        if (s_link[u] < 0 || (uint32_t)s_link[u] >= hdr.sam_sz ||
+            s_rpos[u] < -1 || (s_rpos[u] >= 0 && (uint32_t)s_rpos[u] >= hdr.len) ||
+            s_apos[u] < -1 || (s_apos[u] >= 0 && (uint32_t)s_apos[u] >= hdr.len) ||
+            s_ehead[u] < -1 || (s_ehead[u] >= 0 && (uint32_t)s_ehead[u] >= hdr.edge_sz)) {
+            free(pl);
+            (void)unlink(snap_path);
+            return -EBADMSG;
+        }
+    }
+    for (uint32_t e = 0u; e < hdr.edge_sz; ++e) {
+        if (e_next[e] < -1 || (e_next[e] >= 0 && (uint32_t)e_next[e] >= hdr.edge_sz)) {
+            free(pl);
+            (void)unlink(snap_path);
+            return -EBADMSG;
+        }
+    }
+    uint32_t prev_slot = 0u;
+    for (uint32_t i = 0u; i < hdr.ht_count; ++i) {
+        uint32_t sl = hte[i].slot;
+        int32_t  ds = hte[i].dst;
+        uint32_t st_id = (uint32_t)(hte[i].key >> 32);
+        if (sl >= IK2_SAM_HT_SIZE || (i > 0u && sl <= prev_slot) ||
+            ds <= 0 || (uint32_t)ds >= hdr.sam_sz || st_id >= hdr.sam_sz) {
+            free(pl);
+            (void)unlink(snap_path);
+            return -EBADMSG;
+        }
+        prev_slot = sl;
+    }
+
+    /* O(1) generation bump reset + sequential slice restore */
+    ik2_ngram_reset(idx);
+    const uint32_t gen = idx->ht_gen;
+
+    idx->len           = hdr.len;
+    idx->sam_sz        = hdr.sam_sz;
+    idx->edge_sz       = hdr.edge_sz;
+    idx->sam_last      = hdr.sam_last;
+    idx->pending_last  = hdr.pending_last;
+    idx->unary_run_len = hdr.unary_run_len;
+
+    if (hdr.len > 0u) {
+        memcpy(idx->tokens, pl + offs[0], (size_t)hdr.len * sizeof(uint32_t));
+    }
+    memcpy(idx->sam_len,       pl + offs[1], (size_t)hdr.sam_sz * sizeof(uint32_t));
+    memcpy(idx->sam_link,      pl + offs[2], (size_t)hdr.sam_sz * sizeof(int32_t));
+    memcpy(idx->sam_first_pos, pl + offs[3], (size_t)hdr.sam_sz * sizeof(int32_t));
+    memcpy(idx->sam_ready_pos, pl + offs[4], (size_t)hdr.sam_sz * sizeof(int32_t));
+    memcpy(idx->sam_alt_pos,   pl + offs[5], (size_t)hdr.sam_sz * sizeof(int32_t));
+    memcpy(idx->sam_occ,       pl + offs[6], (size_t)hdr.sam_sz * sizeof(uint16_t));
+    memcpy(idx->sam_edge_head, pl + offs[7], (size_t)hdr.sam_sz * sizeof(int32_t));
+    if (hdr.edge_sz > 0u) {
+        memcpy(idx->edge_tok,  pl + offs[8], (size_t)hdr.edge_sz * sizeof(uint32_t));
+        memcpy(idx->edge_next, pl + offs[9], (size_t)hdr.edge_sz * sizeof(int32_t));
+    }
+    for (uint32_t i = 0u; i < hdr.ht_count; ++i) {
+        uint32_t sl = hte[i].slot;
+        idx->ht[sl].key = hte[i].key;
+        idx->ht[sl].gen = gen;
+        idx->ht[sl].dst = hte[i].dst;
+    }
+
+    free(pl);
+    return 0;
+}
+
+uint32_t ik2_ngram_relay_linear_chain(const ik2_ngram_index_t *idx,
+                                      uint32_t cur_tok,
+                                      uint32_t *draft_toks_io,
+                                      float    *draft_probs_io,
+                                      uint32_t  in_draft_k,
+                                      uint32_t  max_draft_k,
+                                      bool      allow_repair,
+                                      ik2_sam_relay_info_t *info_out) {
+    if (info_out) memset(info_out, 0, sizeof(*info_out));
+    if (!idx || !idx->tokens || !draft_toks_io || in_draft_k == 0u ||
+        idx->sam_sz <= 1u || idx->len < 4u || cur_tok == IK2_NGRAM_SENTINEL) {
+        return in_draft_k;
+    }
+    if (max_draft_k < in_draft_k) max_draft_k = in_draft_k;
+    if (max_draft_k > IK2_SAM_TREE_MAX_NODES - 1u) {
+        max_draft_k = IK2_SAM_TREE_MAX_NODES - 1u;
+    }
+
+    int32_t  q  = idx->sam_last;
+    uint32_t ml = (q > 0) ? idx->sam_len[q] : 0u;
+    sam_advance_with_fallback(idx, &q, &ml, cur_tok);
+
+    int32_t  locked_pos  = -1;
+    uint32_t anchor_step = 0u;
+    uint32_t anchor_ml   = 0u;
+    uint32_t repaired    = 0u;
+
+    for (uint32_t s = 0u; s < in_draft_k; ++s) {
+        uint32_t dtok = draft_toks_io[s];
+        if (dtok == IK2_NGRAM_SENTINEL) return in_draft_k;
+
+        if (locked_pos >= 0) {
+            int32_t  qc  = q;
+            uint32_t mlc = ml;
+            sam_ensure_ready_state(idx, &qc, &mlc);
+            bool ambig_here = (qc <= 0 || (mlc < 8u && idx->sam_alt_pos[qc] >= 0));
+            if (!ambig_here &&
+                (uint32_t)locked_pos + 1u < idx->len &&
+                idx->tokens[(uint32_t)locked_pos + 1u] != IK2_NGRAM_SENTINEL) {
+                uint32_t want_tok = idx->tokens[(uint32_t)locked_pos + 1u];
+                if (dtok == want_tok) {
+                    locked_pos++;
+                    sam_advance_with_fallback(idx, &q, &ml, dtok);
+                    continue;
+                }
+                float dp = draft_probs_io ? draft_probs_io[s] : 0.70f;
+                if (allow_repair && dp < 0.68f) {
+                    draft_toks_io[s] = want_tok;
+                    if (draft_probs_io) draft_probs_io[s] = 0.90f;
+                    repaired++;
+                    locked_pos++;
+                    sam_advance_with_fallback(idx, &q, &ml, want_tok);
+                    continue;
+                }
+            }
+            /* Historical trajectory forked or neural drafter confidently edited: drop lock cleanly */
+            locked_pos = -1;
+        }
+
+        sam_advance_with_fallback(idx, &q, &ml, dtok);
+        int32_t  qr  = q;
+        uint32_t mlr = ml;
+        sam_ensure_ready_state(idx, &qr, &mlr);
+        if (qr <= 0 || idx->sam_ready_pos[qr] < 0) continue;
+
+        int32_t rp = idx->sam_ready_pos[qr];
+        if ((uint32_t)rp + 1u >= idx->len || idx->tokens[(uint32_t)rp + 1u] == IK2_NGRAM_SENTINEL) {
+            continue;
+        }
+
+        /* Respect empirical counterfactual bucket health */
+        uint32_t bkt = ik2_ngram_bucket(mlr);
+        if (idx->cf_samples[bkt] >= 2u && ik2_ngram_expected_acc(idx, bkt) < 1.25f) {
+            continue;
+        }
+
+        bool unambig = (idx->sam_alt_pos[qr] < 0);
+        bool next_agrees = (s + 1u < in_draft_k && draft_toks_io[s + 1u] == idx->tokens[(uint32_t)rp + 1u]);
+        bool low_next_conf = (s + 1u < in_draft_k && draft_probs_io && draft_probs_io[s + 1u] < 0.75f);
+        bool can_lock = (mlr >= 8u) ||
+                        (mlr >= 4u && unambig) ||
+                        (mlr == 3u && unambig && (s + 1u == in_draft_k || next_agrees || low_next_conf));
+        if (can_lock) {
+            locked_pos  = rp;
+            anchor_step = s + 1u;
+            anchor_ml   = mlr;
+        }
+    }
+
+    uint32_t out_k = in_draft_k;
+    float    extra_acc = 0.0f;
+
+    if (locked_pos >= 0 && out_k < max_draft_k) {
+        /* Conditional survival to tip: neural survival up to anchor_step, then workspace block survival */
+        const float gamma_sam = (anchor_ml >= 6u) ? 0.96f : 0.93f;
+        float p_tip = 1.0f;
+        uint32_t pre_steps = (anchor_step > 0u && anchor_step <= in_draft_k) ? anchor_step : in_draft_k;
+        for (uint32_t m = 0u; m < pre_steps; ++m) {
+            float pm = draft_probs_io ? clampf(draft_probs_io[m], 0.05f, 0.99f) : 0.80f;
+            p_tip *= pm;
+        }
+        for (uint32_t m = pre_steps; m < in_draft_k; ++m) {
+            p_tip *= gamma_sam;
+        }
+        float surv = p_tip;
+
+        while (out_k < max_draft_k && (uint32_t)locked_pos + 1u < idx->len) {
+            int32_t  qr  = q;
+            uint32_t mlr = ml;
+            sam_ensure_ready_state(idx, &qr, &mlr);
+            /* Stop extending if short-context trajectory reaches an ambiguous historical fork */
+            if (qr > 0 && mlr < 8u && idx->sam_alt_pos[qr] >= 0) {
+                break;
+            }
+            uint32_t ntok = idx->tokens[(uint32_t)locked_pos + 1u];
+            if (ntok == IK2_NGRAM_SENTINEL) break;
+
+            draft_toks_io[out_k] = ntok;
+            surv *= gamma_sam;
+            if (draft_probs_io) draft_probs_io[out_k] = gamma_sam;
+            extra_acc += surv;
+            out_k++;
+            locked_pos++;
+            sam_advance_with_fallback(idx, &q, &ml, ntok);
+        }
+    }
+
+    if (info_out && (repaired > 0u || out_k > in_draft_k)) {
+        info_out->anchor_step    = anchor_step;
+        info_out->anchor_ml      = anchor_ml;
+        info_out->repaired_slots = repaired;
+        info_out->extended_slots = out_k - in_draft_k;
+        info_out->est_extra_acc  = extra_acc;
+    }
+    return out_k;
+}
+
+uint32_t ik2_ngram_lookup_branches_seq(const ik2_ngram_index_t *idx,
+                                       const uint32_t *path_toks, uint32_t path_len,
+                                       uint32_t max_draft, uint32_t max_branches,
+                                       ik2_ngram_branch_t *out_branches) {
+    if (!idx || !path_toks || path_len == 0u || !out_branches ||
+        max_draft == 0u || max_branches == 0u || idx->sam_sz <= 1u) {
+        return 0u;
+    }
+    if (max_draft > 32u) max_draft = 32u;
+
+    int32_t  q  = idx->sam_last;
+    uint32_t ml = (q > 0) ? idx->sam_len[q] : 0u;
+    for (uint32_t i = 0u; i < path_len; ++i) {
+        if (path_toks[i] == IK2_NGRAM_SENTINEL) return 0u;
+        sam_advance_with_fallback(idx, &q, &ml, path_toks[i]);
+    }
+    sam_ensure_ready_state(idx, &q, &ml);
+    if (q <= 0 || ml < 3u || idx->sam_ready_pos[q] < 0) return 0u;
+    if (path_len > 1u && ml < 4u) return 0u;
+
+    int32_t starts[2] = { idx->sam_ready_pos[q], (ml >= 4u) ? idx->sam_alt_pos[q] : -1 };
     uint32_t nb = 0u;
     for (int s = 0; s < 2 && nb < max_branches; ++s) {
         int32_t p = starts[s];

@@ -1106,7 +1106,7 @@ static int run_trellis_c2_test(gfx_device_t *dev, const char *fused_elf, const c
     /* 1. 8-wave rmsnorm_bf16w_h128_f32_m (block=256, lds=128) flags=12 & flags=2, D=2304 & D=512 (D<1024 barrier guard!) */
     {
         gfx_kernel_t k_rmh;
-        if (gfx_kernel_load_elf(dev, fused_elf, "rmsnorm_bf16w_h128_f32_m", 28, 32, 12, 128, &k_rmh) != 0) {
+        if (gfx_kernel_load_elf(dev, fused_elf, "rmsnorm_bf16w_h128_f32_m", 36, 40, 12, 128, &k_rmh) != 0) {
             gfx_bo_free(&ib_bo);
             return 1;
         }

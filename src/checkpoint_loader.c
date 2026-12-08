@@ -135,6 +135,72 @@ static int cmp_str_ptr(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
+typedef struct {
+    const char *dir_path;
+    char      **names;
+    st_file_t  *tmp_shards;
+    int        *ok_flags;
+    size_t      n_open;
+    size_t      next_idx;
+} ckpt_open_job_t;
+
+static void *ckpt_open_worker(void *arg) {
+    ckpt_open_job_t *job = (ckpt_open_job_t *)arg;
+    for (;;) {
+        size_t idx = __atomic_fetch_add(&job->next_idx, 1u, __ATOMIC_RELAXED);
+        if (idx >= job->n_open) break;
+        char full[512];
+        int n = snprintf(full, sizeof(full), "%s/%s", job->dir_path, job->names[idx]);
+        if (n > 0 && (size_t)n < sizeof(full)) {
+            if (st_open(&job->tmp_shards[idx], full) == 0) {
+                job->ok_flags[idx] = 1;
+            }
+        }
+    }
+    return NULL;
+}
+
+static int open_shards_parallel_impl(ik2_checkpoint_t *ckpt, const char *dir_path,
+                                     char **names, size_t count, size_t n_open) {
+    st_file_t tmp_shards[IK2_MAX_SHARDS];
+    int ok_flags[IK2_MAX_SHARDS];
+    memset(tmp_shards, 0, sizeof(tmp_shards));
+    memset(ok_flags, 0, sizeof(ok_flags));
+
+    ckpt_open_job_t job = {
+        .dir_path = dir_path,
+        .names = names,
+        .tmp_shards = tmp_shards,
+        .ok_flags = ok_flags,
+        .n_open = n_open,
+        .next_idx = 0
+    };
+
+    size_t nw = (n_open < 4u) ? n_open : 4u;
+    pthread_t th[4];
+    size_t spawned = 0;
+    for (size_t w = 1; w < nw; ++w) {
+        if (pthread_create(&th[spawned], NULL, ckpt_open_worker, &job) == 0) {
+            spawned++;
+        }
+    }
+    ckpt_open_worker(&job);
+    for (size_t w = 0; w < spawned; ++w) {
+        pthread_join(th[w], NULL);
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        if (i < n_open && ok_flags[i] && ckpt->num_shards < IK2_MAX_SHARDS) {
+            ckpt->shards[ckpt->num_shards] = tmp_shards[i];
+            snprintf(ckpt->shard_names[ckpt->num_shards],
+                     sizeof(ckpt->shard_names[0]), "%s", names[i]);
+            ckpt->num_shards++;
+        }
+        free(names[i]);
+    }
+    return 0;
+}
+
 static int open_shards_in_dir(ik2_checkpoint_t *ckpt, const char *dir_path) {
     DIR *d = opendir(dir_path);
     if (!d) return -errno;
@@ -158,8 +224,12 @@ static int open_shards_in_dir(ik2_checkpoint_t *ckpt, const char *dir_path) {
         qsort(names, count, sizeof(names[0]), cmp_str_ptr);
     }
 
+    size_t n_open = (count < IK2_MAX_SHARDS) ? count : IK2_MAX_SHARDS;
+    if (n_open >= 4u) {
+        return open_shards_parallel_impl(ckpt, dir_path, names, count, n_open);
+    }
     for (size_t i = 0; i < count; ++i) {
-        if (ckpt->num_shards < IK2_MAX_SHARDS) {
+        if (i < n_open && ckpt->num_shards < IK2_MAX_SHARDS) {
             char full[512];
             int n = snprintf(full, sizeof(full), "%s/%s", dir_path, names[i]);
             if (n > 0 && (size_t)n < sizeof(full)) {
@@ -178,8 +248,19 @@ static int open_shards_in_dir(ik2_checkpoint_t *ckpt, const char *dir_path) {
 const st_tensor_t *ik2_checkpoint_find(const ik2_checkpoint_t *ckpt,
                                        const char *tensor_name,
                                        const st_file_t **owner_shard_out) {
+    if (!ckpt || !tensor_name) return NULL;
+    size_t nlen = strlen(tensor_name);
+    if (ckpt->dense_shard_idx >= 0 && (size_t)ckpt->dense_shard_idx < ckpt->num_shards) {
+        const st_file_t *dsh = &ckpt->shards[ckpt->dense_shard_idx];
+        const st_tensor_t *t = st_find_n(dsh, tensor_name, nlen);
+        if (t) {
+            if (owner_shard_out) *owner_shard_out = dsh;
+            return t;
+        }
+    }
     for (size_t i = 0; i < ckpt->num_shards; ++i) {
-        const st_tensor_t *t = st_find(&ckpt->shards[i], tensor_name);
+        if ((int32_t)i == ckpt->dense_shard_idx) continue;
+        const st_tensor_t *t = st_find_n(&ckpt->shards[i], tensor_name, nlen);
         if (t) {
             if (owner_shard_out) *owner_shard_out = &ckpt->shards[i];
             return t;
@@ -450,41 +531,121 @@ int ik2_checkpoint_load_ex(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
         }
     }
 
-    /* 3d. Verify bit-identical shared gate_proj.suh & up_proj.suh across all 128 experts per layer
+    /* 4. Single-pass O(N) structured expert indexer across all shards (Wave-3:
+     *    eliminates 33,792 snprintf + 75,000+ cross-shard bsearch calls!). */
+    bool has_any_experts = false;
+    for (size_t si = 0; si < ckpt->num_shards; ++si) {
+        const st_file_t *sh = &ckpt->shards[si];
+        for (size_t ti = 0; ti < sh->num_tensors; ++ti) {
+            const st_tensor_t *ten = &sh->tensors[ti];
+            const char *p = ten->name;
+            /* Prefix: "model.llm.layers." (17 chars) */
+            if (ten->name_len < 36u || memcmp(p, "model.llm.layers.", 17) != 0) continue;
+            p += 17;
+            uint32_t l = 0;
+            if ((unsigned char)(*p - '0') > 9u) continue;
+            while ((unsigned char)(*p - '0') <= 9u) {
+                l = l * 10u + (uint32_t)(*p - '0');
+                p++;
+            }
+            if (l >= IK2_NUM_PHYS_LAYERS) continue;
+            /* Substring: ".mlp.experts." (13 chars) */
+            if (memcmp(p, ".mlp.experts.", 13) != 0) continue;
+            p += 13;
+            uint32_t e = 0;
+            if ((unsigned char)(*p - '0') > 9u) continue;
+            while ((unsigned char)(*p - '0') <= 9u) {
+                e = e * 10u + (uint32_t)(*p - '0');
+                p++;
+            }
+            if (e >= IK2_NUM_EXPERTS || *p != '.') continue;
+            p++;
+
+            ik2_expert_src_t *src = &ckpt->expert_src[l][e];
+            src->shard = sh;
+            ckpt->layer_shard_idx[l] = (int32_t)si;
+
+            if (memcmp(p, "gate_proj.", 10) == 0) {
+                p += 10;
+                if (strcmp(p, "trellis") == 0)      { src->gate_trellis = ten; has_any_experts = true; }
+                else if (strcmp(p, "suh") == 0)     { src->gate_suh = ten; }
+                else if (strcmp(p, "svh") == 0)     { src->gate_svh = ten; }
+            } else if (memcmp(p, "up_proj.", 8) == 0) {
+                p += 8;
+                if (strcmp(p, "trellis") == 0)      { src->up_trellis = ten; }
+                else if (strcmp(p, "suh") == 0)     { src->up_suh = ten; }
+                else if (strcmp(p, "svh") == 0)     { src->up_svh = ten; }
+            } else if (memcmp(p, "down_proj.", 10) == 0) {
+                p += 10;
+                if (strcmp(p, "trellis") == 0)      { src->down_trellis = ten; }
+                else if (strcmp(p, "suh") == 0)     { src->down_suh = ten; }
+                else if (strcmp(p, "svh") == 0)     { src->down_svh = ten; }
+            }
+        }
+    }
+
+    for (uint32_t l = 0; l < IK2_NUM_PHYS_LAYERS; ++l) {
+        ik2_layer_weights_t *lw = &rt_out->phys_layers[l];
+        const ik2_expert_src_t *s0 = &ckpt->expert_src[l][0];
+        if (s0->gate_trellis && s0->gate_trellis->ndim == 3 && s0->gate_trellis->shape[2] >= 32) {
+            lw->k_bits_gate_up = (uint32_t)(s0->gate_trellis->shape[2] / 16u);
+        }
+        if (s0->down_trellis && s0->down_trellis->ndim == 3 && s0->down_trellis->shape[2] >= 32) {
+            lw->k_bits_down = (uint32_t)(s0->down_trellis->shape[2] / 16u);
+        }
+        int32_t si = ckpt->layer_shard_idx[l];
+        for (uint32_t e = 0; e < IK2_NUM_EXPERTS; ++e) {
+            const ik2_expert_src_t *src = &ckpt->expert_src[l][e];
+            if (!src->gate_trellis) break;
+            if (src->gate_trellis) ckpt->expert_total_bytes += st_tensor_nbytes(src->gate_trellis);
+            if (src->up_trellis)   ckpt->expert_total_bytes += st_tensor_nbytes(src->up_trellis);
+            if (src->down_trellis) ckpt->expert_total_bytes += st_tensor_nbytes(src->down_trellis);
+
+            if (!mock_cpu_mode && si >= 0 && ckpt->shard_is_userptr[si] && src->shard) {
+                uint64_t base = ckpt->shard_userptr_bos[si].gpu_va + (uint64_t)src->shard->data_base_offset;
+                ik2_expert_weights_t *ex = &lw->experts[e];
+                if (src->gate_trellis) ex->gate_trellis_va = base + src->gate_trellis->data_offset_begin;
+                if (src->gate_suh)     ex->gate_suh_va     = base + src->gate_suh->data_offset_begin;
+                if (src->gate_svh)     ex->gate_svh_va     = base + src->gate_svh->data_offset_begin;
+                if (src->up_trellis)   ex->up_trellis_va   = base + src->up_trellis->data_offset_begin;
+                if (src->up_suh)       ex->up_suh_va       = base + src->up_suh->data_offset_begin;
+                if (src->up_svh)       ex->up_svh_va       = base + src->up_svh->data_offset_begin;
+                if (src->down_trellis) ex->down_trellis_va = base + src->down_trellis->data_offset_begin;
+                if (src->down_suh)     ex->down_suh_va     = base + src->down_suh->data_offset_begin;
+                if (src->down_svh)     ex->down_svh_va     = base + src->down_svh->data_offset_begin;
+            }
+        }
+    }
+
+    /* 3d. Verify bit-identical shared gate_proj.suh & up_proj.suh directly via indexed expert_src pointers
      *     and upload contiguous FP16[2, 2304] pairs into one 216 KiB exact dense BO (before dense_bo_count). */
     if (!mock_cpu_mode && dev != NULL) {
-        const size_t suh_bytes  = (size_t)IK2_HIDDEN_DIM * sizeof(uint16_t); /* 4608 B */
-        const size_t pair_bytes = 2u * suh_bytes;                            /* 9216 B */
+        const size_t suh_bytes  = (size_t)IK2_HIDDEN_DIM * sizeof(uint16_t);
+        const size_t pair_bytes = 2u * suh_bytes;
         const uint8_t *g_ptrs[IK2_NUM_PHYS_LAYERS];
         const uint8_t *u_ptrs[IK2_NUM_PHYS_LAYERS];
         uint32_t n_shared_layers = 0u;
         memset(g_ptrs, 0, sizeof(g_ptrs));
         memset(u_ptrs, 0, sizeof(u_ptrs));
         for (uint32_t l = 0; l < IK2_NUM_PHYS_LAYERS; ++l) {
-            char name[192];
-            const st_file_t *sh0 = NULL;
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.0.gate_proj.suh", l);
-            const st_tensor_t *gt0 = ik2_checkpoint_find(ckpt, name, &sh0);
-            if (!gt0 || !sh0 || st_tensor_nbytes(gt0) != suh_bytes) continue;
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.0.up_proj.suh", l);
-            const st_tensor_t *ut0 = st_find(sh0, name);
-            if (!ut0 || st_tensor_nbytes(ut0) != suh_bytes) continue;
-            const uint8_t *g0 = st_tensor_data(sh0, gt0);
-            const uint8_t *u0 = st_tensor_data(sh0, ut0);
+            const ik2_expert_src_t *s0 = &ckpt->expert_src[l][0];
+            if (!s0->shard || !s0->gate_suh || !s0->up_suh) continue;
+            if (st_tensor_nbytes(s0->gate_suh) != suh_bytes || st_tensor_nbytes(s0->up_suh) != suh_bytes) continue;
+            const uint8_t *g0 = st_tensor_data(s0->shard, s0->gate_suh);
+            const uint8_t *u0 = st_tensor_data(s0->shard, s0->up_suh);
             if (!g0 || !u0) continue;
 
             bool all_same = true;
             for (uint32_t e = 1u; e < IK2_NUM_EXPERTS; ++e) {
-                snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.gate_proj.suh", l, e);
-                const st_tensor_t *gte = st_find(sh0, name);
-                snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.up_proj.suh", l, e);
-                const st_tensor_t *ute = st_find(sh0, name);
-                if (!gte || !ute || st_tensor_nbytes(gte) != suh_bytes || st_tensor_nbytes(ute) != suh_bytes) {
+                const ik2_expert_src_t *se = &ckpt->expert_src[l][e];
+                if (!se->shard || !se->gate_suh || !se->up_suh ||
+                    st_tensor_nbytes(se->gate_suh) != suh_bytes ||
+                    st_tensor_nbytes(se->up_suh) != suh_bytes) {
                     all_same = false;
                     break;
                 }
-                const uint8_t *ge = st_tensor_data(sh0, gte);
-                const uint8_t *ue = st_tensor_data(sh0, ute);
+                const uint8_t *ge = st_tensor_data(se->shard, se->gate_suh);
+                const uint8_t *ue = st_tensor_data(se->shard, se->up_suh);
                 if (!ge || !ue || memcmp(ge, g0, suh_bytes) != 0 || memcmp(ue, u0, suh_bytes) != 0) {
                     all_same = false;
                     break;
@@ -514,70 +675,6 @@ int ik2_checkpoint_load_ex(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
     }
 
     ckpt->dense_bo_count = ckpt->num_bos;
-
-    /* 4. Index all 24 x 128 EXL3 experts from mmap'd shards for fast on-demand top-8 staging.
-     *    Keeps active GPU GTT BOs ~1.6 GiB (well below 8 GiB GTT cap -> zero TTM swap thrashing). */
-    bool has_any_experts = false;
-    for (uint32_t l = 0; l < IK2_NUM_PHYS_LAYERS; ++l) {
-        ik2_layer_weights_t *lw = &rt_out->phys_layers[l];
-        char name[192];
-        for (uint32_t e = 0; e < IK2_NUM_EXPERTS; ++e) {
-            ik2_expert_src_t *src = &ckpt->expert_src[l][e];
-            const st_file_t *sh = NULL;
-
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.gate_proj.trellis", l, e);
-            src->gate_trellis = ik2_checkpoint_find(ckpt, name, &sh);
-            if (!src->gate_trellis) break;
-            src->shard = sh;
-            has_any_experts = true;
-            if (e == 0 && src->gate_trellis->ndim == 3 && src->gate_trellis->shape[2] >= 32) {
-                lw->k_bits_gate_up = (uint32_t)(src->gate_trellis->shape[2] / 16u);
-            }
-
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.gate_proj.suh", l, e);
-            src->gate_suh = st_find(sh, name);
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.gate_proj.svh", l, e);
-            src->gate_svh = st_find(sh, name);
-
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.up_proj.trellis", l, e);
-            src->up_trellis = st_find(sh, name);
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.up_proj.suh", l, e);
-            src->up_suh = st_find(sh, name);
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.up_proj.svh", l, e);
-            src->up_svh = st_find(sh, name);
-
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.down_proj.trellis", l, e);
-            src->down_trellis = st_find(sh, name);
-            if (e == 0 && src->down_trellis && src->down_trellis->ndim == 3 && src->down_trellis->shape[2] >= 32) {
-                lw->k_bits_down = (uint32_t)(src->down_trellis->shape[2] / 16u);
-            }
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.down_proj.suh", l, e);
-            src->down_suh = st_find(sh, name);
-            snprintf(name, sizeof(name), "model.llm.layers.%u.mlp.experts.%u.down_proj.svh", l, e);
-            src->down_svh = st_find(sh, name);
-
-            if (src->gate_trellis) ckpt->expert_total_bytes += st_tensor_nbytes(src->gate_trellis);
-            if (src->up_trellis)   ckpt->expert_total_bytes += st_tensor_nbytes(src->up_trellis);
-            if (src->down_trellis) ckpt->expert_total_bytes += st_tensor_nbytes(src->down_trellis);
-
-            /* If shard is USERPTR-mapped, compute direct zero-copy GPU VAs for all 9 tensors */
-            int si = find_shard_index(ckpt, sh);
-            if (si >= 0) ckpt->layer_shard_idx[l] = si;
-            if (!mock_cpu_mode && si >= 0 && ckpt->shard_is_userptr[si]) {
-                uint64_t base = ckpt->shard_userptr_bos[si].gpu_va + (uint64_t)sh->data_base_offset;
-                ik2_expert_weights_t *ex = &lw->experts[e];
-                if (src->gate_trellis) ex->gate_trellis_va = base + src->gate_trellis->data_offset_begin;
-                if (src->gate_suh)     ex->gate_suh_va     = base + src->gate_suh->data_offset_begin;
-                if (src->gate_svh)     ex->gate_svh_va     = base + src->gate_svh->data_offset_begin;
-                if (src->up_trellis)   ex->up_trellis_va   = base + src->up_trellis->data_offset_begin;
-                if (src->up_suh)       ex->up_suh_va       = base + src->up_suh->data_offset_begin;
-                if (src->up_svh)       ex->up_svh_va       = base + src->up_svh->data_offset_begin;
-                if (src->down_trellis) ex->down_trellis_va = base + src->down_trellis->data_offset_begin;
-                if (src->down_suh)     ex->down_suh_va     = base + src->down_suh->data_offset_begin;
-                if (src->down_svh)     ex->down_svh_va     = base + src->down_svh->data_offset_begin;
-            }
-        }
-    }
 
     /* 5. Build GPU-resident uint64_t[128] VA pointer tables (used by both USERPTR and LRU ecache) */
     if (!mock_cpu_mode && dev != NULL && has_any_experts) {

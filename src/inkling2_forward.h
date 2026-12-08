@@ -403,7 +403,8 @@ typedef struct {
     bool                greedy_argmax_only;     /* true at T==0: skip logit_softcap + Pass 2 stats */
     uint64_t            ctrl_tmp_va;            /* FP32[M, 4608] controller scratch */
     uint64_t            aux_scratch_va;         /* FP32[M, 256] parallel message_gate z[M,64] / attn_res scores[M,16,8] */
-    uint64_t            moe_group_meta_va;      /* M*8*64 B grouped-MoE route metadata */
+    uint64_t            moe_group_meta_va;      /* M*8*64 B grouped-MoE route metadata (+256B cond tail) */
+    bool                moe_cond_exec;          /* Wave-3: GL2_WB-coherent PKT3_COND_EXEC Grouped-MoE skip */
     uint64_t            router_counter_va;      /* U32[1] zero-init atomic counter for moe_router_fused_bf16_top8 */
 
     /* Activation & scratch GPU VAs */

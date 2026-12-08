@@ -1,5 +1,22 @@
 # Changelog
 
+## Wave-3 "Kilofold" Architecture & Bare-Metal RDNA 2 (`gfx1033`) Suite
+
+- **Pillar 1 — Zero-Overhead Loader & Refcounted Shared-ELF Executable BOs (`safetensors_loader.{h,c}`, `checkpoint_loader.c`, `amdgpu_pm4.{h,c}`)**:
+  - `memchr` JSON scanner + `Wyhash64` `O(1)` tensor hash table + 4-thread parallel `st_open` + single-pass `O(N)` structured expert tensor binder (`15.11 ms -> 6.70 ms` 25-shard load).
+  - Thread-safe refcounted Shared-ELF `.text` BO & symbol cache (`142 -> 16` executable GPU BOs, `8.63 MB -> 0.57 MB` executable GTT, `2.01 ms -> 0.21 ms`, BO-handle deduplication in `gfx_submit_and_wait`, `0` leaks) + `pm4_cs_partial_flush_gl2_wb`.
+- **Pillar 2 — Software-Pipelined `vmcnt(N)` `gfx1033` Kernels & `PKT3_COND_EXEC` Grouped-MoE (`inkling2_aux_ops.s`, `inkling2_fused_ops.s`, `inkling2_spec_ops.s`, `inkling2_forward.{h,c}`)**:
+  - `A/B` register ping-pong `vmcnt(N)` software pipelines across `rmsnorm_bf16w_h128_f32_m`, `sconv4_static_res_m` (`1.65x`), `sconv4_dynamic_kv_m` (`1.57x`), `df2_conv2_m` (`1.77x`), `message_gate_r64_1wg_m` (`1.82x`), `message_gate_r64_{down,up}_m` (`1.15x`), and `attn_res_mix_1wg_m` (`1.74x`) (`132/132` kernels `verify_kernels.py` PASS, `0` spills, `0-ULP` delayed-VMEM Wave32 simulator verified).
+  - `moe_group_route_m` and `moe_group_route_128_m` emit 64B-aligned `PKT3_COND_EXEC` flags; `ik2_emit_tree_moe_m` flushes `GL2_WB` and skips empty `k_big` + upper `k_grp` MoE dispatches on MEC while preserving static Retained-Tree-IB patch offsets.
+- **Pillar 3 — Zero-Copy `mmap` `IK2BPE02` Sidecar, 2-Way 16K Memo BPE & `O(V)` IEEE-754 Radix Sampler (`bpe_tokenizer.{h,c}`, `inkling2_engine.c`)**:
+  - Compact `Wyhash64` MAC-verified `IK2BPE02` binary sidecar mapped read-only (`36.94 ms` cold / `22.59 ms` warm -> `1.66 ms` = `22.22x`), 2-way 16,384-slot word memo cache, and exact `O(V)` 3-pass 10-bit stable LSD radix sort (`17.06 ms -> 2.80 ms` = `6.10x` on flat `V=201,088`).
+- **Pillar 4 — `IK2SAM01` Instant Binary SAM Snapshot & Leaf-Anchored `SAM + DFlash2` Tail-Relay (`ngram_drafter.{h,c}`, `inkling2_cli.c`, `test_deck_hw_regressions.c`)**:
+  - Slot-ordered `O(1)` `ht_gen` `IK2SAM01` binary snapshot for 65K-token `--ngram-seed` workspaces (`47.16 ms -> 1.81 ms` = `26.04x`).
+  - `ik2_ngram_relay_linear_chain` & `ik2_ngram_lookup_branches_seq` splice exact workspace continuations onto DFlash2 bridge tokens while guarding divergent historical forks (`23.14 -> 29.09 tok/s` lossless 3-pass, `50.29 tok/s` `--fast`, `72.44 tok/s` `--turbo` on Multi-Line Code-RAG; all 4 Wave-2.1 Steam Deck OLED gates improved).
+- **Pillar 5 — `IK2PFX03` Append-Only Incremental Delta Snapshot, Sparse-VMA Coalesced Rewind & `IK2MEMO1` Continuation Ledger (`prefix_cache.{h,c}`, `inkling2_cli.c`)**:
+  - 1-hop 8-stripe MAC-verified `IK2PFX03` incremental delta saves (`1,378.16 ms -> 6.55 ms` = `210.27x` faster at 8K, `2,518.60 ms -> 79.60 ms` = `31.64x` at 32K; `11.80 MB` written), persistent sparse-VMA coalesced bucket `pread` rewinds (`47.70 ms -> 15.88 ms`), and `IK2MEMO1` MAC-certified deterministic greedy continuation ledger (`0.00504 ms` 64-tok replay).
+
+
 All notable changes to `exl3deck` are documented in this file.
 
 ## [2026-12-08] — Wave-2.1 (`400x` Suite + Steam Deck OLED Hardware Regression Fixes)

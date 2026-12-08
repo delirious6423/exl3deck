@@ -189,6 +189,7 @@ void pm4_ib_init(pm4_ib_t *ib, uint32_t *backing, size_t cap_dwords);
 void pm4_set_sh_reg(pm4_ib_t *ib, uint32_t reg_offset, const uint32_t *vals, uint32_t n);
 void pm4_cs_partial_flush_and_acquire(pm4_ib_t *ib);
 void pm4_cs_partial_flush_vmem(pm4_ib_t *ib);
+void pm4_cs_partial_flush_gl2_wb(pm4_ib_t *ib);
 void pm4_cs_full_flush_and_acquire(pm4_ib_t *ib);
 void pm4_emit_cond_exec(pm4_ib_t *ib, uint64_t cond_gpu_va, uint32_t exec_count_dwords);
 size_t pm4_emit_cond_exec_begin(pm4_ib_t *ib, uint64_t cond_gpu_va);
