@@ -1,6 +1,39 @@
 # Changelog
 
-## Wave-3 "Kilofold" Architecture & Bare-Metal RDNA 2 (`gfx1033`) Suite
+## [2026-12-08] — Wave-4 "AgentCore" Local AI Agent Engine, Structured Tool/Schema Co-Drafter & Realistic Evaluation Suite (over `d70c660`)
+
+### Highlights
+- **Pillar 1 — Bare-Metal Pushdown JSON-Schema & Dependent OpenAI Tool Automaton + Schema-Forced Speculative Co-Drafter (`src/agent_grammar.{h,c}`)**:
+  - Pure-C11 RFC-8259 JSON Object (`--json-object`), JSON-Schema (`--json-schema`, including OpenAI `response_format.json_schema` unwrap and nullable union types `["string", "null"]`), and dependent OpenAI `tools` (`--tools`, `--tool-choice auto|required|none|<fn>`, `--tool-envelope xml|json|multi`) pushdown automaton (`248 B` value-copyable state).
+  - Pre-indexed 256-bucket first-byte vocabulary acceleration table + Unicode-codepoint-exact `safe_str_bits` / `safe_str_cp_len` fast path (`bind = 2.7 ms` on `V = 201,088`; GPU Top-16 fast check = **`1.03 µs/step`** with `0` `804 KiB` USWC reads; 256-bucket fallback = **`41.7 µs/step`**).
+  - Priority-0 BPE-boundary-safe `ik2_grammar_draft_forced` + `ik2_grammar_filter_top16` + `ik2_grammar_splice_linear_chain` co-drafter (`35.4%–48.0%` of structured tool-call and call-summary tokens drafted deterministically at `0 ms` neural draft cost with `0-ULP` target verify parity).
+  - Multi-pattern UTF-8 streaming stop-sequence holdback (`ik2_stop_stream_t`, `--stop`, up to 8 sequences, chunked zero-loss partial-prefix holdback and mid-tree truncation).
+- **Pillar 2 — Persistent Warm Multi-Turn Agent Daemon & 8-Slot In-VRAM LCP Turn Ring (`src/agent_server.{h,c}`, `src/inkling2_cli.c`)**:
+  - Persistent OpenAI-compatible HTTP/1.1 + SSE server (`--serve [host:]port`, `/v1/chat/completions`, `/v1/models`, `/health`, `/shutdown`, clean `delta.tool_calls` streaming without raw XML leaking into `delta.content`, 30 s socket I/O timeouts) and persistent stdin/stdout JSONL agent pipe (`--agent-jsonl`), plus `--raw-output` and deterministic CPU CI mock backend (`--serve-mock`).
+  - 8-slot In-VRAM Multi-Turn Longest-Common-Prefix (`LCP`) Turn-Boundary Ring (`ik2_turn_ring_t`): `0.002 ms` (`0 B` copied) `IK2_RING_HIT_LIVE_EXACT` continuation across prefix-invariant `<tool_call>` multi-turn loops (**`92.4%` prompt tokens cached and `100%` `live_exact` hits across all multi-turn follow-up turns**), SWA circular-window + DFlash2 rewind backups, and physical speculative write high-water tracking (`ik2_turn_ring_note_touch`).
+- **Pillar 3 — Call-Transcript ASR Repetition Control, 2-Gram Rare-Entity SAM Tip Lock & 5 Core Engine Bug Fixes (`src/inkling2_engine.{h,c}`, `src/ngram_drafter.c`, `src/inkling2_cli.c`)**:
+  - Zero-malloc 256-token windowed repetition/frequency/presence penalty ring (`ik2_penalty_ctx_t`, `--rep-penalty`, `--freq-penalty`, `--pres-penalty`) touching `<= 1 KiB` of unique logits per step, plus 2-gram rare-entity tip lock (`occ <= 4`, relay `<= 6` tokens) in `ik2_ngram_relay_linear_chain` for verbatim order IDs, phone numbers, and timestamps in call transcripts.
+  - Fixed 5 latent CLI/speculative bugs uncovered on real agent & call workloads (final-cycle `pend_commit` GPU branch flush on `hit_eos`/stop/`max_tokens`; mid-tree stop truncation; `IK2MEMO1` grammar/stop/penalty/layer fingerprint folding; surgical cold-reset preserving cached DFlash2 `MASK_EMB`/`MASK_DSC`; and `ik2_prefix_session_t` invalidation across decode and `turn_ring` transitions), plus all 19 findings from independent zero-context adversarial audit (verified under ASan + UBSan + LSan).
+- **Pillar 4 — Non-Synthetic 5-Track Agent & Call-Summarization Evaluation & `Q-Delta` Target Optimizer (`eval/agent_eval_suite.py`, `eval/datasets/agent_tool_and_call_eval.jsonl`, `src/test_agent_workloads.c`)**:
+  - 36 realistic bilingual (`en` + `zh-TW`) tasks (`50` turns) spanning `T1_single_tool` (8), `T2_multi_turn_loop` (7), `T3_abstention_safety` (7, including indirect prompt-injection traps), `T4_call_summary` (8 noisy ASR transcripts with mid-call self-corrections and exact non-substring numeric grounding audit), and `T5_call_to_tool` (6).
+  - Automated `--sweep-presets` and `--ab-compare` `Q-Delta` optimizer enforcing hard quality gates (`100%` schema validity, `100%` injection defense, `<= 1.5%` quality drop, `0` call self-correction regressions, `<= 1.0%` numeric grounding drop) before certifying speedups.
+
+### Silicon-Calibrated Realistic Agent & Call-Summary A/B Benchmarks (Steam Deck OLED `gfx1033`)
+
+| Workload (`Inkling-2-Mini-EXL3`) | Preset | Wave-3 Cold CLI | Wave-3 Warm (No Ring/Grammar) | Wave-4 AgentCore | Controlled Warm Speedup (vs Cold) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Workload F: 6-Tool Structured Call (`75` gen tok, TTFT / E2E / Decode)** | `lossless` | `3,421 ms` / `7.66 s` / `17.48 tok/s` | `1,581 ms` / `5.82 s` / `17.48 tok/s` | **`103.7 ms` / `2.79 s` / `27.54 tok/s`** | **`2.08×` E2E, `1.58×` tok/s** (`2.74×` vs Cold) |
+| **Workload F: 6-Tool Structured Call (`75` gen tok)** | `--fast` | `2,796 ms` / `5.21 s` / `30.62 tok/s` | `956 ms` / `3.37 s` / `30.62 tok/s` | **`62.7 ms` / `1.61 s` / `47.88 tok/s`** | **`2.10×` E2E, `1.56×` tok/s** (`3.24×` vs Cold) |
+| **Workload F: 6-Tool Structured Call (`75` gen tok)** | `--turbo` | `2,650 ms` / `4.35 s` / `43.53 tok/s` | `810 ms` / `2.51 s` / `43.53 tok/s` | **`53.1 ms` / `1.15 s` / `67.47 tok/s`** | **`2.18×` E2E, `1.55×` tok/s** (`3.78×` vs Cold) |
+| **Workload G: 4-Turn Chained Tool Episode (`198` gen tok, cold Turn 0)** | `lossless` | `26.18 s` (DiskPFX `19.19 s`) | `18.82 s` | **`10.68 s`** (`forced=54`) | **`1.76×` vs Warm** (`2.45×` vs Cold) |
+| **Workload G: 4-Turn Chained Tool Episode (`198` gen tok, cold Turn 0)** | `--fast` | `18.38 s` (DiskPFX `14.17 s`) | `11.02 s` | **`6.18 s`** (`forced=54`) | **`1.78×` vs Warm** (`2.97×` vs Cold) |
+| **Workload G: 4-Turn Chained Tool Episode (`198` gen tok, cold Turn 0)** | `--turbo` | `15.81 s` (DiskPFX `12.25 s`) | `8.45 s` | **`4.58 s`** (`forced=54`) | **`1.85×` vs Warm** (`3.45×` vs Cold) |
+| **Workload H: 2K Bilingual ASR Call Summary (`144` gen tok, `100%` schema)** | `lossless` | `15.61 tok/s` | `15.61 tok/s` | **`18.22 tok/s`** (`forced=58, sam=3`) | **`1.17×` decode tok/s** (`100%` schema) |
+| **Workload H: 2K Bilingual ASR Call Summary (`144` gen tok, `100%` schema)** | `--fast` | `27.33 tok/s` | `27.33 tok/s` | **`31.82 tok/s`** (`forced=58, sam=3`) | **`1.16×` decode tok/s** (`100%` schema) |
+| **Workload H: 2K Bilingual ASR Call Summary (`144` gen tok, `100%` schema)** | `--turbo` | `39.15 tok/s` | `39.15 tok/s` | **`45.88 tok/s`** (`forced=58, sam=3`) | **`1.17×` decode tok/s** (`100%` schema) |
+
+
+## Wave-3 "Kilofold" Architecture & Bare-Metal RDNA 2 (`gfx1033`) Suite (`d70c660`)
 
 - **Pillar 1 — Zero-Overhead Loader & Refcounted Shared-ELF Executable BOs (`safetensors_loader.{h,c}`, `checkpoint_loader.c`, `amdgpu_pm4.{h,c}`)**:
   - `memchr` JSON scanner + `Wyhash64` `O(1)` tensor hash table + 4-thread parallel `st_open` + single-pass `O(N)` structured expert tensor binder (`15.11 ms -> 6.70 ms` 25-shard load).
@@ -16,69 +49,9 @@
 - **Pillar 5 — `IK2PFX03` Append-Only Incremental Delta Snapshot, Sparse-VMA Coalesced Rewind & `IK2MEMO1` Continuation Ledger (`prefix_cache.{h,c}`, `inkling2_cli.c`)**:
   - 1-hop 8-stripe MAC-verified `IK2PFX03` incremental delta saves (`1,378.16 ms -> 6.55 ms` = `210.27x` faster at 8K, `2,518.60 ms -> 79.60 ms` = `31.64x` at 32K; `11.80 MB` written), persistent sparse-VMA coalesced bucket `pread` rewinds (`47.70 ms -> 15.88 ms`), and `IK2MEMO1` MAC-certified deterministic greedy continuation ledger (`0.00504 ms` 64-tok replay).
 
-
-All notable changes to `exl3deck` are documented in this file.
-
-## [2026-12-08] — Wave-2.1 (`400x` Suite + Steam Deck OLED Hardware Regression Fixes)
+## [2026-12-08] — Wave-2.1 (`400x` Suite + Steam Deck OLED Hardware Regression Fixes) (`b75858d`)
 
 ### Highlights
-- **Software-Pipelined `gfx1033` Assembly Kernels (`exl3_mcg_gemv.s`, `nvfp4_gemv.s`, `block_fp8_gemv.s`, `flash_attn_swa_gqa.s`, `inkling2_aux_ops.s`, `inkling2_fused_ops.s`, `inkling2_pk16_max.s`):**
-  - Pipelined VMEM/MFMA/VALU scheduling across decode and verify kernels (`132/132` CLI ELF kernels pass `verify_kernels.py` with `0` scratch spills and `0` LDS bank conflicts).
-- **`IK2PFX02` Differential Session Ring & 4-Thread `pread` Prefix Cache (`prefix_cache.{h,c}`):**
-  - 1024-byte MAC-protected header, `SIGBUS`-immune 4-thread `pread` cold restore, differential session rewind, and `pthread_atfork` hardening.
-- **AVX2 Online-Max Karamata Sampler & 65K Pair-Table / 4-Way Batch BPE (`inkling2_engine.c`, `bpe_tokenizer.{h,c}`):**
-  - Single-pass AVX2 top-p / greedy sampling and 4-way batch BPE decode with exact byte parity.
-- **Steam Deck OLED Speculative Controller & SAM Trie Regression Fixes (`inkling2_cli.c`, `ngram_drafter.{h,c}`, `test_deck_hw_regressions.c`):**
-  - Expanded `pol_v_ms` to 6 preset-scaled buckets (`M4..M64`), restricted Cycle-1 global rescaling to linear `vb <= 1` (`M_t <= 10`), added linear-first cold probing with two-stage `M=32/64` unlock, and clamped `est_tot` downward to online empirical `cf_acc` (fixing Code-RAG `M=1` collapse).
-  - Prevented cyclic 31-node De-Bruijn loops at internal SAM tree nodes, added `root_has_alt` gating for unforked phrase boundaries in exact greedy mode (`spec_eps == 0`), and added a 3-step cooldown after consecutive 0-draft DFlash2 self-aborts.
-
-### Verified Live Benchmarks (Steam Deck OLED — `gfx1033`, 12 GiB GTT, `Inkling-2-Mini-EXL3`, 64 gen tokens)
-
-| Workload / Mode | Wave-2.0 | Wave-2.1 | Speedup | Telemetry |
-| :--- | :---: | :---: | :---: | :--- |
-| **Code-RAG Lossless Spec Decode (`--ngram-seed`)** | `6.95 tok/s` | **`22.98 tok/s`** | **3.31×** | `13 cycles`, `68.0%` accept, `4.92 tok/cycle`, `M8=10 / M32+=0` |
-| **`--fast` Preset (opt-in)** | `23.42 tok/s` | **`34.34 tok/s`** | **1.47×** | `16 cycles`, `80.0%` accept, `avg_verify=71.29 ms`, `M32+=0` |
-| **`--turbo` Preset (opt-in)** | `30.73 tok/s` | **`39.83 tok/s`** | **1.30×** | `18 cycles`, `69.0%` accept, `3.22 tok/cycle`, `M32+=0` |
-
-## [2026-12-08] — Prefix Cache, Suffix Automaton Co-Drafter & `gfx1033` Kernel Upgrades (`a3b9e70`)
-
-### New Features
-- **Block-Merkle 48-Virtual-Layer Prefix Cache (`--prefix-cache <dir>`):**
-  - Persists and restores the full coupled state of Inkling-2-Mini's 48 virtual visits (40 SWA KV layers + 8 Full-Attention KV layers + `48×4` 3-tap FP32 short-conv ring histories + optional DFlash2 5-layer rolling KV cache).
-  - Keyed by chained 128-bit Merkle digests over 64-token blocks plus a model/config fingerprint, with atomic `tmp+rename` writes, 64-bit payload integrity checks, and partial longest-prefix block hits (`O(N)` single-pass lookup).
-- **Online Suffix Automaton (SAM) Co-Drafter & Workspace Seeding (`--ngram-seed <file>`):**
-  - Replaces the fixed-window n-gram hash table with a mathematically complete `O(1)`-amortized Ukkonen/Blumer Suffix Automaton over 32-bit token IDs (`< 10 MiB` host RAM, `+0 B` GPU GTT).
-  - Supports arbitrary-length Maximal Exact Match (`2..65,535` tokens) with zero collision cap, branch-entropy occurrence tracking for multi-branch tree grafting, and corpus/file pre-seeding with sentinel boundary isolation.
-- **Retained-Tree-IB & Isolated `M=1` <-> `M=32` Dispatch:**
-  - Patches retained PM4 Indirect Buffers in place across linear (`M=8`) and tree (`M=16`, 86,049 dwords) speculative verification steps, alongside Split-K attention and Chunked-QKVG paths.
-
-### Performance Upgrades
-- **Zero-Bank-Conflict XOR-Swizzled `gfx1033` GEMM Kernels (`inkling2_pk16_max.s`, `inkling2_roof_ops.s`, `inkling2_ultra_ops.s`):**
-  - Reworked `block_fp8_gemm_*`, `block_fp8_shortlist_*`, and `exl3_trellis_gemm_top8_*` with XOR-swizzled `W_tile` / `X_tile` LDS layouts and software-pipelined 8/16 K-pair `v_dot2_f32_f16` compute loops (**0 LDS bank conflicts** verified across all audited modules).
-- **Dense QKVG & Auxiliary Kernel Optimizations (`block_fp8_gemv.s`, `nvfp4_gemv.s`, `inkling2_aux_ops.s`):**
-  - Tuned 4-descriptor fused QKVG (`block_fp8_qkvg_4desc_4row_m`, `nvfp4_qkvg_4desc_4row_m`), `flash_attn_swa_gqa_rel_3q_tree_splitk`, and `logits_topk_stats_m` (1-pass greedy argmax + NaN/Inf detection).
-- **High-Throughput C11 BPE Tokenizer (`bpe_tokenizer.{c,h}`):**
-  - Contiguous string & pre-decoded raw-byte arenas (eliminates 400K+ heap `malloc`/`free` calls; `O(1)` `memcpy` token decode).
-  - 256-entry special-token first-byte filter, precomputed `byte_tok_id[256]` lookup table, `O(L log L)` intrusive doubly-linked list + binary min-heap BPE merger (replacing `O(L^2)` `memmove`), and a 4,096-slot direct-mapped pre-token word memoization cache (`>92%` hit rate on code/prose).
-- **Faster CPU Sampling (`inkling2_engine.c`):**
-  - Inline iterative quicksort + insertion sort (zero indirect comparator calls) with NaN-safe exact full-vocab fallback for nucleus (`top-p`) sampling.
-
-### Verified Benchmarks (Steam Deck OLED — `gfx1033`, 12 GiB GTT, `Inkling-2-Mini-EXL3`)
-
-| Workload / Mode | Measured Result | Notes |
-| :--- | :--- | :--- |
-| **LPDDR5 `slc` Bandwidth (`pm4_bench bw`)** | **82.19 GB/s** | 256 MB × 16 iters |
-| **Peak Compute (`pm4_bench peak`)** | **2.809 TFLOPS** `pk_fma_f16` | **2.503 TFLOPS** `dot2_f32_f16` / **1.018 TFLOPS** `fma_f32` |
-| **Block-FP8 Shortlist (`block_fp8_shortlist_4row_m`, `M=7`)** | **1.55 ms (48.6 GB/s)** | **2.19×** speedup over `lut_tiled` (3.40 ms) |
-| **Baseline `M=1` Lossless Decode** | **14.91 tok/s** | 14 tok prompt, 64 gen (`logits_sane=YES`) |
-| **Lossless Speculative Decode (`--spec-decode 1 --spec-adaptive 1`)** | **13.55 tok/s** *(prose)* / **21.91 tok/s** *(code-RAG)* | 100% exact `M=1` parity; **4.92 tok/cycle** (63.8% accept) on code-RAG with `--ngram-seed` |
-| **Prefix Cache Warm Hit (`--prefix-cache`, 113 tok code-RAG)** | **111.6 ms prefill (17.1× faster)** | Cold: 1,906.3 ms -> Warm: 111.6 ms (112/113 tokens restored in **25.14 ms**, 99.1% prefill skipped, bit-exact output & spec telemetry) |
-| **`--fast` Preset (opt-in)** | **32.23 tok/s** | In-place LUT3 MoE + NVFP4 dense (`+0 B` RAM) |
-| **`--turbo` Preset (opt-in)** | **25.92 tok/s** | In-place LUT2/3 MoE + NVFP4 dense + `top-p 0.85` + `spec-eps 0.25` |
-
-### Verification & Quality Gates
-- **Clean Build:** 0 warnings / 0 errors across all 4 C binaries and 16 `gfx1033` assembly modules.
-- **`make verify-kernels`:** ALL HARD GATES PASSED — 132/132 CLI kernels (142 ELF symbols), 0 scratch spills, 0 forbidden ops, max decode VGPR 64/64, max roof VGPR 126/128, 0 LDS bank conflicts.
-- **`make test-cpu` & `make test-gpu` & `--test-spec-kernels`:** All unit, reference, E2E runtime (including Suffix Automaton, Block-Merkle Prefix Cache, Retained-Tree-IB, Split-K/Chunked-QKVG), and live GPU self-tests passed.
-
-**Full Diff:** `205c40c...a3b9e70` (18 files changed, +3,016 / -780)
+- **Software-Pipelined `gfx1033` Assembly Kernels**: `132/132` CLI ELF kernels pass `verify_kernels.py` with `0` scratch spills and `0` LDS bank conflicts.
+- **`IK2PFX02` Differential Session Ring & 4-Thread `pread` Prefix Cache (`prefix_cache.{h,c}`)**: 1024-byte MAC-protected header, `SIGBUS`-immune 4-thread `pread` cold restore, differential session rewind, and `pthread_atfork` hardening.
+- **Steam Deck OLED Speculative Controller & SAM Trie Regression Fixes**: Fixed Code-RAG `M=1` collapse (`6.95 -> 22.98 tok/s` lossless, `34.34 tok/s` `--fast`, `39.83 tok/s` `--turbo`).

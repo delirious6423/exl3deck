@@ -737,3 +737,108 @@ uint32_t ik2_sample_token(const float *logits, uint32_t vocab_size,
     free(old);
     return chosen;
 }
+
+/* ============================================================================
+ * Windowed Repetition / Frequency / Presence Penalty Ring (Zero Heap Malloc)
+ * ============================================================================ */
+
+void ik2_penalty_init(ik2_penalty_ctx_t *p, float rep_penalty,
+                      float freq_penalty, float pres_penalty, uint32_t window) {
+    if (!p) return;
+    memset(p, 0, sizeof(*p));
+    p->rep_penalty  = (rep_penalty > 0.0f) ? rep_penalty : 1.0f;
+    p->freq_penalty = freq_penalty;
+    p->pres_penalty = pres_penalty;
+    if (window == 0u) window = 128u;
+    if (window > IK2_PENALTY_MAX_WINDOW) window = IK2_PENALTY_MAX_WINDOW;
+    p->window = window;
+}
+
+bool ik2_penalty_is_active(const ik2_penalty_ctx_t *p) {
+    if (!p) return false;
+    return (fabsf(p->rep_penalty - 1.0f) > 1e-6f) ||
+           (fabsf(p->freq_penalty) > 1e-6f) ||
+           (fabsf(p->pres_penalty) > 1e-6f);
+}
+
+uint64_t ik2_penalty_fingerprint(const ik2_penalty_ctx_t *p) {
+    if (!ik2_penalty_is_active(p)) return 0ULL;
+    uint32_t b_rep = 0u, b_frq = 0u, b_prs = 0u;
+    memcpy(&b_rep, &p->rep_penalty,  sizeof(uint32_t));
+    memcpy(&b_frq, &p->freq_penalty, sizeof(uint32_t));
+    memcpy(&b_prs, &p->pres_penalty, sizeof(uint32_t));
+    uint64_t h = ((uint64_t)b_rep << 32) ^ (uint64_t)b_frq;
+    h ^= ((uint64_t)b_prs << 17) ^ (uint64_t)p->window;
+    h *= 0x9E3779B97F4A7C15ULL;
+    return h ? h : 1ULL;
+}
+
+void ik2_penalty_record_col(ik2_penalty_ctx_t *p, uint32_t col) {
+    if (!p || !ik2_penalty_is_active(p) || p->window == 0u) return;
+
+    if (p->ring_len == p->window) {
+        uint32_t evicted = p->ring[p->ring_head];
+        for (uint32_t i = 0u; i < p->num_uniq; ++i) {
+            if (p->uniq_cols[i] == evicted) {
+                if (p->uniq_cnts[i] > 1u) {
+                    p->uniq_cnts[i]--;
+                } else {
+                    p->num_uniq--;
+                    p->uniq_cols[i] = p->uniq_cols[p->num_uniq];
+                    p->uniq_cnts[i] = p->uniq_cnts[p->num_uniq];
+                }
+                break;
+            }
+        }
+        p->ring[p->ring_head] = col;
+        p->ring_head = (p->ring_head + 1u) % p->window;
+    } else {
+        uint32_t pos = (p->ring_head + p->ring_len) % p->window;
+        p->ring[pos] = col;
+        p->ring_len++;
+    }
+
+    for (uint32_t i = 0u; i < p->num_uniq; ++i) {
+        if (p->uniq_cols[i] == col) {
+            if (p->uniq_cnts[i] < 65535u) p->uniq_cnts[i]++;
+            return;
+        }
+    }
+    if (p->num_uniq < IK2_PENALTY_MAX_WINDOW) {
+        p->uniq_cols[p->num_uniq] = col;
+        p->uniq_cnts[p->num_uniq] = 1u;
+        p->num_uniq++;
+    }
+}
+
+static inline float ik2_compute_penalized_val(float lv, uint16_t cnt,
+                                              float rep_p, float freq_p, float pres_p) {
+    if (!isfinite(lv) || cnt == 0u) return lv;
+    if (fabsf(rep_p - 1.0f) > 1e-6f) {
+        lv = (lv > 0.0f) ? (lv / rep_p) : (lv * rep_p);
+    }
+    lv -= (float)cnt * freq_p + pres_p;
+    return lv;
+}
+
+float ik2_penalty_adjust_logit(const ik2_penalty_ctx_t *p, uint32_t col, float raw_logit) {
+    if (!p || p->num_uniq == 0u || !ik2_penalty_is_active(p)) return raw_logit;
+    for (uint32_t i = 0u; i < p->num_uniq; ++i) {
+        if (p->uniq_cols[i] == col) {
+            return ik2_compute_penalized_val(raw_logit, p->uniq_cnts[i],
+                                             p->rep_penalty, p->freq_penalty, p->pres_penalty);
+        }
+    }
+    return raw_logit;
+}
+
+void ik2_penalty_apply_inplace(const ik2_penalty_ctx_t *p, float *logits_rw, uint32_t vocab_size) {
+    if (!p || !logits_rw || p->num_uniq == 0u || !ik2_penalty_is_active(p)) return;
+    for (uint32_t i = 0u; i < p->num_uniq; ++i) {
+        uint32_t c = p->uniq_cols[i];
+        if (c < vocab_size) {
+            logits_rw[c] = ik2_compute_penalized_val(logits_rw[c], p->uniq_cnts[i],
+                                                     p->rep_penalty, p->freq_penalty, p->pres_penalty);
+        }
+    }
+}
