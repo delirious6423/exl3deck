@@ -29,8 +29,8 @@ _Static_assert(sizeof(ik2_pfx_hdr_v2_t) == 1024u, "IK2PFX02 header must be 1024 
 
 /* Maximum iovec batch per writev syscall (stays well under Linux IOV_MAX=1024) */
 #define IK2_PFX_IOV_CHUNK     512u
-/* Upper bound on scatter-gather segments: 48*4 sconv + 48*24 per-head KV + 1 dflash */
-#define IK2_PFX_MAX_SEGS      1408u
+/* Upper bound on scatter-gather segments: 48*4 sconv + 40*2*24 wrapped SWA + 8*24 Full-Attn + dflash ring/pad (<= 2368) */
+#define IK2_PFX_MAX_SEGS      4096u
 /* Parallel copy chunk granularity across 4 worker threads */
 #define IK2_PFX_COPY_CHUNKS   16u
 /* Max single delta copy op size (256 KiB) for balanced multi-thread distribution */
@@ -693,6 +693,9 @@ static inline void plan_append_seg(ik2_pfx_plan_t *plan, void *ptr, size_t len) 
         }
     }
 
+    if (plan->n_segs >= IK2_PFX_MAX_SEGS) {
+        abort();
+    }
     ik2_pfx_seg_t *s = &plan->segs[plan->n_segs++];
     s->ptr      = p;
     s->file_off = off;

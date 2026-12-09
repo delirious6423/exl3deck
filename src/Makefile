@@ -22,7 +22,7 @@ ELFS    := $(KERNELS:.bin=.elf)
 .PRECIOUS: %.elf
 .PHONY: all kernels verify-kernels test-cpu test-gpu clean
 
-all: pm4_bench test_loader test_e2e_runtime test_deck_hw_regressions inkling2_cli kernels $(ELFS)
+all: pm4_bench test_loader test_e2e_runtime test_deck_hw_regressions test_agent_workloads inkling2_cli kernels $(ELFS)
 
 pm4_bench: amdgpu_pm4.c bench_main.c amdgpu_pm4.h
 	$(CC) $(CFLAGS) amdgpu_pm4.c bench_main.c -o $@ $(LDFLAGS)
@@ -36,8 +36,11 @@ test_e2e_runtime: bpe_tokenizer.c bpe_tokenizer.h checkpoint_loader.c checkpoint
 test_deck_hw_regressions: ngram_drafter.c ngram_drafter.h test_deck_hw_regressions.c
 	$(CC) $(CFLAGS) ngram_drafter.c test_deck_hw_regressions.c -o $@ -lm
 
-inkling2_cli: amdgpu_pm4.c amdgpu_pm4.h bpe_tokenizer.c bpe_tokenizer.h checkpoint_loader.c checkpoint_loader.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h inkling2_cli.c
-	$(CC) $(CFLAGS) amdgpu_pm4.c bpe_tokenizer.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c prefix_cache.c inkling2_cli.c -o $@ $(LDFLAGS)
+test_agent_workloads: amdgpu_pm4.c amdgpu_pm4.h agent_grammar.c agent_grammar.h agent_server.c agent_server.h bpe_tokenizer.c bpe_tokenizer.h inkling2_engine.c inkling2_engine.h safetensors_loader.c safetensors_loader.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h test_agent_workloads.c
+	$(CC) $(CFLAGS) amdgpu_pm4.c agent_grammar.c agent_server.c bpe_tokenizer.c inkling2_engine.c safetensors_loader.c ngram_drafter.c prefix_cache.c test_agent_workloads.c -o $@ $(LDFLAGS)
+
+inkling2_cli: amdgpu_pm4.c amdgpu_pm4.h agent_grammar.c agent_grammar.h agent_server.c agent_server.h bpe_tokenizer.c bpe_tokenizer.h checkpoint_loader.c checkpoint_loader.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h inkling2_cli.c
+	$(CC) $(CFLAGS) amdgpu_pm4.c agent_grammar.c agent_server.c bpe_tokenizer.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c prefix_cache.c inkling2_cli.c -o $@ $(LDFLAGS)
 
 kernels: $(KERNELS)
 
@@ -53,7 +56,7 @@ verify-kernels: $(ELFS)
 %.bin: %.elf
 	$(OBJCOPY) -O binary --only-section=.text $< $@
 
-test-cpu: test_loader test_e2e_runtime test_deck_hw_regressions inkling2_cli
+test-cpu: test_loader test_e2e_runtime test_deck_hw_regressions test_agent_workloads inkling2_cli
 	python3 ref_exl3_mcg.py --test
 	python3 ref_exl3_mcg.py --emit test_k2_2304x1152.bin --K 2304 --N 1152 --k-bits 2
 	python3 ref_exl3_mcg.py --emit test_k3_2304x1152.bin --K 2304 --N 1152 --k-bits 3
@@ -67,7 +70,9 @@ test-cpu: test_loader test_e2e_runtime test_deck_hw_regressions inkling2_cli
 	python3 -c 'import json; open("test_tokenizer.json","w").write(json.dumps({"model":{"vocab":{"h":0,"e":1,"l":2,"o":3," ":4,"w":5,"r":6,"d":7,"he":8,"ll":9,"lo":10,"hel":11,"hello":12,"wo":13,"wor":14,"world":15},"merges":["h e","l l","he l","hel l","hell o","w o","wo r","wor l","worl d"]}}))'
 	./test_e2e_runtime test_tokenizer.json .
 	./test_deck_hw_regressions
+	./test_agent_workloads
 	./inkling2_cli --dry-run --max-ctx 65536 --dflash2 1 --vision 1
+	python3 ../eval/agent_eval_suite.py --selftest
 
 test-gpu: all test-cpu
 	./pm4_bench bw bw_slc_bench.bin 256 16
@@ -82,4 +87,4 @@ test-gpu: all test-cpu
 	./inkling2_cli --model-dir . --kernel-dir . --prompt "hello world"
 
 clean:
-	rm -rf pm4_bench test_loader test_e2e_runtime test_deck_hw_regressions inkling2_cli *.o *.elf *.bin test_*.bin test_shard.safetensors test_tokenizer.json __pycache__
+	rm -rf pm4_bench test_loader test_e2e_runtime test_deck_hw_regressions test_agent_workloads inkling2_cli *.o *.elf *.bin test_*.bin test_shard.safetensors test_tokenizer.json __pycache__

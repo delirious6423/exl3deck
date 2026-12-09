@@ -13,10 +13,12 @@ src/pm4_bench
 src/test_loader
 src/test_e2e_runtime
 src/test_deck_hw_regressions
+src/test_agent_workloads
 
-# Generated CPU test fixtures
+# Generated CPU test & eval fixtures
 src/test_shard.safetensors
 src/test_tokenizer.json
+eval/results/
 
 # Python
 __pycache__/

@@ -1503,9 +1503,30 @@ uint32_t ik2_ngram_relay_linear_chain(const ik2_ngram_index_t *idx,
         bool unambig = (idx->sam_alt_pos[qr] < 0);
         bool next_agrees = (s + 1u < in_draft_k && draft_toks_io[s + 1u] == idx->tokens[(uint32_t)rp + 1u]);
         bool low_next_conf = (s + 1u < in_draft_k && draft_probs_io && draft_probs_io[s + 1u] < 0.75f);
+        /* Prompt-entity 2-gram tip anchor: unlocks unique single-occurrence call-transcript entities
+         * (e.g. "AX-90482-TW", "2026-12-17T14:30", "+886-2-2541", CJK names) when DFlash2 reaches
+         * a 2-token unique occurrence (`sam_occ == 1`) with >=2 unambiguous continuation tokens
+         * and healthy bucket-0 counterfactual accuracy! */
+        bool unique_entity_2gram = false;
+        if (mlr == 2u && unambig && idx->sam_occ[qr] == 1u &&
+            (idx->cf_samples[0] == 0u || ik2_ngram_expected_acc(idx, 0u) >= 1.85f)) {
+            if (next_agrees) {
+                unique_entity_2gram = true;
+            } else if (s + 1u == in_draft_k &&
+                       (!draft_probs_io || draft_probs_io[s] >= 0.72f) &&
+                       (uint32_t)rp + 2u < idx->len &&
+                       idx->tokens[(uint32_t)rp + 1u] != IK2_NGRAM_SENTINEL &&
+                       idx->tokens[(uint32_t)rp + 2u] != IK2_NGRAM_SENTINEL) {
+                int32_t q_next = sam_get_trans(idx, qr, idx->tokens[(uint32_t)rp + 1u]);
+                if (q_next > 0 && idx->sam_occ[q_next] == 1u && idx->sam_alt_pos[q_next] < 0) {
+                    unique_entity_2gram = true;
+                }
+            }
+        }
         bool can_lock = (mlr >= 8u) ||
                         (mlr >= 4u && unambig) ||
-                        (mlr == 3u && unambig && (s + 1u == in_draft_k || next_agrees || low_next_conf));
+                        (mlr == 3u && unambig && (s + 1u == in_draft_k || next_agrees || low_next_conf)) ||
+                        unique_entity_2gram;
         if (can_lock) {
             locked_pos  = rp;
             anchor_step = s + 1u;

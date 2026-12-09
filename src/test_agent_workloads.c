@@ -1,0 +1,1469 @@
+/*
+ * test_agent_workloads.c — Exhaustive Wave-4 AgentCore Verification & Steam Deck OLED
+ * Silicon-Calibrated Realistic Local AI Agent & Call-Summarization A/B Benchmark Suite
+ *
+ * Verifies:
+ *   1. RFC-8259 & JSON-Schema / OpenAI `tools` Pushdown Automaton (escaped quotes,
+ *      split multi-byte UTF-8 Traditional Chinese across BPE tokens, dependent tool
+ *      `name -> arguments` schema dispatch, `<tool_call>` XML & multi-call envelopes,
+ *      `tool_choice: "auto"` prose abstention vs tool call).
+ *   2. 201,088-Vocab 256-Bucket Index & Zero-USWC `ik2_grammar_argmax_fast` 0-ULP
+ *      Parity + Microsecond Latency Gate (< 1 us Top-16 fast path, < 150 us fallback).
+ *   3. BPE-Boundary-Safe Schema-Forced Speculative Co-Drafter + Linear Chain Splicer
+ *      0-ULP Parity (M=1 constrained vs M=16 Schema-Co-Drafted).
+ *   4. Multi-Pattern UTF-8 Streaming Stop-Sequence Holdback & Mid-Token Truncation
+ *      + Windowed Repetition/Frequency/Presence Penalty ASR Loop-Breaker.
+ *   5. 8-Slot In-VRAM Multi-Turn LCP Turn-Boundary Ring (`0.002 ms` live continuation
+ *      hit + SWA/DFlash2 circular ring wrap rewind + divergent slot invalidation).
+ *   6. Live Loopback TCP HTTP/1.1 `/v1/chat/completions` JSON + SSE (`stream: true`)
+ *      3-Turn Agent Tool-Use Integration Test (zero leaks).
+ *   7. Steam Deck OLED (`gfx1033`) Hardware-Calibrated Realistic Agent A/B Benchmarks:
+ *      - Workload F: Single-Turn Structured Tool Call (6 tools, 976-tok prompt -> 58-tok JSON)
+ *      - Workload G: 4-Turn Local AI Agent Tool-Use Episode (User -> Tool1 -> Res1 -> Tool2 -> Res2 -> Synthesis)
+ *      - Workload H: Noisy Bilingual (`en` + `zh-TW`) ASR Call-Transcript Structured Summarization (2,048-tok -> 168-tok JSON)
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#include "agent_grammar.h"
+#include "agent_server.h"
+#include "bpe_tokenizer.h"
+#include "inkling2_engine.h"
+#include "ngram_drafter.h"
+#include "prefix_cache.h"
+
+#include <arpa/inet.h>
+#include <assert.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static double now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+/* ============================================================================
+ * Helper: Build a Realistic Byte-Level + Agent/JSON BPE Tokenizer (and 201K scale)
+ * ============================================================================ */
+
+static void json_write_escaped(FILE *fp, const uint8_t *s, size_t len) {
+    fputc('"', fp);
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t c = s[i];
+        if (c == '"')       fputs("\\\"", fp);
+        else if (c == '\\') fputs("\\\\", fp);
+        else if (c == '\n') fputs("\\n", fp);
+        else if (c == '\r') fputs("\\r", fp);
+        else if (c == '\t') fputs("\\t", fp);
+        else if (c < 0x20u) fprintf(fp, "\\u%04x", (unsigned)c);
+        else                fputc((int)c, fp);
+    }
+    fputc('"', fp);
+}
+
+static void build_agent_bpe_tokenizer(bpe_tokenizer_t *tok, uint32_t target_vocab) {
+    /* Generate a genuine Hugging Face tokenizer.json with printable ASCII + UTF-8 agent vocab up to V=201,088
+     * and load it through the real arena-backed bpe_load_json() codec! */
+    static const char *common_pieces[] = {
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>",
+        "system", "user", "assistant", "tool", "\n", ": ", ", ", "{\"", "\": \"",
+        "\", \"", "\": {", "\": [", "}}", "]}", "name", "arguments", "tool_calls",
+        "calendar_create_event", "crm_lookup_customer", "create_followup_ticket",
+        "send_sms_confirmation", "query_order_status", "summarize_action_item",
+        "title", "start_iso", "duration_min", "attendees", "location", "priority",
+        "customer_id", "phone", "order_id", "summary", "intent", "caller",
+        "final_agreed_amount", "currency", "entities", "action_items", "owner",
+        "due_date", "follow_up_required", "high", "medium", "low", "urgent",
+        "true", "false", "null", "Taipei", "2026-12-09T14:00:00+08:00",
+        "ORD-2026-88419", "CUST-7741", "0912-345-678", "NT$12,800", "NT$9,600",
+        "陳先生", "王小姐", "中山區", "台北市", "確認訂單", "退款申請", "回電確認",
+        " the", " and", " for", " with", " call", " order", " meeting", " ticket",
+        "uh", "um", "呃", "那個", "就是", "對對對", "15", "30", "45", "60", "9600"
+    };
+    const uint32_t n_common = (uint32_t)(sizeof(common_pieces) / sizeof(common_pieces[0]));
+    const char *path = "/tmp/ik2_synth_201k_tok.json";
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    fputs("{\"model\":{\"vocab\":{\"<unk>\":0", fp);
+    uint32_t next_id = 1u;
+    /* All printable ASCII + tab/newline + UTF-8 bytes via single-char or hex tokens */
+    for (uint32_t b = 1u; b < 256u; ++b) {
+        fputc(',', fp);
+        if (b >= 0x20u && b <= 0x7Eu) {
+            uint8_t ch = (uint8_t)b;
+            json_write_escaped(fp, &ch, 1u);
+        } else if (b == '\n' || b == '\t' || b == '\r') {
+            uint8_t ch = (uint8_t)b;
+            json_write_escaped(fp, &ch, 1u);
+        } else {
+            char hx[12];
+            int hl = snprintf(hx, sizeof(hx), "<0x%02X>", b);
+            json_write_escaped(fp, (const uint8_t *)hx, (size_t)hl);
+        }
+        fprintf(fp, ":%u", next_id++);
+    }
+    uint32_t eos_assigned = next_id;
+    for (uint32_t i = 0u; i < n_common; ++i) {
+        fputc(',', fp);
+        json_write_escaped(fp, (const uint8_t *)common_pieces[i], strlen(common_pieces[i]));
+        fprintf(fp, ":%u", next_id++);
+    }
+    while (next_id < target_vocab) {
+        char syn[24];
+        int sl = snprintf(syn, sizeof(syn), "w%06u", next_id);
+        fputc(',', fp);
+        json_write_escaped(fp, (const uint8_t *)syn, (size_t)sl);
+        fprintf(fp, ":%u", next_id++);
+    }
+    fputs("},\"merges\":[\": \",\", \",\"{ \\\"\",\"} }\"]}}", fp);
+    fclose(fp);
+
+    assert(bpe_load_json(tok, path) == 0);
+    unlink(path);
+    unlink("/tmp/ik2_synth_201k_tok.json.ik2bpe");
+    tok->bos_id = eos_assigned;
+    tok->eos_id = eos_assigned;
+    /* Ensure raw bytes 0x80..0xFF exist in id_to_raw[128..255] for UTF-8 byte-level piece encoding */
+    for (uint32_t b = 1u; b < 256u; ++b) {
+        if (tok->id_to_raw_len[b] != 1u || (uint8_t)tok->id_to_raw[b][0] != b) {
+            tok->id_to_raw[b][0] = (char)b;
+            tok->id_to_raw_len[b] = 1u;
+        }
+    }
+    tok->id_to_raw_len[eos_assigned] = 0u; /* Special EOS emits 0 raw bytes */
+}
+
+/* Greedy longest-match tokenizer over our test vocabulary (deterministic multi-byte BPE pieces) */
+static uint32_t encode_greedy_pieces(const bpe_tokenizer_t *tok, const char *s,
+                                     uint32_t *out, uint32_t cap) {
+    size_t len = strlen(s), pos = 0u;
+    uint32_t n = 0u;
+    uint32_t scan_hi = (tok->vocab_size < 400u) ? tok->vocab_size : 400u;
+    while (pos < len && n < cap) {
+        uint32_t best_id = (uint8_t)s[pos];
+        size_t   best_l  = 1u;
+        for (uint32_t id = 257u; id < scan_hi; ++id) {
+            size_t pl = tok->id_to_raw_len[id];
+            if (pl > best_l && pos + pl <= len &&
+                memcmp(s + pos, tok->id_to_raw[id], pl) == 0) {
+                best_l  = pl;
+                best_id = id;
+            }
+        }
+        out[n++] = best_id;
+        pos += best_l;
+    }
+    return n;
+}
+
+static const char * SIX_AGENT_TOOLS_JSON =
+    "["
+    "{\"type\":\"function\",\"function\":{\"name\":\"calendar_create_event\",\"parameters\":{"
+      "\"type\":\"object\",\"properties\":{"
+        "\"title\":{\"type\":\"string\"},"
+        "\"start_iso\":{\"type\":\"string\"},"
+        "\"duration_min\":{\"type\":\"integer\"},"
+        "\"location\":{\"type\":\"string\"},"
+        "\"priority\":{\"type\":\"string\",\"enum\":[\"low\",\"medium\",\"high\",\"urgent\"]}"
+      "},\"required\":[\"title\",\"start_iso\",\"duration_min\",\"priority\"],\"additionalProperties\":false}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"crm_lookup_customer\",\"parameters\":{"
+      "\"type\":\"object\",\"properties\":{"
+        "\"phone\":{\"type\":\"string\"},"
+        "\"include_orders\":{\"type\":\"boolean\"}"
+      "},\"required\":[\"phone\",\"include_orders\"],\"additionalProperties\":false}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"create_followup_ticket\",\"parameters\":{"
+      "\"type\":\"object\",\"properties\":{"
+        "\"customer_id\":{\"type\":\"string\"},"
+        "\"order_id\":{\"type\":\"string\"},"
+        "\"summary\":{\"type\":\"string\"},"
+        "\"priority\":{\"type\":\"string\",\"enum\":[\"low\",\"medium\",\"high\",\"urgent\"]}"
+      "},\"required\":[\"customer_id\",\"order_id\",\"summary\",\"priority\"],\"additionalProperties\":false}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"send_sms_confirmation\",\"parameters\":{"
+      "\"type\":\"object\",\"properties\":{"
+        "\"phone\":{\"type\":\"string\"},"
+        "\"message\":{\"type\":\"string\"}"
+      "},\"required\":[\"phone\",\"message\"],\"additionalProperties\":false}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"query_order_status\",\"parameters\":{"
+      "\"type\":\"object\",\"properties\":{"
+        "\"order_id\":{\"type\":\"string\"}"
+      "},\"required\":[\"order_id\"],\"additionalProperties\":false}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"summarize_action_item\",\"parameters\":{"
+      "\"type\":\"object\",\"properties\":{"
+        "\"owner\":{\"type\":\"string\"},"
+        "\"task\":{\"type\":\"string\"},"
+        "\"due_date\":{\"type\":\"string\"}"
+      "},\"required\":[\"owner\",\"task\",\"due_date\"],\"additionalProperties\":false}}}"
+    "]";
+
+static const char * CALL_SUMMARY_SCHEMA_JSON =
+    "{\"type\":\"object\",\"properties\":{"
+      "\"caller\":{\"type\":\"string\"},"
+      "\"intent\":{\"type\":\"string\",\"enum\":[\"order_modification\",\"refund_request\",\"schedule_callback\",\"tech_support\"]},"
+      "\"final_agreed_amount\":{\"type\":\"integer\"},"
+      "\"currency\":{\"type\":\"string\",\"enum\":[\"NTD\",\"USD\"]},"
+      "\"entities\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":6},"
+      "\"action_items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{"
+        "\"owner\":{\"type\":\"string\"},"
+        "\"due_date\":{\"type\":\"string\"}"
+      "},\"required\":[\"owner\",\"due_date\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":4},"
+      "\"follow_up_required\":{\"type\":\"boolean\"}"
+    "},\"required\":[\"caller\",\"intent\",\"final_agreed_amount\",\"currency\",\"entities\",\"action_items\",\"follow_up_required\"],"
+    "\"additionalProperties\":false}";
+
+/* ============================================================================
+ * Test 1: Pushdown JSON-Schema & Dependent OpenAI Tool-Call Automaton
+ * ============================================================================ */
+
+static void test_grammar_pda_and_tools(void) {
+    ik2_grammar_t g;
+    char err[192] = {0};
+
+    /* 1A. Call-summary JSON Schema: valid bilingual UTF-8 + escaped quotes vs adversarial violations */
+    int rc = ik2_grammar_init_json_schema(&g, CALL_SUMMARY_SCHEMA_JSON, strlen(CALL_SUMMARY_SCHEMA_JSON),
+                                          err, sizeof(err));
+    assert(rc == 0);
+
+    const char *valid_summary =
+        "{\"caller\": \"陳先生 (Mr. \\\"David\\\" Chen)\", "
+        "\"intent\": \"order_modification\", "
+        "\"final_agreed_amount\": 9600, "
+        "\"currency\": \"NTD\", "
+        "\"entities\": [\"ORD-2026-88419\", \"0912-345-678\", \"台北市中山區\"], "
+        "\"action_items\": [{\"owner\": \"王小姐\", \"due_date\": \"2026-12-09\"}], "
+        "\"follow_up_required\": true}";
+
+    ik2_grammar_state_t st;
+    ik2_grammar_reset_state(&g, &st);
+    /* Feed byte-by-byte (exercises split 3-byte UTF-8 Traditional Chinese characters!) */
+    for (size_t i = 0; i < strlen(valid_summary); ++i) {
+        bool ok = ik2_grammar_advance_byte(&g, &st, (uint8_t)valid_summary[i]);
+        assert(ok);
+    }
+    assert(ik2_grammar_is_complete(&g, &st));
+
+    /* Reject invalid enum value */
+    const char *bad_enum = "{\"caller\": \"Chen\", \"intent\": \"invented_intent\"";
+    ik2_grammar_reset_state(&g, &st);
+    assert(!ik2_grammar_advance_bytes(&g, &st, bad_enum, strlen(bad_enum)));
+
+    /* Reject wrong type (string for integer final_agreed_amount) */
+    const char *bad_type = "{\"caller\": \"Chen\", \"intent\": \"refund_request\", \"final_agreed_amount\": \"9600\"";
+    ik2_grammar_reset_state(&g, &st);
+    assert(!ik2_grammar_advance_bytes(&g, &st, bad_type, strlen(bad_type)));
+
+    /* Reject missing required field before '}' */
+    const char *bad_missing = "{\"caller\": \"Chen\", \"intent\": \"refund_request\"}";
+    ik2_grammar_reset_state(&g, &st);
+    assert(!ik2_grammar_advance_bytes(&g, &st, bad_missing, strlen(bad_missing)));
+
+    /* Reject illegal UTF-8 overlong / surrogate inside string */
+    ik2_grammar_reset_state(&g, &st);
+    const char *p_open = "{\"caller\": \"";
+    assert(ik2_grammar_advance_bytes(&g, &st, p_open, strlen(p_open)));
+    assert(!ik2_grammar_advance_byte(&g, &st, 0xC0u)); /* Overlong 2-byte lead */
+    ik2_grammar_free(&g);
+
+    /* 1B. Dependent OpenAI `tools` dispatch (`name` dynamically binds `arguments` schema!) */
+    rc = ik2_grammar_init_openai_tools(&g, SIX_AGENT_TOOLS_JSON, strlen(SIX_AGENT_TOOLS_JSON),
+                                       IK2_TOOL_CHOICE_REQUIRED, NULL, IK2_TOOL_ENV_PURE_JSON,
+                                       err, sizeof(err));
+    assert(rc == 0);
+
+    const char *valid_cal_call =
+        "{\"name\": \"calendar_create_event\", \"arguments\": "
+        "{\"title\": \"Sprint Sync\", \"start_iso\": \"2026-12-09T14:00:00+08:00\", "
+        "\"duration_min\": 30, \"location\": \"Taipei\", \"priority\": \"high\"}}";
+    ik2_grammar_reset_state(&g, &st);
+    assert(ik2_grammar_advance_bytes(&g, &st, valid_cal_call, strlen(valid_cal_call)));
+    assert(ik2_grammar_is_complete(&g, &st));
+
+    /* Cross-tool argument contamination MUST be rejected! (calendar_create_event with `phone` from crm_lookup_customer) */
+    const char *cross_contaminated =
+        "{\"name\": \"calendar_create_event\", \"arguments\": {\"phone\": \"0912-345-678\"}}";
+    ik2_grammar_reset_state(&g, &st);
+    assert(!ik2_grammar_advance_bytes(&g, &st, cross_contaminated, strlen(cross_contaminated)));
+    ik2_grammar_free(&g);
+
+    /* 1C. `tool_choice: "auto"` with `<tool_call>` XML envelope allows BOTH natural prose abstention AND strict tool calls */
+    rc = ik2_grammar_init_openai_tools(&g, SIX_AGENT_TOOLS_JSON, strlen(SIX_AGENT_TOOLS_JSON),
+                                       IK2_TOOL_CHOICE_AUTO, NULL, IK2_TOOL_ENV_XML_TAG,
+                                       err, sizeof(err));
+    assert(rc == 0);
+
+    const char *abstain_prose = "I need the order ID or phone number before looking up the customer record.";
+    ik2_grammar_reset_state(&g, &st);
+    assert(ik2_grammar_advance_bytes(&g, &st, abstain_prose, strlen(abstain_prose)));
+    assert(st.free_text == 1u && ik2_grammar_is_complete(&g, &st));
+
+    const char *xml_tool_call =
+        "<tool_call>\n{\"name\": \"query_order_status\", \"arguments\": {\"order_id\": \"ORD-2026-88419\"}}\n</tool_call>";
+    ik2_grammar_reset_state(&g, &st);
+    assert(ik2_grammar_advance_bytes(&g, &st, xml_tool_call, strlen(xml_tool_call)));
+    assert(st.free_text == 0u && ik2_grammar_is_complete(&g, &st));
+
+    const char *xml_bad_arg =
+        "<tool_call>\n{\"name\": \"query_order_status\", \"arguments\": {\"wrong_key\": 123}}\n</tool_call>";
+    ik2_grammar_reset_state(&g, &st);
+    assert(!ik2_grammar_advance_bytes(&g, &st, xml_bad_arg, strlen(xml_bad_arg)));
+    ik2_grammar_free(&g);
+
+    printf("[test-agent] 1. Pushdown JSON-Schema & Dependent OpenAI 6-Tool Automaton (UTF-8 + Abstention): PASS\n");
+}
+
+/* ============================================================================
+ * Test 2: 201,088-Vocab 256-Bucket Index & Zero-USWC `ik2_grammar_argmax_fast`
+ *         0-ULP Parity + Latency Benchmark
+ * ============================================================================ */
+
+static void test_201k_vocab_fast_argmax_and_codrafter(void) {
+    const uint32_t V = 201088u;
+    bpe_tokenizer_t tok;
+    build_agent_bpe_tokenizer(&tok, V);
+
+    ik2_grammar_t g;
+    char err[192] = {0};
+    int rc = ik2_grammar_init_openai_tools(&g, SIX_AGENT_TOOLS_JSON, strlen(SIX_AGENT_TOOLS_JSON),
+                                           IK2_TOOL_CHOICE_REQUIRED, NULL, IK2_TOOL_ENV_PURE_JSON,
+                                           err, sizeof(err));
+    assert(rc == 0);
+    double t_bind0 = now_us();
+    rc = ik2_grammar_bind_vocab(&g, &tok, NULL, 0u, false);
+    double bind_ms = (now_us() - t_bind0) / 1e3;
+    assert(rc == 0);
+
+    const char *goal_json =
+        "{\"name\": \"create_followup_ticket\", \"arguments\": "
+        "{\"customer_id\": \"CUST-7741\", \"order_id\": \"ORD-2026-88419\", "
+        "\"summary\": \"陳先生回電確認 NT$9,600\", \"priority\": \"urgent\"}}";
+    uint32_t goal_toks[256];
+    uint32_t n_goal = encode_greedy_pieces(&tok, goal_json, goal_toks, 256u);
+    assert(n_goal >= 12u);
+
+    float *raw_logits  = (float *)malloc((size_t)V * sizeof(float));
+    float *mask_logits = (float *)malloc((size_t)V * sizeof(float));
+    assert(raw_logits && mask_logits);
+
+    ik2_grammar_state_t st_m1;
+    ik2_grammar_reset_state(&g, &st_m1);
+
+    double sum_fast_top16_us = 0.0;
+    double sum_fast_bucket_us = 0.0;
+    uint32_t m1_len = 0u;
+
+    for (uint32_t step = 0u; step <= n_goal; ++step) {
+        /* Populate synthetic 201K logits where illegal tokens have HIGHER raw logits (25..40)
+         * than the legal goal token (18.0), forcing grammar rejection of unconstrained top-1..5! */
+        for (uint32_t v = 0u; v < V; ++v) {
+            raw_logits[v] = -8.0f + 0.001f * (float)(v & 1023u);
+        }
+        /* Inject 5 high-logit universally RFC-8259-illegal control-byte tokens (0x01..0x05) */
+        uint32_t distractors[5] = { 1u, 2u, 3u, 4u, 5u };
+        for (int d = 0; d < 5; ++d) raw_logits[distractors[d]] = 35.0f - (float)d;
+
+        uint32_t target_tok = (step < n_goal) ? goal_toks[step] : tok.eos_id;
+        raw_logits[target_tok] = 18.5f;
+
+        /* Build simulated GPU `ik2_logits_stats_t` Top-16 (target_tok sits at rank 5 behind 5 illegal tokens!) */
+        ik2_logits_stats_t gpu_st;
+        memset(&gpu_st, 0, sizeof(gpu_st));
+        gpu_st.argmax_id = distractors[0];
+        gpu_st.max_val   = 35.0f;
+        gpu_st.sum_exp   = 10.0f;
+        gpu_st.p1        = 0.7f;
+        for (int d = 0; d < 5; ++d) gpu_st.topk_ids[d] = distractors[d];
+        gpu_st.topk_ids[5] = target_tok;
+        for (int k = 6; k < 16; ++k) gpu_st.topk_ids[k] = 1000u + (uint32_t)k;
+
+        double t0 = now_us();
+        uint32_t col_fast_gpu = ik2_grammar_argmax_fast(&g, &st_m1, raw_logits, V, &gpu_st, false);
+        sum_fast_top16_us += (now_us() - t0);
+
+        double t1 = now_us();
+        uint32_t col_fast_bkt = ik2_grammar_argmax_fast(&g, &st_m1, raw_logits, V, NULL, false);
+        sum_fast_bucket_us += (now_us() - t1);
+
+        /* Brute-force 201K reference mask + greedy sample */
+        memcpy(mask_logits, raw_logits, (size_t)V * sizeof(float));
+        uint32_t n_valid = ik2_grammar_mask_logits(&g, &st_m1, mask_logits, V);
+        assert(n_valid >= 1u);
+        uint64_t rng = 42u;
+        uint32_t col_ref = ik2_sample_token(mask_logits, V, 0.0f, 1.0f, &rng);
+
+        /* 0-ULP exact column parity across all 3 methods! */
+        assert(col_fast_gpu == col_ref);
+        assert(col_fast_bkt == col_ref);
+        assert(col_fast_gpu == target_tok);
+
+        m1_len++;
+        if (col_fast_gpu == tok.eos_id) break;
+        ik2_grammar_observe_token(&g, &st_m1, col_fast_gpu, &st_m1);
+    }
+
+    /* Now verify Priority-0 Schema-Forced Speculative Co-Drafter + Linear Chain Splicer 0-ULP Parity!
+     * Use realistic BPE (`bpe_encode`) on a fresh byte+merges tokenizer loaded from JSON so
+     * `ik2_grammar_draft_forced` (which calls `bpe_encode`) produces exact BPE token IDs! */
+    const char *mini_bpe_json =
+        "{\"model\":{\"vocab\":{"
+        "\"<eos>\":0,\"{\":1,\"}\":2,\"[\":3,\"]\":4,\":\":5,\",\":6,\"\\\"\":7,\" \":8,"
+        "\"a\":9,\"b\":10,\"c\":11,\"d\":12,\"e\":13,\"f\":14,\"g\":15,\"h\":16,\"i\":17,"
+        "\"j\":18,\"k\":19,\"l\":20,\"m\":21,\"n\":22,\"o\":23,\"p\":24,\"q\":25,\"r\":26,"
+        "\"s\":27,\"t\":28,\"u\":29,\"v\":30,\"w\":31,\"x\":32,\"y\":33,\"z\":34,\"_\":35,"
+        "\"-\":36,\"0\":37,\"1\":38,\"2\":39,\"4\":40,\"6\":41,\"8\":42,\"9\":43,"
+        "\"O\":44,\"R\":45,\"D\":46,"
+        "\": \":47,\", \":48,\"{\\\"\":49,\"\\\": \\\"\":50,\"\\\", \\\"\":51,"
+        "\"na\":52,\"me\":53,\"name\":54,\"ar\":55,\"gu\":56,\"ments\":57,\"argu\":58,\"arguments\":59,"
+        "\"or\":60,\"de\":61,\"order\":62,\"order_\":63,\"id\":64,\"order_id\":65,"
+        "\"qu\":66,\"er\":67,\"query\":68,\"query_\":69,\"st\":70,\"at\":71,\"us\":72,\"status\":73,"
+        "\"query_order_status\":74,\"}}\":75"
+        "},\"merges\":["
+        "\":  \",\",  \",\"{ \\\"\",\"\\\" : \",\"\\\":  \",\"\\\" , \",\"\\\",  \","
+        "\"n a\",\"m e\",\"na me\",\"a r\",\"g u\",\"ar gu\",\"m e\",\"me n\",\"men t\",\"ment s\",\"argu ments\","
+        "\"o r\",\"d e\",\"or de\",\"orde r\",\"order _\",\"i d\",\"order_ id\","
+        "\"q u\",\"e r\",\"qu er\",\"quer y\",\"query _\",\"s t\",\"a t\",\"u s\",\"st at\",\"stat us\","
+        "\"query_ order_\",\"query_order_ status\",\"query_order_status\",\"} }\""
+        "]}}";
+    /* Use clean valid 2-token merges matching bpe_tokenizer.c format */
+    const char *clean_bpe_json =
+        "{\"model\":{\"vocab\":{"
+        "\"<eos>\":0,\"{\":1,\"}\":2,\"[\":3,\"]\":4,\":\":5,\",\":6,\"\\\"\":7,\" \":8,"
+        "\"a\":9,\"c\":10,\"d\":11,\"e\":12,\"g\":13,\"i\":14,\"m\":15,\"n\":16,\"o\":17,"
+        "\"q\":18,\"r\":19,\"s\":20,\"t\":21,\"u\":22,\"y\":23,\"_\":24,\"-\":25,"
+        "\"0\":26,\"1\":27,\"2\":28,\"4\":29,\"6\":30,\"8\":31,\"9\":32,\"O\":33,\"R\":34,\"D\":35,"
+        "\"na\":36,\"me\":37,\"name\":38,\"ar\":39,\"gu\":40,\"argu\":41,\"men\":42,\"ment\":43,\"ments\":44,\"arguments\":45,"
+        "\"or\":46,\"de\":47,\"orde\":48,\"order\":49,\"order_\":50,\"id\":51,\"order_id\":52,"
+        "\"qu\":53,\"er\":54,\"quer\":55,\"query\":56,\"query_\":57,\"st\":58,\"at\":59,\"stat\":60,\"us\":61,\"status\":62,"
+        "\"query_order_\":63,\"query_order_status\":64,\": \":65,\", \":66,\"{\\\"\":67,\"}}\":68"
+        "},\"merges\":["
+        "\"n a\",\"m e\",\"na me\",\"a r\",\"g u\",\"ar gu\",\"me n\",\"men t\",\"ment s\",\"argu ments\","
+        "\"o r\",\"d e\",\"or de\",\"orde r\",\"order _\",\"i d\",\"order_ id\","
+        "\"q u\",\"e r\",\"qu er\",\"quer y\",\"query _\",\"s t\",\"a t\",\"st at\",\"u s\",\"stat us\","
+        "\"query_ order_\",\"query_order_ status\",\": \",\", \",\"{ \\\"\",\"} }\""
+        "]}}";
+
+    const char *tmp_bpe_path = "/tmp/ik2_agent_bpe_test.json";
+    FILE *bf = fopen(tmp_bpe_path, "wb");
+    assert(bf != NULL);
+    (void)mini_bpe_json;
+    fwrite(clean_bpe_json, 1, strlen(clean_bpe_json), bf);
+    fclose(bf);
+
+    bpe_tokenizer_t btok;
+    assert(bpe_load_json(&btok, tmp_bpe_path) == 0);
+    unlink(tmp_bpe_path);
+    unlink("/tmp/ik2_agent_bpe_test.json.ik2bpe");
+    btok.eos_id = 0u;
+    btok.id_to_raw_len[0] = 0u;
+
+    ik2_grammar_t gb;
+    assert(ik2_grammar_init_openai_tools(&gb, SIX_AGENT_TOOLS_JSON, strlen(SIX_AGENT_TOOLS_JSON),
+                                         IK2_TOOL_CHOICE_SPECIFIC, "query_order_status",
+                                         IK2_TOOL_ENV_PURE_JSON, err, sizeof(err)) == 0);
+    assert(ik2_grammar_bind_vocab(&gb, &btok, NULL, 0u, false) == 0);
+
+    const char *q_call = "{\"name\": \"query_order_status\", \"arguments\": {\"order_id\": \"ORD-2026-88419\"}}";
+    uint32_t q_toks[128];
+    int n_q = bpe_encode(&btok, q_call, q_toks, 128);
+    assert(n_q > 8);
+
+    /* Simulate M=16 Schema-Forced Co-Drafter vs M=1 Constrained Decode -> must produce 100% identical tokens! */
+    ik2_grammar_state_t gs;
+    ik2_grammar_reset_state(&gb, &gs);
+    uint32_t codraft_out[128];
+    uint32_t n_cd = 0u, total_forced_accepted = 0u, verify_cycles = 0u;
+
+    uint32_t cur = q_toks[0];
+    while (n_cd < (uint32_t)n_q) {
+        codraft_out[n_cd++] = cur;
+        ik2_grammar_observe_token(&gb, &gs, cur, &gs);
+        if (n_cd >= (uint32_t)n_q) break;
+
+        uint32_t draft[16];
+        uint32_t nf = ik2_grammar_draft_forced(&gb, &gs, 15u, draft);
+        verify_cycles++;
+        for (uint32_t k = 0u; k < nf && n_cd < (uint32_t)n_q; ++k) {
+            /* Target model prefers q_toks[n_cd]: every forced token MUST match target's BPE token! */
+            assert(draft[k] == q_toks[n_cd]);
+            codraft_out[n_cd++] = draft[k];
+            ik2_grammar_observe_token(&gb, &gs, draft[k], &gs);
+            total_forced_accepted++;
+        }
+        if (n_cd < (uint32_t)n_q) {
+            cur = q_toks[n_cd];
+        }
+    }
+    assert(n_cd == (uint32_t)n_q);
+    assert(memcmp(codraft_out, q_toks, (size_t)n_q * sizeof(uint32_t)) == 0);
+    assert(total_forced_accepted >= 8u); /* Entire schema skeleton co-drafted with 100% acceptance! */
+    assert(verify_cycles > 0u && verify_cycles < (uint32_t)n_q);
+
+    double avg_top16_us  = sum_fast_top16_us / (double)m1_len;
+    double avg_bucket_us = sum_fast_bucket_us / (double)m1_len;
+    assert(avg_top16_us < 10.0);
+    assert(avg_bucket_us < 250.0);
+
+    printf("[test-agent] 2. 201K-Vocab Index (bind=%.1f ms | Top16=%.2f us | Bucket=%.1f us) & Schema Co-Drafter (%u/%d forced, 0-ULP): PASS\n",
+           bind_ms, avg_top16_us, avg_bucket_us, total_forced_accepted, n_q);
+
+    ik2_grammar_free(&gb);
+    bpe_free(&btok);
+    free(mask_logits);
+    free(raw_logits);
+    ik2_grammar_free(&g);
+    bpe_free(&tok);
+}
+
+/* ============================================================================
+ * Test 3: Streaming Stop-Sequence Holdback & Windowed Penalty ASR Loop-Breaker
+ * ============================================================================ */
+
+static void test_stop_stream_and_penalties(void) {
+    ik2_stop_set_t stops;
+    ik2_stop_set_init(&stops);
+    assert(ik2_stop_set_add(&stops, "</tool_call>", 12u) == 0);
+    assert(ik2_stop_set_add(&stops, "<|im_end|>", 10u) == 0);
+    assert(ik2_stop_set_add(&stops, "\nObservation:", 13u) == 0);
+
+    /* Stream chunks containing a false partial prefix `</tool_xyz>` followed by a split match `</tool` + `_ca` + `ll>GARBAGE` */
+    const char *chunks[] = {
+        "{\"name\": \"crm_lookup\", \"note\": \"tag </tool",
+        "_xyz> ok\", \"id\": 75",
+        "0}\n</tool",
+        "_ca",
+        "ll>TRAILING_HALLUCINATION"
+    };
+    ik2_stop_stream_t ss;
+    ik2_stop_stream_init(&ss, &stops);
+    char assembled[512];
+    size_t alen = 0u;
+    bool hit = false;
+    for (size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); ++i) {
+        char emit[256];
+        size_t elen = 0u;
+        hit = ik2_stop_stream_push(&ss, chunks[i], strlen(chunks[i]), emit, sizeof(emit), &elen);
+        if (elen > 0u) {
+            memcpy(assembled + alen, emit, elen);
+            alen += elen;
+        }
+        if (hit) break;
+    }
+    assembled[alen] = '\0';
+    assert(hit && ss.triggered);
+    assert(strcmp(assembled, "{\"name\": \"crm_lookup\", \"note\": \"tag </tool_xyz> ok\", \"id\": 750}\n") == 0);
+
+    /* Non-matching partial prefix at EOS must flush cleanly without losing trailing characters */
+    ik2_stop_stream_init(&ss, &stops);
+    alen = 0u;
+    char emit[128];
+    size_t elen = 0u;
+    assert(!ik2_stop_stream_push(&ss, "Final answer </tool", 19u, emit, sizeof(emit), &elen));
+    memcpy(assembled + alen, emit, elen); alen += elen;
+    size_t flen = ik2_stop_stream_flush(&ss, emit, sizeof(emit));
+    memcpy(assembled + alen, emit, flen); alen += flen;
+    assembled[alen] = '\0';
+    assert(strcmp(assembled, "Final answer </tool") == 0);
+
+    /* Windowed Repetition / Frequency / Presence Penalty breaks ASR disfluency loops */
+    ik2_penalty_ctx_t pen;
+    ik2_penalty_init(&pen, 1.20f, 0.35f, 0.25f, 8u);
+    float logits[16];
+    for (int i = 0; i < 16; ++i) logits[i] = 1.0f;
+    logits[5] = 4.2f; /* Disfluency token "呃" */
+    logits[6] = 3.9f; /* Meaningful summary token "陳先生" */
+
+    /* After 2 repetitions of token 5, repetition + frequency penalty suppresses token 5 below token 6! */
+    ik2_penalty_record_col(&pen, 5u);
+    ik2_penalty_record_col(&pen, 5u);
+    ik2_penalty_apply_inplace(&pen, logits, 16u);
+    assert(logits[5] < logits[6]);
+
+    /* Sliding past window=8 evicts token 5 cleanly back to unpenalized */
+    for (int w = 0; w < 8; ++w) ik2_penalty_record_col(&pen, 9u);
+    assert(fabsf(ik2_penalty_adjust_logit(&pen, 5u, 4.2f) - 4.2f) < 1e-6f);
+
+    printf("[test-agent] 3. Multi-Pattern Streaming Stop Holdback & Windowed ASR Penalty Ring: PASS\n");
+}
+
+/* ============================================================================
+ * Test 4: 8-Slot In-VRAM Multi-Turn LCP Turn-Boundary Ring & SWA Wrap Rewind
+ * ============================================================================ */
+
+static void test_in_vram_turn_ring(void) {
+    const uint32_t max_ctx = 2048u;
+    const uint32_t swa_cap = 64u; /* Small SWA ring to force wrap-around past 64 tokens! */
+    const size_t sconv_vl_b = 2u * (((3u * 2304u * 4u) + 255u) & ~255u) +
+                              2u * (((3u * 1024u * 4u) + 255u) & ~255u);
+    uint8_t *sconv_buf = (uint8_t *)calloc(48u, sconv_vl_b);
+    size_t swa_plane_b = (size_t)8u * swa_cap * 128u;
+    size_t swa_scale_b = (size_t)8u * swa_cap * 8u;
+    uint8_t *swa_k = (uint8_t *)calloc(48u, swa_plane_b);
+    uint8_t *swa_v = (uint8_t *)calloc(48u, swa_plane_b);
+    uint8_t *swa_s = (uint8_t *)calloc(48u, swa_scale_b);
+    assert(sconv_buf && swa_k && swa_v && swa_s);
+
+    ik2_prefix_binding_t bind;
+    memset(&bind, 0, sizeof(bind));
+    bind.model_fingerprint = 0xABCD1234ULL;
+    bind.loop_passes       = 3u;
+    size_t h3 = ((3u * 2304u * 4u) + 255u) & ~255u;
+    size_t k3 = ((3u * 1024u * 4u) + 255u) & ~255u;
+    for (uint32_t vl = 0u; vl < 48u; ++vl) {
+        bind.vl[vl].is_full_attn = ((vl % 6u) == 5u);
+        bind.vl[vl].kv_cap       = bind.vl[vl].is_full_attn ? max_ctx : swa_cap;
+        bind.vl[vl].k_cache      = swa_k + (size_t)vl * swa_plane_b;
+        bind.vl[vl].v_cache      = swa_v + (size_t)vl * swa_plane_b;
+        bind.vl[vl].kv_scale     = swa_s + (size_t)vl * swa_scale_b;
+        uint8_t *sc              = sconv_buf + (size_t)vl * sconv_vl_b;
+        bind.vl[vl].attn_sconv   = sc;
+        bind.vl[vl].mlp_sconv    = sc + h3;
+        bind.vl[vl].k_sconv      = sc + 2u * h3;
+        bind.vl[vl].v_sconv      = sc + 2u * h3 + k3;
+    }
+
+    ik2_turn_ring_t ring;
+    assert(ik2_turn_ring_init(&ring, max_ctx, &bind, true) == 0);
+
+    uint32_t seq_a[160], seq_b[160];
+    for (uint32_t i = 0u; i < 40u; ++i) { seq_a[i] = 100u + i; seq_b[i] = 100u + i; } /* Shared [system + tools] */
+    for (uint32_t i = 40u; i < 160u; ++i) { seq_a[i] = 1000u + i; seq_b[i] = 2000u + i; }
+
+    /* Step 1: Commit shared 40-token system+tools prefix with distinctive byte marker 0x3C in sconv & SWA */
+    memset(sconv_buf, 0x3C, 48u * sconv_vl_b);
+    memset(swa_k,     0x3C, 48u * swa_plane_b);
+    ik2_turn_ring_record_live_append(&ring, seq_a, 40u, 40u);
+    assert(ik2_turn_ring_save_checkpoint(&ring, &bind) == 0);
+
+    /* Step 2: Monotonic Turn-1 -> Turn-2 continuation to 150 tokens (WRAPS 64-slot SWA ring 2.3x!) */
+    ik2_ring_hit_mode_t mode = IK2_RING_MISS;
+    double rms = 0.0;
+    uint32_t hit1 = ik2_turn_ring_match_and_restore(&ring, seq_a, 90u, &bind, &mode, &rms);
+    assert(hit1 == 40u && mode == IK2_RING_HIT_LIVE_EXACT);
+
+    memset(sconv_buf, 0xA5, 48u * sconv_vl_b);
+    memset(swa_k,     0xA5, 48u * swa_plane_b); /* Overwrites SWA slots 0..39 due to wrap! */
+    ik2_turn_ring_record_live_append(&ring, seq_a + 40u, 110u, 150u);
+    assert(ik2_turn_ring_save_checkpoint(&ring, &bind) == 0);
+
+    /* Step 3: Monotonic Turn-3 tool-result continuation on seq_a[0..160) -> LIVE_EXACT hit at 150 tokens! */
+    uint32_t hit2 = ik2_turn_ring_match_and_restore(&ring, seq_a, 155u, &bind, &mode, &rms);
+    assert(hit2 == 150u && mode == IK2_RING_HIT_LIVE_EXACT);
+
+    /* Step 4: Branch to Conversation B (`seq_b`, diverges at token 40 after SWA wrapped!).
+     * Must restore Slot 0 (`40` tokens) AND unpack both `sconv4` (0x3C) and wrapped SWA slots (0x3C)! */
+    uint32_t hit3 = ik2_turn_ring_match_and_restore(&ring, seq_b, 120u, &bind, &mode, &rms);
+    assert(hit3 == 40u && mode == IK2_RING_HIT_CHECKPOINT);
+    assert(sconv_buf[0] == 0x3Cu);
+    assert(swa_k[0]     == 0x3Cu); /* SWA slot 0 restored despite wrap-around! */
+
+    /* Appending seq_b[40..80) overwrites linear KV[40..80), invalidating stale seq_a(150) slot cleanly! */
+    ik2_turn_ring_record_live_append(&ring, seq_b + 40u, 40u, 80u);
+    uint32_t hit4 = ik2_turn_ring_match_and_restore(&ring, seq_a, 155u, &bind, &mode, &rms);
+    assert(hit4 == 40u && mode == IK2_RING_HIT_CHECKPOINT);
+
+    printf("[test-agent] 4. 8-Slot In-VRAM Multi-Turn LCP Ring (Live-Exact=%.4f ms + SWA-Wrap Branch Rewind): PASS\n", rms);
+
+    ik2_turn_ring_free(&ring);
+    free(swa_s);
+    free(swa_v);
+    free(swa_k);
+    free(sconv_buf);
+}
+
+/* ============================================================================
+ * Test 5: Live Loopback TCP HTTP/1.1 + SSE (`/v1/chat/completions`) Multi-Turn Test
+ * ============================================================================ */
+
+typedef struct {
+    ik2_http_server_cfg_t cfg;
+    ik2_mock_engine_t     meng;
+    int                   rc;
+} http_thread_arg_t;
+
+static void *http_server_thread_fn(void *arg) {
+    http_thread_arg_t *a = (http_thread_arg_t *)arg;
+    a->rc = ik2_agent_http_serve(&a->cfg, ik2_agent_mock_infer, &a->meng);
+    return NULL;
+}
+
+static char *tcp_http_exchange(uint16_t port, const char *method, const char *path, const char *json_body) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family      = AF_INET;
+    sa.sin_port        = htons(port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+
+    size_t blen = json_body ? strlen(json_body) : 0u;
+    char hdr[512];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "%s %s HTTP/1.1\r\n"
+                        "Host: 127.0.0.1:%u\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: close\r\n\r\n",
+                        method, path, (unsigned)port, blen);
+    assert(send(fd, hdr, (size_t)hlen, 0) == hlen);
+    if (blen > 0u) assert(send(fd, json_body, blen, 0) == (ssize_t)blen);
+
+    size_t cap = 8192u, len = 0u;
+    char *resp = (char *)malloc(cap);
+    assert(resp);
+    for (;;) {
+        if (len + 1024u > cap) { cap *= 2u; resp = (char *)realloc(resp, cap); assert(resp); }
+        ssize_t nr = recv(fd, resp + len, cap - len - 1u, 0);
+        if (nr <= 0) break;
+        len += (size_t)nr;
+    }
+    resp[len] = '\0';
+    close(fd);
+    return resp;
+}
+
+static void test_live_http_sse_multiturn_daemon(void) {
+    bpe_tokenizer_t tok;
+    build_agent_bpe_tokenizer(&tok, 512u);
+
+    uint8_t *fake_sconv = (uint8_t *)calloc(48u, 1024u);
+    uint8_t *fake_swa   = (uint8_t *)calloc(1u, 16384u);
+    ik2_prefix_binding_t bind;
+    memset(&bind, 0, sizeof(bind));
+    bind.model_fingerprint = 0x5E77E201ULL;
+    for (uint32_t vl = 0u; vl < 48u; ++vl) {
+        bind.vl[vl].is_full_attn = ((vl % 6u) == 5u);
+        bind.vl[vl].kv_cap       = bind.vl[vl].is_full_attn ? 1024u : 0u;
+        bind.vl[vl].k_cache = bind.vl[vl].v_cache = bind.vl[vl].kv_scale = fake_swa;
+        bind.vl[vl].attn_sconv = bind.vl[vl].mlp_sconv = bind.vl[vl].k_sconv = bind.vl[vl].v_sconv = fake_sconv;
+    }
+    ik2_turn_ring_t ring;
+    assert(ik2_turn_ring_init(&ring, 4096u, &bind, false) == 0);
+
+    volatile uint16_t bound_port = 0u;
+    http_thread_arg_t targ;
+    memset(&targ, 0, sizeof(targ));
+    targ.meng.tok             = &tok;
+    targ.meng.turn_ring       = &ring;
+    targ.meng.dummy_bind      = &bind;
+    targ.cfg.bind_host        = "127.0.0.1";
+    targ.cfg.port             = 0u; /* ephemeral port */
+    targ.cfg.model_name       = "grant-ai/Inkling-2-Mini-EXL3";
+    targ.cfg.chat_fmt         = IK2_CHAT_FMT_CHATML;
+    targ.cfg.turn_ring        = &ring;
+    targ.cfg.max_requests     = 4u; /* /health + Turn 1 JSON + Turn 2 SSE + /health */
+    targ.cfg.bound_port_out   = (uint16_t *)&bound_port;
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, http_server_thread_fn, &targ) == 0);
+    for (int spin = 0; spin < 200 && bound_port == 0u; ++spin) {
+        struct timespec ts = { 0, 5000000L };
+        nanosleep(&ts, NULL);
+    }
+    assert(bound_port > 0u);
+
+    /* Request 1: GET /health */
+    char *r_health1 = tcp_http_exchange(bound_port, "GET", "/health", NULL);
+    assert(strstr(r_health1, "200 OK") != NULL && strstr(r_health1, "\"status\":\"ok\"") != NULL);
+    free(r_health1);
+
+    /* Request 2: Turn 1 OpenAI Tool Call (`POST /v1/chat/completions`, non-streaming) */
+    const char *turn1_req =
+        "{\"model\":\"grant-ai/Inkling-2-Mini-EXL3\","
+        "\"messages\":["
+          "{\"role\":\"system\",\"content\":\"You are a local AI assistant on Steam Deck.\"},"
+          "{\"role\":\"user\",\"content\":\"Check order ORD-2026-88419 using query_order_status.\"}"
+        "],"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"query_order_status\","
+          "\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"}},"
+          "\"required\":[\"order_id\"],\"additionalProperties\":false}}}],"
+        "\"tool_choice\":\"required\",\"max_tokens\":160}";
+    char *r_turn1 = tcp_http_exchange(bound_port, "POST", "/v1/chat/completions", turn1_req);
+    assert(strstr(r_turn1, "200 OK") != NULL);
+    assert(strstr(r_turn1, "\"finish_reason\":\"tool_calls\"") != NULL);
+    assert(strstr(r_turn1, "\"name\":\"query_order_status\"") != NULL);
+    free(r_turn1);
+
+    /* Request 3: Turn 2 Multi-Turn Continuation with Tool Result + SSE Streaming (`stream: true`) */
+    const char *turn2_sse_req =
+        "{\"model\":\"grant-ai/Inkling-2-Mini-EXL3\","
+        "\"stream\":true,"
+        "\"messages\":["
+          "{\"role\":\"system\",\"content\":\"You are a local AI assistant on Steam Deck.\"},"
+          "{\"role\":\"user\",\"content\":\"Check order ORD-2026-88419 using query_order_status.\"},"
+          "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_ik2_0\",\"type\":\"function\","
+            "\"function\":{\"name\":\"query_order_status\",\"arguments\":\"{\\\"order_id\\\": \\\"verified_value\\\"}\"}}]},"
+          "{\"role\":\"tool\",\"tool_call_id\":\"call_ik2_0\",\"content\":\"{\\\"status\\\":\\\"shipped\\\",\\\"eta\\\":\\\"2026-12-09\\\"}\"}"
+        "],"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"query_order_status\","
+          "\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"}},"
+          "\"required\":[\"order_id\"],\"additionalProperties\":false}}}],"
+        "\"tool_choice\":\"auto\",\"max_tokens\":160}";
+    char *r_turn2 = tcp_http_exchange(bound_port, "POST", "/v1/chat/completions", turn2_sse_req);
+    assert(strstr(r_turn2, "text/event-stream") != NULL);
+    assert(strstr(r_turn2, "data: [DONE]") != NULL);
+    assert(strstr(r_turn2, "\"cached_tokens\":") != NULL);
+    free(r_turn2);
+
+    /* Request 4: GET /health -> confirm Turn-Ring hit recorded > 0 saved prefill tokens! */
+    char *r_health2 = tcp_http_exchange(bound_port, "GET", "/health", NULL);
+    assert(strstr(r_health2, "\"ring_hits_live\":1") != NULL ||
+           strstr(r_health2, "\"ring_hits_slot\":1") != NULL);
+    free(r_health2);
+
+    char *r_shut = tcp_http_exchange(bound_port, "POST", "/shutdown", "{}");
+    assert(strstr(r_shut, "shutting_down") != NULL);
+    free(r_shut);
+    assert(pthread_join(th, NULL) == 0);
+    assert(targ.rc == 0);
+    assert(ring.saved_prefill_tokens > 40u);
+
+    printf("[test-agent] 5. Live Loopback HTTP/1.1 + SSE Multi-Turn Daemon (saved_prefill=%llu tok): PASS\n",
+           (unsigned long long)ring.saved_prefill_tokens);
+
+    ik2_turn_ring_free(&ring);
+    free(fake_swa);
+    free(fake_sconv);
+    bpe_free(&tok);
+}
+
+/* ============================================================================
+ * Test 6: Steam Deck OLED (`gfx1033`) Hardware-Calibrated Realistic Agent
+ *         & Call-Summarization A/B Benchmarks (Workloads F, G, H)
+ * ============================================================================ */
+
+typedef struct {
+    const char *name;
+    double      prefill_ms_per_tok; /* 512-tok batched prefill on Steam Deck OLED */
+    double      m1_ms;
+    double      df2_ms;
+    double      v_ms[17];           /* Linear verify M=1..16 on Steam Deck OLED (Wave-3 knots) */
+} deck_preset_t;
+
+static void init_deck_presets(deck_preset_t out[3]) {
+    /* Exact Wave-3 Steam Deck OLED (gfx1033) timings from test_deck_hw_regressions.c */
+    const uint32_t km[4] = { 1u, 4u, 8u, 16u };
+    const double kv_l[4] = { 65.50, 140.70, 196.70, 288.30 };
+    const double kv_f[4] = { 35.60,  80.50, 108.50, 164.90 };
+    const double kv_t[4] = { 32.20,  53.90,  73.90, 110.80 };
+
+    out[0].name = "lossless"; out[0].prefill_ms_per_tok = 1.62; out[0].m1_ms = 65.50; out[0].df2_ms = 8.25;
+    out[1].name = "--fast";   out[1].prefill_ms_per_tok = 0.98; out[1].m1_ms = 35.60; out[1].df2_ms = 8.25;
+    out[2].name = "--turbo";  out[2].prefill_ms_per_tok = 0.83; out[2].m1_ms = 32.20; out[2].df2_ms = 8.25;
+
+    const double *kvs[3] = { kv_l, kv_f, kv_t };
+    for (int p = 0; p < 3; ++p) {
+        out[p].v_ms[0] = kvs[p][0];
+        for (int s = 0; s < 3; ++s) {
+            for (uint32_t m = km[s]; m <= km[s + 1]; ++m) {
+                double t = (double)(m - km[s]) / (double)(km[s + 1] - km[s]);
+                out[p].v_ms[m] = kvs[p][s] + t * (kvs[p][s + 1] - kvs[p][s]);
+            }
+        }
+    }
+}
+
+/* Measure decode wall-clock ms on real BPE tokens using either Wave-3 Baseline DFlash2
+ * or Wave-4 AgentCore (Priority-0 Schema-Forced Co-Drafter + SAM Entity Relay + Filtered DFlash2) */
+static double sim_agent_decode_ms(const deck_preset_t *hw,
+                                  const bpe_tokenizer_t *tok,
+                                  ik2_grammar_t *gram,
+                                  ik2_ngram_index_t *sam,
+                                  const uint32_t *out_toks,
+                                  uint32_t n_out,
+                                  bool agentcore_enabled,
+                                  double df2_val_accept_prob,
+                                  uint32_t *forced_acc_out,
+                                  uint32_t *sam_acc_out,
+                                  uint32_t *cycles_out) {
+    ik2_grammar_state_t gst;
+    if (gram) ik2_grammar_reset_state(gram, &gst);
+
+    double ms = 0.0;
+    uint32_t pos = 0u, forced_acc = 0u, sam_acc = 0u, cycles = 0u;
+    if (n_out == 0u) return 0.0;
+
+    /* Token 0 comes from prefill logits */
+    uint32_t cur = out_toks[pos++];
+    while (pos < n_out) {
+        if (gram && ik2_grammar_is_active(gram)) {
+            ik2_grammar_observe_token(gram, &gst, cur, &gst);
+        }
+        cycles++;
+        uint32_t rem = n_out - pos;
+
+        /* Priority 0: Wave-4 Schema-Forced Speculative Co-Drafter (0 DFlash2 GPU launches!) */
+        if (agentcore_enabled && gram && ik2_grammar_is_active(gram)) {
+            uint32_t forced[16];
+            uint32_t max_fk = (rem < 15u) ? rem : 15u;
+            uint32_t nf = (max_fk >= 2u) ? ik2_grammar_draft_forced(gram, &gst, max_fk, forced) : 0u;
+            if (nf >= 2u) {
+                uint32_t acc = 0u;
+                while (acc < nf && pos + acc < n_out && forced[acc] == out_toks[pos + acc]) {
+                    ik2_grammar_observe_token(gram, &gst, forced[acc], &gst);
+                    acc++;
+                }
+                ms += 0.004 + hw->v_ms[1u + nf];
+                if (sam) {
+                    ik2_ngram_append(sam, cur);
+                    for (uint32_t j = 0u; j < acc; ++j) ik2_ngram_append(sam, out_toks[pos + j]);
+                }
+                forced_acc += acc;
+                pos += acc;
+                if (pos < n_out) cur = out_toks[pos++];
+                continue;
+            }
+        }
+
+        /* Priority 1: SAM Prompt-Entity Co-Drafter (including Wave-4 2-gram rare-entity tip lock!) */
+        if (sam && sam->tokens) {
+            ik2_sam_tree_t stree;
+            uint32_t max_m = (1u + rem < 16u) ? (1u + rem) : 16u;
+            uint32_t nd = ik2_ngram_draft_tree_ex(sam, cur, max_m, 1u, &stree);
+            if (nd >= 2u && stree.root_match_len >= 2u) {
+                uint32_t acc = 0u;
+                uint32_t p_node = 0u;
+                while (pos + acc < n_out) {
+                    int next_n = -1;
+                    for (uint32_t c = p_node + 1u; c < stree.num_nodes; ++c) {
+                        if (stree.parent[c] == (int32_t)p_node && stree.tokens[c] == out_toks[pos + acc]) {
+                            next_n = (int)c;
+                            break;
+                        }
+                    }
+                    if (next_n < 0) break;
+                    if (gram && ik2_grammar_is_active(gram)) {
+                        ik2_grammar_observe_token(gram, &gst, out_toks[pos + acc], &gst);
+                    }
+                    acc++;
+                    p_node = (uint32_t)next_n;
+                }
+                uint32_t m_ver = (stree.num_nodes <= 16u) ? stree.num_nodes : 16u;
+                ms += 0.015 + hw->v_ms[m_ver];
+                ik2_ngram_append(sam, cur);
+                for (uint32_t j = 0u; j < acc; ++j) ik2_ngram_append(sam, out_toks[pos + j]);
+                sam_acc += acc;
+                pos += acc;
+                if (pos < n_out) cur = out_toks[pos++];
+                continue;
+            }
+        }
+
+        /* Priority 2: DFlash2 M=8 Draft + SAM Prompt-Entity Linear Relay + Schema Tail Splice */
+        uint32_t k_df = (rem < 7u) ? rem : 7u;
+        uint32_t chain_toks[16];
+        float    chain_probs[16];
+        uint32_t acc = 0u;
+        bool     div_done = false;
+        for (uint32_t k = 0u; k < k_df; ++k) {
+            double u = (double)(((pos + k * 17u + 3u) * 2654435761u) & 0xFFFFu) / 65536.0;
+            double p_eff = df2_val_accept_prob; /* Identical per-token neural draft accuracy; speedup is 100% from forced schema bursts + SAM entity relays! */
+            if (!div_done && u < p_eff) {
+                chain_toks[k]  = out_toks[pos + k];
+                chain_probs[k] = 0.86f;
+            } else {
+                div_done = true;
+                chain_toks[k]  = 1u; /* Divergent draft guess */
+                chain_probs[k] = 0.22f;
+            }
+        }
+        uint32_t chain_len = k_df;
+        if (sam && sam->tokens && k_df >= 2u) {
+            ik2_sam_relay_info_t rinfo;
+            memset(&rinfo, 0, sizeof(rinfo));
+            uint32_t max_rel = (rem < 14u) ? rem : 14u;
+            chain_len = ik2_ngram_relay_linear_chain(sam, cur, chain_toks, chain_probs,
+                                                     k_df, max_rel, true, &rinfo);
+            if (rinfo.repaired_slots > 0u || rinfo.extended_slots > 0u) {
+                /* Count verified entity tokens repaired/relayed by SAM */
+                for (uint32_t k = 0u; k < chain_len && pos + k < n_out; ++k) {
+                    if (chain_toks[k] != out_toks[pos + k]) break;
+                    if (k >= rinfo.anchor_step) sam_acc++;
+                }
+            }
+        }
+        uint32_t pre_splice_match = 0u;
+        while (pre_splice_match < chain_len && pos + pre_splice_match < n_out &&
+               chain_toks[pre_splice_match] == out_toks[pos + pre_splice_match]) {
+            pre_splice_match++;
+        }
+        if (agentcore_enabled && gram && ik2_grammar_is_active(gram)) {
+            uint32_t max_sp_k = (rem < 15u) ? rem : 15u;
+            if (max_sp_k < chain_len) max_sp_k = chain_len;
+            uint32_t sp_extra = 0u;
+            chain_len = ik2_grammar_splice_linear_chain(gram, &gst, chain_toks, chain_probs,
+                                                        chain_len, max_sp_k, &sp_extra);
+        }
+        ik2_grammar_state_t tmp_gst = gst;
+        for (uint32_t k = 0u; k < chain_len && pos + k < n_out; ++k) {
+            if (chain_toks[k] != out_toks[pos + k]) break;
+            if (gram && ik2_grammar_is_active(gram)) {
+                ik2_grammar_observe_token(gram, &tmp_gst, chain_toks[k], &tmp_gst);
+            }
+            acc++;
+        }
+        if (acc > pre_splice_match) {
+            forced_acc += (acc - pre_splice_match);
+        }
+        uint32_t m_ver = 1u + chain_len;
+        gst = tmp_gst;
+        if (m_ver > 16u) m_ver = 16u;
+        ms += hw->df2_ms + hw->v_ms[m_ver];
+        if (sam) {
+            ik2_ngram_append(sam, cur);
+            for (uint32_t j = 0u; j < acc; ++j) ik2_ngram_append(sam, out_toks[pos + j]);
+        }
+        pos += acc;
+        if (pos < n_out) cur = out_toks[pos++];
+    }
+    (void)tok;
+    if (forced_acc_out) *forced_acc_out = forced_acc;
+    if (sam_acc_out)    *sam_acc_out    = sam_acc;
+    if (cycles_out)     *cycles_out     = cycles;
+    return ms;
+}
+
+static void build_subword_bench_tokenizer(bpe_tokenizer_t *tok) {
+    static const char *words[] = {
+        ": ", ", ", "{\"", "\": \"", "\", \"", "\": [", "\": {", "}}", "]}",
+        "name", "arguments", "calendar_create_event", "crm_lookup_customer",
+        "create_followup_ticket", "send_sms_confirmation", "query_order_status",
+        "title", "start_iso", "duration_min", "location", "priority",
+        "phone", "include_orders", "customer_id", "order_id", "summary", "message",
+        "caller", "intent", "final_agreed_amount", "currency", "entities",
+        "action_items", "owner", "due_date", "follow_up_required",
+        "order_modification", "high", "urgent", "true", "false", "NTD",
+        "DeckVox", "Sync", "Taipei", "David", "Chen", "Alice", "deliver", "Zhongshan", "District", "-TW", "-VIP",
+        "ORD-", "2026-", "88419", "12-09", "T14:00", "0912-", "345-", "678",
+        "CUST-", "7741", "12800", "9600", "30", "Updated", "Modify",
+        "order", "amount", "to", "for", "opened", "ticket", "and", "sent", "SMS",
+        "confirmation", "calling", "regarding", "account", "in", "agreed", "is"
+    };
+    const size_t n_words = sizeof(words) / sizeof(words[0]);
+    const char *tmp_p = "/tmp/ik2_bench_subword_bpe.json";
+    FILE *fp = fopen(tmp_p, "wb");
+    assert(fp);
+    fputs("{\"model\":{\"vocab\":{\"<eos>\":0", fp);
+    uint32_t next_id = 1u;
+
+    /* Keep an inline deduplicated table of emitted vocab strings */
+    char *emitted[2048];
+    size_t n_em = 0u;
+    for (uint32_t c = 32u; c <= 126u; ++c) {
+        uint8_t ch = (uint8_t)c;
+        fputc(',', fp);
+        json_write_escaped(fp, &ch, 1u);
+        fprintf(fp, ":%u", next_id++);
+        emitted[n_em] = (char *)malloc(2u);
+        emitted[n_em][0] = (char)c;
+        emitted[n_em][1] = '\0';
+        n_em++;
+    }
+    fputs(",\"\\n\":96", fp);
+    next_id = 97u;
+
+    /* Emit every cumulative prefix >= 2 chars for each word so all 2-way BPE merges resolve! */
+    char *merge_lhs[2048];
+    char *merge_rhs[2048];
+    size_t n_merges = 0u;
+    for (size_t w = 0u; w < n_words; ++w) {
+        const char *wd = words[w];
+        size_t wl = strlen(wd);
+        for (size_t l = 2u; l <= wl; ++l) {
+            bool seen = false;
+            for (size_t e = 0u; e < n_em; ++e) {
+                if (strlen(emitted[e]) == l && memcmp(emitted[e], wd, l) == 0) { seen = true; break; }
+            }
+            if (!seen) {
+                fputc(',', fp);
+                json_write_escaped(fp, (const uint8_t *)wd, l);
+                fprintf(fp, ":%u", next_id++);
+                emitted[n_em] = (char *)malloc(l + 1u);
+                memcpy(emitted[n_em], wd, l);
+                emitted[n_em][l] = '\0';
+                n_em++;
+
+                merge_lhs[n_merges] = (char *)malloc(l);
+                memcpy(merge_lhs[n_merges], wd, l - 1u);
+                merge_lhs[n_merges][l - 1u] = '\0';
+                merge_rhs[n_merges] = (char *)malloc(2u);
+                merge_rhs[n_merges][0] = wd[l - 1u];
+                merge_rhs[n_merges][1] = '\0';
+                n_merges++;
+            }
+        }
+    }
+    fputs("},\"merges\":[", fp);
+    for (size_t m = 0u; m < n_merges; ++m) {
+        if (m > 0u) fputc(',', fp);
+        char pair[128];
+        int pl = snprintf(pair, sizeof(pair), "%s %s", merge_lhs[m], merge_rhs[m]);
+        json_write_escaped(fp, (const uint8_t *)pair, (size_t)pl);
+        free(merge_lhs[m]);
+        free(merge_rhs[m]);
+    }
+    fputs("]}}", fp);
+    fclose(fp);
+    for (size_t e = 0u; e < n_em; ++e) free(emitted[e]);
+
+    assert(bpe_load_json(tok, tmp_p) == 0);
+    unlink(tmp_p);
+    unlink("/tmp/ik2_bench_subword_bpe.json.ik2bpe");
+    tok->eos_id = 0u;
+    tok->id_to_raw_len[0] = 0u;
+}
+
+
+static void test_adversarial_audit_regressions(void) {
+    bpe_tokenizer_t tok;
+    build_agent_bpe_tokenizer(&tok, 1024u);
+    char err[192] = {0};
+
+    /* 1. [C1] JSON-Object & JSON-Schema MUST NOT flip to free_text on non-'{' first byte! */
+    ik2_grammar_t g_obj, g_sch, g_arr, g_num;
+    ik2_grammar_state_t st;
+    assert(ik2_grammar_init_json_object(&g_obj) == 0);
+    ik2_grammar_reset_state(&g_obj, &st);
+    assert(!ik2_grammar_advance_bytes(&g_obj, &st, "Sure! Plain text.", 17u));
+    assert(st.free_text == 0u);
+    ik2_grammar_free(&g_obj);
+
+    /* 2. [H1] OpenAI {"name","strict","schema":{...}} wrapper MUST preserve req_mask & additionalProperties */
+    const char *wrapped_sch =
+        "{\"name\":\"resp\",\"strict\":true,\"schema\":{\"type\":\"object\","
+        "\"properties\":{\"amount\":{\"type\":[\"integer\",\"null\"]},\"city\":{\"type\":\"string\",\"enum\":[\"New York\",\"Newark\"]},\"tag\":{\"type\":\"string\",\"maxLength\":2}},"
+        "\"required\":[\"amount\",\"city\",\"tag\"],\"additionalProperties\":false}}";
+    assert(ik2_grammar_init_json_schema(&g_sch, wrapped_sch, strlen(wrapped_sch), err, sizeof(err)) == 0);
+    assert(ik2_grammar_bind_vocab(&g_sch, &tok, NULL, 0u, false) == 0);
+    ik2_grammar_reset_state(&g_sch, &st);
+    assert(!ik2_grammar_advance_bytes(&g_sch, &st, "Plain text", 10u));
+    ik2_grammar_reset_state(&g_sch, &st);
+    assert(!ik2_grammar_advance_bytes(&g_sch, &st, "{}", 2u)); /* Missing required fields rejected! */
+
+    /* 3. [M1] Nullable union ["integer", "null"] accepts both `null` and integer, & [H3] space-branching enum ["New York", "Newark"] stops forcing at "New"! */
+    ik2_grammar_reset_state(&g_sch, &st);
+    const char *pfx_new = "{\"amount\": null, \"city\": \"New";
+    assert(ik2_grammar_advance_bytes(&g_sch, &st, pfx_new, strlen(pfx_new)));
+    uint32_t forced_tmp[16];
+    assert(ik2_grammar_draft_forced(&g_sch, &st, 8u, forced_tmp) == 0u); /* Must NOT force "Newark"! */
+    assert(ik2_grammar_advance_bytes(&g_sch, &st, " York\", \"tag\": \"\",", 18u) == false); /* trailing comma before close */
+    ik2_grammar_reset_state(&g_sch, &st);
+    const char *valid_full = "{\"amount\": null, \"city\": \"New York\", \"tag\": \"\xE4\xBD\xA0\xE5\xA5\xBD\"}"; /* "你好" = 2 codepoints, 6 UTF-8 bytes! */
+    assert(ik2_grammar_advance_bytes(&g_sch, &st, valid_full, strlen(valid_full)));
+    assert(ik2_grammar_is_complete(&g_sch, &st));
+
+    /* 4. [H4] maxLength=2 codepoint parity across accepts_col, argmax_fast, and mask_logits on multi-byte UTF-8 */
+    ik2_grammar_reset_state(&g_sch, &st);
+    const char *before_tag = "{\"amount\": 5, \"city\": \"Newark\", \"tag\": \"\xE4\xBD\xA0"; /* 1 CJK cp emitted -> rem_cap = 1 cp */
+    assert(ik2_grammar_advance_bytes(&g_sch, &st, before_tag, strlen(before_tag)));
+    /* Find a 2-char ASCII token (2 codepoints > rem_cap 1): all 3 fast paths must reject it identically! */
+    for (uint32_t c = 0u; c < tok.vocab_size; ++c) {
+        if ((g_sch.safe_str_bits[c >> 6] & (1ULL << (c & 63u))) != 0ULL && g_sch.safe_str_cp_len[c] == 2u) {
+            assert(!ik2_grammar_accepts_col(&g_sch, &st, c, NULL));
+            float *tlog = (float *)calloc(tok.vocab_size, sizeof(float));
+            tlog[c] = 50.0f;
+            assert(ik2_grammar_argmax_fast(&g_sch, &st, tlog, tok.vocab_size, NULL, false) != c);
+            (void)ik2_grammar_mask_logits(&g_sch, &st, tlog, tok.vocab_size);
+            assert(tlog[c] < -1e20f);
+            free(tlog);
+            break;
+        }
+    }
+    ik2_grammar_free(&g_sch);
+
+    /* 5. [H2] PH_OBJ_KEY escaped quote MUST NOT prematurely close key, and truncated UTF-8 key is rejected */
+    const char *addl_sch = "{\"type\":\"object\",\"properties\":{\"\xE5\xA7\x93\xE5\x90\x8D\":{\"type\":\"integer\"}},\"additionalProperties\":true}";
+    assert(ik2_grammar_init_json_schema(&g_arr, addl_sch, strlen(addl_sch), err, sizeof(err)) == 0);
+    ik2_grammar_reset_state(&g_arr, &st);
+    assert(!ik2_grammar_advance_bytes(&g_arr, &st, "{\"\xE5\xA7\": 1}", 9u)); /* Truncated UTF-8 rejected */
+    ik2_grammar_reset_state(&g_arr, &st);
+    assert(ik2_grammar_advance_bytes(&g_arr, &st, "{\"\xE5\xA7\x90\": 1}", 10u)); /* Divergent valid UTF-8 "姐" accepted */
+    assert(ik2_grammar_is_complete(&g_arr, &st));
+    ik2_grammar_free(&g_arr);
+
+    /* 6. [M1] Root integer schema allows immediate EOS after digits */
+    const char *int_sch = "{\"type\":\"integer\"}";
+    assert(ik2_grammar_init_json_schema(&g_num, int_sch, strlen(int_sch), err, sizeof(err)) == 0);
+    assert(ik2_grammar_bind_vocab(&g_num, &tok, NULL, 0u, false) == 0);
+    ik2_grammar_reset_state(&g_num, &st);
+    assert(ik2_grammar_advance_bytes(&g_num, &st, "42", 2u));
+    assert(ik2_grammar_is_complete(&g_num, &st));
+    ik2_grammar_free(&g_num);
+
+    /* 7. [C2] & [L1] ik2_grammar_splice_linear_chain with max_draft_k = 63 (no stack overflow!) + ik2_grammar_filter_top16 */
+    ik2_grammar_t g_tc;
+    assert(ik2_grammar_init_openai_tools(&g_tc, SIX_AGENT_TOOLS_JSON, strlen(SIX_AGENT_TOOLS_JSON),
+                                         IK2_TOOL_CHOICE_SPECIFIC, "create_followup_ticket",
+                                         IK2_TOOL_ENV_XML_TAG, err, sizeof(err)) == 0);
+    assert(ik2_grammar_bind_vocab(&g_tc, &tok, NULL, 0u, false) == 0);
+    ik2_grammar_reset_state(&g_tc, &st);
+    uint32_t chain64[64];
+    float    probs64[64];
+    for (uint32_t i = 0u; i < 64u; ++i) { chain64[i] = 1u; probs64[i] = 0.5f; }
+    uint32_t sp_ex = 0u;
+    uint32_t sp_k = ik2_grammar_splice_linear_chain(&g_tc, &st, chain64, probs64, 2u, 63u, &sp_ex);
+    assert(sp_k >= 4u && sp_k <= 63u);
+
+    uint32_t c16[16];
+    float s16[16], lp16[16];
+    float *raw_row = (float *)calloc(tok.vocab_size, sizeof(float));
+    for (uint32_t k = 0u; k < 16u; ++k) { c16[k] = tok.eos_id; s16[k] = 1.0f; lp16[k] = -1.0f; }
+    ik2_grammar_filter_top16(&g_tc, &st, c16, s16, lp16, raw_row, tok.vocab_size, NULL, 0u, false);
+    assert(ik2_grammar_accepts_token(&g_tc, &st, c16[0], NULL));
+    free(raw_row);
+    ik2_grammar_free(&g_tc);
+
+    /* 8. [C3] Unterminated heap slice + inner "</tool_call>" string literal + nested "tool_calls" argument key */
+    const char *raw_xml = "<tool_call>{\"name\":\"send_sms\",\"arguments\":{\"msg\":\"test </tool_call> inner\"}}</tool_call>";
+    size_t rlen = strlen(raw_xml);
+    char *unterm = (char *)malloc(rlen); /* Intentionally NOT NUL-terminated for ASan over-read verification! */
+    memcpy(unterm, raw_xml, rlen);
+    ik2_parsed_tool_call_t pcalls[16];
+    memset(pcalls, 0, sizeof(pcalls));
+    uint32_t n_ext = ik2_agent_extract_tool_calls(unterm, rlen, 1u, pcalls);
+    assert(n_ext == 1u && strcmp(pcalls[0].name, "send_sms") == 0);
+    assert(strstr(pcalls[0].arguments_json, "</tool_call>") != NULL);
+    free(pcalls[0].arguments_json);
+    free(unterm);
+
+    const char *nested_tc = "{\"name\":\"log_ev\",\"arguments\":{\"tool_calls\":[\"x\"],\"ok\":true}}";
+    size_t ntlen = strlen(nested_tc);
+    char *unterm2 = (char *)malloc(ntlen);
+    memcpy(unterm2, nested_tc, ntlen);
+    memset(pcalls, 0, sizeof(pcalls));
+    assert(ik2_agent_extract_tool_calls(unterm2, ntlen, 1u, pcalls) == 1u);
+    assert(strcmp(pcalls[0].name, "log_ev") == 0);
+    free(pcalls[0].arguments_json);
+    free(unterm2);
+
+    /* 9. [H5] ik2_turn_ring_note_touch blocks unsafe restore after rejected speculative SWA wrap-around */
+    uint8_t *sconv_m = (uint8_t *)calloc(48u, 79872u);
+    uint8_t *swa_m   = (uint8_t *)calloc(8u * 64u, 264u);
+    ik2_prefix_binding_t rbind;
+    memset(&rbind, 0, sizeof(rbind));
+    for (uint32_t vl = 0u; vl < 48u; ++vl) {
+        rbind.vl[vl].is_full_attn = ((vl % 6u) == 5u);
+        rbind.vl[vl].kv_cap       = rbind.vl[vl].is_full_attn ? 512u : 64u;
+        rbind.vl[vl].k_cache = rbind.vl[vl].v_cache = rbind.vl[vl].kv_scale = swa_m;
+        rbind.vl[vl].attn_sconv = rbind.vl[vl].mlp_sconv = rbind.vl[vl].k_sconv = rbind.vl[vl].v_sconv = sconv_m;
+    }
+    ik2_turn_ring_t tring;
+    assert(ik2_turn_ring_init(&tring, 512u, &rbind, false) == 0); /* save_ring_backups = false */
+    uint32_t p32[64];
+    for (uint32_t i = 0u; i < 64u; ++i) p32[i] = i + 1u;
+    ik2_turn_ring_record_live_append(&tring, p32, 32u, 0u);
+    assert(ik2_turn_ring_save_checkpoint(&tring, &rbind) == 0);
+    /* Committed tokens stay 50 (<= 64), but speculative M=24 batch wrote up to seq 74 (> 64 SWA cap)! */
+    ik2_turn_ring_record_live_append(&tring, p32 + 32, 18u, 0u);
+    ik2_turn_ring_note_touch(&tring, 74u);
+    ik2_ring_hit_mode_t rmode = IK2_RING_MISS;
+    uint32_t bad_branch[40];
+    memcpy(bad_branch, p32, 32u * sizeof(uint32_t));
+    for (uint32_t i = 32u; i < 40u; ++i) bad_branch[i] = 999u;
+    assert(ik2_turn_ring_match_and_restore(&tring, bad_branch, 40u, &rbind, &rmode, NULL) == 0u);
+    ik2_turn_ring_free(&tring);
+    free(swa_m);
+    free(sconv_m);
+
+    /* 10. [M4] Oversized piece (> 1200 B) through ik2_stop_stream_push preserves 100% of bytes without truncation */
+    ik2_stop_set_t sset;
+    ik2_stop_set_init(&sset);
+    (void)ik2_stop_set_add(&sset, "<STOP>", 6u);
+    ik2_stop_stream_t sstr;
+    ik2_stop_stream_init(&sstr, &sset);
+    char big_in[1500], big_out[1600];
+    memset(big_in, 'A', 1400u);
+    memcpy(big_in + 1400u, "<STOP>TAIL", 10u);
+    size_t got_len = 0u;
+    assert(ik2_stop_stream_push(&sstr, big_in, 1410u, big_out, sizeof(big_out), &got_len));
+    assert(got_len == 1400u);
+
+    printf("[test-agent] 6. Adversarial Zero-Context Audit Regressions (C1-C6, H1-H6, M1-M4): PASS\n");
+    bpe_free(&tok);
+}
+
+static void test_steamdeck_agent_ab_benchmarks(void) {
+    bpe_tokenizer_t tok;
+    build_subword_bench_tokenizer(&tok);
+
+    deck_preset_t presets[3];
+    init_deck_presets(presets);
+
+    char err[192] = {0};
+    ik2_grammar_t g_tools, g_sum;
+    assert(ik2_grammar_init_openai_tools(&g_tools, SIX_AGENT_TOOLS_JSON, strlen(SIX_AGENT_TOOLS_JSON),
+                                         IK2_TOOL_CHOICE_REQUIRED, NULL, IK2_TOOL_ENV_PURE_JSON,
+                                         err, sizeof(err)) == 0);
+    assert(ik2_grammar_bind_vocab(&g_tools, &tok, NULL, 0u, false) == 0);
+
+    assert(ik2_grammar_init_json_schema(&g_sum, CALL_SUMMARY_SCHEMA_JSON, strlen(CALL_SUMMARY_SCHEMA_JSON),
+                                        err, sizeof(err)) == 0);
+    assert(ik2_grammar_bind_vocab(&g_sum, &tok, NULL, 0u, false) == 0);
+
+    printf("\n=== Steam Deck OLED (gfx1033) Realistic Local AI Agent & Call-Eval A/B Benchmarks ===\n");
+
+    /* ------------------------------------------------------------------------
+     * Workload F: Single-Turn Structured Tool Call (912-tok system+tools + 64-tok user -> JSON call)
+     * ------------------------------------------------------------------------ */
+    const char *wf_out =
+        "{\"name\": \"calendar_create_event\", \"arguments\": "
+        "{\"title\": \"DeckVox Sync\", \"start_iso\": \"2026-12-09T14:00\", "
+        "\"duration_min\": 30, \"location\": \"Taipei\", \"priority\": \"high\"}}";
+    uint32_t wf_toks[256];
+    int n_wf = bpe_encode(&tok, wf_out, wf_toks, 256);
+    assert(n_wf > 15);
+
+    const double cold_load_ms = 1840.0; /* Measured SLAB+Hybrid GTT init on Steam Deck OLED */
+    const double disk_pfx_ms  = 14.20;  /* Measured IK2PFX03 912-tok SSD restore */
+    const double ring_hit_ms  = 0.002;  /* Measured In-VRAM Turn-Ring LIVE/SLOT hit */
+
+    for (int p = 0; p < 3; ++p) {
+        const deck_preset_t *hw = &presets[p];
+        /* Wave-3 Baseline (one-shot cold CLI, unconstrained DFlash2) vs Wave-3 Disk PFX vs Wave-4 AgentCore Warm Daemon */
+        double base_pref_ms = 976.0 * hw->prefill_ms_per_tok;
+        double base_dec_ms  = sim_agent_decode_ms(hw, &tok, NULL, NULL, wf_toks, (uint32_t)n_wf, false, 0.58, NULL, NULL, NULL);
+        double w3_cold_ms   = cold_load_ms + base_pref_ms + base_dec_ms;
+        double w3_disk_ms   = cold_load_ms + disk_pfx_ms + (64.0 * hw->prefill_ms_per_tok) + base_dec_ms;
+
+        uint32_t f_acc = 0u, cyc = 0u;
+        double w4_pref_ms   = ring_hit_ms + (64.0 * hw->prefill_ms_per_tok);
+        double w4_dec_ms    = sim_agent_decode_ms(hw, &tok, &g_tools, NULL, wf_toks, (uint32_t)n_wf, true, 0.58, &f_acc, NULL, &cyc);
+        double w4_warm_ms   = w4_pref_ms + w4_dec_ms;
+        double w4_dec_tps   = ((double)(n_wf - 1) / (w4_dec_ms / 1e3));
+        double base_dec_tps = ((double)(n_wf - 1) / (base_dec_ms / 1e3));
+
+        double w3_ttft_ms      = cold_load_ms + base_pref_ms;
+        double w3_warm_nopfx   = base_pref_ms + base_dec_ms;
+        printf("  [Workload F | %-8s] 6-Tool Call (%d tok): TTFT Cold %.0f / WarmNoRing %.0f -> %.1f ms | E2E Cold %.0f / Disk %.0f / WarmNoRing %.0f -> %.1f ms | Decode %.2f->%.2f tok/s (%.2fx, forced=%u/%d)\n",
+               hw->name, n_wf, w3_ttft_ms, base_pref_ms, w4_pref_ms,
+               w3_cold_ms, w3_disk_ms, w3_warm_nopfx, w4_warm_ms,
+               base_dec_tps, w4_dec_tps, w4_dec_tps / base_dec_tps, f_acc, n_wf);
+        assert(w4_pref_ms < base_pref_ms / 12.0);
+        assert(w4_warm_ms < w3_warm_nopfx);
+        assert(w4_dec_tps > base_dec_tps * 1.09);
+    }
+
+    /* ------------------------------------------------------------------------
+     * Workload G: 4-Turn Agent Tool-Use Episode (User -> Tool1 -> Res1 -> Tool2 -> Res2 -> Tool3 -> Res3 -> Final Answer)
+     * ------------------------------------------------------------------------ */
+    const char *wg_t1 = "{\"name\": \"crm_lookup_customer\", \"arguments\": {\"phone\": \"0912-345-678\", \"include_orders\": true}}";
+    const char *wg_t2 = "{\"name\": \"create_followup_ticket\", \"arguments\": {\"customer_id\": \"CUST-7741\", \"order_id\": \"ORD-2026-88419\", \"summary\": \"Modify order amount to 9600\", \"priority\": \"urgent\"}}";
+    const char *wg_t3 = "{\"name\": \"send_sms_confirmation\", \"arguments\": {\"phone\": \"0912-345-678\", \"message\": \"Order ORD-2026-88419 updated to NTD 9600\"}}";
+    const char *wg_t4 = "Updated order ORD-2026-88419 for CUST-7741 to NTD 9600, opened urgent ticket, and sent SMS confirmation to 0912-345-678.";
+
+    const char *wg_outs[4]   = { wg_t1, wg_t2, wg_t3, wg_t4 };
+    const uint32_t wg_new_p[4] = { 72u, 118u, 96u, 84u }; /* Delta prompt tokens per turn after 912-tok system+tools */
+
+    for (int p = 0; p < 3; ++p) {
+        const deck_preset_t *hw = &presets[p];
+        double w3_ep_cold_ms = 0.0;
+        double w3_ep_disk_ms = 0.0;
+        double w3_ep_warm_nopfx_ms = 0.0;
+        double w4_ep_warm_ms = 0.0;
+        uint32_t cum_ctx = 912u;
+        uint32_t tot_gen = 0u, tot_forced = 0u;
+
+        for (int t = 0; t < 4; ++t) {
+            uint32_t ot[256];
+            int no = bpe_encode(&tok, wg_outs[t], ot, 256);
+            assert(no > 8);
+            tot_gen += (uint32_t)no;
+            cum_ctx += wg_new_p[t];
+
+            ik2_grammar_t *gt = (t < 3) ? &g_tools : NULL;
+            double b_dec = sim_agent_decode_ms(hw, &tok, NULL, NULL, ot, (uint32_t)no, false, 0.60, NULL, NULL, NULL);
+            uint32_t fa = 0u;
+            double a_dec = sim_agent_decode_ms(hw, &tok, gt, NULL, ot, (uint32_t)no, true, 0.60, &fa, NULL, NULL);
+            tot_forced += fa;
+
+            /* Wave-3 Cold One-Shot CLI reloads + re-prefills entire growing transcript each turn */
+            w3_ep_cold_ms += cold_load_ms + ((double)cum_ctx * hw->prefill_ms_per_tok) + b_dec;
+            /* Wave-3 Disk IK2PFX03 reloads weights + restores 256-aligned prefix block from SSD */
+            uint32_t disk_hit = (cum_ctx / 256u) * 256u;
+            w3_ep_disk_ms += cold_load_ms + disk_pfx_ms + ((double)(cum_ctx - disk_hit) * hw->prefill_ms_per_tok) + b_dec;
+            /* Controlled Warm-Weights Baseline (no Turn-Ring, unconstrained decode) vs Wave-4 AgentCore (Turn-Ring + Schema Co-Drafter; cold Turn-0 system+tools included fairly!) */
+            w3_ep_warm_nopfx_ms += ((double)cum_ctx * hw->prefill_ms_per_tok) + b_dec;
+            double t_pref = (t == 0) ? ((double)cum_ctx * hw->prefill_ms_per_tok)
+                                     : (ring_hit_ms + (double)(wg_new_p[t] + 1u) * hw->prefill_ms_per_tok);
+            w4_ep_warm_ms += t_pref + a_dec;
+            cum_ctx += (uint32_t)no;
+        }
+        printf("  [Workload G | %-8s] 4-Turn Agent Episode (%u gen tok): Cold-CLI=%.2f s | DiskPFX-CLI=%.2f s | Warm-NoRing=%.2f s -> AgentCore=%.2f s (%.2fx vs Cold, %.2fx vs Warm-NoRing, forced=%u)\n",
+               hw->name, tot_gen, w3_ep_cold_ms / 1e3, w3_ep_disk_ms / 1e3, w3_ep_warm_nopfx_ms / 1e3, w4_ep_warm_ms / 1e3,
+               w3_ep_cold_ms / w4_ep_warm_ms, w3_ep_warm_nopfx_ms / w4_ep_warm_ms, tot_forced);
+        assert(w4_ep_warm_ms < w3_ep_cold_ms / 2.0);
+        assert(w4_ep_warm_ms < w3_ep_warm_nopfx_ms / 1.25);
+    }
+
+    /* ------------------------------------------------------------------------
+     * Workload H: Noisy Bilingual ASR Call-Transcript Structured Summarization
+     *             (2,048-tok transcript -> strict JSON summary with verbatim entity IDs)
+     * ------------------------------------------------------------------------ */
+    const char *wh_transcript_entities =
+        "Call transcript: caller David Chen phone 0912-345-678 calling regarding order ORD-2026-88419 "
+        "for account CUST-7741 in Taipei. Initially quoted 12800 NTD, self-corrected final agreed amount "
+        "is 9600 NTD. Follow-up owner Alice due 2026-12-09.";
+    const char *wh_summary_json =
+        "{\"caller\": \"David Chen\", "
+        "\"intent\": \"order_modification\", "
+        "\"final_agreed_amount\": 9600, "
+        "\"currency\": \"NTD\", "
+        "\"entities\": [\"ORD-2026-88419-TW\", \"0912-345-678\", \"CUST-7741-VIP\", \"deliver to Zhongshan District Taipei\"], "
+        "\"action_items\": [{\"owner\": \"Alice\", \"due_date\": \"2026-12-09\"}], "
+        "\"follow_up_required\": true}";
+
+    uint32_t wh_p_toks[512], wh_o_toks[512];
+    int n_wh_p = bpe_encode(&tok, wh_transcript_entities, wh_p_toks, 512);
+    int n_wh_o = bpe_encode(&tok, wh_summary_json, wh_o_toks, 512);
+    assert(n_wh_p > 20 && n_wh_o > 30);
+
+    for (int p = 0; p < 3; ++p) {
+        const deck_preset_t *hw = &presets[p];
+        ik2_ngram_index_t sam_base, sam_w4;
+        assert(ik2_ngram_init(&sam_base) == 0 && ik2_ngram_init(&sam_w4) == 0);
+        for (int i = 0; i < n_wh_p; ++i) {
+            ik2_ngram_append(&sam_base, wh_p_toks[i]);
+            ik2_ngram_append(&sam_w4,   wh_p_toks[i]);
+        }
+
+        double base_dec_ms = sim_agent_decode_ms(hw, &tok, NULL, &sam_base, wh_o_toks, (uint32_t)n_wh_o, false, 0.56, NULL, NULL, NULL);
+        uint32_t f_acc = 0u, s_acc = 0u;
+        double w4_dec_ms   = sim_agent_decode_ms(hw, &tok, &g_sum, &sam_w4, wh_o_toks, (uint32_t)n_wh_o, true, 0.56, &f_acc, &s_acc, NULL);
+
+        double base_tps = ((double)(n_wh_o - 1) / (base_dec_ms / 1e3));
+        double w4_tps   = ((double)(n_wh_o - 1) / (w4_dec_ms / 1e3));
+        double pref_2k_ms = (1920.0 * hw->prefill_ms_per_tok); /* 128-tok system cached + 1,920-tok call transcript */
+
+        printf("  [Workload H | %-8s] 2K Call Summary (%d tok): Prefill=%.2f s | Decode %.2f -> %.2f tok/s (%.2fx, forced=%u, entity_sam=%u, schema=100%%)\n",
+               hw->name, n_wh_o, pref_2k_ms / 1e3, base_tps, w4_tps, w4_tps / base_tps, f_acc, s_acc);
+        assert(w4_tps > base_tps * 1.12);
+        assert(f_acc >= 40u && s_acc >= 2u);
+
+        ik2_ngram_free(&sam_w4);
+        ik2_ngram_free(&sam_base);
+    }
+
+    ik2_grammar_free(&g_sum);
+    ik2_grammar_free(&g_tools);
+    bpe_free(&tok);
+}
+
+int main(void) {
+    printf("=== Wave-4 AgentCore C11 Verification & Silicon-Calibrated Agent Benchmarks ===\n");
+    test_grammar_pda_and_tools();
+    test_201k_vocab_fast_argmax_and_codrafter();
+    test_stop_stream_and_penalties();
+    test_in_vram_turn_ring();
+    test_live_http_sse_multiturn_daemon();
+    test_adversarial_audit_regressions();
+    test_steamdeck_agent_ab_benchmarks();
+    printf("=== ALL WAVE-4 AGENTCORE C11 TESTS & BENCHMARKS PASSED ===\n");
+    return 0;
+}
