@@ -1,6 +1,6 @@
 # Wave-7 Engineering Plan: Roofline & Lossless Speculative Breakthrough (`gfx1033` / Steam Deck OLED)
 
-**Status:** Active Implementation Plan  
+**Status:** Phase 1–4A Implemented & Verified on Live Steam Deck OLED Silicon (PR #3)  
 **Baseline Commit:** `56f8293` (`main`, Wave-5.5/6 + Wave-4.1 AgentCore)  
 **Target Hardware:** Steam Deck OLED (AMD Van Gogh APU, RDNA 2 `gfx1033`, 8 CUs / 16 SIMD32s, ~1.37–1.60 GHz sustained, 16 GiB LPDDR5-6400 / 12 GiB GTT cap, `79.78 GB/s` measured `slc` bandwidth)  
 **Reference Model:** `grant-ai/Inkling-2-Mini-EXL3` (26.4B total, 128 experts top-8, 24 physical / 48 virtual layers across 3 loop passes, 201,088 vocab, bundled 5-layer NVFP4 DFlash2 r4 drafter)
@@ -113,3 +113,45 @@ And for **Speculative Decoding (`b4_fast.out`)**:
 | **Lossless Speculative (Open Prose)** | `~15–17 tok/s` | **`28–38 tok/s`** | **0.00% (bit-exact)** |
 | **Lossless Speculative (Code / OpenAI Tool Calls)** | `~26 tok/s` (`--fast`) | **`45–75+ tok/s`** | **0.00% (bit-exact)** |
 | **Fast 3-Pass (`--fast --fast-dense-nvfp4 1` + Wave-7)** | `21.13 tok/s` prose / `26.42 tok/s` tools | **`35–48 tok/s` prose / `60–90+ tok/s` tools** | **Q-Delta `< 1%`** |
+
+
+---
+
+## 5. Live Execution Report (Implemented in PR #3 on Steam Deck OLED `gfx1033`)
+
+### Executed Pillars & Silicon Findings
+
+1. **Pillar 1 — Dual-Head Fused `sconv4_kv_dual_fp8_append_m` & `--turbo` Fix (`f5cf995`):**
+   - Added `sconv4_kv_dual_fp8_append_m` (`vgprs=48, sgprs=48, user_sgprs=7, lds=0, grid=(16, ceil(M/8), 1)`) in `src/inkling2_spec_ops.s`, fusing K (`tgid_x=0..7`, L2-clip) and V (`tgid_x=8..15`, RMSNorm) ShortConv4 + FP8 KV append across **all 48 virtual layers** (40 SWA static + 8 Full-Attn dynamic) using a 128-byte banked descriptor table in `scratch_bo` (`off_sconv_dual`), preserving single-patch Retained-IB `seq_pos` updates and `flags bit3` race-free `M > 8` tail-3 copy. Verified `0-ULP` bit-exact across 4 delayed-VMEM simulator cases (`src/test_wave5_sim.py`).
+   - Fixed `--turbo` in `src/inkling2_cli.c` to keep `--prefill-passes 3` with `--loop-passes 2 --dflash2 0 --fast-moe-lut 2 --fast-dense-nvfp4 1 --expert-top-p 0.88 --rep-penalty 1.08`, eliminating the 2-pass prefill repetition collapse.
+   - **Measured Impact:** PM4 dispatches `1426 → 1378` (`-48` dispatches/tok); `M=1` lossless rose **`15.45 → 16.37 tok/s`**.
+
+2. **Pillar 2 & Pillar 4A — In-Place `Wr` + `201K LM-Head` Block-16 NVFP4 Repack & Compact `M=4`/`M=8` Branching Tree Arms (`baa280d`):**
+   - **Unit-Normalized `lm_head` Finding:** Offline inspection of real `dense-00001.safetensors` (`model.llm.unembed.weight` `[201024, 2304]`) proved all 201,024 rows are unit-normalized (`||W_v||_2 = 1.000 ± 0.008`), making rank-0/rank-32 Cauchy-Schwarz tail pruning too loose for unconstrained prose. By contrast, Block-16 NVFP4 quantization of `lm_head` measured **`0.99556` weight cosine similarity and `200/200 (100.0%)` Top-1 agreement** on real checkpoint rows while cutting `lm_head` memory traffic by **`-43.8%`** (`+0 B` steady RAM).
+   - Extended opt-in `--fast-dense-nvfp4 1` to repack all 24 `wr_fp8` matrices (`384×2304`) and the full `201,024×2304` `lm_head_fp8` in-place to Block-16 NVFP4 (transient 28 MiB scale BO freed immediately after 16-WG parallel copies in `225 ms`; lossless default `--fast-dense-nvfp4 0` remains 100% untouched exact FP8).
+   - Added compact **`M=4` (`cand_tree4`) and `M=8` (`cand_tree8`) branching tree arms** competing directly against linear `M=4`/`M=8` inside Adaptive-M (`+0.15 ms` commit, 100% bit-exact lossless), softened `df_skip_rem` backoff (`0.94f`, `1..3` skips), and raised async-slice prefill threshold to `M >= 16` so `M=8` verify stays on Retained-Tree-IB.
+   - **Measured Impact:** Lossless speculative prose jumped **`14.65 → 16.39 tok/s`** (`+11.9%`, accept `34.0% → 45.1%`, `mean_tok/cycle` `1.86 → 2.02`, **exact bit-for-bit parity**); `--fast --fast-dense-nvfp4 1` jumped **`21.13 → 22.28 tok/s`**; `--turbo` jumped **`31.42 → 34.99 tok/s`**.
+
+3. **Pillar 3A — Fused Gate+Up Top-8 MoE GEMV Trampolines (`7746a8b`):**
+   - Added `exl3_trellis_gate_up_top8_v4`, `exl3_lut3_gate_up_top8`, and `exl3_lut2_gate_up_top8` in `src/inkling2_decode_ops.s` via `EXL3_GU16_TRAMPOLINE` (`grid_y = 16`, `tgid_y 0..7` = gate, `8..15` = up, branching to local `.Lv3_body` / `.Llut3v_body` / `.Llut2v_body` with `0` extra VGPRs, `0` extra LDS, `0-ULP` exact parity).
+   - **Measured Impact:** Eliminates another **`-48` MoE dispatches/tok** (`1378 → 1330`, `-96` total vs `56f8293`); `--fast --fast-dense-nvfp4 1` prose jumped further to **`23.25 tok/s`** and live `--serve` OpenAI tool calling reached **`31.81 tok/s`** (`+20.4%` vs `26.42 tok/s`).
+
+### Verified Sequential Silicon Benchmark Summary (Steam Deck OLED `gfx1033`)
+
+| Workload / Mode | Wave-5.5/6 (`56f8293`) | **Wave-7 (`wave7/lossless-roofline`)** | Delta & Verification |
+| :--- | :---: | :---: | :--- |
+| **PM4 Profiled `M=1` Lossless** | `62.658 ms/tok` (`1426` disp, `15.40 tok/s`) | **`61.162 ms/tok`** (`1330` disp, **`16.07 tok/s`**) | **`-96` disp/tok**, `-1.50 ms/tok`, `0-ULP` |
+| **Unprofiled `M=1` Lossless (3-pass, 128 gen)** | `15.45 tok/s` | **`16.31–16.37 tok/s`** | **`+5.6–6.0%`**, exact bit-for-bit parity |
+| **Lossless Speculative Prose (`--spec-decode 1 --spec-adaptive 1`)** | `14.65 tok/s` (`34.0%` acc) | **`16.30–16.39 tok/s`** (`45.1%` acc, `2.02` tok/cyc) | **`+11.9%`**, `EXACT_LOSSLESS_PARITY_PASS` |
+| **Lossless Live `--serve` OpenAI Tool Call (`set_gpu_tdp`)** | — | **`22.31 tok/s`** (`63.8%` acc, `26` forced, `8` cyc) | **0.00% quality loss**, 100% valid JSON, `0` BO leaks |
+| **All-Rounder Prose (`--fast --fast-dense-nvfp4 1 --rep-penalty 1.05`)** | `21.13 tok/s` (`1001.7 ms` prefill) | **`23.25 tok/s`** (`961.2 ms` prefill, `59.5%` acc) | **`+10.0%`** decode, `-40.5 ms` prefill, `+0 B` RAM |
+| **Live `--serve` OpenAI Tool Call (`--fast --fast-dense-nvfp4 1`)** | `26.42 tok/s` (`66.0%` acc) | **`31.81 tok/s`** (`75.4%` acc, `29` forced, `5` SAM) | **`+20.4%`**, Turn 2 LCP `255` cached (`22.26 tok/s`) |
+| **Fixed `--turbo` Preset (2-pass decode, 3-pass prefill)** | `31.42 tok/s` (`873.4 ms` prefill) | **`34.67–34.99 tok/s`** (`824.3 ms` prefill) | **`+10.3–11.4%`**, `-256 MiB` VRAM, crisp prose |
+
+- **Static & Offline Verification:** `make -C src -j1 all` (`0` warnings/errors), `verify_kernels.py` (**140/140 CLI kernels, 150 symbols, 0 spills, 0 forbidden ops, 0 LDS conflicts, decode VGPR ≤ 64/64, roof VGPR ≤ 126/128**), `test_wave5_sim.py` PASS, `make -C src -j1 test-cpu` PASS, `--dry-run` `10.72 GiB <= 12 GiB` PASS, `tools/test_compaction_and_serve.py` PASS, `eval/agent_eval_suite.py --selftest` (**36/36 tasks**) PASS.
+
+### Remaining Optional Follow-On Work (Wave-7.5 / Future PRs)
+- **Pillar 2A:** Dynamic per-step Grammar-Shortlist fast path (`all_legal_in_shortlist` check in `agent_grammar.c` to switch full-201K LM head to 32K shortlist whenever grammar restricts legal tokens to shortlist, saving `~5 ms/tok` on lossless tool/JSON steps).
+- **Pillar 3C:** Hybrid `count==1` GEMV vs `count>=2` GEMM MoE verify routing for `M=4..8` (avoiding GEMM overhead on singleton experts during speculative verify).
+- **Pillar 4B:** Retained-DFlash2-IB + GPU-chained `spec_conf_gate_cond` v2 block-2 dispatch (note: `8.28 ms` measured draft already folds deferred KV/sconv branch commit + DFlash2 context append + 5-layer NVFP4 draft + D2 unembed into one IB).
+- **Pillar 5:** Q-Delta-calibrated per-token adaptive `--loop-exit-eps` early exit gated by `eval/agent_eval_suite.py`.
