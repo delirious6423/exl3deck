@@ -1105,7 +1105,11 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
 
             emit_qkvg_fused_m_ex(ib, k, rt, lw, vlayer, x_qkv_f16, rt->k_buf_va, rt->v_buf_va, 1u, true, false);
             if (lw->wr_fp8_va) {
-                emit_block_fp8_fast_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, x_qkv_f16, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, false);
+                if (lw->wr_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                    emit_nvfp4_dense_m_ex(ib, k, lw->wr_fp8_va, lw->wr_nv_scale_va, x_qkv_f16, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, 1u, false);
+                } else {
+                    emit_block_fp8_fast_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, x_qkv_f16, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, false);
+                }
             }
             if (lw->attn_sink_proj_va) {
                 uint32_t ud_skp[11] = {
@@ -1160,7 +1164,11 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 emit_block_fp8_fast_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, false);
             }
             if (lw->wr_fp8_va) {
-                emit_block_fp8_fast_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, false);
+                if (lw->wr_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                    emit_nvfp4_dense_m_ex(ib, k, lw->wr_fp8_va, lw->wr_nv_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, 1u, false);
+                } else {
+                    emit_block_fp8_fast_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, false);
+                }
             }
             if (lw->attn_sink_proj_va) {
                 uint32_t ud_skp[11] = {
@@ -1739,7 +1747,11 @@ int ik2_emit_pre_moe_subbench(pm4_ib_t *ib, const ik2_kernels_t *k,
                 emit_block_fp8_fast_ex(ib, k, lw->wv_fp8_va, lw->wv_scale_va, rt->x_norm_f16_va, rt->v_buf_va, IK2_HIDDEN_DIM, 1024u, false);
             }
             if (lw->wr_fp8_va) {
-                emit_block_fp8_fast_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, false);
+                if (lw->wr_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                    emit_nvfp4_dense_m_ex(ib, k, lw->wr_fp8_va, lw->wr_nv_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, 1u, false);
+                } else {
+                    emit_block_fp8_fast_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, false);
+                }
             }
             pm4_cs_partial_flush_and_acquire(ib);
         } else if (sub_id == 1u) {
@@ -2208,6 +2220,10 @@ int ik2_emit_unembed(pm4_ib_t *ib, const ik2_kernels_t *k,
             pm4_dispatch_kernel(ib, &k->k_block_fp8_gemv_shortlist,
                                 out_n, 1, 1, 32, 1, 1, ud_sl, 12);
         }
+    } else if (rt->lm_head_nvfp4 && rt->lm_head_nv_scale_va && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+        emit_nvfp4_dense_m_ex(ib, k, rt->lm_head_fp8_va, rt->lm_head_nv_scale_va,
+                              rt->x_norm_f16_va, rt->logits_out_va,
+                              IK2_HIDDEN_DIM, out_n, 1u, true);
     } else {
         emit_block_fp8_fast(ib, k,
                             rt->lm_head_fp8_va, rt->lm_head_scale_va,
@@ -4235,7 +4251,11 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             rec->qkvg_v_dst[vlayer] = wv_dst;
         }
         if (lw->wr_fp8_va) {
-            emit_block_fp8_m_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, x_qkv_f16, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, M, false);
+            if (lw->wr_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                emit_nvfp4_dense_m_ex(ib, k, lw->wr_fp8_va, lw->wr_nv_scale_va, x_qkv_f16, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, M, false);
+            } else {
+                emit_block_fp8_m_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, x_qkv_f16, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, M, false);
+            }
         }
         if (lw->attn_sink_proj_va) {
             emit_bf16_gemm_m_ex(ib, k, lw->attn_sink_proj_va, x_q_f32, 0ull, rt->sink_logits_va,
@@ -4287,7 +4307,11 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             emit_block_fp8_m_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, M, false);
         }
         if (lw->wr_fp8_va) {
-            emit_block_fp8_m_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, M, false);
+            if (lw->wr_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                emit_nvfp4_dense_m_ex(ib, k, lw->wr_fp8_va, lw->wr_nv_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, M, false);
+            } else {
+                emit_block_fp8_m_ex(ib, k, lw->wr_fp8_va, lw->wr_scale_va, rt->x_norm_f16_va, rt->rel_q_buf_va, IK2_HIDDEN_DIM, 384u, M, false);
+            }
         }
         if (lw->attn_sink_proj_va) {
             emit_bf16_gemm_m_ex(ib, k, lw->attn_sink_proj_va, rt->x_norm_f32_va, 0ull, rt->sink_logits_va,
@@ -5237,6 +5261,9 @@ int ik2_emit_tree_unembed_m_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
                 pm4_dispatch_kernel(ib, &k->k_block_fp8_shortlist_lut_m, out_n, 1, 1, 32, 1, 1, ud_sl, 13);
             }
         }
+    } else if (rt->lm_head_nvfp4 && rt->lm_head_nv_scale_va && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+        emit_nvfp4_dense_m_ex(ib, k, rt->lm_head_fp8_va, rt->lm_head_nv_scale_va,
+                              rt->x_norm_f16_va, log_dst_va, IK2_HIDDEN_DIM, out_n, M_lm, true);
     } else {
         emit_block_fp8_m_ex(ib, k, rt->lm_head_fp8_va, rt->lm_head_scale_va,
                             rt->x_norm_f16_va, log_dst_va, IK2_HIDDEN_DIM, out_n, M_lm, true);

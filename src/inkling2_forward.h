@@ -154,7 +154,9 @@ typedef struct {
     uint64_t wv_nv_scale_va;
     uint64_t gate_attn_nv_scale_va;
     uint64_t dense_o_nv_scale_va;
+    uint64_t wr_nv_scale_va;
     bool     dense_nvfp4;
+    bool     wr_nvfp4;
 
     uint32_t k_bits_gate_up;
     uint32_t k_bits_down;
@@ -374,6 +376,8 @@ typedef struct {
     uint64_t            final_norm_va;    /* BF16[2304] model.llm.norm.weight */
     uint64_t            lm_head_fp8_va;   /* F8_E4M3[201024, 2304] */
     uint64_t            lm_head_scale_va; /* F32[1571, 18] */
+    uint64_t            lm_head_nv_scale_va; /* Optional in-place Block-16 NVFP4 scales */
+    bool                lm_head_nvfp4;    /* true when lm_head repacked in-place FP8->NVFP4 */
     uint64_t            shortlist_ids_va; /* Optional uint32[32768] df2-vocab-32k.u32 */
     uint32_t            shortlist_size;   /* 32768 when shortlist enabled, else 0 */
     uint64_t            d2_lm_codes_va;   /* Optional D2 2-bit codes uint8[d2_lm_n, 2304/4] */
