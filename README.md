@@ -14,45 +14,48 @@ Bare-metal AMD RDNA 2 (`gfx1033` / Steam Deck) **EXL3 inference engine** written
 
 ## Current Status & Performance
 
-> **Note:** `exl3deck` is a **work in progress** and **performance is not final**. Numbers below are live baseline measurements on a **Steam Deck OLED** (`gfx1033`, 8 CUs, 12 GiB GTT, 100%-GTT Single-IB, full 201K vocab unless noted) running `grant-ai/Inkling-2-Mini-EXL3` (48 virtual layers).
+> **Note:** `exl3deck` is under active optimization. All numbers below are **real, sequentially verified silicon measurements** on a **Steam Deck OLED** (`gfx1033`, 8 CUs, 16 GiB LPDDR5 / 12 GiB GTT cap, 100%-GTT Single-IB, full 201K vocab) running `grant-ai/Inkling-2-Mini-EXL3` (48 virtual layers, Wave-5.5/6 build).
 
 | Workload / Mode | Measured Throughput | Notes |
 | :--- | :--- | :--- |
 | **LPDDR5 `slc` Bandwidth (`pm4_bench bw`)** | **79.78 GB/s** | 256 MB × 16 iters non-temporal streaming read |
+| **Plain `M=1` Lossless Decode (`--loop-passes 3`)** | **15.45 tok/s** | Exact lossless greedy baseline; Wave-5.5 cuts `-2.95 ms/tok` (`1474 → 1426` PM4 dispatches, `987 → 939` barriers) |
+| **3,177-Tok Prefill (`--layers-per-submit 8`)** | **117.6 tok/s** *(27.01 s)* | `-164 ms` faster than unchunked (`27.18 s`), exact 0-token parity, keeps SteamOS UI smooth |
+| **Recommended All-Rounder (`--fast --fast-dense-nvfp4 1 --rep-penalty 1.05`)** | **21.13 tok/s** *(prose)* | 3-pass prefill + 3-pass decode + adaptive DFlash2 (`54.7%` accept), crisp prose |
+| **Live OpenAI `--serve` Tool-Calling Turn (same preset)** | **26.42 tok/s** | `66.0%` spec accept, `33/47` tokens grammar-forced at `0 ms` neural cost, 100% valid JSON, `0` leaked BOs |
+| **Max-Speed Non-Breaking Prose (2-Pass Decode, 3-Pass Prefill)** | **31.42 tok/s** | `2.09×` vs baseline, `-256 MiB` VRAM (`--dflash2 0 --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 3 --loop-passes 2 --expert-top-p 0.88 --rep-penalty 1.08`) |
 | **2K Chunked Prefill (`eval_niah.py`, lossless)** | **~115.5 tok/s** | 2,179 tokens in 18.86 s; exact 2K NIAH recall **PASS** (`logits_sane=YES`) |
-| **Plain `M=1` Lossless Decode (short / 2K ctx)** | **15.05 / 14.68 tok/s** | 9.15 GiB resident; exact greedy baseline |
-| **Lossless Speculative Decode (`--spec-decode 1 --spec-adaptive 1`)** | **12.65 tok/s** *(prose)* | 9.51 GiB resident; exact `M=1` token parity; throughput is prompt-dependent (2.06 tok/cycle on open prose, higher on structured/code/RAG prompts) |
-| **`--fast` Preset (opt-in)** | **26.21 tok/s** | In-place LUT3 MoE + NVFP4 dense + 2-pass prefill + adaptive spec (3.20 tok/cycle, `+0 B` RAM) |
-| **`--turbo` Preset (opt-in)** | **30.92 tok/s** | In-place LUT2/3 MoE + NVFP4 dense + 2-pass loop + top-p 0.85 + adaptive spec + `spec-eps 0.25` (`+0 B` RAM) |
-| **Batched `M=8` Verify/Prefill Slice (`--bench-prefill` @ 2K)** | **54.70 tok/s** | 146.24 ms / 8 tok (560.0 GFLOPs/s, 48 virtual layers) |
 
 ---
 
 ## Supported Architectures & Roadmap
 
-Most of the engine is already **model-agnostic** (`amdgpu_pm4`, EXL3 `mcg` trellis GEMV/GEMM kernels, `128×128` Block-FP8 & NVFP4 kernels, GQA/SWA Flash-Attention, RMSNorm/RoPE/SwiGLU, safetensors loader, BPE tokenizer, and speculative decoding infrastructure).
+Most of the engine is already **model-agnostic** (`amdgpu_pm4`, EXL3 `mcg` trellis GEMV/GEMM kernels, `128×128` Block-FP8 & NVFP4 kernels, GQA/SWA Flash-Attention, RMSNorm/RoPE/SwiGLU, safetensors loader, BPE tokenizer, pushdown JSON/tool grammar engine, and speculative decoding infrastructure).
 
 | Status | Architecture / Feature | Notes |
 | :--- | :--- | :--- |
-| **Supported** | `inkling2_loop` (Inkling 2 Mini EXL3) | Full 48-virtual-layer looped MoE, 5:1 SWA/full attention, relative-position bias, 4-tap short-conv, DFlash2 r4 drafter, `--fast` / `--turbo` presets |
+| **Supported** | `inkling2_loop` (Inkling 2 Mini EXL3) | Full 48-virtual-layer looped MoE, 5:1 SWA/full attention, relative-position bias, fused 4-tap short-conv + FP8 KV append, DFlash2 r4 drafter, `--fast` & 2-pass decode presets |
+| **Supported** | OpenAI-Compatible Local Server & AgentCore | Built-in C11 HTTP/1.1 + SSE daemon (`--serve`), `--agent-jsonl` pipe, 8-slot in-VRAM LCP turn ring, pushdown JSON-Schema & OpenAI `tools` grammar co-drafter, plus optional Python LSM sawtooth compaction proxy (`tools/exl3deck_serve.py`) |
 | **Planned** | Standard Dense Transformers (Llama, Qwen, Mistral, Gemma) | Reuse existing EXL3 `mcg` + FP8/BF16 + GQA Flash-Attention + RoPE kernels via a generic config-driven forward graph |
 | **Planned** | Standard MoE Transformers (Qwen-MoE, Mixtral, DeepSeek-style) | Reuse grouped top-`k` MoE routing + EXL3 `K=2..4` trellis GEMV/GEMM |
 | **Planned** | Additional EXL3 Codebooks & Bitrates (`K=1..8`) | Generalize beyond `K=2, 3, 4` `mcg` single-codebook checkpoints |
-| **Planned** | OpenAI-Compatible Local Server | Lightweight HTTP/SSE server frontend on top of the C11 runtime |
 
 ---
 
 ## Highlights
 
-- **Zero-Abstraction GPU Stack:** Direct `libdrm_amdgpu` PM4 Type-3 compute submission (`src/amdgpu_pm4.c`) to `/dev/dri/renderD*` with static pinned BOs and batched command buffers.
-- **12 GiB Unified Memory Fit:** Keeps all active text + drafter weights resident under 12 GiB (2.67 bpw `mcg` EXL3 routed experts, `128×128` Block-FP8 dense/unembed linears, EXL3-K4 embeddings, and NVFP4-4/6 DFlash2 r4 drafter), alongside the FP8 KV cache (5:1 sliding-window 1,024 / full attention), 4-tap short-conv ring buffers, and compute scratch.
-- **Hand-Tuned `gfx1033` Assembly Kernels (16 `.s` modules):**
-  - Non-temporal `slc` streaming loads for EXL3 experts to protect Van Gogh's ~1 MB L2 cache.
-  - In-register 16-point / 128-point Walsh-Hadamard transforms (`ds_swizzle_b32`, `v_permlane16_b32`) with zero LDS bank conflicts.
-  - Compute-roof `v_dot2_f32_f16` and `v_pk_fma_f16` tiled GEMMs (`M=1` up to `M=512` prefill) and cooperative Flash-Attention with learned relative-position bias and attention sinks.
-  - Zero scratch spills and strict VGPR/SGPR/LDS static auditing via `src/verify_kernels.py`.
-- **Advanced Speculative Decoding:** Bundled QAT **DFlash2 r4** NVFP4 drafter, hybrid n-gram grafting, confidence-guided adaptive draft width, `M≤64` tree verification (`tree64`), and 2-step chained drafting.
-- **Lossless Default + Opt-In Speed Presets:** Default execution is bit-exact against reference decoders. Opt-in `--fast` and `--turbo` presets unlock in-place LUT3/LUT2 MoE repacking (`+0 B` RAM), in-place FP8→NVFP4 dense repacking (`+0 B` RAM), loop-pass tuning, and top-p expert pruning.
+- **Zero-Abstraction GPU Stack:** Direct `libdrm_amdgpu` PM4 Type-3 compute submission (`src/amdgpu_pm4.c`) to `/dev/dri/renderD*` with refcounted shared-ELF executable BOs (`16` BOs total), Retained-IB replay, AMDGPU compute context priority (`--gpu-priority low` default), and non-blocking async sub-IB prefill pacing (`--layers-per-submit`).
+- **12 GiB Unified Memory Fit:** Keeps all active text + drafter weights resident under `10.72 GiB` even at 64K context + DFlash2 + Vision budget (2.67 bpw `mcg` EXL3 routed experts, `128×128` Block-FP8 dense/unembed linears, EXL3-K4 embeddings, and NVFP4-4/6 DFlash2 r4 drafter), alongside the FP8 KV cache (5:1 sliding-window 1,024 / full attention), 4-tap short-conv ring buffers, and compute scratch.
+- **Hand-Tuned `gfx1033` Assembly Kernels (16 `.s` modules, `136/136` CLI kernels audited):**
+  - Non-temporal `slc` streaming loads across EXL3 experts, FP8 weights, and NVFP4 (`nvfp4_gemv.s`) weights/scales to protect Van Gogh's ~1 MB L2 cache while keeping activations pinned.
+  - Register-cached `attn_res_mix_regcache_m` v2 across all `168/168` attention-residual dispatches (single VMEM load burst + butterfly Wave32 DPP softmax) and fused `sconv4_{dynamic,static}_kv_fp8_append_m` across all 48 virtual layers (`-48` dispatches & `-48` barriers per token).
+  - In-register 16-point / 128-point Walsh-Hadamard transforms (`ds_swizzle_b32`, `v_permlane16_b32`) with zero LDS bank conflicts, plus compute-roof `v_dot2_f32_f16` / `v_pk_fma_f16` GEMMs and cooperative Flash-Attention.
+  - Zero scratch spills, strict VGPR/SGPR/LDS static auditing (`src/verify_kernels.py`), and delayed-VMEM Wave32 cycle-accurate simulation (`src/sim_wave32_gfx1033.py`, `src/test_wave5_sim.py`).
+- **Local AI AgentCore & Structured Co-Drafting (`--serve` / `--agent-jsonl`):**
+  - Persistent C11 OpenAI HTTP/1.1 + SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/shutdown`) with an 8-slot in-VRAM Longest-Common-Prefix (LCP) turn ring for near-instant multi-turn tool loops.
+  - Pure-C11 pushdown JSON-Schema & OpenAI `tools` grammar automaton (supporting both native Inkling-2 tool framing and XML/JSON envelopes) that splices forced structural tokens directly into speculative draft chains at `0 ms` neural cost.
+  - Zero-dependency Python companion tools (`tools/exl3deck_compaction.py`, `tools/exl3deck_serve.py`) providing LSM sawtooth KV prefix compaction, SSE prefill heartbeats, and ephemeral utility-prompt isolation.
+- **Advanced Speculative Decoding & Prefix Caching:** Bundled QAT **DFlash2 r4** NVFP4 drafter, Suffix Automaton (SAM) co-drafter with `IK2SAM01` binary snapshots, `IK2PFX03` incremental delta disk prefix cache, `M≤64` tree verification (`tree64`), and parallel 8-lane Wave32 DPP `spec_conf_gate_cond`.
 
 ---
 
@@ -116,7 +119,33 @@ Download [grant-ai/Inkling-2-Mini-EXL3](https://huggingface.co/grant-ai/Inkling-
 hf download grant-ai/Inkling-2-Mini-EXL3 --local-dir ~/models/Inkling-2-Mini-EXL3
 ```
 
-### 3. Run Inference
+### 3. Run OpenAI-Compatible Server (For Chat UIs & Agent Harnesses)
+
+Launch one resident server instance (keeps weights pinned in unified RAM + 8-slot in-VRAM KV turn ring active across multi-turn conversations) and point OpenCode, Cline, Continue, Aider, Open WebUI, or any OpenAI SDK client at `http://127.0.0.1:8080/v1`:
+
+```bash
+cd /path/to/exl3deck
+
+# Recommended all-rounder: ~21.1 tok/s prose, ~26.4 tok/s tool-calling, smooth desktop UI
+./src/inkling2_cli \
+  --model-dir ~/models/Inkling-2-Mini-EXL3 \
+  --kernel-dir ./src \
+  --serve 127.0.0.1:8080 \
+  --fast --fast-dense-nvfp4 1 --rep-penalty 1.05 \
+  --layers-per-submit 8 --gpu-priority low
+```
+
+- **Endpoints:** `POST /v1/chat/completions` (SSE streaming & non-streaming, OpenAI `tools`, `tool_choice`, `response_format`, `reasoning_effort`), `POST /v1/completions`, `GET /v1/models`, `GET /health`, `POST /shutdown`.
+- **Optional Python Proxy (SSE prefill heartbeats + LSM sawtooth compaction + ephemeral auto-title isolation):**
+  ```bash
+  python3 tools/exl3deck_serve.py \
+    --cli ./src/inkling2_cli \
+    --model-dir ~/models/Inkling-2-Mini-EXL3 \
+    --persistent-daemon --layers-per-submit 8 --gpu-priority low \
+    --host 127.0.0.1 --port 8080
+  ```
+
+### 4. Run One-Shot CLI Inference
 
 ```bash
 cd src
@@ -124,24 +153,30 @@ cd src
 # Dry-run 12 GiB unified memory plan (no GPU required)
 ./inkling2_cli --dry-run --max-ctx 65536 --dflash2 1 --vision 1
 
-# Standard lossless decode (M=1)
+# Standard lossless decode (M=1, ~15.45 tok/s)
 ./inkling2_cli \
   --model-dir ~/models/Inkling-2-Mini-EXL3 \
   --kernel-dir . \
   --prompt "Explain how a Walsh-Hadamard transform works in 3 sentences." \
   --max-tokens 128
 
-# Lossless DFlash2 speculative decoding with adaptive tree verification
+# Recommended high-speed 3-pass (~21.1 tok/s prose, ~26.4 tok/s structured tools)
 ./inkling2_cli \
   --model-dir ~/models/Inkling-2-Mini-EXL3 \
   --kernel-dir . \
-  --spec-decode 1 --spec-adaptive 1 \
-  --prompt "Write a C11 ring buffer implementation." \
-  --max-tokens 256
+  --fast --fast-dense-nvfp4 1 --rep-penalty 1.05 \
+  --prompt "Explain how a Walsh-Hadamard transform works in 3 sentences." \
+  --max-tokens 128
 
-# Opt-in high-speed presets (--fast or --turbo)
-./inkling2_cli --model-dir ~/models/Inkling-2-Mini-EXL3 --kernel-dir . --fast --prompt "Hello!" --max-tokens 128
-./inkling2_cli --model-dir ~/models/Inkling-2-Mini-EXL3 --kernel-dir . --turbo --prompt "Hello!" --max-tokens 128
+# Max-speed non-breaking 2-pass decode (~31.4 tok/s, -256 MiB VRAM)
+# Note: keep --prefill-passes 3 so initial KV states stay clean without repetition loops.
+./inkling2_cli \
+  --model-dir ~/models/Inkling-2-Mini-EXL3 \
+  --kernel-dir . \
+  --dflash2 0 --fast-moe-lut 2 --fast-dense-nvfp4 1 \
+  --prefill-passes 3 --loop-passes 2 --expert-top-p 0.88 --rep-penalty 1.08 \
+  --prompt "Explain how a Walsh-Hadamard transform works in 3 sentences." \
+  --max-tokens 128
 ```
 
 ---
@@ -181,16 +216,34 @@ cd src
 | `--draft-shortlist <0\|1>` | `1` | Toggle 32K shortlist for drafter head |
 | `--spec-eps <float>` | `0.0` | Opt-in relaxed speculative acceptance threshold (`0.0` = exact) |
 
+### AgentCore Server, Structured Grammar & Scheduling Options
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--serve <[host:]port>` | off | Run persistent OpenAI-compatible HTTP/1.1 + SSE server with 8-slot in-VRAM LCP turn ring |
+| `--agent-jsonl` | off | Run persistent stdin/stdout JSONL agent daemon (one resident GPU process) |
+| `--chat-format <auto\|inkling2\|chatml\|raw>` | `auto` | Prompt chat/tool template (`auto` selects native Inkling-2 framing when supported by tokenizer) |
+| `--json-object` | off | Constrain output to a valid RFC-8259 JSON object via pushdown grammar + forced co-drafting |
+| `--json-schema <path\|json>` | — | Constrain output to a JSON Schema (supports OpenAI `response_format.json_schema` & nullable unions) |
+| `--tools <path\|json>` | — | Enable dependent OpenAI function-calling schema grammar |
+| `--tool-choice <auto\|required\|none\|name>` | `auto` | Control tool invocation policy when `--tools` is active |
+| `--stop <str>` | — | Add UTF-8 streaming stop sequence (repeatable up to 8 sequences) |
+| `--rep-penalty <float>` | `1.0` | Windowed (256-token) repetition penalty (`1.05–1.08` recommended for fast presets) |
+| `--freq-penalty` / `--pres-penalty` | `0.0` | Windowed frequency and presence penalties |
+| `--prefix-cache <dir>` | — | Enable `IK2PFX03` incremental delta disk KV prefix cache |
+| `--gpu-priority <very_low\|low\|normal\|high>` | `low` | AMDGPU compute context priority via `amdgpu_cs_ctx_create2` (protects SteamOS compositor) |
+| `--layers-per-submit <N>` | `0` | Split long `M≥8` prefills into non-blocking async sub-IB slices of `N` virtual layers (`8` recommended) |
+
 ### Opt-In Speed Presets & Tuning (All Default OFF)
 
 | Flag | Description |
 | :--- | :--- |
-| `--fast` | High-quality speed preset: `--fast-moe-lut 1 --fast-dense-nvfp4 1 --prefill-passes 2 --spec-decode 1 --spec-adaptive 1` |
-| `--turbo` | Max-speed preset: `--fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 2 --loop-passes 2 --expert-top-p 0.85 --spec-decode 1 --spec-adaptive 1 --spec-eps 0.25` |
+| `--fast` | High-quality speed preset: `--fast-moe-lut 1 --spec-decode 1 --spec-adaptive 1` (combine with `--fast-dense-nvfp4 1 --rep-penalty 1.05` for `~21.1–26.4 tok/s`) |
+| `--turbo` | Experimental aggressive preset (`--prefill-passes 2 --loop-passes 2`); for reliable 2-pass speed without repetition loops, keep `--prefill-passes 3` explicitly as shown in Quick Start |
 | `--fast-moe-lut <0\|1\|2>` | In-place MoE repacking (`+0 B` RAM): `1` = 3.0-bpw 2D Pair-LUT (`K=3`), `2` = also 2.0-bpw 4D LUT2 (`K=2`) |
 | `--fast-dense-nvfp4 <0\|1>` | In-place FP8 → Block-16 NVFP4 repacking for dense QKVG+O (`+0 B` RAM, −43.8% dense bandwidth) |
-| `--prefill-passes <1..3>` | Number of looped core passes during prefill (default `3`) |
-| `--loop-passes <1..3>` | Number of looped core passes during decode (default `3`) |
+| `--prefill-passes <1..3>` | Number of looped core passes during prefill (default `3`; keep `3` for quality stability) |
+| `--loop-passes <1..3>` | Number of looped core passes during decode (default `3`; `2` doubles decode speed with `--dflash2 0`) |
 | `--loop-exit-eps <float>` | Early-exit threshold for looped passes (default `0.0` = disabled) |
 | `--expert-top-p <float>` | Nucleus top-p expert pruning threshold (default `0.0` = all top-8) |
 | `--turbo-topk <2..8>` | Override active routed expert count `k` (default `8`) |
@@ -214,21 +267,29 @@ cd src
 
 ## Testing, Kernel Auditing & Evaluation
 
+> **Steam Deck 16 GiB / 12 GiB GTT Rule:** Run builds (`make -j1`) and live GPU tests **strictly sequentially** (one GPU process at a time) so the 10.7 GiB resident model never triggers an OOM.
+
 ```bash
-cd src
+# 1. Static ISA, zero-spill, register-cap & 32-bank LDS audit (136/136 CLI kernels)
+make -C src -j1 verify-kernels
 
-# 1. Static ISA, zero-spill, register-cap & 32-bank LDS audit
-make verify-kernels
+# 2. Delayed-VMEM Wave32 ISA simulator verification (Wave-3 & Wave-5.5/6 kernels)
+python3 src/sim_wave32_gfx1033.py
+python3 src/test_wave5_sim.py
 
-# 2. CPU reference math, safetensors loader, BPE tokenizer & E2E runtime tests
-make test-cpu
+# 3. CPU reference math, safetensors loader, BPE tokenizer, AgentCore & E2E runtime tests
+make -C src -j1 test-cpu
 
-# 3. Live GPU microbenchmarks (LPDDR5 slc bandwidth, EXL3/FP8/NVFP4 GEMV, FA, peak TFLOPS)
-make test-gpu
+# 4. Zero-dep LSM sawtooth compaction, HTTP/SSE proxy & 36-task agent eval selftests
+python3 tools/test_compaction_and_serve.py
+python3 eval/agent_eval_suite.py --selftest
 
-# 4. Needle-in-a-Haystack (NIAH) recall & greedy M=1 vs spec-decode parity eval
-python3 eval_niah.py --dry-run
-python3 eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 2048,8192,32768 --depths 0.1,0.5,0.9 --compare-spec
+# 5. Strictly sequential live Steam Deck OLED hardware gate (memory-drain guarded)
+./tools/run_serial_deck_tests.sh ~/models/Inkling-2-Mini-EXL3
+
+# 6. Needle-in-a-Haystack (NIAH) recall & greedy M=1 vs spec-decode parity eval
+python3 src/eval_niah.py --dry-run
+python3 src/eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 2048,8192,32768 --depths 0.1,0.5,0.9 --compare-spec
 ```
 
 ---
@@ -239,30 +300,47 @@ python3 eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 2048,81
 .
 ├── LICENSE                        # Apache License, Version 2.0
 ├── NOTICE                         # Attribution & third-party model notices
+├── CHANGELOG.md                   # Release & wave-by-wave engineering changelog
 ├── README.md                      # Project overview, quick start, CLI reference
 ├── SPEC.md                        # Full technical architecture & roofline specification
+├── AGENTS.md                      # Hardware invariants & engineering guardrails
 ├── CONTRIBUTING.md                # Build, kernel audit & contribution guidelines
 ├── CODE_OF_CONDUCT.md             # Contributor Covenant 2.1
 ├── SECURITY.md                    # Security policy & privileged script notes
 ├── setup_steamos_gtt_12gb.sh      # SteamOS 12 GiB GTT/TTM GRUB + systemd helper
 ├── docs/
-│   └── KERNELS.md                 # Inventory of all 16 gfx1033 assembly modules
+│   └── KERNELS.md                 # Inventory of all 16 gfx1033 assembly modules (136 kernels)
+├── eval/
+│   ├── agent_eval_suite.py        # 36-task / 50-turn bilingual Agent & Call-Summary Q-Delta eval
+│   └── datasets/                  # Realistic tool-calling, safety & ASR call-summary fixtures
+├── tools/
+│   ├── exl3deck_compaction.py     # Sticky & LSM sawtooth KV prefix compaction + pressure hysteresis
+│   ├── exl3deck_serve.py          # Zero-dep OpenAI HTTP/SSE proxy (heartbeats, utility isolation)
+│   ├── test_compaction_and_serve.py # Offline unit & HTTP/SSE integration tests
+│   └── run_serial_deck_tests.sh   # Memory-guarded sequential Steam Deck OLED test runner
 └── src/
     ├── Makefile                   # Build, verify-kernels, test-cpu, test-gpu targets
     ├── README.md                  # Developer guide for src/
     ├── install_and_run_steamdeck.sh # Turnkey Steam Deck bring-up script
-    ├── amdgpu_pm4.{c,h}           # Bare-metal libdrm_amdgpu PM4 submission layer
-    ├── inkling2_cli.c             # Main inference CLI, memory planner & spec loop
-    ├── inkling2_engine.{c,h}      # Unified 12 GiB memory planner & engine config
-    ├── inkling2_forward.{c,h}     # 48-virtual-layer forward pass & DFlash2 PM4 emitters
+    ├── amdgpu_pm4.{c,h}           # Bare-metal libdrm_amdgpu PM4 submission, priority & async slices
+    ├── agent_grammar.{c,h}        # Pushdown JSON-Schema & OpenAI tool automaton + co-drafter
+    ├── agent_server.{c,h}         # Persistent HTTP/SSE server, JSONL daemon & 8-slot LCP turn ring
+    ├── prefix_cache.{c,h}         # IK2PFX03 incremental delta KV prefix cache & IK2MEMO1 ledger
+    ├── inkling2_cli.c             # Main inference CLI, memory planner, --serve & spec loop
+    ├── inkling2_engine.{c,h}      # Unified 12 GiB memory planner, radix sampler & penalty ring
+    ├── inkling2_forward.{c,h}     # 48-virtual-layer forward pass, Retained-IB & DFlash2 emitters
     ├── checkpoint_loader.{c,h}    # Multi-shard checkpoint & DFlash2 weight mapper
-    ├── safetensors_loader.{c,h}   # Zero-copy safetensors header & tensor reader
-    ├── bpe_tokenizer.{c,h}        # Standalone C11 BPE tokenizer
-    ├── ngram_drafter.{c,h}        # Hybrid n-gram speculative drafter
+    ├── safetensors_loader.{c,h}   # Zero-copy safetensors header & Wyhash64 tensor reader
+    ├── bpe_tokenizer.{c,h}        # Standalone C11 BPE tokenizer & IK2BPE02 mmap sidecar
+    ├── ngram_drafter.{c,h}        # Suffix Automaton (SAM) co-drafter & IK2SAM01 binary snapshot
     ├── bench_main.c               # Phase 0–3 PM4 kernel microbenchmark harness
     ├── test_loader.c              # Safetensors loader unit test
-    ├── test_e2e_runtime.c         # CPU end-to-end runtime unit test
+    ├── test_e2e_runtime.c         # CPU end-to-end runtime & Wave-5.5/6 unit test
+    ├── test_deck_hw_regressions.c # Hardware regression & SAM/speculative tests
+    ├── test_agent_workloads.c     # Wave-4 AgentCore grammar, ring & HTTP/SSE tests
     ├── *.s                        # 16 hand-written gfx1033 RDNA 2 assembly modules
+    ├── sim_wave32_gfx1033.py      # Delayed-VMEM Wave32 ISA cycle simulator
+    ├── test_wave5_sim.py          # Wave-5.5/6 kernel simulator accuracy & speedup suite
     ├── ref_*.py                   # Float64 CPU reference decoders & test generators
     ├── verify_kernels.py          # Static ISA, register & 32-bank LDS auditor
     ├── eval_niah.py               # 2K–32K NIAH & spec-decode parity harness
@@ -273,6 +351,7 @@ python3 eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 2048,81
 
 ## Further Documentation
 
+- **[Changelog (`CHANGELOG.md`)](CHANGELOG.md)** — Wave-by-wave engineering summary and real Steam Deck OLED benchmark history.
 - **[Technical Specification (`SPEC.md`)](SPEC.md)** — Hardware envelope, `inkling2_loop` 24-layer / 48-virtual-pass topology, 12 GiB memory budget, PM4 dispatch design, and roofline model.
 - **[Kernel Reference (`docs/KERNELS.md`)](docs/KERNELS.md)** — Breakdown of all 16 `gfx1033` assembly modules, kernel families, register/LDS caps, and audit gates.
 - **[Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md)** — Distrobox setup, assembly rules, and PR checklist.

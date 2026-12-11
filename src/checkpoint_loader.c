@@ -714,6 +714,12 @@ int ik2_checkpoint_load_ex(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
     }
 
     /* (32K shortlist & contiguous pre-gather already loaded in Step 3c before dense_bo_count) */
+    if (!mock_cpu_mode && ckpt->dense_shard_idx >= 0 && !ckpt->shard_is_userptr[ckpt->dense_shard_idx]) {
+        st_file_t *dsh = &ckpt->shards[ckpt->dense_shard_idx];
+        if (dsh->mapped && dsh->file_size > 0) {
+            (void)madvise(dsh->mapped, dsh->file_size, MADV_DONTNEED);
+        }
+    }
 
     rt_out->has_real_weights = (rt_out->embed_trellis_va != 0 &&
                                 rt_out->lm_head_fp8_va != 0 &&
@@ -1098,7 +1104,8 @@ int ik2_checkpoint_init_hybrid_resident(ik2_checkpoint_t *ckpt, gfx_device_t *de
         }
     }
 
-    /* Determine which shards have >= 1 overflow expert needing USERPTR */
+    /* Determine which shards have >= 1 overflow expert needing USERPTR, and evict any non-pad
+     * partial GTT experts on those shards so boundary shards are never double-pinned in GTT + USERPTR! */
     bool shard_needs_uptr[IK2_MAX_SHARDS];
     memset(shard_needs_uptr, 0, sizeof(shard_needs_uptr));
     for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
@@ -1108,6 +1115,48 @@ int ik2_checkpoint_init_hybrid_resident(ik2_checkpoint_t *ckpt, gfx_device_t *de
             if (ckpt->expert_src[pl][e].gate_trellis && !in_gtt[pl][e]) {
                 shard_needs_uptr[si] = true;
                 break;
+            }
+        }
+    }
+    bool evicted_partial = false;
+    for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+        int32_t si = ckpt->layer_shard_idx[pl];
+        if (si < 0 || (size_t)si >= ckpt->num_shards || !shard_needs_uptr[si]) continue;
+        for (uint32_t e = 0; e < IK2_NUM_EXPERTS; ++e) {
+            const ik2_expert_src_t *src = &ckpt->expert_src[pl][e];
+            if (in_gtt[pl][e] && !expert_trellis_needs_gtt_pad(src)) {
+                in_gtt[pl][e] = false;
+                evicted_partial = true;
+            }
+        }
+    }
+    if (evicted_partial) {
+        phase_used[0] = phase_used[1] = phase_used[2] = 0u;
+        gtt_used = 0u;
+        gtt_count = 0u;
+        for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+            int ph = hybrid_layer_phase(pl);
+            for (uint32_t e = 0; e < IK2_NUM_EXPERTS; ++e) {
+                const ik2_expert_src_t *src = &ckpt->expert_src[pl][e];
+                if (!in_gtt[pl][e] || !expert_trellis_needs_gtt_pad(src)) continue;
+                size_t sz = expert_packed_bytes(src);
+                gtt_off[pl][e] = phase_used[ph];
+                phase_used[ph] += sz;
+                gtt_used += sz;
+                gtt_count++;
+            }
+        }
+        for (uint32_t oi = 0; oi < IK2_NUM_PHYS_LAYERS; ++oi) {
+            uint32_t pl = layer_order[oi];
+            int ph = hybrid_layer_phase(pl);
+            for (uint32_t e = 0; e < IK2_NUM_EXPERTS; ++e) {
+                const ik2_expert_src_t *src = &ckpt->expert_src[pl][e];
+                if (!in_gtt[pl][e] || expert_trellis_needs_gtt_pad(src)) continue;
+                size_t sz = expert_packed_bytes(src);
+                gtt_off[pl][e] = phase_used[ph];
+                phase_used[ph] += sz;
+                gtt_used += sz;
+                gtt_count++;
             }
         }
     }
@@ -1208,7 +1257,8 @@ int ik2_checkpoint_init_hybrid_resident(ik2_checkpoint_t *ckpt, gfx_device_t *de
             ik2_expert_cache_free(cache);
             return -EINVAL;
         }
-        (void)madvise(sh->mapped, sh->file_size, MADV_WILLNEED);
+        /* Only eagerly fault USERPTR shard when 100%-USERPTR; under partial GTT let HMM fault on demand */
+        if (gtt_used == 0u) (void)madvise(sh->mapped, sh->file_size, MADV_WILLNEED);
         if (!ckpt->shard_is_userptr[si]) {
             int r = gfx_bo_import_userptr(dev, sh->mapped, sh->file_size, &ckpt->shard_userptr_bos[si]);
             if (r != 0) {

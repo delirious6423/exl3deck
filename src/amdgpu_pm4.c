@@ -56,7 +56,7 @@ bool gfx_probe_kfd(void) {
     return false;
 }
 
-int gfx_device_open(gfx_device_t *dev, const char *render_node) {
+int gfx_device_open_ex(gfx_device_t *dev, const char *render_node, int priority) {
     memset(dev, 0, sizeof(*dev));
     dev->drm_fd = -1;
 
@@ -78,26 +78,45 @@ int gfx_device_open(gfx_device_t *dev, const char *render_node) {
     }
     dev->dev_handle = handle;
 
+    int active_prio = priority;
     amdgpu_context_handle ctx = NULL;
-    r = amdgpu_cs_ctx_create(handle, &ctx);
+    r = amdgpu_cs_ctx_create2(handle, (uint32_t)(int32_t)priority, &ctx);
     if (r) {
-        fprintf(stderr, "[pm4] amdgpu_cs_ctx_create failed: %d\n", r);
-        amdgpu_device_deinitialize(handle);
-        dev->dev_handle = NULL;
-        close(dev->drm_fd);
-        dev->drm_fd = -1;
-        return r;
+        fprintf(stderr, "[pm4] amdgpu_cs_ctx_create2(prio=%s) failed (%d); falling back to normal priority\n",
+                gfx_priority_name(priority), r);
+        active_prio = GFX_CTX_PRIO_NORMAL;
+        r = amdgpu_cs_ctx_create(handle, &ctx);
+        if (r) {
+            fprintf(stderr, "[pm4] amdgpu_cs_ctx_create failed: %d\n", r);
+            amdgpu_device_deinitialize(handle);
+            dev->dev_handle = NULL;
+            close(dev->drm_fd);
+            dev->drm_fd = -1;
+            return r;
+        }
     }
     dev->ctx_handle = ctx;
+    dev->ctx_priority = active_prio;
 
     union drm_amdgpu_ctx raw_ctx;
     memset(&raw_ctx, 0, sizeof(raw_ctx));
     raw_ctx.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
+    raw_ctx.in.priority = (int32_t)active_prio;
     if (drmCommandWriteRead(dev->drm_fd, DRM_AMDGPU_CTX, &raw_ctx, sizeof(raw_ctx)) == 0) {
         dev->raw_ctx_id = raw_ctx.out.alloc.ctx_id;
     } else {
-        fprintf(stderr, "[pm4] warning: AMDGPU_CTX_OP_ALLOC_CTX failed (errno=%d); raw USERPTR CS disabled\n", errno);
-        dev->raw_ctx_id = 0;
+        if (active_prio != GFX_CTX_PRIO_NORMAL) {
+            fprintf(stderr, "[pm4] raw USERPTR ctx priority=%s unavailable (errno=%d), falling back to normal\n",
+                    gfx_priority_name(active_prio), errno);
+        }
+        memset(&raw_ctx, 0, sizeof(raw_ctx));
+        raw_ctx.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
+        if (drmCommandWriteRead(dev->drm_fd, DRM_AMDGPU_CTX, &raw_ctx, sizeof(raw_ctx)) == 0) {
+            dev->raw_ctx_id = raw_ctx.out.alloc.ctx_id;
+        } else {
+            fprintf(stderr, "[pm4] warning: AMDGPU_CTX_OP_ALLOC_CTX failed (errno=%d); raw USERPTR CS disabled\n", errno);
+            dev->raw_ctx_id = 0;
+        }
     }
 
     struct amdgpu_gpu_info info;
@@ -110,10 +129,17 @@ int gfx_device_open(gfx_device_t *dev, const char *render_node) {
     }
     dev->kfd_available = gfx_probe_kfd();
 
-    fprintf(stderr, "[pm4] opened %s (DRM %u.%u, family=0x%x, rev=0x%x, CUs=%u, /dev/kfd=%s)\n",
+    fprintf(stderr, "[pm4] opened %s (DRM %u.%u, family=0x%x, rev=0x%x, CUs=%u, prio=%s, /dev/kfd=%s)\n",
             path, major, minor, dev->family_id, dev->chip_external_rev,
-            dev->cu_active_number, dev->kfd_available ? "yes" : "no");
+            dev->cu_active_number, gfx_priority_name(dev->ctx_priority),
+            dev->kfd_available ? "yes" : "no");
     return 0;
+}
+
+int gfx_device_open(gfx_device_t *dev, const char *render_node) {
+    const char *env_prio = getenv("IK2_GPU_PRIORITY");
+    int prio = gfx_parse_priority(env_prio);
+    return gfx_device_open_ex(dev, render_node, prio);
 }
 
 void gfx_device_close(gfx_device_t *dev) {
@@ -1374,4 +1400,132 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
 
     if (elapsed_ms_out) *elapsed_ms_out = t1 - t0;
     return r;
+}
+
+int gfx_submit_slice_async(gfx_device_t *dev, gfx_bo_t *ib_bo,
+                           uint32_t offset_dw, uint32_t count_dw, bool is_final,
+                           gfx_bo_t **resources, size_t num_resources,
+                           uint64_t *fence_seq_out) {
+    if (!dev || !dev->ctx_handle || !ib_bo || !ib_bo->cpu_ptr || count_dw == 0u || !fence_seq_out) {
+        return -EINVAL;
+    }
+    size_t max_dw = ib_bo->size / 4u;
+    size_t flush_dw = 10u;
+    size_t need_dw = (size_t)offset_dw + (size_t)count_dw + flush_dw;
+    size_t aligned_total = (size_t)count_dw + flush_dw;
+    aligned_total = (aligned_total + 7u) & ~(size_t)7u;
+    if ((size_t)offset_dw + aligned_total > max_dw || need_dw > max_dw) {
+        return -ENOSPC;
+    }
+
+    uint32_t *base = (uint32_t *)ib_bo->cpu_ptr + offset_dw;
+    uint32_t *tail = base + count_dw;
+    tail[0] = PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0);
+    tail[1] = (0x07u) | (4u << 8);
+    tail[2] = PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6);
+    tail[3] = 0x00000000u;
+    tail[4] = 0xFFFFFFFFu;
+    tail[5] = 0x00FFFFFFu;
+    tail[6] = 0x00000000u;
+    tail[7] = 0x00000000u;
+    tail[8] = 0x0000000Au;
+    /* Keep GL2 warm on intermediate slices (GL1|GLV|GLK inv); full GL2_WB|INV on final slice for CPU readback */
+    tail[9] = is_final ? 0x0000C3F0u : 0x00000380u;
+
+    uint32_t submit_dw = count_dw + (uint32_t)flush_dw;
+    while ((submit_dw & 7u) != 0u) {
+        base[submit_dw++] = 0xFFFF1000u; /* PKT3_NOP */
+    }
+
+    size_t total_bos = num_resources + 1u;
+    uint64_t cur_gen = __atomic_load_n(&g_bo_free_gen, __ATOMIC_RELAXED);
+    amdgpu_bo_list_handle bo_list = NULL;
+    bool cache_hit = (dev->cached_bo_list != NULL &&
+                      dev->cached_bo_gen == cur_gen &&
+                      dev->cached_bo_count == total_bos &&
+                      dev->cached_bo_handles != NULL &&
+                      dev->cached_bo_handles[0] == ib_bo->bo_handle);
+    if (cache_hit) {
+        for (size_t i = 0; i < num_resources; ++i) {
+            if (dev->cached_bo_handles[i + 1u] != resources[i]->bo_handle) {
+                cache_hit = false;
+                break;
+            }
+        }
+    }
+    if (cache_hit) {
+        bo_list = (amdgpu_bo_list_handle)dev->cached_bo_list;
+    } else {
+        amdgpu_bo_handle *raw_handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
+        amdgpu_bo_handle *uniq_handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
+        if (!raw_handles || !uniq_handles) {
+            free(raw_handles);
+            free(uniq_handles);
+            return -ENOMEM;
+        }
+        size_t n_uniq = 0;
+        raw_handles[0] = (amdgpu_bo_handle)ib_bo->bo_handle;
+        if (raw_handles[0]) uniq_handles[n_uniq++] = raw_handles[0];
+        for (size_t i = 0; i < num_resources; ++i) {
+            amdgpu_bo_handle bh = (amdgpu_bo_handle)resources[i]->bo_handle;
+            raw_handles[i + 1u] = bh;
+            if (!bh) continue;
+            bool dup = false;
+            for (size_t j = 0; j < n_uniq; ++j) {
+                if (uniq_handles[j] == bh) { dup = true; break; }
+            }
+            if (!dup) uniq_handles[n_uniq++] = bh;
+        }
+        int r = amdgpu_bo_list_create((amdgpu_device_handle)dev->dev_handle,
+                                      (uint32_t)n_uniq, uniq_handles, NULL, &bo_list);
+        free(uniq_handles);
+        if (r) {
+            free(raw_handles);
+            return r;
+        }
+        if (dev->cached_bo_list) {
+            amdgpu_bo_list_destroy((amdgpu_bo_list_handle)dev->cached_bo_list);
+        }
+        free(dev->cached_bo_handles);
+        dev->cached_bo_list = bo_list;
+        dev->cached_bo_handles = (void **)raw_handles;
+        dev->cached_bo_count = total_bos;
+        dev->cached_bo_gen = cur_gen;
+    }
+
+    struct amdgpu_cs_ib_info ib_info;
+    memset(&ib_info, 0, sizeof(ib_info));
+    ib_info.ib_mc_address = ib_bo->gpu_va + ((uint64_t)offset_dw * 4ull);
+    ib_info.size = submit_dw;
+
+    struct amdgpu_cs_request req;
+    memset(&req, 0, sizeof(req));
+    req.ip_type = AMDGPU_HW_IP_COMPUTE;
+    req.ring = 0;
+    req.number_of_ibs = 1;
+    req.ibs = &ib_info;
+    req.resources = bo_list;
+
+    int r = amdgpu_cs_submit((amdgpu_context_handle)dev->ctx_handle, 0, &req, 1);
+    if (r) return r;
+    *fence_seq_out = req.seq_no;
+    return 0;
+}
+
+int gfx_wait_fence(gfx_device_t *dev, uint64_t fence_seq, double *elapsed_ms_out) {
+    if (!dev || !dev->ctx_handle) return -EINVAL;
+    double t0 = now_ms();
+    struct amdgpu_cs_fence fence;
+    memset(&fence, 0, sizeof(fence));
+    fence.context = (amdgpu_context_handle)dev->ctx_handle;
+    fence.ip_type = AMDGPU_HW_IP_COMPUTE;
+    fence.ring = 0;
+    fence.fence = fence_seq;
+
+    uint32_t expired = 0;
+    int r = amdgpu_cs_query_fence_status(&fence, AMDGPU_TIMEOUT_INFINITE, 0, &expired);
+    double t1 = now_ms();
+    if (elapsed_ms_out) *elapsed_ms_out += (t1 - t0);
+    if (r) return r;
+    return expired ? 0 : -ETIMEDOUT;
 }

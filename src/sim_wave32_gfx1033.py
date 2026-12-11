@@ -299,7 +299,15 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
             m_off = re.search(r"\boffset:(0x[0-9a-fA-F]+|\d+)", rest)
             if m_off:
                 offset_val = int(m_off.group(1), 0)
-            rest_clean = re.sub(r"\s+\b(offset|row_mask|bank_mask|bound_ctrl|row_shr|row_xmask|quad_perm|op_sel):[^\s]+", "", rest).strip()
+            else:
+                m_sw = re.search(r"\boffset:swizzle\(SWAP,(\d+)\)", rest)
+                if m_sw:
+                    offset_val = (int(m_sw.group(1)) << 10) | 0x1F
+            rest_clean = re.sub(
+                r"\s+(?:\b(?:offset|row_mask|bank_mask|bound_ctrl|row_shr|row_xmask|quad_perm|op_sel):[^\s]+|\b(?:glc|slc|dlc)\b)",
+                "",
+                rest,
+            ).strip()
             ops = split_operands(rest_clean) if rest_clean else []
 
             # Scalar ALU
@@ -351,6 +359,23 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
             elif op == "s_mul_hi_u32":
                 a, b = read_s(ws, ops[1]), read_s(ws, ops[2])
                 write_s(ws, ops[0], ((a * b) >> 32) & 0xFFFFFFFF)
+            elif op == "s_min_u32":
+                a, b = read_s(ws, ops[1]), read_s(ws, ops[2])
+                write_s(ws, ops[0], a if a < b else b)
+                ws.scc = int(a < b)
+            elif op == "s_max_u32":
+                a, b = read_s(ws, ops[1]), read_s(ws, ops[2])
+                write_s(ws, ops[0], a if a > b else b)
+                ws.scc = int(a > b)
+            elif op == "s_bfe_u32":
+                a, cfg = read_s(ws, ops[1]), read_s(ws, ops[2])
+                off = cfg & 31
+                width = (cfg >> 16) & 0x7F
+                v = 0 if width == 0 else ((a >> off) & ((1 << width) - 1) if width < 32 else (a >> off))
+                write_s(ws, ops[0], v & 0xFFFFFFFF)
+                ws.scc = int(v != 0)
+            elif op == "s_setprio":
+                pass
             elif op == "s_cselect_b32":
                 write_s(ws, ops[0], read_s(ws, ops[1]) if ws.scc else read_s(ws, ops[2]))
             elif op == "s_cmp_eq_u32":
@@ -369,11 +394,13 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 ws.scc = int(((read_s(ws, ops[0]) >> (read_s(ws, ops[1]) & 31)) & 1) == 1)
             elif op == "s_bitcmp0_b32":
                 ws.scc = int(((read_s(ws, ops[0]) >> (read_s(ws, ops[1]) & 31)) & 1) == 0)
-            elif op == "s_load_dword":
+            elif op in ("s_load_dword", "s_load_dwordx2", "s_load_dwordx4"):
+                dst_regs = parse_reg_range(ops[0], "s")
                 sr = parse_reg_range(ops[1], "s")
                 base = read_s(ws, f"s{sr[0]}") | (read_s(ws, f"s{sr[1]}") << 32)
-                off = read_s(ws, ops[2])
-                write_s(ws, ops[0], mem.read_u32(base + off))
+                off = read_s(ws, ops[2]) if len(ops) >= 3 else offset_val
+                for d_i, r_i in enumerate(dst_regs):
+                    ws.s[r_i] = mem.read_u32(base + off + 4 * d_i)
 
             # Cross-lane / scalar-from-vector
             elif op == "v_readfirstlane_b32":
@@ -419,7 +446,7 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 write_v_masked(ws, dst, res)
 
             # DPP ops
-            elif op in ("v_mov_b32_dpp", "v_add_nc_u32_dpp", "v_add_f32_dpp"):
+            elif op in ("v_mov_b32_dpp", "v_add_nc_u32_dpp", "v_add_f32_dpp", "v_max_f32_dpp"):
                 dst = parse_reg_range(ops[0], "v")[0]
                 src_idx = 1 if op == "v_mov_b32_dpp" else 2
                 src_vec = read_v(ws, ops[src_idx])
@@ -453,6 +480,9 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 elif op == "v_add_f32_dpp":
                     a = f32_from_u32(read_v(ws, ops[1]))
                     write_v_masked(ws, dst, u32_from_f32(a + f32_from_u32(shifted)))
+                elif op == "v_max_f32_dpp":
+                    a = f32_from_u32(read_v(ws, ops[1]))
+                    write_v_masked(ws, dst, u32_from_f32(np.fmax(a, f32_from_u32(shifted))))
 
             # Vector ALU
             elif op == "v_mov_b32":
@@ -567,6 +597,20 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
             elif op == "v_cvt_f32_u32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 write_v_masked(ws, dst, u32_from_f32(read_v(ws, ops[1]).astype(np.float32)))
+            elif op == "v_sqrt_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = f32_from_u32(read_v(ws, ops[1]))
+                with np.errstate(invalid="ignore"):
+                    write_v_masked(ws, dst, u32_from_f32(np.float32(np.sqrt(a.astype(np.float64)))))
+            elif op == "v_rndne_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = f32_from_u32(read_v(ws, ops[1]))
+                write_v_masked(ws, dst, u32_from_f32(np.float32(np.rint(a))))
+            elif op == "v_cvt_u32_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = f32_from_u32(read_v(ws, ops[1]))
+                a = np.where(np.isnan(a), 0.0, a)
+                write_v_masked(ws, dst, np.clip(np.trunc(a), 0.0, 4294967295.0).astype(np.uint32))
             elif op == "v_cvt_f32_f16":
                 dst = parse_reg_range(ops[0], "v")[0]
                 u16 = (read_v(ws, ops[1]) & np.uint32(0xFFFF)).astype(np.uint16)

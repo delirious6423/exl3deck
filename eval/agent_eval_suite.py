@@ -37,6 +37,8 @@ import re
 import shlex
 import socket
 import statistics
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -132,11 +134,40 @@ def validate_json_schema(instance: Any, schema: Dict[str, Any], path: str = "$")
 
 
 def extract_tool_calls_from_text(text: str) -> List[Dict[str, Any]]:
-    """Extract tool calls from `<tool_call>...</tool_call>`, `{"tool_calls":[...]}`, or `{"name":...}`."""
+    """Extract tool calls from `<|content_invoke_tool_json|>`, `<tool_call>`, `{"tool_calls":[...]}`, or `{"name":...}`."""
     if not text:
         return []
     calls: List[Dict[str, Any]] = []
     dec = json.JSONDecoder()
+
+    # 0. Native Inkling-2-Mini `<fn_name><|content_invoke_tool_json|>{"name":"<fn>","args":{...}}<|end_message|>`
+    pos = 0
+    while pos < len(text):
+        idx = text.find("<|content_invoke_tool_json|>", pos)
+        if idx < 0:
+            break
+        jstart = idx + 28
+        while jstart < len(text) and text[jstart].isspace():
+            jstart += 1
+        if jstart < len(text) and text[jstart] == "{":
+            try:
+                obj, jend = dec.raw_decode(text, jstart)
+                if isinstance(obj, dict):
+                    fn = obj.get("function", obj) if isinstance(obj.get("function"), dict) else obj
+                    if isinstance(fn.get("name"), str):
+                        args = fn.get("args", fn.get("arguments", fn.get("parameters", {})))
+                        if isinstance(args, str):
+                            args = json.loads(args)
+                        calls.append({"name": fn["name"], "arguments": args if isinstance(args, dict) else {}})
+                pos = jend
+                if text.startswith("<|end_message|>", pos):
+                    pos += 15
+                continue
+            except Exception:
+                pass
+        pos = idx + 28
+    if calls:
+        return calls
 
     # 1. XML `<tool_call> ... </tool_call>` blocks via JSONDecoder.raw_decode (immune to unclosed tags & inner "</tool_call>" strings!)
     pos = 0
@@ -622,15 +653,34 @@ class HttpSseBackend:
 
 
 class JsonlPipeBackend:
-    def __init__(self, cmd: List[str]):
+    def __init__(self, cmd: List[str], stderr_log_path: Optional[Path] = None, turn_timeout_sec: float = 240.0):
+        self.turn_timeout_sec = turn_timeout_sec
+        self._own_err_tmp = False
+        if stderr_log_path is not None:
+            stderr_log_path.parent.mkdir(parents=True, exist_ok=True)
+            self.stderr_path = stderr_log_path
+        else:
+            fd, tname = tempfile.mkstemp(prefix="ik2_jsonl_stderr_", suffix=".log")
+            os.close(fd)
+            self.stderr_path = Path(tname)
+            self._own_err_tmp = True
+        self._err_fp = self.stderr_path.open("w", encoding="utf-8")
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._err_fp,
             text=True,
             bufsize=1,
         )
+
+    def _read_stderr_tail(self, max_chars: int = 4000) -> str:
+        try:
+            self._err_fp.flush()
+            txt = self.stderr_path.read_text(encoding="utf-8", errors="replace")
+            return txt[-max_chars:]
+        except Exception:
+            return ""
 
     def infer(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         assert self.proc.stdin and self.proc.stdout
@@ -638,11 +688,30 @@ class JsonlPipeBackend:
         t0 = time.perf_counter()
         self.proc.stdin.write(req_line)
         self.proc.stdin.flush()
+        deadline = time.monotonic() + self.turn_timeout_sec
+        ready = False
+        while time.monotonic() < deadline:
+            rem = max(0.1, min(2.0, deadline - time.monotonic()))
+            rlist, _, _ = select.select([self.proc.stdout], [], [], rem)
+            if rlist:
+                ready = True
+                break
+            if self.proc.poll() is not None:
+                ready = True
+                break
+        if not ready:
+            self.proc.kill()
+            try:
+                self.proc.wait(timeout=15)
+            except Exception:
+                pass
+            raise TimeoutError(
+                f"JSONL daemon timed out after {self.turn_timeout_sec:.0f}s; stderr tail:\n{self._read_stderr_tail()}"
+            )
         out_line = self.proc.stdout.readline()
         total_ms = (time.perf_counter() - t0) * 1000.0
         if not out_line:
-            err = self.proc.stderr.read() if self.proc.stderr else ""
-            raise RuntimeError(f"JSONL daemon exited unexpectedly: {err}")
+            raise RuntimeError(f"JSONL daemon exited unexpectedly (rc={self.proc.poll()}):\n{self._read_stderr_tail()}")
         data = json.loads(out_line)
         if "error" in data:
             raise RuntimeError(f"JSONL daemon returned error: {data['error']}")
@@ -678,11 +747,71 @@ class JsonlPipeBackend:
     def close(self) -> None:
         if self.proc.poll() is None:
             if self.proc.stdin:
-                self.proc.stdin.close()
+                try:
+                    self.proc.stdin.write('{"cmd":"shutdown"}\n')
+                    self.proc.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    self.proc.stdin.close()
+                except Exception:
+                    pass
             try:
-                self.proc.wait(timeout=5)
+                self.proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                try:
+                    self.proc.wait(timeout=15)
+                except Exception:
+                    pass
+        if self.proc.stdout:
+            try:
+                self.proc.stdout.close()
+            except Exception:
+                pass
+        try:
+            self._err_fp.close()
+        except Exception:
+            pass
+        rc = self.proc.returncode
+        err_tail = self._read_stderr_tail()
+        if self._own_err_tmp:
+            try:
+                self.stderr_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        if rc == 3 or "GPU BO leak detected" in err_tail:
+            raise RuntimeError(f"GPU BO leak detected on JSONL daemon exit (rc={rc}):\n{err_tail}")
+
+
+def wait_for_gpu_ram_reclaim(settle_sec: float = 3.5, min_avail_kb: int = 2621440) -> None:
+    """Wait for Linux amdgpu/TTM delayed BO unpinning to return GTT pages before spawning next GPU run."""
+    import gc
+    gc.collect()
+    time.sleep(settle_sec)
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.exists():
+        return
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                    if avail_kb >= min_avail_kb:
+                        return
+                    break
+        except Exception:
+            return
+        time.sleep(1.0)
+
+
+SCHEMA_PROMPT_RULES = (
+    "\nRules: Match every `enum` and `type` constraint in the schema (map symbols or spoken units to their corresponding schema enum code; choose a none/empty enum only when none is mentioned). "
+    "Preserve every verbatim identifier, phone number, version, and final ISO YYYY-MM-DD date in relevant fields. "
+    "When the input contains self-corrections or revised figures/dates, record ONLY the final agreed values—never include superseded pre-correction numbers or dates anywhere. "
+    "Set boolean pending/follow-up flags to `true` whenever any future action, callback, shipment, billing, or verification remains open, and `false` only when completely resolved."
+)
 
 
 class OneShotCliBackend:
@@ -690,73 +819,194 @@ class OneShotCliBackend:
 
     def __init__(self, base_cmd: List[str]):
         self.base_cmd = list(base_cmd)
+        self.is_inkling2 = self._detect_inkling2_format()
+
+    def _detect_inkling2_format(self) -> bool:
+        model_dir = "."
+        for i, arg in enumerate(self.base_cmd):
+            if arg == "--model-dir" and i + 1 < len(self.base_cmd):
+                model_dir = self.base_cmd[i + 1]
+        tok_p = Path(model_dir) / "tokenizer.json"
+        if not tok_p.exists():
+            return False
+        try:
+            with tok_p.open("rb") as f:
+                head = f.read(131072)
+                if b"<|message_user|>" in head and b"<|content_text|>" in head:
+                    return True
+                f.seek(0, os.SEEK_END)
+                sz = f.tell()
+                if sz > 131072:
+                    f.seek(max(0, sz - 131072))
+                    tail = f.read(131072)
+                    if b"<|message_user|>" in tail and b"<|content_text|>" in tail:
+                        return True
+        except Exception:
+            pass
+        return False
 
     def infer(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        # Format ChatML prompt bit-for-bit identically to agent_server.c
+        # Format prompt bit-for-bit identically to agent_server.c (Native Inkling-2-Mini OR ChatML)
         msgs = payload.get("messages", [])
         tools = payload.get("tools")
         tool_choice = payload.get("tool_choice", "auto")
-        tool_env = payload.get("tool_envelope", "xml")
+        rf = payload.get("response_format") or {}
+        raw_env = payload.get("tool_envelope", "auto")
+        if self.is_inkling2:
+            tool_env = "inkling2" if raw_env in ("auto", "inkling2", "native", "multi") else ("multi_json" if raw_env == "multi_json" else raw_env)
+        else:
+            tool_env = "xml" if raw_env == "auto" else raw_env
+
         parts: List[str] = []
+        if self.is_inkling2 and tools:
+            specs = []
+            for t in tools:
+                fn = t.get("function", t)
+                specs.append({
+                    "description": fn.get("description") or "",
+                    "name": fn["name"],
+                    "parameters": fn.get("parameters") or {},
+                    "type": t.get("type") or "function",
+                })
+            parts.append(
+                "<|message_system|>tool_declare<|content_xml|>"
+                + json.dumps(specs, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                + "<|end_message|>"
+            )
+
         idx = 0
-        sys_text = ""
-        if msgs and msgs[0].get("role") == "system":
-            sys_text = msgs[0].get("content") or ""
-            idx = 1
-        if tools and tool_choice != "none":
+        sys_chunks: List[str] = []
+        while idx < len(msgs) and msgs[idx].get("role") == "system":
+            sc = msgs[idx].get("content") or ""
+            if sc:
+                sys_chunks.append(sc)
+            idx += 1
+        sys_text = "\n\n".join(sys_chunks)
+
+        if rf.get("type") == "json_schema" and rf.get("json_schema"):
+            js_obj = rf["json_schema"]
+            if isinstance(js_obj, dict) and "schema" in js_obj and "type" not in js_obj and "properties" not in js_obj:
+                js_obj = js_obj["schema"]
             if sys_text:
                 sys_text += "\n\n"
-            if tool_env == "multi":
-                sys_text += (
-                    "# Tools\nRespond with {\"tool_calls\": [{\"name\": \"<tool_name>\", \"arguments\": {...}}]} "
-                    "using the available tools:\n" + json.dumps(tools, ensure_ascii=False)
-                )
-            elif tool_env == "json":
-                sys_text += (
-                    "# Tools\nRespond with a JSON tool call {\"name\": \"<tool_name>\", \"arguments\": {...}} "
-                    "using the available tools:\n" + json.dumps(tools, ensure_ascii=False)
-                )
+            sys_text += (
+                "Output strict JSON matching this JSON Schema:\n"
+                + json.dumps(js_obj, ensure_ascii=False, separators=(",", ":"))
+                + SCHEMA_PROMPT_RULES
+            )
+        elif rf.get("type") == "json_object":
+            if sys_text:
+                sys_text += "\n\n"
+            sys_text += "Output a valid RFC-8259 JSON object."
+        elif tools:
+            if not (self.is_inkling2 and tool_env == "inkling2"):
+                if sys_text:
+                    sys_text += "\n\n"
+                if tool_env in ("multi", "multi_json"):
+                    sys_text += (
+                        "# Tools\nRespond with {\"tool_calls\": [{\"name\": \"<tool_name>\", \"arguments\": {...}}]} "
+                        "using the available tools:\n" + ("" if self.is_inkling2 else json.dumps(tools, ensure_ascii=False))
+                    )
+                elif tool_env == "json":
+                    sys_text += (
+                        "# Tools\nRespond with a JSON tool call {\"name\": \"<tool_name>\", \"arguments\": {...}} "
+                        "using the available tools:\n" + ("" if self.is_inkling2 else json.dumps(tools, ensure_ascii=False))
+                    )
+                else:
+                    sys_text += (
+                        "# Tools\nWhen a tool call is appropriate, respond with:\n"
+                        "<tool_call>\n{\"name\": \"<tool_name>\", \"arguments\": {...}}\n</tool_call>\n"
+                        "If required information is missing or no tool applies, reply directly to the user.\n"
+                        "Available tools:\n" + ("" if self.is_inkling2 else json.dumps(tools, ensure_ascii=False))
+                    )
+
+        if self.is_inkling2:
+            if sys_text:
+                parts.append(f"<|message_system|><|content_text|>{sys_text}<|end_message|>")
+            parts.append("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>")
+            tc_id_to_name: Dict[str, str] = {}
+            for m in msgs[idx:]:
+                role = m.get("role", "user")
+                if role == "function":
+                    role = "tool"
+                raw_content = m.get("content")
+                if isinstance(raw_content, list):
+                    content = "".join((p.get("text", "") if isinstance(p, dict) else str(p)) for p in raw_content)
+                else:
+                    content = raw_content or ""
+                if role == "assistant":
+                    tcs = m.get("tool_calls") or []
+                    if content or not tcs:
+                        parts.append(f"<|message_model|><|content_text|>{content}<|end_message|>")
+                    for tc in tcs:
+                        fn = tc.get("function", tc)
+                        fname = fn["name"]
+                        if tc.get("id"):
+                            tc_id_to_name[tc["id"]] = fname
+                        fargs = fn.get("arguments", fn.get("args", "{}"))
+                        if isinstance(fargs, str):
+                            try:
+                                fargs_obj = json.loads(fargs)
+                            except Exception:
+                                fargs_obj = {}
+                        else:
+                            fargs_obj = fargs
+                        args_compact = json.dumps(fargs_obj, ensure_ascii=False, separators=(",", ":"))
+                        name_compact = json.dumps(fname, ensure_ascii=False)
+                        parts.append(
+                            f'<|message_model|>{fname}<|content_invoke_tool_json|>{{"name":{name_compact},"args":{args_compact}}}<|end_message|>'
+                        )
+                    parts.append("<|content_model_end_sampling|>")
+                elif role == "tool":
+                    tname = m.get("name") or tc_id_to_name.get(m.get("tool_call_id", ""), "")
+                    parts.append(f"<|message_tool|>{tname}<|content_text|>{content}<|end_message|>")
+                elif role == "system":
+                    parts.append(f"<|message_system|><|content_text|>{content}<|end_message|>")
+                else:
+                    parts.append(f"<|message_user|><|content_text|>{content}<|end_message|>")
+            if tools and tool_choice != "none" and tool_env == "inkling2":
+                parts.append("<|message_model|>")
             else:
-                sys_text += (
-                    "# Tools\nWhen a tool call is appropriate, respond with:\n"
-                    "<tool_call>\n{\"name\": \"<tool_name>\", \"arguments\": {...}}\n</tool_call>\n"
-                    "If required information is missing or no tool applies, reply directly to the user.\n"
-                    "Available tools:\n" + json.dumps(tools, ensure_ascii=False)
-                )
-        if sys_text:
-            parts.append(f"<|im_start|>system\n{sys_text}<|im_end|>\n")
-        for m in msgs[idx:]:
-            role = m.get("role", "user")
-            if role == "function":
-                role = "tool"
-            content = m.get("content") or ""
-            if role == "assistant" and m.get("tool_calls"):
-                tc_chunks: List[str] = []
-                for tc in m["tool_calls"]:
-                    fn = tc.get("function", tc)
-                    fn_name_json = json.dumps(fn["name"], ensure_ascii=False)
-                    fn_args = fn.get("arguments", "{}")
-                    if not isinstance(fn_args, str):
-                        fn_args = json.dumps(fn_args, ensure_ascii=False)
-                    if tool_env == "multi" or tool_env == "json":
-                        tc_chunks.append(f'{{"name": {fn_name_json}, "arguments": {fn_args}}}')
-                    else:
-                        tc_chunks.append(f'<tool_call>\n{{"name": {fn_name_json}, "arguments": {fn_args}}}\n</tool_call>')
-                formatted_tc = (
-                    '{"tool_calls": [' + ", ".join(tc_chunks) + "]}"
-                    if tool_env == "multi"
-                    else ("\n".join(tc_chunks) if tool_env != "json" else (tc_chunks[0] if tc_chunks else "{}"))
-                )
-                content = f"{content}\n{formatted_tc}" if content else formatted_tc
-            elif role == "tool":
-                attrs = ""
-                if m.get("name"):
-                    attrs += f' name="{m["name"]}"'
-                if m.get("tool_call_id"):
-                    attrs += f' id="{m["tool_call_id"]}"'
-                content = f"<tool_response{attrs}>\n{content}\n</tool_response>"
-            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
-        parts.append("<|im_start|>assistant\n")
+                parts.append("<|message_model|><|content_text|>")
+        else:
+            if sys_text:
+                parts.append(f"<|im_start|>system\n{sys_text}<|im_end|>\n")
+            for m in msgs[idx:]:
+                role = m.get("role", "user")
+                if role == "function":
+                    role = "tool"
+                raw_content = m.get("content")
+                if isinstance(raw_content, list):
+                    content = "".join((p.get("text", "") if isinstance(p, dict) else str(p)) for p in raw_content)
+                else:
+                    content = raw_content or ""
+                if role == "assistant" and m.get("tool_calls"):
+                    tc_chunks: List[str] = []
+                    for tc in m["tool_calls"]:
+                        fn = tc.get("function", tc)
+                        fn_name_json = json.dumps(fn["name"], ensure_ascii=False)
+                        fn_args = fn.get("arguments", "{}")
+                        if not isinstance(fn_args, str):
+                            fn_args = json.dumps(fn_args, ensure_ascii=False)
+                        if tool_env in ("multi", "multi_json") or tool_env == "json":
+                            tc_chunks.append(f'{{"name": {fn_name_json}, "arguments": {fn_args}}}')
+                        else:
+                            tc_chunks.append(f'<tool_call>\n{{"name": {fn_name_json}, "arguments": {fn_args}}}\n</tool_call>')
+                    formatted_tc = (
+                        '{"tool_calls": [' + ", ".join(tc_chunks) + "]}"
+                        if tool_env in ("multi", "multi_json")
+                        else ("\n".join(tc_chunks) if tool_env != "json" else (tc_chunks[0] if tc_chunks else "{}"))
+                    )
+                    content = f"{content}\n{formatted_tc}" if content else formatted_tc
+                elif role == "tool":
+                    attrs = ""
+                    if m.get("name"):
+                        attrs += f' name="{m["name"]}"'
+                    if m.get("tool_call_id"):
+                        attrs += f' id="{m["tool_call_id"]}"'
+                    content = f"<tool_response{attrs}>\n{content}\n</tool_response>"
+                parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            parts.append("<|im_start|>assistant\n")
         prompt_str = "".join(parts)
 
         with tempfile.TemporaryDirectory(prefix="ik2_cli_eval_") as td:
@@ -767,14 +1017,20 @@ class OneShotCliBackend:
                 "--prompt-file", str(pfile),
                 "--max-tokens", str(payload.get("max_tokens", 256)),
             ]
-            stops = payload.get("stop") or ["<|im_end|>"]
-            if isinstance(stops, str):
-                stops = [stops]
+            user_stops = payload.get("stop") or []
+            if isinstance(user_stops, str):
+                user_stops = [user_stops]
+            if self.is_inkling2:
+                stops = list(user_stops) + [s for s in ("<|message_user|>", "<|endoftext|>") if s not in user_stops and s != "<|end_message|>"]
+                cmd += ["--chat-format", "inkling2"]
+            else:
+                stops = list(user_stops) if user_stops else ["<|im_end|>"]
+            if payload.get("reasoning_effort") is not None:
+                cmd += ["--reasoning-effort", str(payload["reasoning_effort"])]
             for st_s in stops:
                 cmd += ["--stop", st_s]
             if payload.get("repetition_penalty"):
                 cmd += ["--rep-penalty", str(payload["repetition_penalty"])]
-            rf = payload.get("response_format") or {}
             if rf.get("type") == "json_schema" and rf.get("json_schema"):
                 sfile = Path(td) / "schema.json"
                 sfile.write_text(json.dumps(rf["json_schema"], ensure_ascii=False), encoding="utf-8")
@@ -937,7 +1193,7 @@ def run_evaluation(
                 elif text_recall < 1.0:
                     reason = f"missing expected substrings in {raw_text!r}"
 
-            turn_records.append({
+            trec: Dict[str, Any] = {
                 "turn_index": t_idx,
                 "ttft_ms": round(res["ttft_ms"], 3),
                 "total_ms": round(res["total_ms"], 3),
@@ -948,30 +1204,40 @@ def run_evaluation(
                 "grammar_forced_tokens": res.get("grammar_forced_tokens", 0),
                 "ring_mode": res.get("ring_mode", ""),
                 "reason": reason,
-            })
+            }
+            if reason != "ok" or not task_schema_ok or not task_abstain_ok:
+                trec["raw_output"] = raw_text[:1000]
+                trec["tool_calls"] = actual_calls
+            turn_records.append(trec)
 
-            # Append assistant response & simulated tool execution output for next turn in multi-turn loop
+            # Append ALL assistant tool_calls & simulated tool execution outputs for next turn (preserves live_exact!)
             if actual_calls and "tool_response" in turn:
-                tc0 = actual_calls[0]
-                call_id = tc0.get("id", f"call_ik2_{t_idx}")
+                tc_entries = []
+                tool_msgs = []
+                tr_raw = turn["tool_response"]
+                for ci, tci in enumerate(actual_calls):
+                    cid = tci.get("id", f"call_ik2_{t_idx}_{ci}")
+                    tc_entries.append({
+                        "id": cid,
+                        "type": "function",
+                        "function": {
+                            "name": tci["name"],
+                            "arguments": json.dumps(tci["arguments"], ensure_ascii=False),
+                        },
+                    })
+                    tr_i = tr_raw[ci] if isinstance(tr_raw, list) and ci < len(tr_raw) else (tr_raw[0] if isinstance(tr_raw, list) else tr_raw)
+                    tool_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": tci["name"],
+                        "content": tr_i,
+                    })
                 messages.append({
                     "role": "assistant",
                     "content": None,
-                    "tool_calls": [{
-                        "id": call_id,
-                        "type": "function",
-                        "function": {
-                            "name": tc0["name"],
-                            "arguments": json.dumps(tc0["arguments"], ensure_ascii=False),
-                        },
-                    }],
+                    "tool_calls": tc_entries,
                 })
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "name": tc0["name"],
-                    "content": turn["tool_response"],
-                })
+                messages.extend(tool_msgs)
             else:
                 messages.append({"role": "assistant", "content": raw_text})
 
@@ -1196,6 +1462,67 @@ def build_selftest_tokenizer(dst_dir: Path) -> Path:
     return tpath
 
 
+def build_selftest_inkling2_tokenizer(dst_dir: Path) -> Path:
+    """Create a complete 256-byte ByteLevel BPE tokenizer with Inkling-2-Mini's exact 15 special tokens."""
+    vocab: Dict[str, int] = {}
+    nxt = 0
+    byte_to_cp: Dict[int, str] = {}
+    n_rem = 0
+    for b in range(256):
+        direct = (33 <= b <= 126) or (161 <= b <= 172) or (174 <= b <= 255)
+        cp = b if direct else (256 + n_rem)
+        if not direct:
+            n_rem += 1
+        ch = chr(cp)
+        byte_to_cp[b] = ch
+        vocab[ch] = nxt
+        nxt += 1
+
+    def to_bl(raw: str) -> str:
+        return "".join(byte_to_cp[b] for b in raw.encode("utf-8"))
+
+    merges: List[str] = []
+    words = [
+        ":", ",", "{\"", "\":\"", "\",\"", "\":[", "\":{", "}}", "]}",
+        "tool_declare", "Thinking", "effort", "level", "name", "args",
+        "calendar_create_event", "calendar_list_events", "crm_lookup_customer",
+        "query_order_status", "create_followup_ticket", "send_sms_confirmation",
+        "deck_system_control", "search_local_notes", "final_agreed_amount",
+        "follow_up_required", "action_items", "order_modification", "refund_request",
+    ]
+    for raw_wd in words:
+        wd = to_bl(raw_wd)
+        for length in range(2, len(wd) + 1):
+            sub = wd[:length]
+            if sub not in vocab and wd[: length - 1] in vocab and wd[length - 1] in vocab:
+                vocab[sub] = nxt
+                nxt += 1
+                merges.append(f"{wd[:length - 1]} {wd[length - 1]}")
+
+    specials = [
+        "<|endoftext|>", "<|message_user|>", "<|message_model|>",
+        "<|message_system|>", "<|message_tool|>", "<|content_text|>",
+        "<|content_image|>", "<|content_model_end_sampling|>",
+        "<|content_thinking|>", "<|end_message|>", "<|content_tool_error|>",
+        "<|content_xml|>", "<|begin_of_text|>",
+        "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>",
+    ]
+    added = []
+    for sp in specials:
+        vocab[sp] = nxt
+        added.append({"id": nxt, "content": sp, "special": True})
+        nxt += 1
+
+    tok_obj = {
+        "added_tokens": added,
+        "pre_tokenizer": {"type": "ByteLevel"},
+        "model": {"vocab": vocab, "merges": merges},
+    }
+    tpath = dst_dir / "tokenizer.json"
+    tpath.write_text(json.dumps(tok_obj, ensure_ascii=False), encoding="utf-8")
+    return tpath
+
+
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -1350,20 +1677,82 @@ def run_selftest(repo_root: Path, dataset_path: Path) -> int:
         )
         assert len(tricky_calls) == 1 and tricky_calls[0]["arguments"]["msg"] == "keep </tool_call> literal"
 
+        # 6. Wave-4.1 Native Inkling-2-Mini (`IK2_CHAT_FMT_INKLING2` + `IK2_TOOL_ENV_INKLING2`) Full 36-Task Verification!
+        ik2_dir = tdir / "ink2_native"
+        ik2_dir.mkdir(parents=True, exist_ok=True)
+        build_selftest_inkling2_tokenizer(ik2_dir)
+        ik2_port = pick_free_port()
+        srv_ik2 = subprocess.Popen(
+            [str(cli_bin), "--fast-agent", "--model-dir", str(ik2_dir), "--max-ctx", "8192", "--serve", f"127.0.0.1:{ik2_port}", "--serve-mock"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_ik2 = False
+            for _ in range(100):
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", ik2_port, timeout=1)
+                    c.request("GET", "/health")
+                    r = c.getresponse()
+                    if r.status == 200:
+                        ready_ik2 = True
+                        c.close()
+                        break
+                    c.close()
+                except Exception:
+                    time.sleep(0.03)
+            if not ready_ik2:
+                raise RuntimeError("inkling2_cli --serve (Inkling-2 native) did not become ready on /health")
+
+            ik2_http = HttpSseBackend(f"http://127.0.0.1:{ik2_port}", "grant-ai/Inkling-2-Mini-EXL3", stream=True)
+            rep_ik2_http = run_evaluation(dataset_path, ik2_http, inject_mock_directives=True, max_tokens_default=512)
+
+            c = http.client.HTTPConnection("127.0.0.1", ik2_port, timeout=2)
+            c.request("POST", "/shutdown", body=b"{}", headers={"Content-Type": "application/json"})
+            _ = c.getresponse().read()
+            c.close()
+            srv_ik2.wait(timeout=5)
+        finally:
+            if srv_ik2.poll() is None:
+                srv_ik2.kill()
+
+        ik2_cli = OneShotCliBackend([str(cli_bin), "--fast", "--model-dir", str(ik2_dir), "--max-ctx", "8192", "--serve-mock"])
+        rep_ik2_cli = run_evaluation(sub_ds, ik2_cli, inject_mock_directives=True, max_tokens_default=512)
+
+        failed_ik2 = [t for t in rep_ik2_http["tasks"] if not t["passed"]]
+        if failed_ik2:
+            print("[agent-eval] FAIL in Inkling-2 Native HTTP SSE run:", json.dumps(failed_ik2, indent=2, ensure_ascii=False))
+            return 1
+        assert rep_ik2_http["overall_pass_rate"] == 1.0, f"Inkling-2 HTTP pass rate {rep_ik2_http['overall_pass_rate']} != 1.0"
+        assert rep_ik2_cli["overall_pass_rate"] == 1.0, f"Inkling-2 CLI pass rate {rep_ik2_cli['overall_pass_rate']} != 1.0"
+        assert rep_ik2_http["schema_validity_rate"] == 1.0
+        assert rep_ik2_http["multiturn_live_exact_rate"] == 1.0, (
+            f"Expected 100% Turn 2+ live_exact hits on native Inkling-2 format, got {rep_ik2_http['multiturn_live_exact_rate']}"
+        )
+        assert rep_ik2_http["schema_forced_token_pct"] > 20.0, (
+            f"Expected Inkling-2 native schema-forced tokens > 20%, got {rep_ik2_http['schema_forced_token_pct']}%"
+        )
+
         out_prefix = repo_root / "eval" / "results" / "selftest_wave4_agentcore"
-        jp, cp, mp = write_reports(rep_http, out_prefix)
+        jp, cp, mp = write_reports(rep_ik2_http, out_prefix)
         print(
-            f"[agent-eval] SELFTEST PASS: {rep_http['total_tasks']}/{rep_http['total_tasks']} tasks "
-            f"({rep_http['total_turns']} turns) | HTTP-SSE=100% | JSONL-Pipe=100% | "
-            f"LCP-Cache-Hit={rep_http['lcp_cache_hit_pct']:.1f}% (Turn2+={rep_http['multiturn_lcp_cache_hit_pct']:.1f}%, LiveExact={100.0*rep_http['multiturn_live_exact_rate']:.0f}%) | "
-            f"Schema-Forced={rep_http['schema_forced_token_pct']:.1f}% | "
+            f"[agent-eval] SELFTEST PASS: {rep_ik2_http['total_tasks']}/{rep_ik2_http['total_tasks']} tasks "
+            f"({rep_ik2_http['total_turns']} turns) | Inkling2-Native-SSE=100% | ChatML-SSE=100% | JSONL=100% | CLI=100% | "
+            f"LCP-Cache-Hit={rep_ik2_http['lcp_cache_hit_pct']:.1f}% (Turn2+={rep_ik2_http['multiturn_lcp_cache_hit_pct']:.1f}%, LiveExact={100.0*rep_ik2_http['multiturn_live_exact_rate']:.0f}%) | "
+            f"Schema-Forced={rep_ik2_http['schema_forced_token_pct']:.1f}% | "
             f"Q-Delta Gate (PASS={verdict_good['verdict']}, StaleTrap={verdict_bad['verdict']})"
         )
         print(f"[agent-eval] Wrote reports: {mp.name}, {jp.name}, {cp.name}")
     return 0
 
 
+def _sigterm_to_exit(signum: int, _frame: Any) -> None:
+    raise SystemExit(128 + signum)
+
+
 def main() -> int:
+    signal.signal(signal.SIGTERM, _sigterm_to_exit)
     repo_root = Path(__file__).resolve().parent.parent
     default_ds = Path(__file__).resolve().parent / "datasets" / "agent_tool_and_call_eval.jsonl"
 
@@ -1381,7 +1770,8 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=384, help="Default max_tokens per turn")
     ap.add_argument("--out", type=Path, default=repo_root / "eval" / "results" / "agent_eval_run", help="Output report prefix")
     ap.add_argument("--ab-compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), help="Compare two saved JSON eval reports with Q-Delta gates")
-    ap.add_argument("--sweep-presets", action="store_true", help="Sweep lossless, --fast, and --turbo on Steam Deck and pick Q-Delta winner")
+    ap.add_argument("--sweep-presets", action="store_true", help="Sweep lossless, --fast-agent, --fast, and --turbo on Steam Deck and pick Q-Delta winner")
+    ap.add_argument("--sweep-ablation", action="store_true", help="Run 8-arm orthogonal Van Gogh gfx1033 speed/quality ablation matrix with Q-Delta gating")
     ap.add_argument("--selftest", action="store_true", help="Run full 36-task CI self-test against compiled inkling2_cli --serve-mock")
     args = ap.parse_args()
 
@@ -1397,23 +1787,38 @@ def main() -> int:
 
     extra = shlex.split(args.extra_args) if args.extra_args else []
 
-    if args.sweep_presets:
-        presets = [
-            ("lossless", ["--spec-decode", "1", "--spec-adaptive", "1"]),
-            ("fast", ["--fast"]),
-            ("turbo", ["--turbo"]),
-        ]
+    if args.sweep_presets or args.sweep_ablation:
+        presets = (
+            [
+                ("A0_lossless", ["--spec-decode", "1", "--spec-adaptive", "1"]),
+                ("A1_fast_agent_tree_eps08", ["--fast-agent"]),
+                ("A2_moe_lut3_only", ["--fast-moe-lut", "1", "--fast-dense-nvfp4", "0", "--prefill-passes", "3", "--loop-passes", "3", "--spec-decode", "1", "--spec-adaptive", "1"]),
+                ("A3_fast_lut3_eps05", ["--fast"]),
+                ("A4_dense_nvfp4_only", ["--fast-moe-lut", "0", "--fast-dense-nvfp4", "1", "--prefill-passes", "3", "--loop-passes", "3", "--spec-decode", "1", "--spec-adaptive", "1"]),
+                ("A5_lut3_exptopp90", ["--fast-moe-lut", "1", "--fast-dense-nvfp4", "0", "--expert-top-p", "0.90", "--prefill-passes", "3", "--loop-passes", "3", "--spec-decode", "1", "--spec-adaptive", "1", "--spec-eps", "0.05"]),
+                ("A6_decode_2pass_only", ["--fast-moe-lut", "0", "--fast-dense-nvfp4", "0", "--prefill-passes", "3", "--loop-passes", "2", "--spec-decode", "1", "--spec-adaptive", "1"]),
+                ("A7_turbo_2pass_nvfp4", ["--turbo"]),
+            ]
+            if args.sweep_ablation
+            else [
+                ("lossless", ["--spec-decode", "1", "--spec-adaptive", "1"]),
+                ("fast_agent", ["--fast-agent"]),
+                ("fast", ["--fast"]),
+                ("turbo", ["--turbo"]),
+            ]
+        )
         baseline_rep: Optional[Dict[str, Any]] = None
         best_name = "NONE (baseline failed safety gates)"
         best_util = 0.0
         for pname, pflags in presets:
             cmd = [str(args.cli_bin), "--model-dir", args.model_dir, "--kernel-dir", args.kernel_dir, "--agent-jsonl"] + pflags + extra
             print(f"[agent-eval] Sweeping preset '{pname}': {' '.join(cmd)}")
-            jb = JsonlPipeBackend(cmd)
+            jb = JsonlPipeBackend(cmd, stderr_log_path=args.out.parent / f"{args.out.name}_{pname}.stderr.log")
             try:
                 rep = run_evaluation(args.dataset, jb, rep_penalty_override=args.rep_penalty, max_tokens_default=args.max_tokens)
             finally:
                 jb.close()
+                wait_for_gpu_ram_reclaim(settle_sec=4.0, min_avail_kb=6291456)
             write_reports(rep, args.out.parent / f"{args.out.name}_{pname}")
             if baseline_rep is None:
                 baseline_rep = rep
@@ -1434,11 +1839,12 @@ def main() -> int:
         rep = run_evaluation(args.dataset, backend, rep_penalty_override=args.rep_penalty, max_tokens_default=args.max_tokens)
     elif args.mode == "jsonl":
         cmd = [str(args.cli_bin), "--model-dir", args.model_dir, "--kernel-dir", args.kernel_dir, "--agent-jsonl"] + extra
-        jb = JsonlPipeBackend(cmd)
+        jb = JsonlPipeBackend(cmd, stderr_log_path=args.out.parent / f"{args.out.name}.stderr.log")
         try:
             rep = run_evaluation(args.dataset, jb, rep_penalty_override=args.rep_penalty, max_tokens_default=args.max_tokens)
         finally:
             jb.close()
+            wait_for_gpu_ram_reclaim(settle_sec=4.0, min_avail_kb=6291456)
     else:
         cmd = [str(args.cli_bin), "--model-dir", args.model_dir, "--kernel-dir", args.kernel_dir] + extra
         cb = OneShotCliBackend(cmd)

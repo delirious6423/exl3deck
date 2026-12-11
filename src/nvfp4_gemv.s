@@ -437,14 +437,14 @@ nvfp4_gemv_4row:
     v_mov_b32       v19, 0
 
     ; Prefetch chunk 0 -> Buf A (v[4:7]=w, v[12:15]=sc, v[8:11]=x) via hardware buffer SRDs
-    buffer_load_dword   v4,      v1, s[16:19], s13 offen
-    buffer_load_dword   v5,      v1, s[16:19], s14 offen
-    buffer_load_dword   v6,      v1, s[16:19], s15 offen
-    buffer_load_dword   v7,      v1, s[16:19], s28 offen
-    buffer_load_ubyte   v12,     v2, s[20:23], s29 offen
-    buffer_load_ubyte   v13,     v2, s[20:23], s30 offen
-    buffer_load_ubyte   v14,     v2, s[20:23], s31 offen
-    buffer_load_ubyte   v15,     v2, s[20:23], s32 offen
+    buffer_load_dword   v4,      v1, s[16:19], s13 offen slc
+    buffer_load_dword   v5,      v1, s[16:19], s14 offen slc
+    buffer_load_dword   v6,      v1, s[16:19], s15 offen slc
+    buffer_load_dword   v7,      v1, s[16:19], s28 offen slc
+    buffer_load_ubyte   v12,     v2, s[20:23], s29 offen slc
+    buffer_load_ubyte   v13,     v2, s[20:23], s30 offen slc
+    buffer_load_ubyte   v14,     v2, s[20:23], s31 offen slc
+    buffer_load_ubyte   v15,     v2, s[20:23], s32 offen slc
     buffer_load_dwordx4 v[8:11], v3, s[24:27], s33 offen
 
     s_mov_b32       s34, 16                 ; next grp_idx
@@ -464,14 +464,14 @@ nvfp4_gemv_4row:
     s_add_u32       s32, s32, 16
     s_add_u32       s33, s33, 512
 
-    buffer_load_dword   v20,       v1, s[16:19], s13 offen
-    buffer_load_dword   v21,       v1, s[16:19], s14 offen
-    buffer_load_dword   v22,       v1, s[16:19], s15 offen
-    buffer_load_dword   v23,       v1, s[16:19], s28 offen
-    buffer_load_ubyte   v28,       v2, s[20:23], s29 offen
-    buffer_load_ubyte   v29,       v2, s[20:23], s30 offen
-    buffer_load_ubyte   v30,       v2, s[20:23], s31 offen
-    buffer_load_ubyte   v31,       v2, s[20:23], s32 offen
+    buffer_load_dword   v20,       v1, s[16:19], s13 offen slc
+    buffer_load_dword   v21,       v1, s[16:19], s14 offen slc
+    buffer_load_dword   v22,       v1, s[16:19], s15 offen slc
+    buffer_load_dword   v23,       v1, s[16:19], s28 offen slc
+    buffer_load_ubyte   v28,       v2, s[20:23], s29 offen slc
+    buffer_load_ubyte   v29,       v2, s[20:23], s30 offen slc
+    buffer_load_ubyte   v30,       v2, s[20:23], s31 offen slc
+    buffer_load_ubyte   v31,       v2, s[20:23], s32 offen slc
     buffer_load_dwordx4 v[24:27],  v3, s[24:27], s33 offen
 
     ; Wait for Buf A (9 loads of Buf B remain in flight)
@@ -496,14 +496,14 @@ nvfp4_gemv_4row:
     s_add_u32       s32, s32, 16
     s_add_u32       s33, s33, 512
 
-    buffer_load_dword   v4,      v1, s[16:19], s13 offen
-    buffer_load_dword   v5,      v1, s[16:19], s14 offen
-    buffer_load_dword   v6,      v1, s[16:19], s15 offen
-    buffer_load_dword   v7,      v1, s[16:19], s28 offen
-    buffer_load_ubyte   v12,     v2, s[20:23], s29 offen
-    buffer_load_ubyte   v13,     v2, s[20:23], s30 offen
-    buffer_load_ubyte   v14,     v2, s[20:23], s31 offen
-    buffer_load_ubyte   v15,     v2, s[20:23], s32 offen
+    buffer_load_dword   v4,      v1, s[16:19], s13 offen slc
+    buffer_load_dword   v5,      v1, s[16:19], s14 offen slc
+    buffer_load_dword   v6,      v1, s[16:19], s15 offen slc
+    buffer_load_dword   v7,      v1, s[16:19], s28 offen slc
+    buffer_load_ubyte   v12,     v2, s[20:23], s29 offen slc
+    buffer_load_ubyte   v13,     v2, s[20:23], s30 offen slc
+    buffer_load_ubyte   v14,     v2, s[20:23], s31 offen slc
+    buffer_load_ubyte   v15,     v2, s[20:23], s32 offen slc
     buffer_load_dwordx4 v[8:11], v3, s[24:27], s33 offen
 
     ; Wait for Buf B (9 loads of Buf A remain in flight)
@@ -797,14 +797,14 @@ nvfp4_gemm_m:
     v_mov_b32       v63, 0
 
     ; Prefetch chunk 0: w0..w3 -> v[24:27], sc0..sc3 -> v[20:23] via hardware buffer SRDs
-    buffer_load_dword v24, v1, s[16:19], s14 offen
-    buffer_load_dword v25, v1, s[16:19], s15 offen
-    buffer_load_dword v26, v1, s[16:19], s28 offen
-    buffer_load_dword v27, v1, s[16:19], s29 offen
-    buffer_load_ubyte v20, v2, s[20:23], s30 offen
-    buffer_load_ubyte v21, v2, s[20:23], s31 offen
-    buffer_load_ubyte v22, v2, s[20:23], s40 offen
-    buffer_load_ubyte v23, v2, s[20:23], s41 offen
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
 
     s_mov_b32       s34, 0                  ; grp_idx = 0
     s_setprio       1
@@ -942,14 +942,14 @@ nvfp4_gemm_m:
     ; Token 7 (x[7] in v[28:31]): prefetch ALL 8 next loads into v[24:27] + v[20:23] BEFORE waiting on x[7]!
     s_cmp_eq_u32    s35, 0
     s_cbranch_scc1  .Lnvm_m7_np
-    buffer_load_dword v24, v1, s[16:19], s14 offen
-    buffer_load_dword v25, v1, s[16:19], s15 offen
-    buffer_load_dword v26, v1, s[16:19], s28 offen
-    buffer_load_dword v27, v1, s[16:19], s29 offen
-    buffer_load_ubyte v20, v2, s[20:23], s30 offen
-    buffer_load_ubyte v21, v2, s[20:23], s31 offen
-    buffer_load_ubyte v22, v2, s[20:23], s40 offen
-    buffer_load_ubyte v23, v2, s[20:23], s41 offen
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
     s_waitcnt       vmcnt(8)
     NVFP4M_DOT4_TOK v39, v47, v55, v63, v28, v29, v30, v31
     s_branch        .Lnvm_k_next
@@ -969,14 +969,14 @@ nvfp4_gemm_m:
     NVFP4M_DOT4_TOK v32, v40, v48, v56, v24, v25, v26, v27
     s_cmp_eq_u32    s35, 0
     s_cbranch_scc1  .Lnvm_m1_np
-    buffer_load_dword v24, v1, s[16:19], s14 offen
-    buffer_load_dword v25, v1, s[16:19], s15 offen
-    buffer_load_dword v26, v1, s[16:19], s28 offen
-    buffer_load_dword v27, v1, s[16:19], s29 offen
-    buffer_load_ubyte v20, v2, s[20:23], s30 offen
-    buffer_load_ubyte v21, v2, s[20:23], s31 offen
-    buffer_load_ubyte v22, v2, s[20:23], s40 offen
-    buffer_load_ubyte v23, v2, s[20:23], s41 offen
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
     s_waitcnt       vmcnt(8)
     NVFP4M_DOT4_TOK v33, v41, v49, v57, v28, v29, v30, v31
     s_branch        .Lnvm_k_next
@@ -1004,14 +1004,14 @@ nvfp4_gemm_m:
     NVFP4M_DOT4_TOK v35, v43, v51, v59, v24, v25, v26, v27
     s_cmp_eq_u32    s35, 0
     s_cbranch_scc1  .Lnvm_m4_np
-    buffer_load_dword v24, v1, s[16:19], s14 offen
-    buffer_load_dword v25, v1, s[16:19], s15 offen
-    buffer_load_dword v26, v1, s[16:19], s28 offen
-    buffer_load_dword v27, v1, s[16:19], s29 offen
-    buffer_load_ubyte v20, v2, s[20:23], s30 offen
-    buffer_load_ubyte v21, v2, s[20:23], s31 offen
-    buffer_load_ubyte v22, v2, s[20:23], s40 offen
-    buffer_load_ubyte v23, v2, s[20:23], s41 offen
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
     s_waitcnt       vmcnt(8)
     NVFP4M_DOT4_TOK v36, v44, v52, v60, v28, v29, v30, v31
     s_branch        .Lnvm_k_next
@@ -1036,14 +1036,14 @@ nvfp4_gemm_m:
     NVFP4M_DOT4_TOK v37, v45, v53, v61, v20, v21, v22, v23
     s_cmp_eq_u32    s35, 0
     s_cbranch_scc1  .Lnvm_m6_np
-    buffer_load_dword v24, v1, s[16:19], s14 offen
-    buffer_load_dword v25, v1, s[16:19], s15 offen
-    buffer_load_dword v26, v1, s[16:19], s28 offen
-    buffer_load_dword v27, v1, s[16:19], s29 offen
-    buffer_load_ubyte v20, v2, s[20:23], s30 offen
-    buffer_load_ubyte v21, v2, s[20:23], s31 offen
-    buffer_load_ubyte v22, v2, s[20:23], s40 offen
-    buffer_load_ubyte v23, v2, s[20:23], s41 offen
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
     s_waitcnt       vmcnt(8)
     NVFP4M_DOT4_TOK v38, v46, v54, v62, v28, v29, v30, v31
     s_branch        .Lnvm_k_next
@@ -1055,14 +1055,14 @@ nvfp4_gemm_m:
 .Lnvm_pref_after:
     s_cmp_eq_u32    s35, 0
     s_cbranch_scc1  .Lnvm_reduce
-    buffer_load_dword v24, v1, s[16:19], s14 offen
-    buffer_load_dword v25, v1, s[16:19], s15 offen
-    buffer_load_dword v26, v1, s[16:19], s28 offen
-    buffer_load_dword v27, v1, s[16:19], s29 offen
-    buffer_load_ubyte v20, v2, s[20:23], s30 offen
-    buffer_load_ubyte v21, v2, s[20:23], s31 offen
-    buffer_load_ubyte v22, v2, s[20:23], s40 offen
-    buffer_load_ubyte v23, v2, s[20:23], s41 offen
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
 
 .Lnvm_k_next:
     s_add_u32       s36, s36, 512
@@ -1309,14 +1309,14 @@ nvfp4_gate_up_swiglu_f16_m:
     v_mov_b32       v63, 0
 
     ; Prefetch chunk 0: wg0, wg1, wu0, wu1 -> v[24:27]; sg0, sg1, su0, su1 -> v[20:23]
-    buffer_load_dword v24, v1, s[16:19], s36 offen
-    buffer_load_dword v25, v1, s[16:19], s37 offen
-    buffer_load_dword v26, v1, s[24:27], s36 offen
-    buffer_load_dword v27, v1, s[24:27], s37 offen
-    buffer_load_ubyte v20, v2, s[20:23], s38 offen
-    buffer_load_ubyte v21, v2, s[20:23], s39 offen
-    buffer_load_ubyte v22, v2, s[28:31], s38 offen
-    buffer_load_ubyte v23, v2, s[28:31], s39 offen
+    buffer_load_dword v24, v1, s[16:19], s36 offen slc
+    buffer_load_dword v25, v1, s[16:19], s37 offen slc
+    buffer_load_dword v26, v1, s[24:27], s36 offen slc
+    buffer_load_dword v27, v1, s[24:27], s37 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s38 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
+    buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
+    buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
 
     s_mov_b32       s45, 0                  ; grp_idx = 0
     s_setprio       1
@@ -1439,14 +1439,14 @@ nvfp4_gate_up_swiglu_f16_m:
     ; Token 7: overlap ALL 8 next-chunk loads before waiting on x[7]
     s_cmp_eq_u32    s46, 0
     s_cbranch_scc1  .Lnvs_m7_np
-    buffer_load_dword v24, v1, s[16:19], s36 offen
-    buffer_load_dword v25, v1, s[16:19], s37 offen
-    buffer_load_dword v26, v1, s[24:27], s36 offen
-    buffer_load_dword v27, v1, s[24:27], s37 offen
-    buffer_load_ubyte v20, v2, s[20:23], s38 offen
-    buffer_load_ubyte v21, v2, s[20:23], s39 offen
-    buffer_load_ubyte v22, v2, s[28:31], s38 offen
-    buffer_load_ubyte v23, v2, s[28:31], s39 offen
+    buffer_load_dword v24, v1, s[16:19], s36 offen slc
+    buffer_load_dword v25, v1, s[16:19], s37 offen slc
+    buffer_load_dword v26, v1, s[24:27], s36 offen slc
+    buffer_load_dword v27, v1, s[24:27], s37 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s38 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
+    buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
+    buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
     s_waitcnt       vmcnt(8)
     NVFP4M_DOT4_TOK v39, v47, v55, v63, v28, v29, v30, v31
     s_branch        .Lnvs_k_next
@@ -1465,14 +1465,14 @@ nvfp4_gate_up_swiglu_f16_m:
     NVFP4M_DOT4_TOK v32, v40, v48, v56, v24, v25, v26, v27
     s_cmp_eq_u32    s46, 0
     s_cbranch_scc1  .Lnvs_m1_np
-    buffer_load_dword v24, v1, s[16:19], s36 offen
-    buffer_load_dword v25, v1, s[16:19], s37 offen
-    buffer_load_dword v26, v1, s[24:27], s36 offen
-    buffer_load_dword v27, v1, s[24:27], s37 offen
-    buffer_load_ubyte v20, v2, s[20:23], s38 offen
-    buffer_load_ubyte v21, v2, s[20:23], s39 offen
-    buffer_load_ubyte v22, v2, s[28:31], s38 offen
-    buffer_load_ubyte v23, v2, s[28:31], s39 offen
+    buffer_load_dword v24, v1, s[16:19], s36 offen slc
+    buffer_load_dword v25, v1, s[16:19], s37 offen slc
+    buffer_load_dword v26, v1, s[24:27], s36 offen slc
+    buffer_load_dword v27, v1, s[24:27], s37 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s38 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
+    buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
+    buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
     s_waitcnt       vmcnt(8)
     NVFP4M_DOT4_TOK v33, v41, v49, v57, v28, v29, v30, v31
     s_branch        .Lnvs_k_next
@@ -1500,14 +1500,14 @@ nvfp4_gate_up_swiglu_f16_m:
     NVFP4M_DOT4_TOK v35, v43, v51, v59, v24, v25, v26, v27
     s_cmp_eq_u32    s46, 0
     s_cbranch_scc1  .Lnvs_m4_np
-    buffer_load_dword v24, v1, s[16:19], s36 offen
-    buffer_load_dword v25, v1, s[16:19], s37 offen
-    buffer_load_dword v26, v1, s[24:27], s36 offen
-    buffer_load_dword v27, v1, s[24:27], s37 offen
-    buffer_load_ubyte v20, v2, s[20:23], s38 offen
-    buffer_load_ubyte v21, v2, s[20:23], s39 offen
-    buffer_load_ubyte v22, v2, s[28:31], s38 offen
-    buffer_load_ubyte v23, v2, s[28:31], s39 offen
+    buffer_load_dword v24, v1, s[16:19], s36 offen slc
+    buffer_load_dword v25, v1, s[16:19], s37 offen slc
+    buffer_load_dword v26, v1, s[24:27], s36 offen slc
+    buffer_load_dword v27, v1, s[24:27], s37 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s38 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
+    buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
+    buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
     s_waitcnt       vmcnt(8)
     NVFP4M_DOT4_TOK v36, v44, v52, v60, v28, v29, v30, v31
     s_branch        .Lnvs_k_next
@@ -1532,14 +1532,14 @@ nvfp4_gate_up_swiglu_f16_m:
 .Lnvs_pref_after:
     s_cmp_eq_u32    s46, 0
     s_cbranch_scc1  .Lnvs_reduce
-    buffer_load_dword v24, v1, s[16:19], s36 offen
-    buffer_load_dword v25, v1, s[16:19], s37 offen
-    buffer_load_dword v26, v1, s[24:27], s36 offen
-    buffer_load_dword v27, v1, s[24:27], s37 offen
-    buffer_load_ubyte v20, v2, s[20:23], s38 offen
-    buffer_load_ubyte v21, v2, s[20:23], s39 offen
-    buffer_load_ubyte v22, v2, s[28:31], s38 offen
-    buffer_load_ubyte v23, v2, s[28:31], s39 offen
+    buffer_load_dword v24, v1, s[16:19], s36 offen slc
+    buffer_load_dword v25, v1, s[16:19], s37 offen slc
+    buffer_load_dword v26, v1, s[24:27], s36 offen slc
+    buffer_load_dword v27, v1, s[24:27], s37 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s38 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
+    buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
+    buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
 
 .Lnvs_k_next:
     s_add_u32       s43, s43, 512

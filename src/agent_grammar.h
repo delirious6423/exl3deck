@@ -112,7 +112,8 @@ typedef enum {
 typedef enum {
     IK2_TOOL_ENV_PURE_JSON   = 0, /* {"name": "...", "arguments": {...}} */
     IK2_TOOL_ENV_XML_TAG     = 1, /* <tool_call>\n{"name": "...", "arguments": {...}}\n</tool_call> */
-    IK2_TOOL_ENV_MULTI_JSON  = 2  /* {"tool_calls": [{"name": "...", "arguments": {...}}, ...]} */
+    IK2_TOOL_ENV_MULTI_JSON  = 2, /* {"tool_calls": [{"name": "...", "arguments": {...}}, ...]} */
+    IK2_TOOL_ENV_INKLING2    = 3  /* <fn><|content_invoke_tool_json|>{"name":"<fn>","args":{...}}<|end_message|> */
 } ik2_tool_envelope_t;
 
 typedef enum {
@@ -188,10 +189,14 @@ typedef struct {
     uint8_t      ws_run;        /* Consecutive structural whitespace count (capped <= 5) */
     uint8_t      utf8_rem;      /* Expected UTF-8 continuation bytes inside string (0..3) */
     uint8_t      utf8_constraint;/* 0=any cont, 1=0xA0..0xBF, 2=0x80..0x9F, 3=0x90..0xBF, 4=0x80..0x8F */
-    uint8_t      env_phase;     /* 0=prefix, 1=json_body, 2=suffix, 3=done */
+    uint8_t      env_phase;     /* 0=prefix, 1=json_body, 2=suffix, 3=done, 10..14=Inkling-2 native */
     uint8_t      env_pos;       /* Byte offset in envelope prefix/suffix */
     int8_t       sp;            /* Stack pointer: -1 when empty, 0..IK2_GRAMMAR_MAX_DEPTH-1 */
-    uint8_t      _pad[3];
+    uint8_t      end_msg_done;  /* 1 once <|end_message|> closed root JSON/text/tool message */
+    uint8_t      n_calls_done;  /* Count of completed tool calls in turn (0..16) */
+    uint8_t      head_tool_idx; /* Tool index matched by Inkling-2 <fn_name> header (0xFF if unset) */
+    uint8_t      saw_free_text; /* 1 once <|content_text|> opened (prevents infinite text loops) */
+    uint8_t      has_text_byte; /* 1 once >=1 non-empty byte emitted inside <|content_text|> */
     ik2_gframe_t stack[IK2_GRAMMAR_MAX_DEPTH];
 } ik2_grammar_state_t;
 
@@ -201,6 +206,7 @@ typedef struct {
     ik2_tool_choice_t   tool_choice;
     ik2_tool_envelope_t envelope;
     ik2_ws_style_t      ws_style;
+    bool                allow_ink2_end_msg; /* True ONLY when prompt uses IK2_CHAT_FMT_INKLING2 / IK2_TOOL_ENV_INKLING2 */
 
     uint16_t            num_nodes;
     uint16_t            root_node;
@@ -223,7 +229,15 @@ typedef struct {
     uint32_t               shortlist_sz;
     bool                   use_shortlist;
     uint32_t               eff_vocab;
-    uint32_t               eos_col;         /* Column index of tok->eos_id (UINT32_MAX if unmapped) */
+    uint32_t               eos_col;             /* Column index of tok->eos_id (UINT32_MAX if unmapped) */
+    uint32_t               tok_msg_model_id;    /* <|message_model|> token ID (UINT32_MAX if absent) */
+    uint32_t               tok_content_text_id; /* <|content_text|> token ID */
+    uint32_t               tok_end_msg_id;      /* <|end_message|> token ID */
+    uint32_t               tok_invoke_json_id;  /* <|content_invoke_tool_json|> token ID */
+    uint32_t               col_msg_model;       /* Active logit column of <|message_model|> */
+    uint32_t               col_content_text;    /* Active logit column of <|content_text|> */
+    uint32_t               col_end_msg;         /* Active logit column of <|end_message|> */
+    uint32_t               col_invoke_json;     /* Active logit column of <|content_invoke_tool_json|> */
 
     uint32_t               bucket_off[257]; /* 256 first-byte buckets into bucket_cols[] */
     uint32_t              *bucket_cols;     /* [eff_vocab] columns grouped by raw[0] */

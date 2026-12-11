@@ -184,6 +184,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "bf16_gemm_f32_m", 40, 40, 12, 0, &k->k_bf16_gemm_f32_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "bf16_gemm_tiled_m", 64, 48, 12, 8192, &k->k_bf16_gemm_tiled_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "l2clip_kv_append_fp8_m", 32, 32, 15, 0, &k->k_l2clip_kv_append_fp8_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "sconv4_dynamic_kv_fp8_append_m", 48, 48, 16, 0, &k->k_sconv4_dynamic_kv_fp8_append_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "sconv4_static_kv_fp8_append_m", 48, 48, 14, 0, &k->k_sconv4_static_kv_fp8_append_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "spec_conf_gate_cond", 16, 24, 8, 0, &k->k_spec_conf_gate_cond) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_group_route_128_m",  32, 32,  6, 1536, &k->k_moe_group_route_128_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_grouped16_m", 96, 72, 11, 0, &k->k_exl3_trellis_gemm_grouped16_m) != 0) return -1;
 
@@ -246,6 +249,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "attn_res_mix_scores_m",          24, 32, 12,    0, &k->k_attn_res_mix_scores_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "attn_res_mix_apply_m",           32, 32, 12,  256, &k->k_attn_res_mix_apply_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "attn_res_mix_1wg_m",             32, 48, 12, 1024, &k->k_attn_res_mix_1wg_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "attn_res_mix_regcache_m",        64, 48, 12, 3584, &k->k_attn_res_mix_regcache_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "message_gate_r64_1wg_m",         40, 48, 14,  512, &k->k_message_gate_r64_1wg_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q",      40, 64, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_splitk", 40, 72, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_splitk) != 0) return -1;
@@ -275,6 +279,8 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_flash_attn_swa_gqa_rel_3q_prefill.needs_tgid_y     = true;
     k->k_bf16_gemm_tiled_m.needs_tgid_y                     = true;
     k->k_l2clip_kv_append_fp8_m.needs_tgid_y                = true;
+    k->k_sconv4_dynamic_kv_fp8_append_m.needs_tgid_y        = true;
+    k->k_sconv4_static_kv_fp8_append_m.needs_tgid_y         = true;
     k->k_exl3_trellis_gemm_grouped16_m.needs_tgid_y         = true;
     k->k_fp8_to_d2_requant.needs_tgid_y                     = true;
     k->k_exl3_h128_svh_swiglu_suh_m.needs_tgid_y   = true;
@@ -346,6 +352,10 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_moe_group_route_128_m);
     gfx_kernel_free(&k->k_nvfp4_gate_up_swiglu_f16_m);
     gfx_kernel_free(&k->k_block_fp8_qkvg_4desc_4row_m);
+    gfx_kernel_free(&k->k_attn_res_mix_regcache_m);
+    gfx_kernel_free(&k->k_spec_conf_gate_cond);
+    gfx_kernel_free(&k->k_sconv4_static_kv_fp8_append_m);
+    gfx_kernel_free(&k->k_sconv4_dynamic_kv_fp8_append_m);
     gfx_kernel_free(&k->k_l2clip_kv_append_fp8_m);
     gfx_kernel_free(&k->k_flash_attn_swa_gqa_rel_3q_prefill);
     gfx_kernel_free(&k->k_flash_attn_swa_gqa_rel_3q_tree_splitk);
@@ -1140,8 +1150,9 @@ static void init_prefix_cache_binding(ik2_prefix_binding_t *bind,
             fp *= 0x100000001B3ull;
         }
     }
+    uint32_t eff_topk = (turbo_topk >= 1u && turbo_topk < IK2_TOP_K) ? turbo_topk : IK2_TOP_K;
     fp ^= ((uint64_t)(uint32_t)fast_moe_lut << 32) | ((uint64_t)(fast_dense_nvfp4 ? 1u : 0u) << 24) |
-          ((uint64_t)(turbo_topk & 0xFFu) << 16) | ((uint64_t)(rt->expert_top_p_u8 & 0xFFu) << 8) |
+          ((uint64_t)(eff_topk & 0xFFu) << 16) | ((uint64_t)(rt->expert_top_p_u8 & 0xFFu) << 8) |
           (uint64_t)(rt->dflash_kv_is_f16 ? 1u : 0u);
     fp *= 0x100000001B3ull;
     bind->model_fingerprint = fp;
@@ -1175,7 +1186,8 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
         if (ckpt->hybrid_uptr_experts == 0u) {
             size_t n_sub = append_all_hybrid_gtt_bos(ecache, base_resources, n_base_res);
             double ms = 0.0;
-            bool try_retained = (!g_pm4_prof_active && M >= 2u && M <= 64u &&
+            bool use_async_slices = (!g_pm4_prof_active && rt->layers_per_submit > 0u && M >= 8u);
+            bool try_retained = (!g_pm4_prof_active && !use_async_slices && M >= 2u && M <= 64u &&
                                  g_retained_tree_bo[0].cpu_ptr != NULL &&
                                  rt->attn_rel_extra_cpu != NULL &&
                                  kernels->k_l2clip_kv_append_fp8_m.code_bo.bo_handle != NULL);
@@ -1237,6 +1249,77 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                     int r = gfx_submit_and_wait(dev, &g_retained_tree_bo[hit], &g_retained_tree[hit].ib,
                                                 base_resources, n_sub, &ms);
                     if (r != 0) return r;
+                    if (wall_ms_out) *wall_ms_out = wall_ms() - t0;
+                    return 0;
+                }
+            }
+            if (use_async_slices) {
+                /* Wave-5.5: 90Hz Gamescope-sympathetic non-blocking async sub-IB pipelining.
+                 * CPU records slice s+1 while gfx1033 executes slice s; waits ONCE at the end! */
+                uint32_t total_cap_dw = (uint32_t)(ib_bo->size / 4u);
+                uint32_t max_slices = (max_vlayers / rt->layers_per_submit) + 3u;
+                if (max_slices > 16u) max_slices = 16u;
+                if (max_slices < 2u)  max_slices = 2u;
+                uint32_t slice_stride_dw = (total_cap_dw / max_slices) & ~63u;
+                uint32_t slice_usable_dw = (slice_stride_dw > 32u) ? (slice_stride_dw - 32u) : 0u;
+                if (slice_usable_dw >= 4096u) {
+                    uint32_t cur_slice = 0u;
+                    uint64_t last_fence = 0ull;
+                    bool have_fence = false;
+                    uint32_t in_chunk = 0u;
+
+                    pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, slice_usable_dw);
+                    if (ik2_emit_tree_embed_m(&ib, kernels, rt, token_ids, M) != 0) return -ENOSPC;
+                    for (uint32_t vl = 0u; vl < max_vlayers; ++vl) {
+                        if (rt->loop_passes >= 1u && rt->loop_passes < 3u &&
+                            vl >= (6u + 12u * rt->loop_passes) && vl < 42u) continue;
+                        uint64_t sc_va = sconv_save_base_va ? (sconv_save_base_va + (uint64_t)vl * sconv_save_vl_bytes) : 0ull;
+                        if (ik2_emit_tree_pre_moe_m(&ib, kernels, rt, vl, seq_pos, M,
+                                                    tree_mask_va, tree_depth_va, tree_parent_va,
+                                                    tree_depth_cpu, sc_va) != 0 ||
+                            ik2_emit_tree_moe_m(&ib, kernels, rt, vl, M, tree_parent_va, sc_va) != 0) {
+                            if (have_fence) (void)gfx_wait_fence(dev, last_fence, &ms);
+                            return -ENOSPC;
+                        }
+                        in_chunk++;
+                        if (in_chunk >= rt->layers_per_submit && (vl + 1u) < max_vlayers) {
+                            uint32_t off_dw = cur_slice * slice_stride_dw;
+                            int rc = gfx_submit_slice_async(dev, ib_bo, off_dw, (uint32_t)ib.count,
+                                                            false, base_resources, n_sub, &last_fence);
+                            if (rc != 0) {
+                                if (have_fence) (void)gfx_wait_fence(dev, last_fence, &ms);
+                                return rc;
+                            }
+                            have_fence = true;
+                            cur_slice++;
+                            if (cur_slice >= max_slices) {
+                                rc = gfx_wait_fence(dev, last_fence, &ms);
+                                if (rc != 0) return rc;
+                                have_fence = false;
+                                cur_slice = 0u;
+                            }
+                            pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr + (cur_slice * slice_stride_dw), slice_usable_dw);
+                            in_chunk = 0u;
+                        }
+                    }
+                    if (ik2_emit_tree_unembed_m_ex(&ib, kernels, rt, M, use_shortlist, unembed_row) != 0) {
+                        if (have_fence) (void)gfx_wait_fence(dev, last_fence, &ms);
+                        return -ENOSPC;
+                    }
+                    if (ib.count > 0u) {
+                        uint32_t off_dw = cur_slice * slice_stride_dw;
+                        int rc = gfx_submit_slice_async(dev, ib_bo, off_dw, (uint32_t)ib.count,
+                                                        true, base_resources, n_sub, &last_fence);
+                        if (rc != 0) {
+                            if (have_fence) (void)gfx_wait_fence(dev, last_fence, &ms);
+                            return rc;
+                        }
+                        have_fence = true;
+                    }
+                    if (have_fence) {
+                        int rc = gfx_wait_fence(dev, last_fence, &ms);
+                        if (rc != 0) return rc;
+                    }
                     if (wall_ms_out) *wall_ms_out = wall_ms() - t0;
                     return 0;
                 }
@@ -2844,11 +2927,20 @@ static bool live_emit_token_out(const ik2_live_engine_t *eng,
                                 cli_resp_buf_t *rb,
                                 uint32_t tok_id,
                                 bool print_stdout,
+                                bool *in_thinking_io,
                                 bool *stopped_out) {
     if (stopped_out) *stopped_out = false;
     if (eng->has_tok) {
         char piece[256];
         size_t plen = bpe_decode_token(eng->tok, tok_id, piece, sizeof(piece));
+        bool stream_only = false;
+        if (!ik2_agent_filter_framing_piece(piece, plen, &areq->stops, in_thinking_io, &stream_only)) {
+            return false;
+        }
+        if (stream_only) {
+            if (areq->stream_cb) (void)areq->stream_cb(piece, plen, areq->stream_ctx);
+            return false;
+        }
         if (areq->stops.count > 0u) {
             char emit[512];
             size_t elen = 0u;
@@ -2926,11 +3018,14 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             ik2_grammar_free(&gram);
             return -EINVAL;
         }
+        if (!gram.is_tool_grammar && areq->chat_fmt == IK2_CHAT_FMT_INKLING2) {
+            gram.allow_ink2_end_msg = true;
+        }
         if (ik2_grammar_bind_vocab(&gram, eng->tok,
                                    eng->ckpt->shortlist_ids_cpu, eng->ckpt->shortlist_size,
                                    eng->use_shortlist) != 0) {
             ik2_grammar_free(&gram);
-            return -ENOMEM;
+            return -EINVAL;
         }
     }
 
@@ -2977,12 +3072,14 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
         init_prefix_cache_binding(&mbind, eng->rt, eng->kv_bo, eng->scratch_bo, eng->cfg->model_dir,
                                   eng->prefill_passes, eng->fast_moe_lut, eng->fast_dense_nvfp4,
                                   eng->turbo_topk, (uint32_t)n_prompt);
-        uint32_t exit_eps_bits = 0u;
+        uint32_t exit_eps_bits = 0u, spec_eps_bits = 0u;
         memcpy(&exit_eps_bits, &g_loop_exit_eps, sizeof(exit_eps_bits));
+        memcpy(&spec_eps_bits, &eng->spec_eps, sizeof(spec_eps_bits));
         active_memo_fp = ik2_prefix_memo_fingerprint(mbind.model_fingerprint,
                                                      eng->prefill_passes, eng->loop_passes, eng->use_shortlist);
         active_memo_fp ^= gram_fp ^ (stop_fp * 0x9E3779B97F4A7C15ULL) ^ (pen_fp * 0xBF58476D1CE4E5B9ULL) ^
-                          (((uint64_t)eng->max_layers << 32) | (uint64_t)exit_eps_bits);
+                          (((uint64_t)eng->max_layers << 32) | (uint64_t)exit_eps_bits) ^
+                          ((uint64_t)spec_eps_bits * 0x94D049BB133111EBULL);
         memo_gen_buf = (uint32_t *)malloc((size_t)req_max_tokens * sizeof(uint32_t));
         if (memo_gen_buf) {
             uint32_t memo_got = 0u;
@@ -2996,12 +3093,13 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                     else                                                   printf("[inkling2] Output: %s", req_prompt);
                 }
                 bool stopped = false;
+                bool memo_thinking = false;
                 uint32_t replayed = 0u;
                 for (uint32_t mi = 0u; mi < memo_got; ++mi) {
                     uint32_t mtok = memo_gen_buf[mi];
                     if (eng->has_tok && mtok == eng->tok->eos_id) { aresp->hit_eos = true; break; }
                     replayed++;
-                    if (live_emit_token_out(eng, areq, &sstream, &rb, mtok, print_tokens, &stopped)) {
+                    if (live_emit_token_out(eng, areq, &sstream, &rb, mtok, print_tokens, &memo_thinking, &stopped)) {
                         aresp->stopped_by_seq = true;
                         break;
                     }
@@ -3033,6 +3131,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                 aresp->logits_sane      = true;
                 aresp->num_tool_calls   = ik2_agent_extract_tool_calls(
                     aresp->text, aresp->text_len, gram.num_tools, aresp->tool_calls);
+                ik2_agent_clean_response_text(aresp);
                 free(memo_gen_buf);
                 free(prompt_ids);
                 ik2_grammar_free(&gram);
@@ -3279,6 +3378,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     bool logits_sane = true;
     bool ended_by_eos = false;
     bool stopped_by_seq = false;
+    bool live_thinking = false;
 
     ik2_grammar_state_t gst;
     ik2_grammar_reset_state(&gram, &gst);
@@ -3371,7 +3471,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             if (pcol < eng->eff_vocab) ik2_penalty_record_col(&pen, pcol);
         }
 
-        if (live_emit_token_out(eng, areq, &sstream, &rb, cur_tok, print_tokens, &stopped_by_seq)) {
+        if (live_emit_token_out(eng, areq, &sstream, &rb, cur_tok, print_tokens, &live_thinking, &stopped_by_seq)) {
             if (memo_gen_buf && gen_count < req_max_tokens) memo_gen_buf[gen_count] = cur_tok;
             gen_count++;
             break;
@@ -4371,7 +4471,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             uint32_t pcol = live_tok_to_col(eng, next_tok);
                             if (pcol < eng->eff_vocab) ik2_penalty_record_col(&pen, pcol);
                         }
-                        if (live_emit_token_out(eng, areq, &sstream, &rb, next_tok, print_tokens, &stopped_by_seq)) {
+                        if (live_emit_token_out(eng, areq, &sstream, &rb, next_tok, print_tokens, &live_thinking, &stopped_by_seq)) {
                             if (memo_gen_buf && gen_count < req_max_tokens) memo_gen_buf[gen_count] = next_tok;
                             gen_count++;
                             cur_tok = next_tok;
@@ -4508,9 +4608,14 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                 }
                 seq_pos += n_acc;
                 if (eng->turn_ring && eng->turn_ring->initialized && n_acc > 0u) {
-                    uint32_t df_len = (eng->rt->dflash_kv_cap > 0u)
-                                          ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
-                    ik2_turn_ring_record_live_append(eng->turn_ring, committed_ids, n_acc, df_len);
+                    if (eng->loop_passes == eng->prefill_passes) {
+                        uint32_t df_len = (eng->rt->dflash_kv_cap > 0u)
+                                              ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
+                        ik2_turn_ring_record_live_append(eng->turn_ring, committed_ids, n_acc, df_len);
+                    } else {
+                        ik2_turn_ring_note_touch(eng->turn_ring, seq_pos);
+                        ik2_turn_ring_mark_live_dirty(eng->turn_ring);
+                    }
                 }
                 if (hit_eos) break;
             } else {
@@ -4581,9 +4686,14 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                     }
                     seq_pos++;
                     if (eng->turn_ring && eng->turn_ring->initialized) {
-                        uint32_t df_len = (eng->rt->dflash_kv_cap > 0u)
-                                              ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
-                        ik2_turn_ring_record_live_append(eng->turn_ring, &tok_in, 1u, df_len);
+                        if (eng->loop_passes == eng->prefill_passes) {
+                            uint32_t df_len = (eng->rt->dflash_kv_cap > 0u)
+                                                  ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
+                            ik2_turn_ring_record_live_append(eng->turn_ring, &tok_in, 1u, df_len);
+                        } else {
+                            ik2_turn_ring_note_touch(eng->turn_ring, seq_pos);
+                            ik2_turn_ring_mark_live_dirty(eng->turn_ring);
+                        }
                     }
                     const ik2_logits_stats_t *m1_st = has_gpu_target_stats ? &eng->logits_stats_cpu[0] : NULL;
                     if (m1_st) last_target_p1 = m1_st->p1;
@@ -4619,7 +4729,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             uint32_t pcol = live_tok_to_col(eng, next_tok);
                             if (pcol < eng->eff_vocab) ik2_penalty_record_col(&pen, pcol);
                         }
-                        if (live_emit_token_out(eng, areq, &sstream, &rb, next_tok, print_tokens, &stopped_by_seq)) {
+                        if (live_emit_token_out(eng, areq, &sstream, &rb, next_tok, print_tokens, &live_thinking, &stopped_by_seq)) {
                             if (memo_gen_buf && gen_count < req_max_tokens) memo_gen_buf[gen_count] = next_tok;
                             gen_count++;
                             cur_tok = next_tok;
@@ -4661,9 +4771,14 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             decode_ms += step_ms;
             seq_pos++;
             if (eng->turn_ring && eng->turn_ring->initialized) {
-                uint32_t df_len = (eng->rt->dflash_kv_cap > 0u)
-                                      ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
-                ik2_turn_ring_record_live_append(eng->turn_ring, &cur_tok, 1u, df_len);
+                if (eng->loop_passes == eng->prefill_passes) {
+                    uint32_t df_len = (eng->rt->dflash_kv_cap > 0u)
+                                          ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
+                    ik2_turn_ring_record_live_append(eng->turn_ring, &cur_tok, 1u, df_len);
+                } else {
+                    ik2_turn_ring_note_touch(eng->turn_ring, seq_pos);
+                    ik2_turn_ring_mark_live_dirty(eng->turn_ring);
+                }
             }
             const ik2_logits_stats_t *st = has_gpu_target_stats ? &eng->logits_stats_cpu[0] : NULL;
             sampled = sample_token_agent_fast(eng->logits_cpu, eng->work_logits,
@@ -4724,8 +4839,9 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     }
     if (print_tokens) printf("\n");
 
-    /* Snapshot turn-end GPU state into 8-Slot In-VRAM Multi-Turn LCP Ring */
-    if (r == 0 && logits_sane && eng->turn_ring && eng->turn_ring->initialized && seq_pos > 0u) {
+    /* Snapshot turn-end GPU state into 8-Slot In-VRAM Multi-Turn LCP Ring ONLY when decode ran full prefill_passes */
+    if (r == 0 && logits_sane && eng->turn_ring && eng->turn_ring->initialized && seq_pos > 0u &&
+        eng->loop_passes == eng->prefill_passes) {
         live_bind.dflash_ctx_len = (eng->rt->dflash_kv_cap > 0u)
                                        ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
         (void)ik2_turn_ring_save_checkpoint(eng->turn_ring, &live_bind);
@@ -4780,6 +4896,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     aresp->logits_sane           = logits_sane;
     aresp->num_tool_calls        = ik2_agent_extract_tool_calls(
         aresp->text, aresp->text_len, gram.num_tools, aresp->tool_calls);
+    ik2_agent_clean_response_text(aresp);
 
 req_cleanup:
     if (r != 0 || !logits_sane) {
@@ -4856,14 +4973,18 @@ static void print_usage(const char *prog) {
     printf("  --json-schema <json|@file> Constrain & co-draft output to JSON Schema\n");
     printf("  --tools <json|@file>       OpenAI tools JSON array (enables tool-call schema & co-drafter)\n");
     printf("  --tool-choice <mode>       auto | required | none | <function_name> (default: auto)\n");
-    printf("  --tool-envelope <fmt>      xml (<tool_call>) | json | multi (default: auto)\n");
+    printf("  --tool-envelope <fmt>      auto | inkling2 | xml | json | multi | multi_json (default: auto)\n");
+    printf("  --chat-format <fmt>        auto | inkling2 | chatml | llama3 | role_tags | raw_qa (default: auto)\n");
+    printf("  --reasoning-effort <lvl>   none | minimal | low | medium | high | xhigh | max | 0..0.99 (default: none)\n");
     printf("  --serve <[host:]port>      Run persistent OpenAI-compatible HTTP/SSE agent daemon\n");
     printf("  --serve-max-requests <N>   Exit HTTP daemon cleanly after N requests (0 = unlimited)\n");
     printf("  --agent-jsonl              Run persistent stdin/stdout JSONL agent pipe daemon\n");
     printf("  --serve-mock               Run CPU deterministic mock backend (for CI/eval without GPU)\n");
     printf("  --dflash2 <0|1>            Load DFlash2 r4 speculative drafter (default: 0)\n");
     printf("  --vision <0|1>             Include vision tower in --dry-run memory plan (default: 0)\n");
-    printf("  --dry-run                  Print 12 GiB unified memory plan and exit\n\n");
+    printf("  --dry-run                  Print 12 GiB unified memory plan and exit\n");
+    printf("  --gpu-priority <p>         AMDGPU ctx priority: very_low|low|normal|high (default: low)\n");
+    printf("  --layers-per-submit <N>    Async prefill sub-IB pacing (M>=8), 0=single-IB (default: 0)\n\n");
     printf("Speculative Decoding:\n");
     printf("  --spec-decode <0|1>        Enable DFlash2 speculative decoding (default: 0)\n");
     printf("  --spec-m <N>               Draft verify batch size M (default: 8)\n");
@@ -4878,8 +4999,9 @@ static void print_usage(const char *prog) {
     printf("  --draft-shortlist <0|1>    Use 32K shortlist in drafter head (default: 1)\n");
     printf("  --spec-eps <float>         Relaxed acceptance threshold, 0.0 = exact (default: 0.0)\n\n");
     printf("Opt-In Speed Presets & Tuning (all default OFF):\n");
-    printf("  --fast                     High-quality fast preset (LUT3 MoE + NVFP4 dense + 2-pass prefill + adaptive spec)\n");
-    printf("  --turbo                    Max-speed preset (LUT2/3 MoE + NVFP4 dense + 2-pass loop + top-p 0.85 + spec-eps 0.25)\n");
+    printf("  --fast-agent               Agent Q-Delta safe preset (3-pass + FP8 dense + exact MCG + tree spec + spec-eps 0.08)\n");
+    printf("  --fast                     Quality-safe fast preset (LUT3 MoE + FP8 dense + 3-pass loop + adaptive spec + spec-eps 0.05)\n");
+    printf("  --turbo                    Max-speed prose preset (LUT2/3 MoE + NVFP4 dense + 2-pass loop + top-p 0.85 + spec-eps 0.25)\n");
     printf("  --fast-moe-lut <0|1|2>     In-place MoE LUT repacking (+0 B RAM, default: 0)\n");
     printf("  --fast-dense-nvfp4 <0|1>   In-place FP8->NVFP4 dense QKVG+O (+0 B RAM, default: 0)\n");
     printf("  --prefill-passes <1..3>    Looped core passes during prefill (default: 3)\n");
@@ -4962,6 +5084,8 @@ int main(int argc, char **argv) {
     const char *tools_arg = NULL;
     const char *tool_choice_arg = "auto";
     const char *tool_env_arg = "auto";
+    ik2_chat_format_t chat_fmt_override = IK2_CHAT_FMT_AUTO;
+    float cli_reasoning_effort = 0.0f;
     char *json_schema_owned = NULL;
     char *tools_owned = NULL;
     ik2_stop_set_t cli_stops;
@@ -4971,6 +5095,8 @@ int main(int argc, char **argv) {
     bool agent_jsonl_mode = false;
     bool serve_mock_mode = false;
     int  preset_banner = 0;
+    int  gpu_priority = gfx_parse_priority(getenv("IK2_GPU_PRIORITY"));
+    uint32_t layers_per_submit = 0u;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -4978,6 +5104,8 @@ int main(int argc, char **argv) {
             return 0;
         }
         else if (strcmp(argv[i], "--dry-run") == 0) cfg.dry_run = true;
+        else if (strcmp(argv[i], "--gpu-priority") == 0 && i + 1 < argc) gpu_priority = gfx_parse_priority(argv[++i]);
+        else if (strcmp(argv[i], "--layers-per-submit") == 0 && i + 1 < argc) { int lps = atoi(argv[++i]); layers_per_submit = (lps > 0) ? (uint32_t)lps : 0u; }
         else if (strcmp(argv[i], "--bench-32k") == 0) { bench_32k = true; cfg.max_ctx = 32768u; }
         else if (strcmp(argv[i], "--bench-2k") == 0) { bench_32k = true; bench_2k = true; cfg.max_ctx = 2048u; }
         else if (strcmp(argv[i], "--bench-spec-32k") == 0) { bench_spec_32k = true; cfg.max_ctx = 32768u; cfg.use_dflash2 = true; }
@@ -4988,7 +5116,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--spec-chain") == 0 && i + 1 < argc) { spec_chain = atoi(argv[++i]) != 0; spec_chain_explicit = true; if (spec_chain) { spec_decode = true; spec_tree = true; cfg.use_dflash2 = true; if (spec_m < 24u) spec_m = 24u; } }
         else if (strcmp(argv[i], "--ngram-m") == 0 && i + 1 < argc) { ngram_m = (uint32_t)strtoul(argv[++i], NULL, 10); if (ngram_m < 2u) ngram_m = 2u; if (ngram_m > 64u) ngram_m = 64u; }
         else if (strcmp(argv[i], "--ngram-seed") == 0 && i + 1 < argc) { ngram_seed_file = argv[++i]; }
-        else if (strcmp(argv[i], "--prefix-cache") == 0 && i + 1 < argc) { prefix_cache_dir = argv[++i]; }
+        else if ((strcmp(argv[i], "--prefix-cache") == 0 || strcmp(argv[i], "--prefix-cache-dir") == 0) && i + 1 < argc) { prefix_cache_dir = argv[++i]; }
         else if (strcmp(argv[i], "--memo-cache") == 0 && i + 1 < argc) { memo_cache_opt = atoi(argv[++i]) ? 1 : 0; }
         else if (strcmp(argv[i], "--debug-df2") == 0) debug_df2 = true;
         else if (strcmp(argv[i], "--ctx-len") == 0 && i + 1 < argc) ctx_len_override = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -5023,6 +5151,22 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--tools") == 0 && i + 1 < argc) tools_arg = argv[++i];
         else if (strcmp(argv[i], "--tool-choice") == 0 && i + 1 < argc) tool_choice_arg = argv[++i];
         else if (strcmp(argv[i], "--tool-envelope") == 0 && i + 1 < argc) tool_env_arg = argv[++i];
+        else if (strcmp(argv[i], "--chat-format") == 0 && i + 1 < argc) {
+            const char *cf = argv[++i];
+            if (strcmp(cf, "inkling2") == 0)       chat_fmt_override = IK2_CHAT_FMT_INKLING2;
+            else if (strcmp(cf, "chatml") == 0)    chat_fmt_override = IK2_CHAT_FMT_CHATML;
+            else if (strcmp(cf, "llama3") == 0)    chat_fmt_override = IK2_CHAT_FMT_LLAMA3;
+            else if (strcmp(cf, "role_tags") == 0) chat_fmt_override = IK2_CHAT_FMT_ROLE_TAGS;
+            else if (strcmp(cf, "raw_qa") == 0)    chat_fmt_override = IK2_CHAT_FMT_RAW_QA;
+            else                                   chat_fmt_override = IK2_CHAT_FMT_AUTO;
+        }
+        else if (strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) {
+            const char *re_arg = argv[++i];
+            if (ik2_agent_parse_reasoning_effort(re_arg, &cli_reasoning_effort) != 0) {
+                fprintf(stderr, "[inkling2] Invalid --reasoning-effort '%s' (expected none|minimal|low|medium|high|xhigh|max or 0..0.99)\n", re_arg);
+                return 1;
+            }
+        }
         else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) serve_spec = argv[++i];
         else if (strcmp(argv[i], "--serve-max-requests") == 0 && i + 1 < argc) serve_max_requests = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--agent-jsonl") == 0) agent_jsonl_mode = true;
@@ -5066,14 +5210,36 @@ int main(int argc, char **argv) {
             fast_moe_lut = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--fast-dense-nvfp4") == 0 && i + 1 < argc) {
             fast_dense_nvfp4 = (atoi(argv[++i]) != 0);
-        } else if (strcmp(argv[i], "--fast") == 0) {
-            /* Opt-in high-quality fast preset (2K NIAH 724384 exact verified; overridable by later flags!) */
-            fast_moe_lut = 1;
-            fast_dense_nvfp4 = true;
-            prefill_passes = 2u;
+        } else if (strcmp(argv[i], "--fast-agent") == 0) {
+            /* Wave-4.1 Q-Delta safe agent preset: keeps all 3 core passes + exact FP8 dense QKVG+O + exact EXL3 MCG! */
+            fast_moe_lut = 0;
+            fast_dense_nvfp4 = false;
+            prefill_passes = 3u;
+            loop_passes = 3u;
+            loop_passes_explicit = true;
+            expert_top_p = 1.0f;
+            turbo_topk = IK2_TOP_K;
             spec_decode = true;
             spec_adaptive = true;
+            spec_tree = true;
+            if (spec_m < 16u) spec_m = 16u;
             cfg.use_dflash2 = true;
+            spec_eps = 0.08f;
+            preset_banner = 3;
+        } else if (strcmp(argv[i], "--fast") == 0) {
+            /* Wave-4.1 quality-safe fast preset: LUT3 K=3 MoE + exact FP8 dense QKVG+O + 3-pass looped core (overridable!) */
+            fast_moe_lut = 1;
+            fast_dense_nvfp4 = false;
+            prefill_passes = 3u;
+            loop_passes = 3u;
+            loop_passes_explicit = true;
+            expert_top_p = 1.0f;
+            turbo_topk = IK2_TOP_K;
+            spec_decode = true;
+            spec_adaptive = true;
+            spec_tree = false;
+            cfg.use_dflash2 = true;
+            spec_eps = 0.05f;
             preset_banner = 1;
         } else if (strcmp(argv[i], "--turbo") == 0) {
             /* Opt-in max-speed preset (2K NIAH 724384 exact verified; keeps full 201K vocab; overridable by later flags!) */
@@ -5083,8 +5249,10 @@ int main(int argc, char **argv) {
             loop_passes = 2u;
             loop_passes_explicit = true;
             expert_top_p = 0.85f;
+            turbo_topk = IK2_TOP_K;
             spec_decode = true;
             spec_adaptive = true;
+            spec_tree = false;
             cfg.use_dflash2 = true;
             spec_eps = 0.25f;
             preset_banner = 2;
@@ -5094,8 +5262,10 @@ int main(int argc, char **argv) {
         }
     }
     FILE *log_fp = (agent_jsonl_mode || raw_output) ? stderr : stdout;
-    if (preset_banner == 1) {
-        fprintf(log_fp, "[inkling2] Preset --fast: --fast-moe-lut 1 --fast-dense-nvfp4 1 --prefill-passes 2 --spec-decode 1 --spec-adaptive 1\n");
+    if (preset_banner == 3) {
+        fprintf(log_fp, "[inkling2] Preset --fast-agent: --prefill-passes 3 --loop-passes 3 --fast-moe-lut 0 --fast-dense-nvfp4 0 --spec-decode 1 --spec-adaptive 1 --spec-tree 1 --spec-eps 0.08\n");
+    } else if (preset_banner == 1) {
+        fprintf(log_fp, "[inkling2] Preset --fast: --fast-moe-lut 1 --fast-dense-nvfp4 0 --prefill-passes 3 --loop-passes 3 --spec-decode 1 --spec-adaptive 1 --spec-eps 0.05\n");
     } else if (preset_banner == 2) {
         fprintf(log_fp, "[inkling2] Preset --turbo: --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 2 --loop-passes 2 --expert-top-p 0.85 --spec-decode 1 --spec-adaptive 1 --spec-eps 0.25\n");
     }
@@ -5211,7 +5381,8 @@ int main(int argc, char **argv) {
         ik2_turn_ring_t mring;
         (void)ik2_turn_ring_init(&mring, cfg.max_ctx, &mbind, false);
         ik2_mock_engine_t meng = { .tok = &mtok, .turn_ring = &mring, .dummy_bind = &mbind };
-        ik2_chat_format_t cfmt = ik2_agent_detect_chat_format(&mtok);
+        ik2_chat_format_t cfmt = (chat_fmt_override != IK2_CHAT_FMT_AUTO)
+                                     ? chat_fmt_override : ik2_agent_detect_chat_format(&mtok);
         int mrc = 0;
         if (serve_spec) {
             char bhost[128];
@@ -5221,21 +5392,23 @@ int main(int argc, char **argv) {
                 mrc = 1;
             } else {
                 ik2_http_server_cfg_t scfg = {
-                    .bind_host      = bhost,
-                    .port           = bport,
-                    .model_name     = "grant-ai/Inkling-2-Mini-EXL3",
-                    .chat_fmt       = cfmt,
-                    .turn_ring      = &mring,
-                    .max_requests   = serve_max_requests,
-                    .bound_port_out = NULL
+                    .bind_host                = bhost,
+                    .port                     = bport,
+                    .model_name               = "grant-ai/Inkling-2-Mini-EXL3",
+                    .chat_fmt                 = cfmt,
+                    .default_reasoning_effort = cli_reasoning_effort,
+                    .turn_ring                = &mring,
+                    .max_requests             = serve_max_requests,
+                    .bound_port_out           = NULL
                 };
                 mrc = ik2_agent_http_serve(&scfg, ik2_agent_mock_infer, &meng);
             }
         } else if (agent_jsonl_mode) {
-            mrc = ik2_agent_jsonl_serve(cfmt, "grant-ai/Inkling-2-Mini-EXL3", ik2_agent_mock_infer, &meng);
+            mrc = ik2_agent_jsonl_serve(cfmt, cli_reasoning_effort, "grant-ai/Inkling-2-Mini-EXL3", ik2_agent_mock_infer, &meng);
         } else {
             ik2_agent_request_t oreq;
             memset(&oreq, 0, sizeof(oreq));
+            oreq.chat_fmt        = (chat_fmt_override != IK2_CHAT_FMT_AUTO) ? chat_fmt_override : IK2_CHAT_FMT_AUTO;
             oreq.prompt          = prompt;
             oreq.prompt_len      = strlen(prompt);
             oreq.max_tokens      = max_tokens;
@@ -5243,9 +5416,10 @@ int main(int argc, char **argv) {
             oreq.top_p           = cfg.top_p;
             oreq.rep_penalty     = rep_penalty;
             oreq.freq_penalty    = freq_penalty;
-            oreq.pres_penalty    = pres_penalty;
-            oreq.seed            = cfg.seed;
-            oreq.stops           = cli_stops;
+            oreq.pres_penalty     = pres_penalty;
+            oreq.reasoning_effort = cli_reasoning_effort;
+            oreq.seed             = cfg.seed;
+            oreq.stops            = cli_stops;
             if (json_schema_owned) {
                 oreq.grammar_mode    = IK2_GRAMMAR_SCHEMA;
                 oreq.json_schema_str = json_schema_owned;
@@ -5261,11 +5435,18 @@ int main(int argc, char **argv) {
                     oreq.tool_choice = IK2_TOOL_CHOICE_SPECIFIC;
                     snprintf(oreq.specific_tool, sizeof(oreq.specific_tool), "%s", tool_choice_arg);
                 }
-                if (strcmp(tool_env_arg, "json") == 0) oreq.tool_envelope = IK2_TOOL_ENV_PURE_JSON;
-                else if (strcmp(tool_env_arg, "multi") == 0) oreq.tool_envelope = IK2_TOOL_ENV_MULTI_JSON;
+                if (strcmp(tool_env_arg, "inkling2") == 0 || strcmp(tool_env_arg, "native") == 0)
+                    oreq.tool_envelope = IK2_TOOL_ENV_INKLING2;
+                else if (strcmp(tool_env_arg, "json") == 0) oreq.tool_envelope = IK2_TOOL_ENV_PURE_JSON;
+                else if (strcmp(tool_env_arg, "multi_json") == 0) oreq.tool_envelope = IK2_TOOL_ENV_MULTI_JSON;
+                else if (strcmp(tool_env_arg, "multi") == 0)
+                    oreq.tool_envelope = (cfmt == IK2_CHAT_FMT_INKLING2)
+                                             ? IK2_TOOL_ENV_INKLING2 : IK2_TOOL_ENV_MULTI_JSON;
                 else if (strcmp(tool_env_arg, "xml") == 0) oreq.tool_envelope = IK2_TOOL_ENV_XML_TAG;
-                else oreq.tool_envelope = (oreq.tool_choice == IK2_TOOL_CHOICE_AUTO)
-                                              ? IK2_TOOL_ENV_XML_TAG : IK2_TOOL_ENV_PURE_JSON;
+                else oreq.tool_envelope = (cfmt == IK2_CHAT_FMT_INKLING2)
+                                              ? IK2_TOOL_ENV_INKLING2
+                                              : ((oreq.tool_choice == IK2_TOOL_CHOICE_AUTO)
+                                                     ? IK2_TOOL_ENV_XML_TAG : IK2_TOOL_ENV_PURE_JSON);
             } else if (json_object_mode) {
                 oreq.grammar_mode = IK2_GRAMMAR_JSON_OBJECT;
             }
@@ -5290,7 +5471,7 @@ int main(int argc, char **argv) {
 
     /* Live Steam Deck OLED (gfx1033) initialization */
     gfx_device_t dev;
-    if (gfx_device_open(&dev, NULL) != 0) {
+    if (gfx_device_open_ex(&dev, NULL, gpu_priority) != 0) {
         fprintf(stderr, "[inkling2] Failed to open /dev/dri/renderD128\n");
         free(tools_owned);
         free(json_schema_owned);
@@ -5308,7 +5489,7 @@ int main(int argc, char **argv) {
         gfx_device_close(&dev);
         return 1;
     }
-    fprintf(log_fp, "[inkling2] Loaded all 132 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
+    fprintf(log_fp, "[inkling2] Loaded all 136 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
 
     if (test_spec_kernels) {
         int trc = run_test_spec_kernels(&dev, &kernels);
@@ -5348,6 +5529,10 @@ int main(int argc, char **argv) {
 
     /* Exact 5:1 SWA (1024 + exact chunk/spec headroom) / Full (max_ctx) KV cache sizing */
     const bool has_grammar_cli = (json_object_mode || json_schema_owned != NULL || tools_owned != NULL);
+    if (use_shortlist && (is_daemon_mode || has_grammar_cli)) {
+        fprintf(log_fp, "[inkling2] Note: disabling target --shortlist 1 for agent/schema mode so full 200K BPE + control tokens remain reachable (DFlash2 32K draft shortlist stays enabled).\n");
+        use_shortlist = false;
+    }
     bool want_batched_prefill = (hybrid_resident && (n_prompt > 1 || is_daemon_mode) && !bench_32k && !bench_spec_32k);
     uint32_t prefill_chunk_target = 1u;
     if (is_daemon_mode && want_batched_prefill) {
@@ -5370,8 +5555,10 @@ int main(int argc, char **argv) {
     size_t kv_total_bytes = 40u * kv_swa_layer + 8u * kv_full_layer;
     uint32_t est_m = (bench_spec_32k || spec_decode || spec_adaptive)
                          ? ((spec_m >= 1u && spec_m <= IK2_SPEC_MAX_M) ? spec_m : 8u) : 1u;
-    size_t est_df_bytes = (bench_spec_32k || cfg.use_dflash2) ? (240ull * 1024ull * 1024ull) : 0ull;
-    size_t est_scratch = (size_t)est_m * (use_shortlist ? (1024ull * 1024ull) : (1600ull * 1024ull)) + (64ull * 1024ull * 1024ull);
+    size_t est_df_bytes = (bench_spec_32k || cfg.use_dflash2) ? (256ull * 1024ull * 1024ull) : 0ull;
+    size_t est_scratch = (want_batched_prefill && prefill_chunk_target >= 256u)
+                             ? (448ull * 1024ull * 1024ull)
+                             : ((size_t)est_m * (use_shortlist ? (1024ull * 1024ull) : (1600ull * 1024ull)) + (96ull * 1024ull * 1024ull));
     size_t non_weight_bytes = kv_total_bytes + est_df_bytes + est_scratch;
 
     /* Dynamic GTT sizing from /sys/class/drm/card0/device/mem_info_gtt_total (reserve 0.80 GiB for desktop) */
@@ -5643,40 +5830,68 @@ int main(int argc, char **argv) {
     ik2_expert_cache_t ecache;
     memset(&ecache, 0, sizeof(ecache));
     double t_hyb_ms = 0.0;
+    size_t total_moe_bytes = 0u;
+    for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+        for (uint32_t e = 0; e < IK2_NUM_EXPERTS; ++e) {
+            const ik2_expert_src_t *es = &ckpt.expert_src[pl][e];
+            if (!es->gate_trellis) continue;
+            if (es->gate_trellis) total_moe_bytes += align256(st_tensor_nbytes(es->gate_trellis) + 8u);
+            if (es->gate_suh)     total_moe_bytes += align256(st_tensor_nbytes(es->gate_suh));
+            if (es->gate_svh)     total_moe_bytes += align256(st_tensor_nbytes(es->gate_svh));
+            if (es->up_trellis)   total_moe_bytes += align256(st_tensor_nbytes(es->up_trellis)   + 8u);
+            if (es->up_suh)       total_moe_bytes += align256(st_tensor_nbytes(es->up_suh));
+            if (es->up_svh)       total_moe_bytes += align256(st_tensor_nbytes(es->up_svh));
+            if (es->down_trellis) total_moe_bytes += align256(st_tensor_nbytes(es->down_trellis) + 8u);
+            if (es->down_suh)     total_moe_bytes += align256(st_tensor_nbytes(es->down_suh));
+            if (es->down_svh)     total_moe_bytes += align256(st_tensor_nbytes(es->down_svh));
+        }
+    }
+    total_moe_bytes += 12288u; /* 3 phase BO 4K page alignments */
+    (void)high_gtt_mode;
+
+    size_t hyb_max_bytes = 0u;
     if (hybrid_resident) {
         size_t used_gtt = ckpt.allocated_bytes + df_ckpt.bo.size + kv_total_bytes + scratch_off +
                           ib_bo.size + lut_bo.size + ckpt.expert_ptrs_bo.size + ckpt.shortlist_bo.size +
-                          (32ull * 1024ull * 1024ull);
+                          (96ull * 1024ull * 1024ull);
         size_t gtt_rem = (gtt_safe_total > used_gtt) ? (gtt_safe_total - used_gtt) : 0u;
-        size_t max_bytes = gtt_rem;
+        hyb_max_bytes = gtt_rem;
         if (ecache_mb > 0u) {
             size_t req_bytes = (size_t)ecache_mb * 1024ull * 1024ull;
-            if (req_bytes < max_bytes) max_bytes = req_bytes;
+            if (req_bytes < hyb_max_bytes) hyb_max_bytes = req_bytes;
         } else {
             size_t cur_avail = read_mem_available_bytes();
             size_t swap_free = read_swap_free_bytes();
-            const size_t hyb_os_margin = 512ull * 1024ull * 1024ull;
-            const size_t min_total_floor = 1536ull * 1024ull * 1024ull; /* >= 1.5 GiB MemAvailable+SwapFree floor */
+            /* Reserve >= 1.25 GiB unpinned physical RAM (ram_checkpoint is separately gated on >= 3.25 GiB post-load;
+             * never count SteamOS in-RAM zram SwapFree unless --allow-swap 1 is explicitly requested!) */
+            const size_t hyb_os_margin = 1280ull * 1024ull * 1024ull;
             if (cur_avail > 0) {
                 size_t swap_contrib = 0;
-                if (allow_swap || high_gtt_mode) {
+                if (allow_swap) {
                     swap_contrib = swap_free / 2u;
                     if (swap_contrib > (3072ull * 1024ull * 1024ull)) {
                         swap_contrib = 3072ull * 1024ull * 1024ull;
                     }
                 }
                 size_t eff_avail = cur_avail + swap_contrib;
-                size_t os_rem = (eff_avail > hyb_os_margin + kv_total_bytes + scratch_off)
-                                    ? (eff_avail - hyb_os_margin - kv_total_bytes - scratch_off)
-                                    : 0u;
-                size_t total_pool = cur_avail + swap_free;
-                size_t floor_rem = (total_pool > min_total_floor + kv_total_bytes + scratch_off)
-                                       ? (total_pool - min_total_floor - kv_total_bytes - scratch_off)
-                                       : 0u;
-                if (floor_rem < os_rem) os_rem = floor_rem;
-                if (os_rem < max_bytes) max_bytes = os_rem;
+                size_t post_alloc_need = hyb_os_margin + kv_total_bytes + scratch_off + (64ull * 1024ull * 1024ull);
+                size_t os_rem = (eff_avail > post_alloc_need) ? (eff_avail - post_alloc_need) : 0u;
+                if (os_rem < hyb_max_bytes) hyb_max_bytes = os_rem;
+            }
+            /* C2 OOM Guard: if 100%-GTT MoE doesn't fit in physical MemAvailable (e.g. Desktop + Coding Agent
+             * using 3.5+ GiB), auto-switch to bounded GTT LRU ecache (0 B USERPTR shard pinning)! */
+            if (!hybrid_resident_explicit && total_moe_bytes > 0u && hyb_max_bytes < total_moe_bytes) {
+                fprintf(log_fp,
+                        "[inkling2] Note: safe MoE budget %.2f GiB < full MoE %.2f GiB (Desktop/Agent resident); "
+                        "auto-switching to bounded GTT LRU ecache (0 B USERPTR pinning) to prevent OOM.\n",
+                        (double)hyb_max_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double)total_moe_bytes / (1024.0 * 1024.0 * 1024.0));
+                hybrid_resident = false;
             }
         }
+    }
+    if (hybrid_resident) {
+        size_t max_bytes = hyb_max_bytes;
         double t_hyb0 = wall_ms();
         if (gfx_bo_alloc(&dev, kv_total_bytes, false, &kv_bo) != 0 ||
             gfx_bo_alloc(&dev, scratch_off, false, &scratch_bo) != 0 ||
@@ -5709,7 +5924,7 @@ int main(int argc, char **argv) {
             size_t cur_avail = read_mem_available_bytes();
             size_t swap_free = read_swap_free_bytes();
             size_t swap_contrib = 0;
-            if (allow_swap || high_gtt_mode) {
+            if (allow_swap) {
                 swap_contrib = swap_free / 2u;
                 if (swap_contrib > (3072ull * 1024ull * 1024ull)) {
                     swap_contrib = 3072ull * 1024ull * 1024ull;
@@ -5730,6 +5945,8 @@ int main(int argc, char **argv) {
             }
             if (max_slots < IK2_TOP_K) {
                 fprintf(stderr, "[inkling2] ERROR: insufficient safe MemAvailable/GTT for minimum %u expert cache slots.\n", IK2_TOP_K);
+                free(tools_owned);
+                free(json_schema_owned);
                 free(prompt_ids);
                 free(prompt_file_buf);
                 ik2_dflash2_free(&df_ckpt);
@@ -5837,7 +6054,15 @@ int main(int argc, char **argv) {
     rt.expert_top_p_u8     = (expert_top_p > 0.0f && expert_top_p < 1.0f)
                                  ? (uint32_t)(expert_top_p * 256.0f + 0.5f) : 0u;
     if (rt.expert_top_p_u8 > 255u) rt.expert_top_p_u8 = 255u;
-    if (!loop_passes_explicit && prefill_passes < 3u) loop_passes = prefill_passes;
+    if (!loop_passes_explicit && prefill_passes < 3u) {
+        loop_passes = prefill_passes;
+    } else if (prefill_passes < loop_passes) {
+        /* Architectural KV-coherency invariant: looped core Pass 3 (vl=30..41) maintains its own
+         * separate KV cache & 4-tap sconv4 buffers, so decode cannot run more passes than prefill! */
+        fprintf(log_fp, "[inkling2] Note: raising --prefill-passes %u -> %u to populate KV/sconv4 for --loop-passes %u.\n",
+                prefill_passes, loop_passes, loop_passes);
+        prefill_passes = loop_passes;
+    }
     rt.loop_passes         = prefill_passes;
     g_loop_exit_eps        = loop_exit_eps;
     g_loop_early_exits     = 0ull;
@@ -5853,6 +6078,9 @@ int main(int argc, char **argv) {
     rt.aux_scratch_va      = sb + off_aux_scratch;
     rt.moe_group_meta_va   = sb + off_moe_gmeta;
     rt.moe_cond_exec       = (getenv("IK2_MOE_COND_EXEC") == NULL || atoi(getenv("IK2_MOE_COND_EXEC")) != 0);
+    rt.attn_res_regcache   = (getenv("IK2_ATTN_RES_REGCACHE") == NULL || atoi(getenv("IK2_ATTN_RES_REGCACHE")) != 0);
+    rt.fused_sconv_kv      = (getenv("IK2_FUSED_SCONV_KV") == NULL || atoi(getenv("IK2_FUSED_SCONV_KV")) != 0);
+    rt.layers_per_submit   = layers_per_submit;
     rt.router_counter_va   = sb + off_rtr_cnt;
     rt.logits_out_va       = sb + off_logits_out;
     rt.logits_stats_va     = sb + off_logits_stats;
@@ -6025,6 +6253,10 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_flash_attn_swa_gqa_rel_3q_tree_splitk.code_bo;
     resources[n_res++] = &kernels.k_flash_attn_swa_gqa_rel_3q_prefill.code_bo;
     resources[n_res++] = &kernels.k_l2clip_kv_append_fp8_m.code_bo;
+    resources[n_res++] = &kernels.k_sconv4_dynamic_kv_fp8_append_m.code_bo;
+    resources[n_res++] = &kernels.k_sconv4_static_kv_fp8_append_m.code_bo;
+    resources[n_res++] = &kernels.k_spec_conf_gate_cond.code_bo;
+    resources[n_res++] = &kernels.k_attn_res_mix_regcache_m.code_bo;
     resources[n_res++] = &kernels.k_block_fp8_qkvg_4desc_4row_m.code_bo;
     resources[n_res++] = &kernels.k_nvfp4_gate_up_swiglu_f16_m.code_bo;
     resources[n_res++] = &kernels.k_moe_group_route_128_m.code_bo;
@@ -6635,8 +6867,9 @@ int main(int argc, char **argv) {
                                   prefill_passes, fast_moe_lut, fast_dense_nvfp4,
                                   turbo_topk, 0u);
         size_t cur_avail = read_mem_available_bytes();
-        /* Enable full SWA+DF2 wrap backups when >= 1.2 GiB free RAM remains after model load */
-        bool save_swa_bak = (cur_avail == 0u || cur_avail >= (1228ull * 1024ull * 1024ull));
+        /* C3 OOM Guard: 8-slot SWA@1536 + DF2@2048 backups consume up to 1.31 GiB heap; enable ONLY
+         * when >= 3.25 GiB free RAM remains AFTER full model/GTT load (leaves >= 1.94 GiB OS/Agent floor)! */
+        bool save_swa_bak = (cur_avail >= (3328ull * 1024ull * 1024ull));
         (void)ik2_turn_ring_init(&turn_ring, cfg.max_ctx, &rbind, save_swa_bak);
     }
 
@@ -6711,34 +6944,44 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[inkling2] ERROR: invalid --serve <[host:]port>: %s\n", serve_spec);
             r = 1;
         } else {
-            ik2_chat_format_t cfmt = has_tok ? ik2_agent_detect_chat_format(&tok) : IK2_CHAT_FMT_CHATML;
+            ik2_chat_format_t cfmt = (chat_fmt_override != IK2_CHAT_FMT_AUTO)
+                                         ? chat_fmt_override
+                                         : (has_tok ? ik2_agent_detect_chat_format(&tok) : IK2_CHAT_FMT_CHATML);
             ik2_http_server_cfg_t scfg = {
-                .bind_host      = bhost,
-                .port           = bport,
-                .model_name     = "grant-ai/Inkling-2-Mini-EXL3",
-                .chat_fmt       = cfmt,
-                .turn_ring      = &turn_ring,
-                .max_requests   = serve_max_requests,
-                .bound_port_out = NULL
+                .bind_host                = bhost,
+                .port                     = bport,
+                .model_name               = "grant-ai/Inkling-2-Mini-EXL3",
+                .chat_fmt                 = cfmt,
+                .default_reasoning_effort = cli_reasoning_effort,
+                .turn_ring                = &turn_ring,
+                .max_requests             = serve_max_requests,
+                .bound_port_out           = NULL
             };
             r = ik2_agent_http_serve(&scfg, live_agent_infer_cb, &live_eng);
         }
     } else if (agent_jsonl_mode) {
-        ik2_chat_format_t cfmt = has_tok ? ik2_agent_detect_chat_format(&tok) : IK2_CHAT_FMT_CHATML;
-        r = ik2_agent_jsonl_serve(cfmt, "grant-ai/Inkling-2-Mini-EXL3", live_agent_infer_cb, &live_eng);
+        ik2_chat_format_t cfmt = (chat_fmt_override != IK2_CHAT_FMT_AUTO)
+                                     ? chat_fmt_override
+                                     : (has_tok ? ik2_agent_detect_chat_format(&tok) : IK2_CHAT_FMT_CHATML);
+        r = ik2_agent_jsonl_serve(cfmt, cli_reasoning_effort, "grant-ai/Inkling-2-Mini-EXL3", live_agent_infer_cb, &live_eng);
     } else {
+        ik2_chat_format_t cfmt = (chat_fmt_override != IK2_CHAT_FMT_AUTO)
+                                     ? chat_fmt_override
+                                     : (has_tok ? ik2_agent_detect_chat_format(&tok) : IK2_CHAT_FMT_CHATML);
         ik2_agent_request_t oreq;
         memset(&oreq, 0, sizeof(oreq));
-        oreq.prompt          = prompt;
-        oreq.prompt_len      = strlen(prompt);
-        oreq.max_tokens      = max_tokens;
-        oreq.temperature     = cfg.temperature;
-        oreq.top_p           = cfg.top_p;
-        oreq.rep_penalty     = rep_penalty;
-        oreq.freq_penalty    = freq_penalty;
-        oreq.pres_penalty    = pres_penalty;
-        oreq.seed            = cfg.seed;
-        oreq.stops           = cli_stops;
+        oreq.chat_fmt         = (chat_fmt_override != IK2_CHAT_FMT_AUTO) ? chat_fmt_override : IK2_CHAT_FMT_AUTO;
+        oreq.prompt           = prompt;
+        oreq.prompt_len       = strlen(prompt);
+        oreq.max_tokens       = max_tokens;
+        oreq.temperature      = cfg.temperature;
+        oreq.top_p            = cfg.top_p;
+        oreq.rep_penalty      = rep_penalty;
+        oreq.freq_penalty     = freq_penalty;
+        oreq.pres_penalty     = pres_penalty;
+        oreq.reasoning_effort = cli_reasoning_effort;
+        oreq.seed             = cfg.seed;
+        oreq.stops            = cli_stops;
         if (json_schema_owned) {
             oreq.grammar_mode    = IK2_GRAMMAR_SCHEMA;
             oreq.json_schema_str = json_schema_owned;
@@ -6754,11 +6997,18 @@ int main(int argc, char **argv) {
                 oreq.tool_choice = IK2_TOOL_CHOICE_SPECIFIC;
                 snprintf(oreq.specific_tool, sizeof(oreq.specific_tool), "%s", tool_choice_arg);
             }
-            if (strcmp(tool_env_arg, "json") == 0) oreq.tool_envelope = IK2_TOOL_ENV_PURE_JSON;
-            else if (strcmp(tool_env_arg, "multi") == 0) oreq.tool_envelope = IK2_TOOL_ENV_MULTI_JSON;
+            if (strcmp(tool_env_arg, "inkling2") == 0 || strcmp(tool_env_arg, "native") == 0)
+                oreq.tool_envelope = IK2_TOOL_ENV_INKLING2;
+            else if (strcmp(tool_env_arg, "json") == 0) oreq.tool_envelope = IK2_TOOL_ENV_PURE_JSON;
+            else if (strcmp(tool_env_arg, "multi_json") == 0) oreq.tool_envelope = IK2_TOOL_ENV_MULTI_JSON;
+            else if (strcmp(tool_env_arg, "multi") == 0)
+                oreq.tool_envelope = (cfmt == IK2_CHAT_FMT_INKLING2)
+                                         ? IK2_TOOL_ENV_INKLING2 : IK2_TOOL_ENV_MULTI_JSON;
             else if (strcmp(tool_env_arg, "xml") == 0) oreq.tool_envelope = IK2_TOOL_ENV_XML_TAG;
-            else oreq.tool_envelope = (oreq.tool_choice == IK2_TOOL_CHOICE_AUTO)
-                                          ? IK2_TOOL_ENV_XML_TAG : IK2_TOOL_ENV_PURE_JSON;
+            else oreq.tool_envelope = (cfmt == IK2_CHAT_FMT_INKLING2)
+                                          ? IK2_TOOL_ENV_INKLING2
+                                          : ((oreq.tool_choice == IK2_TOOL_CHOICE_AUTO)
+                                                 ? IK2_TOOL_ENV_XML_TAG : IK2_TOOL_ENV_PURE_JSON);
         } else if (json_object_mode) {
             oreq.grammar_mode = IK2_GRAMMAR_JSON_OBJECT;
         }

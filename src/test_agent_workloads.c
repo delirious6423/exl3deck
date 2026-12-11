@@ -33,6 +33,7 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -1455,14 +1456,441 @@ static void test_steamdeck_agent_ab_benchmarks(void) {
     bpe_free(&tok);
 }
 
+
+/* ============================================================================
+ * 8. Wave-4.1 Native Inkling-2-Mini (`IK2_CHAT_FMT_INKLING2` + `IK2_TOOL_ENV_INKLING2`)
+ *    Special-Token BPE, Schema Injection, Co-Drafter & Live-Exact SSE Suite
+ * ============================================================================ */
+
+static void build_inkling2_native_test_tokenizer(bpe_tokenizer_t *tok, const char *path) {
+    static const char *ik2_specials[15] = {
+        "<|endoftext|>", "<|message_user|>", "<|message_model|>",
+        "<|message_system|>", "<|message_tool|>", "<|content_text|>",
+        "<|content_image|>", "<|content_model_end_sampling|>",
+        "<|content_thinking|>", "<|end_message|>", "<|content_tool_error|>",
+        "<|content_xml|>", "<|begin_of_text|>",
+        "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>"
+    };
+    static const char *words[] = {
+        "crm_lookup_customer", "create_followup_ticket", "send_sms_confirmation",
+        "customer_id", "summary", "priority", "CUST-8841", "high",
+        "{\"name\":\"", "\",\"args\":{\"", "\":\"", "\"}}", "Please", " provide", " order", " ID.", "verified"
+    };
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    fputs("{\"added_tokens\":[", fp);
+    uint32_t sp_base = 300u;
+    for (uint32_t i = 0u; i < 15u; ++i) {
+        if (i > 0u) fputc(',', fp);
+        fprintf(fp, "{\"id\":%u,\"content\":\"%s\",\"special\":true}", sp_base + i, ik2_specials[i]);
+    }
+    fputs("],\"model\":{\"vocab\":{\"<unk>\":0", fp);
+    uint32_t next_id = 1u;
+    for (uint32_t b = 1u; b < 256u; ++b) {
+        fputc(',', fp);
+        if (b >= 0x20u && b <= 0x7Eu) {
+            uint8_t ch = (uint8_t)b;
+            json_write_escaped(fp, &ch, 1u);
+        } else if (b == '\n' || b == '\t' || b == '\r') {
+            uint8_t ch = (uint8_t)b;
+            json_write_escaped(fp, &ch, 1u);
+        } else {
+            char hx[12];
+            int hl = snprintf(hx, sizeof(hx), "<0x%02X>", b);
+            json_write_escaped(fp, (const uint8_t *)hx, (size_t)hl);
+        }
+        fprintf(fp, ":%u", next_id++);
+    }
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(words) / sizeof(words[0])); ++i) {
+        fputc(',', fp);
+        json_write_escaped(fp, (const uint8_t *)words[i], strlen(words[i]));
+        fprintf(fp, ":%u", next_id++);
+    }
+    while (next_id < sp_base) {
+        char padw[16];
+        int pl = snprintf(padw, sizeof(padw), "p%03u", next_id);
+        fputc(',', fp);
+        json_write_escaped(fp, (const uint8_t *)padw, (size_t)pl);
+        fprintf(fp, ":%u", next_id++);
+    }
+    for (uint32_t i = 0u; i < 15u; ++i) {
+        fprintf(fp, ",\"%s\":%u", ik2_specials[i], sp_base + i);
+    }
+    fputs("},\"merges\":[]}}", fp);
+    fclose(fp);
+
+    char sidecar[256];
+    snprintf(sidecar, sizeof(sidecar), "%s.ik2bpe", path);
+    unlink(sidecar);
+
+    /* Cold JSON load (writes IK2BPE02 sidecar) + warm sidecar reload */
+    assert(bpe_load_json(tok, path) == 0);
+    bpe_free(tok);
+    assert(bpe_load_json(tok, path) == 0);
+    unlink(path);
+    unlink(sidecar);
+}
+
+static void test_wave4_1_inkling2_native_and_schema(void) {
+    bpe_tokenizer_t tok;
+    char tok_tmp_path[128];
+    snprintf(tok_tmp_path, sizeof(tok_tmp_path), "/tmp/ik2_w41_native_tok_%ld.json", (long)getpid());
+    build_inkling2_native_test_tokenizer(&tok, tok_tmp_path);
+
+    /* 1. Verify auto-detection & single-ID BPE special-token encoding (cold + IK2BPE02 warm) */
+    assert(ik2_agent_detect_chat_format(&tok) == IK2_CHAT_FMT_INKLING2);
+    uint32_t id_eos = bpe_lookup_id(&tok, "<|content_model_end_sampling|>", 30u);
+    uint32_t id_mm  = bpe_lookup_id(&tok, "<|message_model|>", 17u);
+    uint32_t id_ct  = bpe_lookup_id(&tok, "<|content_text|>", 16u);
+    uint32_t id_em  = bpe_lookup_id(&tok, "<|end_message|>", 15u);
+    uint32_t id_ij  = bpe_lookup_id(&tok, "<|content_invoke_tool_json|>", 28u);
+    assert(id_eos != UINT32_MAX && tok.eos_id == id_eos);
+    assert(id_mm != UINT32_MAX && id_ct != UINT32_MAX && id_em != UINT32_MAX && id_ij != UINT32_MAX);
+
+    static const char *must_single[] = {
+        "<|endoftext|>", "<|message_user|>", "<|message_model|>", "<|message_system|>",
+        "<|message_tool|>", "<|content_text|>", "<|content_model_end_sampling|>",
+        "<|content_thinking|>", "<|end_message|>", "<|content_xml|>",
+        "<|begin_of_text|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>"
+    };
+    for (size_t i = 0u; i < sizeof(must_single) / sizeof(must_single[0]); ++i) {
+        uint32_t sids[8];
+        int sn = bpe_encode(&tok, must_single[i], sids, 8);
+        assert(sn == 1);
+        assert(sids[0] == bpe_lookup_id(&tok, must_single[i], strlen(must_single[i])));
+    }
+
+    /* 2. Verify reasoning_effort parser & exact chat_template.jinja wire formatting */
+    float ef = -1.0f;
+    assert(ik2_agent_parse_reasoning_effort("none", &ef) == 0 && fabsf(ef - 0.0f) < 1e-6f);
+    assert(ik2_agent_parse_reasoning_effort("minimal", &ef) == 0 && fabsf(ef - 0.1f) < 1e-6f);
+    assert(ik2_agent_parse_reasoning_effort("low", &ef) == 0 && fabsf(ef - 0.2f) < 1e-6f);
+    assert(ik2_agent_parse_reasoning_effort("medium", &ef) == 0 && fabsf(ef - 0.7f) < 1e-6f);
+    assert(ik2_agent_parse_reasoning_effort("high", &ef) == 0 && fabsf(ef - 0.9f) < 1e-6f);
+    assert(ik2_agent_parse_reasoning_effort("xhigh", &ef) == 0 && fabsf(ef - 0.99f) < 1e-6f);
+    assert(ik2_agent_parse_reasoning_effort("max", &ef) == 0 && fabsf(ef - 0.99f) < 1e-6f);
+    assert(ik2_agent_parse_reasoning_effort("0.35", &ef) == 0 && fabsf(ef - 0.35f) < 1e-6f);
+    assert(ik2_agent_parse_reasoning_effort("invalid", &ef) != 0);
+
+    const char *req_t2_json =
+        "{"
+        "\"model\":\"grant-ai/Inkling-2-Mini-EXL3\","
+        "\"reasoning_effort\":\"none\","
+        "\"tools\":["
+          "{\"type\":\"function\",\"function\":{\"name\":\"crm_lookup_customer\",\"description\":\"Lookup CRM\","
+            "\"parameters\":{\"required\":[\"customer_id\"],\"type\":\"object\",\"properties\":{\"customer_id\":{\"type\":\"string\"}}}}},"
+          "{\"type\":\"function\",\"function\":{\"name\":\"create_followup_ticket\",\"description\":\"Create ticket\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"enum\":[\"low\",\"high\"]}},\"required\":[\"summary\",\"priority\"]}}}"
+        "],"
+        "\"messages\":["
+          "{\"role\":\"system\",\"content\":\"Support assistant.\"},"
+          "{\"role\":\"user\",\"content\":\"Check CUST-8841 and file a high ticket.\"},"
+          "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"crm_lookup_customer\",\"arguments\":\"{\\\"customer_id\\\": \\\"CUST-8841\\\"}\"}}]},"
+          "{\"role\":\"tool\",\"tool_call_id\":\"call_0\",\"content\":\"{\\\"tier\\\":\\\"VIP\\\"}\"}"
+        "]"
+        "}";
+    ik2_agent_request_t areq;
+    char *pbuf = NULL, *sbuf = NULL, *tbuf = NULL, err[160] = {0};
+    bool want_stream = false;
+    assert(ik2_agent_parse_openai_request(req_t2_json, strlen(req_t2_json), IK2_CHAT_FMT_INKLING2,
+                                          &areq, &pbuf, &sbuf, &tbuf, &want_stream, err, sizeof(err)) == 0);
+    assert(areq.tool_envelope == IK2_TOOL_ENV_INKLING2);
+    /* Verify tool_declare comes FIRST with sorted keys & compact separators */
+    assert(strncmp(areq.prompt,
+                   "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Lookup CRM\",\"name\":\"crm_lookup_customer\","
+                   "\"parameters\":{\"properties\":{\"customer_id\":{\"type\":\"string\"}},\"required\":[\"customer_id\"],\"type\":\"object\"},"
+                   "\"type\":\"function\"},", 225u) == 0);
+    /* Verify Thinking effort level: 0, native assistant `"args"` compact history, tool_call_id -> name resolution, and `<|message_model|>` open */
+    assert(strstr(areq.prompt, "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|>") != NULL);
+    assert(strstr(areq.prompt, "<|message_model|>crm_lookup_customer<|content_invoke_tool_json|>{\"name\":\"crm_lookup_customer\",\"args\":{\"customer_id\":\"CUST-8841\"}}<|end_message|><|content_model_end_sampling|>") != NULL);
+    assert(strstr(areq.prompt, "<|message_tool|>crm_lookup_customer<|content_text|>{\"tier\":\"VIP\"}<|end_message|>") != NULL);
+    assert(strcmp(areq.prompt + areq.prompt_len - 17u, "<|message_model|>") == 0);
+    /* Verify `<|end_message|>` is NOT in stops (preserves live_tokens prefix parity & multi-tool chaining!) */
+    for (uint32_t si = 0u; si < areq.stops.count; ++si) {
+        assert(strcmp(areq.stops.seqs[si], "<|end_message|>") != 0);
+    }
+    free(pbuf); free(sbuf); free(tbuf);
+
+    /* 3. Verify prefix-stable `response_format.json_schema` system prompt injection & `<|message_model|><|content_text|>` open */
+    const char *req_schema_json =
+        "{"
+        "\"messages\":[{\"role\":\"system\",\"content\":\"Summarize call.\"},{\"role\":\"user\",\"content\":\"Caller 0912-345-678 agreed NT$9600.\"}],"
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"type\":\"object\",\"properties\":{\"currency\":{\"type\":\"string\",\"enum\":[\"NTD\",\"USD\",\"NONE\"]},\"follow_up_required\":{\"type\":\"boolean\"}},\"required\":[\"currency\",\"follow_up_required\"]}}"
+        "}";
+    pbuf = sbuf = tbuf = NULL;
+    assert(ik2_agent_parse_openai_request(req_schema_json, strlen(req_schema_json), IK2_CHAT_FMT_INKLING2,
+                                          &areq, &pbuf, &sbuf, &tbuf, &want_stream, err, sizeof(err)) == 0);
+    assert(strstr(areq.prompt, "Output strict JSON matching this JSON Schema:\n{\"type\":\"object\"") != NULL);
+    assert(strstr(areq.prompt, "Match every `enum` and `type` constraint in the schema") != NULL);
+    assert(strcmp(areq.prompt + areq.prompt_len - 33u, "<|message_model|><|content_text|>") == 0);
+
+    /* 4. Verify `IK2_TOOL_ENV_INKLING2` PDA, padded-vocab masking, co-drafter & multi-tool chaining */
+    const char *tools_spec =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"crm_lookup_customer\",\"parameters\":{\"type\":\"object\",\"properties\":{\"customer_id\":{\"type\":\"string\"}},\"required\":[\"customer_id\"],\"additionalProperties\":false}}},"
+        " {\"type\":\"function\",\"function\":{\"name\":\"create_followup_ticket\",\"parameters\":{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"enum\":[\"low\",\"high\"]}},\"required\":[\"summary\",\"priority\"],\"additionalProperties\":false}}}]";
+    ik2_grammar_t g_ink;
+    assert(ik2_grammar_init_openai_tools(&g_ink, tools_spec, strlen(tools_spec),
+                                         IK2_TOOL_CHOICE_AUTO, NULL, IK2_TOOL_ENV_INKLING2,
+                                         err, sizeof(err)) == 0);
+    assert(ik2_grammar_bind_vocab(&g_ink, &tok, NULL, 0u, false) == 0);
+
+    const uint32_t eff_vocab = tok.vocab_size + 64u;
+    float *logits = (float *)malloc((size_t)eff_vocab * sizeof(float));
+    assert(logits != NULL);
+    for (uint32_t v = 0u; v < eff_vocab; ++v) logits[v] = (v >= tok.vocab_size) ? 999.0f : 1.0f;
+
+    ik2_grammar_state_t st;
+    ik2_grammar_reset_state(&g_ink, &st);
+    /* Padded columns [vocab_size..eff_vocab) with huge 999.0f logits MUST be ignored/masked! */
+    uint32_t fast_pick = ik2_grammar_argmax_fast(&g_ink, &st, logits, eff_vocab, NULL, false);
+    assert(fast_pick < tok.vocab_size);
+    uint32_t allowed = ik2_grammar_mask_logits(&g_ink, &st, logits, eff_vocab);
+    assert(allowed >= 3u);
+    for (uint32_t v = tok.vocab_size; v < eff_vocab; ++v) assert(logits[v] <= -1e29f);
+
+    /* At INK_ENV_OPEN: `<|content_text|>` allowed (auto abstention), `<|end_message|>` rejected */
+    assert(ik2_grammar_accepts_token(&g_ink, &st, id_ct, NULL));
+    assert(!ik2_grammar_accepts_token(&g_ink, &st, id_em, NULL));
+
+    /* Step tool 1 name `crm_lookup_customer`, then verify Priority-0 co-drafter crosses `<|content_invoke_tool_json|>`! */
+    uint32_t fn1_id = bpe_lookup_id(&tok, "crm_lookup_customer", 19u);
+    assert(fn1_id != UINT32_MAX);
+    assert(ik2_grammar_accepts_token(&g_ink, &st, fn1_id, &st));
+    uint32_t forced[16];
+    uint32_t nf = ik2_grammar_draft_forced(&g_ink, &st, 12u, forced);
+    assert(nf >= 3u && forced[0] == id_ij);
+
+    /* Step full chained 2-tool assistant output through the PDA! */
+    const char *chained_turn =
+        "crm_lookup_customer<|content_invoke_tool_json|>{\"name\":\"crm_lookup_customer\",\"args\":{\"customer_id\":\"CUST-8841\"}}<|end_message|>"
+        "<|message_model|>create_followup_ticket<|content_invoke_tool_json|>{\"name\":\"create_followup_ticket\",\"args\":{\"summary\":\"VIP check\",\"priority\":\"high\"}}";
+    uint32_t cids[256];
+    int n_cids = bpe_encode(&tok, chained_turn, cids, 256);
+    assert(n_cids > 8);
+    ik2_grammar_reset_state(&g_ink, &st);
+    for (int i = 0; i < n_cids; ++i) {
+        assert(ik2_grammar_accepts_token(&g_ink, &st, cids[i], &st));
+    }
+    /* At end of tool 2 JSON `}`, splice_linear_chain MUST splice `<|end_message|>` + `<|content_model_end_sampling|>`! */
+    uint32_t chain_toks[8] = { cids[n_cids - 1] };
+    /* Step up to n_cids - 1 and test ik2_grammar_splice_linear_chain */
+    ik2_grammar_reset_state(&g_ink, &st);
+    for (int i = 0; i < n_cids - 1; ++i) ik2_grammar_observe_token(&g_ink, &st, cids[i], &st);
+    uint32_t spliced_len = ik2_grammar_splice_linear_chain(&g_ink, &st, chain_toks, NULL, 1u, 6u, NULL);
+    assert(spliced_len >= 3u);
+    assert(chain_toks[1] == id_em && chain_toks[2] == id_eos);
+
+    /* Extract both chained tool calls */
+    const char *full_chained_str =
+        "crm_lookup_customer<|content_invoke_tool_json|>{\"name\":\"crm_lookup_customer\",\"args\":{\"customer_id\":\"CUST-8841\"}}"
+        "<|message_model|>create_followup_ticket<|content_invoke_tool_json|>{\"name\":\"create_followup_ticket\",\"args\":{\"summary\":\"VIP check\",\"priority\":\"high\"}}";
+    ik2_parsed_tool_call_t tcs[16];
+    memset(tcs, 0, sizeof(tcs));
+    uint32_t n_tc = ik2_agent_extract_tool_calls(full_chained_str, strlen(full_chained_str), 2u, tcs);
+    assert(n_tc == 2u);
+    assert(strcmp(tcs[0].name, "crm_lookup_customer") == 0);
+    assert(strstr(tcs[0].arguments_json, "\"CUST-8841\"") != NULL);
+    assert(strcmp(tcs[1].name, "create_followup_ticket") == 0);
+    assert(strstr(tcs[1].arguments_json, "\"high\"") != NULL);
+    for (uint32_t ti = 0u; ti < n_tc; ++ti) free(tcs[ti].arguments_json);
+
+    /* Verify `tool_choice: auto` abstention path `<|content_text|>Please provide order ID.<|end_message|>` -> EOS */
+    const char *abstain_turn = "<|content_text|>Please provide order ID.<|end_message|>";
+    int n_ab = bpe_encode(&tok, abstain_turn, cids, 256);
+    assert(n_ab >= 3);
+    ik2_grammar_reset_state(&g_ink, &st);
+    for (int i = 0; i < n_ab; ++i) {
+        assert(ik2_grammar_accepts_token(&g_ink, &st, cids[i], &st));
+    }
+    assert(ik2_grammar_accepts_token(&g_ink, &st, id_eos, &st));
+    /* H1 Regression: disallow `<|message_model|>` after `INK_ENV_AFTER_TEXT` and disallow empty `<|content_text|><|end_message|>`! */
+    assert(!ik2_grammar_accepts_token(&g_ink, &st, id_mm, NULL));
+    {
+        ik2_grammar_state_t st_empty;
+        ik2_grammar_reset_state(&g_ink, &st_empty);
+        assert(ik2_grammar_accepts_token(&g_ink, &st_empty, id_ct, &st_empty));
+        assert(!ik2_grammar_accepts_token(&g_ink, &st_empty, id_em, NULL));
+    }
+
+    /* C2 Regression: shortlist missing required Inkling-2 control tokens MUST return -EINVAL in bind_vocab */
+    {
+        uint32_t bad_sl[4] = { 1u, 2u, 3u, id_eos };
+        ik2_grammar_t g_sl;
+        assert(ik2_grammar_init_openai_tools(&g_sl, tools_spec, strlen(tools_spec),
+                                             IK2_TOOL_CHOICE_AUTO, NULL, IK2_TOOL_ENV_INKLING2,
+                                             err, sizeof(err)) == 0);
+        assert(ik2_grammar_bind_vocab(&g_sl, &tok, bad_sl, 4u, true) == -EINVAL);
+        ik2_grammar_free(&g_sl);
+    }
+
+    /* H3 Regression: `ik2_agent_extract_tool_calls` MUST return 0 when `expected_num_tools == 0` */
+    {
+        const char *quoted_prose = "Example: <tool_call>{\"name\":\"crm_lookup_customer\",\"arguments\":{}}</tool_call>";
+        assert(ik2_agent_extract_tool_calls(quoted_prose, strlen(quoted_prose), 0u, tcs) == 0u);
+    }
+
+    /* H2, C3, H4 & M2 Regression: `"args"` in history, array `content`, long schema extension key,
+     * `reasoning_effort` clamping under `response_format`, and ChatML non-forcing of `<|end_message|>` */
+    {
+        const char *h2_req =
+            "{"
+            "\"reasoning_effort\":\"high\","
+            "\"messages\":["
+              "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hello \"},{\"type\":\"text\",\"text\":\"World\"}]},"
+              "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_very_long_identifier_0123456789_abcdefghijklmnopqrstuvwxyz_99\",\"type\":\"function\",\"function\":{\"name\":\"crm_lookup_customer\",\"args\":{\"customer_id\":\"CUST-9\"}}}]}"
+              ",{\"role\":\"tool\",\"tool_call_id\":\"call_very_long_identifier_0123456789_abcdefghijklmnopqrstuvwxyz_99\",\"content\":\"ok\"}"
+            "],"
+            "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"wrap\",\"strict\":true,\"schema\":{\"x_custom_long_vendor_metadata_key_0123456789_abcdefghijklmnopqrstuvwxyz\":true,\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}}}"
+            "}";
+        ik2_agent_request_t h2_areq;
+        char *hp = NULL, *hs = NULL, *ht = NULL;
+        assert(ik2_agent_parse_openai_request(h2_req, strlen(h2_req), IK2_CHAT_FMT_INKLING2,
+                                              &h2_areq, &hp, &hs, &ht, &want_stream, err, sizeof(err)) == 0);
+        assert(fabsf(h2_areq.reasoning_effort - 0.0f) < 1e-6f);
+        assert(strstr(h2_areq.prompt, "Thinking effort level: 0<|end_message|>") != NULL);
+        assert(strstr(h2_areq.prompt, "<|message_user|><|content_text|>Hello World<|end_message|>") != NULL);
+        assert(strstr(h2_areq.prompt, "\"args\":{\"customer_id\":\"CUST-9\"}") != NULL);
+        assert(strstr(h2_areq.prompt, "<|message_tool|>crm_lookup_customer<|content_text|>ok<|end_message|>") != NULL);
+        assert(strcmp(h2_areq.prompt + h2_areq.prompt_len - 33u, "<|message_model|><|content_text|>") == 0);
+
+        /* Compile schema with >64B vendor extension key & verify ChatML does NOT accept `<|end_message|>` (H4) */
+        ik2_grammar_t g_chatml;
+        assert(ik2_grammar_init_json_schema(&g_chatml, h2_areq.json_schema_str, h2_areq.json_schema_len,
+                                            err, sizeof(err)) == 0);
+        g_chatml.allow_ink2_end_msg = false;
+        assert(ik2_grammar_bind_vocab(&g_chatml, &tok, NULL, 0u, false) == 0);
+        ik2_grammar_state_t cst;
+        ik2_grammar_reset_state(&g_chatml, &cst);
+        assert(ik2_grammar_advance_bytes(&g_chatml, &cst, "{\"ok\":true}", 11u));
+        assert(!ik2_grammar_accepts_token(&g_chatml, &cst, id_em, NULL));
+        assert(ik2_grammar_accepts_token(&g_chatml, &cst, id_eos, NULL));
+        ik2_grammar_free(&g_chatml);
+        free(hp); free(hs); free(ht);
+    }
+
+    /* 5. Live Loopback HTTP/1.1 SSE 2-Turn Native `IK2_CHAT_FMT_INKLING2` Daemon (`live_exact` + zero tag leak) */
+    uint8_t *fake_sconv = (uint8_t *)calloc(IK2_NUM_VIRT_LAYERS, 1024u);
+    uint8_t *fake_swa   = (uint8_t *)calloc(1u, 16384u);
+    ik2_prefix_binding_t mbind;
+    memset(&mbind, 0, sizeof(mbind));
+    mbind.model_fingerprint = 0x573431494E4B32ULL;
+    mbind.loop_passes       = 3u;
+    for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        mbind.vl[vl].is_full_attn = ((vl % 6u) == 5u);
+        mbind.vl[vl].kv_cap       = mbind.vl[vl].is_full_attn ? 2048u : 0u;
+        mbind.vl[vl].k_cache      = fake_swa;
+        mbind.vl[vl].v_cache      = fake_swa;
+        mbind.vl[vl].kv_scale     = fake_swa;
+        mbind.vl[vl].attn_sconv   = fake_sconv;
+        mbind.vl[vl].mlp_sconv    = fake_sconv;
+        mbind.vl[vl].k_sconv      = fake_sconv;
+        mbind.vl[vl].v_sconv      = fake_sconv;
+    }
+    ik2_turn_ring_t ring;
+    assert(ik2_turn_ring_init(&ring, 2048u, &mbind, false) == 0);
+    ik2_mock_engine_t meng = { .tok = &tok, .turn_ring = &ring, .dummy_bind = &mbind };
+
+    volatile uint16_t bound_port = 0u;
+    http_thread_arg_t sarg;
+    memset(&sarg, 0, sizeof(sarg));
+    sarg.cfg.bind_host      = "127.0.0.1";
+    sarg.cfg.port           = 0u;
+    sarg.cfg.model_name     = "grant-ai/Inkling-2-Mini-EXL3";
+    sarg.cfg.chat_fmt       = IK2_CHAT_FMT_INKLING2;
+    sarg.cfg.turn_ring      = &ring;
+    sarg.cfg.max_requests   = 0u;
+    sarg.cfg.bound_port_out = (uint16_t *)&bound_port;
+    sarg.meng               = meng;
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, http_server_thread_fn, &sarg) == 0);
+    for (int w = 0; w < 200 && bound_port == 0u; ++w) {
+        struct timespec ts = { 0, 5000000L };
+        nanosleep(&ts, NULL);
+    }
+    assert(bound_port != 0u);
+
+    const char *sse_t1 =
+        "{\"stream\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"crm_lookup_customer\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"customer_id\":{\"type\":\"string\"}},\"required\":[\"customer_id\"],\"additionalProperties\":false}}}],"
+        "\"messages\":[{\"role\":\"system\",\"content\":\"CRM bot.\"},"
+        "{\"role\":\"user\",\"content\":\"Lookup CUST-8841 using crm_lookup_customer.\"}]}";
+    char *r1 = tcp_http_exchange(bound_port, "POST", "/v1/chat/completions", sse_t1);
+    assert(r1 != NULL);
+    assert(strstr(r1, "\"tool_calls\":[{\"index\":0") != NULL);
+    assert(strstr(r1, "\"name\":\"crm_lookup_customer\"") != NULL);
+    assert(strstr(r1, "<|content_invoke_tool_json|>") == NULL);
+    assert(strstr(r1, "<|end_message|>") == NULL);
+    free(r1);
+
+    /* Deliberately pass spaced `{\"customer_id\": \"verified_value\"}` to verify compact Turn-Ring canonicalization! */
+    const char *sse_t2 =
+        "{\"stream\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"crm_lookup_customer\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"customer_id\":{\"type\":\"string\"}},\"required\":[\"customer_id\"],\"additionalProperties\":false}}}],"
+        "\"messages\":[{\"role\":\"system\",\"content\":\"CRM bot.\"},"
+        "{\"role\":\"user\",\"content\":\"Lookup CUST-8841 using crm_lookup_customer.\"},"
+        "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"crm_lookup_customer\",\"arguments\":\"{\\\"customer_id\\\": \\\"verified_value\\\"}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"call_0\",\"content\":\"{\\\"status\\\":\\\"active\\\"}\"}]}";
+    char *r2 = tcp_http_exchange(bound_port, "POST", "/v1/chat/completions", sse_t2);
+    assert(r2 != NULL);
+    assert(strstr(r2, "\"ring_mode\":\"live_exact\"") != NULL);
+    assert(strstr(r2, "\"content\":\"B\"") != NULL && strstr(r2, "\"finish_reason\":\"stop\"") != NULL);
+    assert(strstr(r2, "<|content_text|>") == NULL);
+    assert(strstr(r2, "<|end_message|>") == NULL);
+    free(r2);
+
+    /* C3 Regression: SSE chat with `reasoning_effort: "low"` MUST strip `<|content_thinking|>...<|end_message|><|message_model|><|content_text|>` with ZERO `<|message_model|>` leak! */
+    const char *sse_think =
+        "{\"stream\":true,\"reasoning_effort\":\"low\","
+        "\"messages\":[{\"role\":\"user\",\"content\":\"Hello Inkling.\"}]}";
+    char *r3 = tcp_http_exchange(bound_port, "POST", "/v1/chat/completions", sse_think);
+    assert(r3 != NULL);
+    assert(strstr(r3, "<|message_model|>") == NULL);
+    assert(strstr(r3, "<|content_thinking|>") == NULL);
+    assert(strstr(r3, "<|content_text|>") == NULL);
+    assert(strstr(r3, "<|end_message|>") == NULL);
+    assert(strstr(r3, "\"finish_reason\":\"stop\"") != NULL);
+    free(r3);
+
+    /* C4 Regression: `ik2_turn_ring_mark_live_dirty` MUST bypass `live_exact` and restore clean 3-pass `ram_checkpoint`! */
+    {
+        uint32_t p3_toks[4] = { 10u, 11u, 12u, 13u };
+        ik2_turn_ring_invalidate_live(&ring);
+        ik2_turn_ring_record_live_append(&ring, p3_toks, 4u, 4u);
+        assert(ik2_turn_ring_save_checkpoint(&ring, &mbind) == 0);
+        ik2_turn_ring_note_touch(&ring, 8u);
+        ik2_turn_ring_mark_live_dirty(&ring);
+        uint32_t next_p[6] = { 10u, 11u, 12u, 13u, 14u, 15u };
+        ik2_ring_hit_mode_t hmode = IK2_RING_MISS;
+        double rms = 0.0;
+        uint32_t restored = ik2_turn_ring_match_and_restore(&ring, next_p, 6u, &mbind, &hmode, &rms);
+        assert(restored == 4u && hmode == IK2_RING_HIT_CHECKPOINT && !ring.live_dirty);
+    }
+
+    char *r_shut = tcp_http_exchange(bound_port, "POST", "/shutdown", "{}");
+    free(r_shut);
+    pthread_join(th, NULL);
+    assert(ring.hits_live >= 1u && ring.hits_slot >= 1u);
+
+    ik2_turn_ring_free(&ring);
+    free(fake_swa);
+    free(fake_sconv);
+    free(logits);
+    free(pbuf); free(sbuf); free(tbuf);
+    ik2_grammar_free(&g_ink);
+    bpe_free(&tok);
+    printf("[test-agent] 7. Wave-4.1 Native Inkling-2-Mini Special-Token BPE, Co-Drafter & Live-Exact SSE: PASS\n");
+}
+
 int main(void) {
-    printf("=== Wave-4 AgentCore C11 Verification & Silicon-Calibrated Agent Benchmarks ===\n");
+    printf("=== Wave-4.1 AgentCore C11 Verification & Silicon-Calibrated Agent Benchmarks ===\n");
     test_grammar_pda_and_tools();
     test_201k_vocab_fast_argmax_and_codrafter();
     test_stop_stream_and_penalties();
     test_in_vram_turn_ring();
     test_live_http_sse_multiturn_daemon();
     test_adversarial_audit_regressions();
+    test_wave4_1_inkling2_native_and_schema();
     test_steamdeck_agent_ab_benchmarks();
     printf("=== ALL WAVE-4 AGENTCORE C11 TESTS & BENCHMARKS PASSED ===\n");
     return 0;
