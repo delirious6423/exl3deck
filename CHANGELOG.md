@@ -1,6 +1,6 @@
 # Changelog
 
-## [2026-12-11] — Wave-7 Roofline & Lossless Speculative Breakthrough (`wave7/lossless-roofline`, over `56f8293`)
+## [2026-12-11] — Wave-7 Roofline & Lossless Speculative Breakthrough (PR #3, merged into `main`, over `56f8293`)
 
 ### Highlights
 - **Engineering Plan (`docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md`)**: Documented ground-truth PM4 silicon roofline audit (including EXL3 VALU floor proof and unit-normalized 201K `lm_head` audit), 5-pillar execution plan, hardware verification gates, and live results.

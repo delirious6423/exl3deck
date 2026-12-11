@@ -231,7 +231,7 @@ cd src
 | `--freq-penalty` / `--pres-penalty` | `0.0` | Windowed frequency and presence penalties |
 | `--prefix-cache <dir>` | — | Enable `IK2PFX03` incremental delta disk KV prefix cache |
 | `--gpu-priority <very_low\|low\|normal\|high>` | `low` | AMDGPU compute context priority via `amdgpu_cs_ctx_create2` (protects SteamOS compositor) |
-| `--layers-per-submit <N>` | `0` | Split long `M≥8` prefills into non-blocking async sub-IB slices of `N` virtual layers (`8` recommended) |
+| `--layers-per-submit <N>` | `0` | Split long `M≥16` prefills into non-blocking async sub-IB slices of `N` virtual layers (`8` recommended; keeps `M≤8` spec verify on Retained-Tree-IB) |
 
 ### Opt-In Speed Presets & Tuning (All Default OFF)
 
@@ -269,10 +269,10 @@ cd src
 > **Steam Deck 16 GiB / 12 GiB GTT Rule:** Run builds (`make -j1`) and live GPU tests **strictly sequentially** (one GPU process at a time) so the 10.7 GiB resident model never triggers an OOM.
 
 ```bash
-# 1. Static ISA, zero-spill, register-cap & 32-bank LDS audit (136/136 CLI kernels)
+# 1. Static ISA, zero-spill, register-cap & 32-bank LDS audit (140/140 CLI kernels)
 make -C src -j1 verify-kernels
 
-# 2. Delayed-VMEM Wave32 ISA simulator verification (Wave-3 & Wave-5.5/6 kernels)
+# 2. Delayed-VMEM Wave32 ISA simulator verification (Wave-3, Wave-5.5/6 & Wave-7 kernels)
 python3 src/sim_wave32_gfx1033.py
 python3 src/test_wave5_sim.py
 
@@ -308,7 +308,8 @@ python3 src/eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 204
 ├── SECURITY.md                    # Security policy & privileged script notes
 ├── setup_steamos_gtt_12gb.sh      # SteamOS 12 GiB GTT/TTM GRUB + systemd helper
 ├── docs/
-│   └── KERNELS.md                 # Inventory of all 16 gfx1033 assembly modules (136 kernels)
+│   ├── KERNELS.md                 # Inventory of all 16 gfx1033 assembly modules (140 CLI kernels)
+│   └── PLAN_WAVE7_LOSSLESS_ROOFLINE.md # Wave-7 roofline audit, 5-pillar plan & live silicon report
 ├── eval/
 │   ├── agent_eval_suite.py        # 36-task / 50-turn bilingual Agent & Call-Summary Q-Delta eval
 │   └── datasets/                  # Realistic tool-calling, safety & ASR call-summary fixtures
@@ -339,7 +340,7 @@ python3 src/eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 204
     ├── test_agent_workloads.c     # Wave-4 AgentCore grammar, ring & HTTP/SSE tests
     ├── *.s                        # 16 hand-written gfx1033 RDNA 2 assembly modules
     ├── sim_wave32_gfx1033.py      # Delayed-VMEM Wave32 ISA cycle simulator
-    ├── test_wave5_sim.py          # Wave-5.5/6 kernel simulator accuracy & speedup suite
+    ├── test_wave5_sim.py          # Wave-5.5/6 & Wave-7 kernel simulator accuracy & speedup suite
     ├── ref_*.py                   # Float64 CPU reference decoders & test generators
     ├── verify_kernels.py          # Static ISA, register & 32-bank LDS auditor
     ├── eval_niah.py               # 2K–32K NIAH & spec-decode parity harness
@@ -351,8 +352,9 @@ python3 src/eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 204
 ## Further Documentation
 
 - **[Changelog (`CHANGELOG.md`)](CHANGELOG.md)** — Wave-by-wave engineering summary and real Steam Deck OLED benchmark history.
+- **[Wave-7 Engineering Plan & Live Report (`docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md`)](docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md)** — Ground-truth PM4 roofline audit, EXL3 VALU & `lm_head` findings, 5-pillar optimization plan, and live sequential Steam Deck OLED results.
 - **[Technical Specification (`SPEC.md`)](SPEC.md)** — Hardware envelope, `inkling2_loop` 24-layer / 48-virtual-pass topology, 12 GiB memory budget, PM4 dispatch design, and roofline model.
-- **[Kernel Reference (`docs/KERNELS.md`)](docs/KERNELS.md)** — Breakdown of all 16 `gfx1033` assembly modules, kernel families, register/LDS caps, and audit gates.
+- **[Kernel Reference (`docs/KERNELS.md`)](docs/KERNELS.md)** — Breakdown of all 16 `gfx1033` assembly modules (`140/140` CLI kernels), kernel families, register/LDS caps, and audit gates.
 - **[Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md)** — Distrobox setup, assembly rules, and PR checklist.
 
 ---

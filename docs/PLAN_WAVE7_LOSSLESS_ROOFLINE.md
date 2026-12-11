@@ -1,6 +1,6 @@
 # Wave-7 Engineering Plan: Roofline & Lossless Speculative Breakthrough (`gfx1033` / Steam Deck OLED)
 
-**Status:** Phase 1–4A Implemented & Verified on Live Steam Deck OLED Silicon (PR #3)  
+**Status:** Phase 1–4A Implemented, Verified on Live Steam Deck OLED Silicon & Merged into `main` (PR #3)  
 **Baseline Commit:** `56f8293` (`main`, Wave-5.5/6 + Wave-4.1 AgentCore)  
 **Target Hardware:** Steam Deck OLED (AMD Van Gogh APU, RDNA 2 `gfx1033`, 8 CUs / 16 SIMD32s, ~1.37–1.60 GHz sustained, 16 GiB LPDDR5-6400 / 12 GiB GTT cap, `79.78 GB/s` measured `slc` bandwidth)  
 **Reference Model:** `grant-ai/Inkling-2-Mini-EXL3` (26.4B total, 128 experts top-8, 24 physical / 48 virtual layers across 3 loop passes, 201,088 vocab, bundled 5-layer NVFP4 DFlash2 r4 drafter)
