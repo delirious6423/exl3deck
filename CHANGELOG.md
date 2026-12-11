@@ -1,5 +1,33 @@
 # Changelog
 
+## [2026-12-11] — Wave-7 Roofline & Lossless Speculative Breakthrough (PR #3, merged into `main`, over `56f8293`)
+
+### Highlights
+- **Engineering Plan (`docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md`)**: Documented ground-truth PM4 silicon roofline audit (including EXL3 VALU floor proof and unit-normalized 201K `lm_head` audit), 5-pillar execution plan, hardware verification gates, and live results.
+- **Pillar 1 — Dual-Head Fused `sconv4_kv_dual_fp8_append_m` & `--turbo` Preset Fix (`src/inkling2_spec_ops.s`, `src/inkling2_forward.{h,c}`, `src/inkling2_cli.c`, `src/test_wave5_sim.py`, `src/sim_wave32_gfx1033.py`)**:
+  - Merged separate K and V ShortConv4 + FP8 KV append dispatches across all 48 virtual layers (40 SWA static + 8 Full-Attn dynamic) into a single `grid_x=16` dispatch (`vgprs=48, sgprs=48, user_sgprs=7, lds=0`) driven by a 128-byte banked descriptor in `scratch_bo`, preserving Retained-IB `seq_pos` patching and `M > 8` race-free tail-3 copy (`-48` dispatches/tok, `0-ULP` simulator verified across 4 cases).
+  - Fixed `--turbo` to preserve `--prefill-passes 3` alongside `--loop-passes 2 --dflash2 0 --fast-moe-lut 2 --fast-dense-nvfp4 1 --expert-top-p 0.88 --rep-penalty 1.08`, eliminating repetition loops cleanly.
+- **Pillar 2 & Pillar 4A — In-Place `Wr` + `201K LM-Head` Block-16 NVFP4 Repack & Compact `M=4`/`M=8` Branching Tree Arms (`src/inkling2_forward.{h,c}`, `src/inkling2_cli.c`)**:
+  - Extended opt-in `--fast-dense-nvfp4 1` to repack all 24 `wr_fp8` matrices and the full `201,024×2304` `lm_head_fp8` in-place to Block-16 NVFP4 (`+0 B` steady RAM, `-43.8%` BW, 16-WG parallel copies in `225 ms`, `0.99556` weight cosine / `200/200` Top-1 agreement; lossless default `--fast-dense-nvfp4 0` remains 100% exact FP8).
+  - Added compact `M=4` (`cand_tree4`) and `M=8` (`cand_tree8`) branching tree arms competing directly inside Adaptive-M (`+0.15 ms` commit, 100% bit-exact lossless), softened `df_skip_rem` backoff, and raised async-slice prefill threshold to `M >= 16` so `M=8` spec verify stays on Retained-Tree-IB.
+- **Pillar 3A — Fused Gate+Up Top-8 MoE GEMV Trampolines (`src/inkling2_decode_ops.s`, `src/inkling2_forward.{h,c}`, `src/inkling2_cli.c`)**:
+  - Added `exl3_trellis_gate_up_top8_v4`, `exl3_lut3_gate_up_top8`, and `exl3_lut2_gate_up_top8` (`grid_y=16` trampolines branching to local `.Lv3_body` / `.Llut3v_body` / `.Llut2v_body` with `0` extra VGPRs, `0` extra LDS, `0-ULP` exact parity), eliminating another `-48` MoE dispatches/tok (`1426 → 1330` total).
+  - All **`140/140`** CLI kernels (`150` ELF symbols) pass `verify_kernels.py` (`0` spills, `0` forbidden ops, `0` LDS bank conflicts, decode VGPR `<= 64/64`, roof VGPR `<= 126/128`).
+
+### Verified Real Steam Deck OLED (`gfx1033`) Sequential Silicon Benchmarks (`grant-ai/Inkling-2-Mini-EXL3`)
+
+| Benchmark / Configuration | Wave-5.5/6 (`56f8293`) | **Wave-7 Build** | Delta / Verification |
+| :--- | :---: | :---: | :--- |
+| **PM4 Profiled `M=1` Lossless** | `62.658 ms/tok` (`1426` disp, `15.40 tok/s`) | **`61.162 ms/tok`** (`1330` disp, **`16.07 tok/s`**) | **`-96` disp/tok**, `-1.50 ms/tok`, `0-ULP` |
+| **Unprofiled `M=1` Lossless (71-tok ChatML, 128 gen)** | `15.45 tok/s` | **`16.31–16.37 tok/s`** | **`+5.6–6.0%`**, `EXACT_V4_PARITY_PASS` |
+| **Lossless Speculative Prose (`--spec-decode 1 --spec-adaptive 1`)** | `14.65 tok/s` (`34.0%` acc) | **`16.30–16.39 tok/s`** (`45.1%` acc, `2.02` tok/cyc) | **`+11.9%`**, `EXACT_LOSSLESS_PARITY_PASS` |
+| **Lossless Live `--serve` OpenAI Tool Call (`set_gpu_tdp`)** | — | **`22.31 tok/s`** (`63.8%` acc, `26` forced) | **0.00% quality loss**, 100% valid JSON, `0` BO leaks |
+| **`--fast --fast-dense-nvfp4 1 --rep-penalty 1.05` (Prose)** | `21.13 tok/s` (`1001.7 ms` prefill) | **`23.25 tok/s`** (`961.2 ms` prefill, `59.5%` acc) | **`+10.0%`** decode, `-40.5 ms` prefill |
+| **Live `--serve` OpenAI Tool Call (`--fast --fast-dense-nvfp4 1`)** | `26.42 tok/s` (`66.0%` acc) | **`31.81 tok/s`** (`75.4%` acc, `29` forced, `5` SAM) | **`+20.4%`**, Turn 2 LCP `255` cached (`22.26 tok/s`) |
+| **Fixed `--turbo` Preset (2-pass decode, 3-pass prefill)** | `31.42 tok/s` (`873.4 ms` prefill) | **`34.67–34.99 tok/s`** (`824.3 ms` prefill) | **`+10.3–11.4%`**, `-256 MiB` VRAM, crisp prose |
+
+---
+
 ## [2026-12-11] — Wave-5.5 & Wave-6 Steam Deck OLED Megapipeline, Native Inkling-2 Agent Protocol Hardening & Zero-Dependency Serving Tooling (over `929038d`)
 
 ### Highlights

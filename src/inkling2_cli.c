@@ -152,6 +152,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_pk", 32, 32, 12, 0, &k->k_exl3_trellis_gemv_top8_pk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_v2", 32, 32, 12, 512, &k->k_exl3_trellis_gemv_top8_v2) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_v3", 40, 32, 12, 0, &k->k_exl3_trellis_gemv_top8_v3) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gate_up_top8_v4", 40, 32, 16, 0, &k->k_exl3_trellis_gate_up_top8_v4) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_lut3_gate_up_top8", 32, 40, 16, 256, &k->k_exl3_lut3_gate_up_top8) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_lut2_gate_up_top8", 32, 40, 16, 2048, &k->k_exl3_lut2_gate_up_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "bf16_gemv_f32", 32, 32, 11, 0, &k->k_bf16_gemv_f32) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "rmsnorm_bf16w_to_f16", 32, 32, 9, 0, &k->k_rmsnorm_bf16w_to_f16) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "cast_f32_to_f16", 32, 32, 5, 0, &k->k_cast_f32_to_f16) != 0) return -1;
@@ -186,6 +189,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "l2clip_kv_append_fp8_m", 32, 32, 15, 0, &k->k_l2clip_kv_append_fp8_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_dynamic_kv_fp8_append_m", 48, 48, 16, 0, &k->k_sconv4_dynamic_kv_fp8_append_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_static_kv_fp8_append_m", 48, 48, 14, 0, &k->k_sconv4_static_kv_fp8_append_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "sconv4_kv_dual_fp8_append_m", 48, 48, 7, 0, &k->k_sconv4_kv_dual_fp8_append_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "spec_conf_gate_cond", 16, 24, 8, 0, &k->k_spec_conf_gate_cond) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_group_route_128_m",  32, 32,  6, 1536, &k->k_moe_group_route_128_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_grouped16_m", 96, 72, 11, 0, &k->k_exl3_trellis_gemm_grouped16_m) != 0) return -1;
@@ -281,6 +285,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_l2clip_kv_append_fp8_m.needs_tgid_y                = true;
     k->k_sconv4_dynamic_kv_fp8_append_m.needs_tgid_y        = true;
     k->k_sconv4_static_kv_fp8_append_m.needs_tgid_y         = true;
+    k->k_sconv4_kv_dual_fp8_append_m.needs_tgid_y           = true;
     k->k_exl3_trellis_gemm_grouped16_m.needs_tgid_y         = true;
     k->k_fp8_to_d2_requant.needs_tgid_y                     = true;
     k->k_exl3_h128_svh_swiglu_suh_m.needs_tgid_y   = true;
@@ -303,6 +308,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_exl3_trellis_gemv_top8_pk.needs_tgid_y    = true;
     k->k_exl3_trellis_gemv_top8_v2.needs_tgid_y    = true;
     k->k_exl3_trellis_gemv_top8_v3.needs_tgid_y    = true;
+    k->k_exl3_trellis_gate_up_top8_v4.needs_tgid_y = true;
+    k->k_exl3_lut3_gate_up_top8.needs_tgid_y       = true;
+    k->k_exl3_lut2_gate_up_top8.needs_tgid_y       = true;
     k->k_exl3_trellis_gemm_top8_m.needs_tgid_y     = true;
     k->k_flash_attn_swa_gqa_splitk_m.needs_tgid_y  = true;
     k->k_flash_attn_swa_gqa_3q_splitk_m.needs_tgid_y = true;
@@ -354,6 +362,7 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_block_fp8_qkvg_4desc_4row_m);
     gfx_kernel_free(&k->k_attn_res_mix_regcache_m);
     gfx_kernel_free(&k->k_spec_conf_gate_cond);
+    gfx_kernel_free(&k->k_sconv4_kv_dual_fp8_append_m);
     gfx_kernel_free(&k->k_sconv4_static_kv_fp8_append_m);
     gfx_kernel_free(&k->k_sconv4_dynamic_kv_fp8_append_m);
     gfx_kernel_free(&k->k_l2clip_kv_append_fp8_m);
@@ -439,6 +448,9 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_cast_f32_to_f16);
     gfx_kernel_free(&k->k_rmsnorm_bf16w_to_f16);
     gfx_kernel_free(&k->k_bf16_gemv_f32);
+    gfx_kernel_free(&k->k_exl3_lut2_gate_up_top8);
+    gfx_kernel_free(&k->k_exl3_lut3_gate_up_top8);
+    gfx_kernel_free(&k->k_exl3_trellis_gate_up_top8_v4);
     gfx_kernel_free(&k->k_exl3_trellis_gemv_top8_v3);
     gfx_kernel_free(&k->k_exl3_trellis_gemv_top8_v2);
     gfx_kernel_free(&k->k_exl3_trellis_gemv_top8_pk);
@@ -1186,7 +1198,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
         if (ckpt->hybrid_uptr_experts == 0u) {
             size_t n_sub = append_all_hybrid_gtt_bos(ecache, base_resources, n_base_res);
             double ms = 0.0;
-            bool use_async_slices = (!g_pm4_prof_active && rt->layers_per_submit > 0u && M >= 8u);
+            bool use_async_slices = (!g_pm4_prof_active && rt->layers_per_submit > 0u && M >= 16u);
             bool try_retained = (!g_pm4_prof_active && !use_async_slices && M >= 2u && M <= 64u &&
                                  g_retained_tree_bo[0].cpu_ptr != NULL &&
                                  rt->attn_rel_extra_cpu != NULL &&
@@ -3913,7 +3925,11 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
 
                 bool do_tree = false;
                 bool do_chain2 = false;
+                bool have_prebuilt_tree4 = false;
+                bool have_prebuilt_tree8 = false;
                 bool have_prebuilt_tree16 = false;
+                bool use_t4 = false;
+                bool use_t8 = false;
                 bool have_precomp_chain = false;
                 uint32_t precomp_chain_k = 0u;
                 uint32_t tree_target_m = 16u;
@@ -3922,7 +3938,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                 uint32_t pre_chain_tok[16];
                 float    pre_chain_p[16];
                 uint32_t relay_chain_k = 0u;
-                ik2_spec_tree_t cand_tree16;
+                ik2_spec_tree_t cand_tree4, cand_tree8, cand_tree16;
 
                 if (eng->spec_adaptive) {
                     uint32_t max_d = (max_k < 7u) ? max_k : 7u;
@@ -4024,6 +4040,30 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                     }
 
                     float p_leaf7 = (max_d >= 5u) ? p_cum : 0.0f;
+                    float e_hat_t4 = e_hat_m4;
+                    if (eng->M_alloc >= 4u && max_d >= 1u) {
+                        build_spec_tree(eng->logits_cpu, df_vocab, eng->ckpt->shortlist_ids_cpu,
+                                        eng->ckpt->shortlist_size, df_sl,
+                                        eng->df_ckpt, sel_h_cpu, df_stats, cur_tok, max_d, 4u,
+                                        &gram, &gst, &cand_tree4);
+                        e_hat_t4 = 0.0f;
+                        for (uint32_t i = 1u; i < cand_tree4.n_nodes; ++i) {
+                            e_hat_t4 += expf(cand_tree4.node_score[i]);
+                        }
+                        have_prebuilt_tree4 = (cand_tree4.n_nodes >= 2u);
+                    }
+                    float e_hat_t8 = e_hat_m8;
+                    if (eng->M_alloc >= 8u && max_d >= 1u) {
+                        build_spec_tree(eng->logits_cpu, df_vocab, eng->ckpt->shortlist_ids_cpu,
+                                        eng->ckpt->shortlist_size, df_sl,
+                                        eng->df_ckpt, sel_h_cpu, df_stats, cur_tok, max_d, 8u,
+                                        &gram, &gst, &cand_tree8);
+                        e_hat_t8 = 0.0f;
+                        for (uint32_t i = 1u; i < cand_tree8.n_nodes; ++i) {
+                            e_hat_t8 += expf(cand_tree8.node_score[i]);
+                        }
+                        have_prebuilt_tree8 = (cand_tree8.n_nodes >= 4u);
+                    }
                     float e_hat_t16 = e_hat_m8;
                     if (eng->M_alloc >= 16u && max_d >= 1u) {
                         build_spec_tree(eng->logits_cpu, df_vocab, eng->ckpt->shortlist_ids_cpu,
@@ -4051,12 +4091,28 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                         }
                     }
 
-                    float cand_e[5]    = { e_hat_m4, e_hat_m8, e_hat_t16, 0.0f, 0.0f };
-                    float cand_rate[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-                    cand_rate[0] = (1.0f + pol_cal_ratio * e_hat_m4) / (pol_df2_ms + pol_v_ms[0]);
-                    cand_rate[1] = (max_d >= 4u)
-                                       ? ((1.0f + pol_cal_ratio * e_hat_m8) / (pol_df2_ms + pol_v_ms[1]))
-                                       : 0.0f;
+                    /* Wave-7 Pillar 4A: Let compact M=4 & M=8 branching trees compete directly at the
+                     * EXACT same M=4 / M=8 MoE verify cost (+0.15 ms branch-compact commit)! */
+                    float r_lin4  = (1.0f + pol_cal_ratio * e_hat_m4) / (pol_df2_ms + pol_v_ms[0]);
+                    float r_tree4 = (have_prebuilt_tree4 && spliced_extra == 0u)
+                                        ? ((1.0f + pol_cal_ratio * e_hat_t4) / (pol_df2_ms + pol_v_ms[0] + 0.15f))
+                                        : 0.0f;
+                    use_t4 = (r_tree4 > r_lin4 * 1.01f && e_hat_t4 > e_hat_m4 + 0.03f);
+                    float best_e0 = use_t4 ? e_hat_t4 : e_hat_m4;
+                    float best_r0 = use_t4 ? r_tree4  : r_lin4;
+
+                    float r_lin8  = (max_d >= 4u)
+                                        ? ((1.0f + pol_cal_ratio * e_hat_m8) / (pol_df2_ms + pol_v_ms[1]))
+                                        : 0.0f;
+                    float r_tree8 = (have_prebuilt_tree8 && spliced_extra == 0u)
+                                        ? ((1.0f + pol_cal_ratio * e_hat_t8) / (pol_df2_ms + pol_v_ms[1] + 0.15f))
+                                        : 0.0f;
+                    use_t8 = (r_tree8 > r_lin8 * 1.01f && e_hat_t8 > e_hat_m8 + 0.05f);
+                    float best_e1 = use_t8 ? e_hat_t8 : e_hat_m8;
+                    float best_r1 = use_t8 ? r_tree8  : r_lin8;
+
+                    float cand_e[5]    = { best_e0, best_e1, e_hat_t16, 0.0f, 0.0f };
+                    float cand_rate[5] = { best_r0, best_r1, 0.0f, 0.0f, 0.0f };
                     if (have_prebuilt_tree16 && cand_tree16.n_nodes > 8u) {
                         cand_rate[2] = (1.0f + pol_cal_ratio * e_hat_t16) / (pol_df2_ms + pol_v_ms[2]);
                     }
@@ -4120,29 +4176,40 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                         tree_target_m = 16u;
                         hist_m16++;
                     } else if (chosen_arm == 0u) {
-                        chain_k = (max_d < 3u) ? max_d : 3u;
-                        if (spliced_extra > 0u && cand_relay_k > chain_k) {
-                            relay_chain_k = cand_relay_k;
-                            chain_k       = cand_relay_k;
+                        if (use_t4) {
+                            do_tree = true;
+                            tree_target_m = 4u;
+                        } else {
+                            chain_k = (max_d < 3u) ? max_d : 3u;
+                            if (spliced_extra > 0u && cand_relay_k > chain_k) {
+                                relay_chain_k = cand_relay_k;
+                                chain_k       = cand_relay_k;
+                            }
                         }
                         hist_m4++;
                     } else {
-                        chain_k = (max_d < 7u) ? max_d : 7u;
-                        if (cand_relay_k > chain_k && relay_info.est_extra_acc > 0.05f) {
-                            float t_rel = (float)(1u + cand_relay_k - 8u) / 8.0f;
-                            if (t_rel < 0.0f) t_rel = 0.0f;
-                            if (t_rel > 1.0f) t_rel = 1.0f;
-                            float v_rel = pol_v_ms[1] + t_rel * (pol_v_ms[2] - pol_v_ms[1]);
-                            float r_m8  = (1.0f + pol_cal_ratio * e_hat_m8) / (pol_df2_ms + pol_v_ms[1]);
-                            float r_rel = (1.0f + pol_cal_ratio * e_hat_m8 + relay_info.est_extra_acc) / (pol_df2_ms + v_rel);
-                            if (r_rel > 1.015f * r_m8 || spliced_extra > 0u) {
-                                relay_chain_k = cand_relay_k;
-                                chain_k       = cand_relay_k;
-                                chosen_e_hat  = e_hat_m8 + relay_info.est_extra_acc;
+                        if (use_t8 && !(cand_relay_k > 7u && relay_info.est_extra_acc > 0.05f)) {
+                            do_tree = true;
+                            tree_target_m = 8u;
+                            hist_m8++;
+                        } else {
+                            chain_k = (max_d < 7u) ? max_d : 7u;
+                            if (cand_relay_k > chain_k && relay_info.est_extra_acc > 0.05f) {
+                                float t_rel = (float)(1u + cand_relay_k - 8u) / 8.0f;
+                                if (t_rel < 0.0f) t_rel = 0.0f;
+                                if (t_rel > 1.0f) t_rel = 1.0f;
+                                float v_rel = pol_v_ms[1] + t_rel * (pol_v_ms[2] - pol_v_ms[1]);
+                                float r_m8  = (1.0f + pol_cal_ratio * e_hat_m8) / (pol_df2_ms + pol_v_ms[1]);
+                                float r_rel = (1.0f + pol_cal_ratio * e_hat_m8 + relay_info.est_extra_acc) / (pol_df2_ms + v_rel);
+                                if (r_rel > 1.015f * r_m8 || spliced_extra > 0u) {
+                                    relay_chain_k = cand_relay_k;
+                                    chain_k       = cand_relay_k;
+                                    chosen_e_hat  = e_hat_m8 + relay_info.est_extra_acc;
+                                }
                             }
+                            if (1u + chain_k <= 10u) hist_m8++;
+                            else                     hist_m16++;
                         }
-                        if (1u + chain_k <= 10u) hist_m8++;
-                        else                     hist_m16++;
                     }
                 } else if (eng->spec_tree && eng->M_alloc >= 16u) {
                     do_tree = true;
@@ -4157,7 +4224,11 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                                                                           : ((tree_target_m > 10u) ? 10u : tree_target_m))
                                                  : tree_target_m);
                     if (p1_m > 32u) p1_m = 32u;
-                    if (have_prebuilt_tree16 && p1_m == 16u) {
+                    if (have_prebuilt_tree4 && p1_m == 4u) {
+                        tree = cand_tree4;
+                    } else if (have_prebuilt_tree8 && p1_m == 8u) {
+                        tree = cand_tree8;
+                    } else if (have_prebuilt_tree16 && p1_m == 16u) {
                         tree = cand_tree16;
                     } else {
                         build_spec_tree(eng->logits_cpu, df_vocab, eng->ckpt->shortlist_ids_cpu,
@@ -4588,9 +4659,9 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             pol_df_rate = (df2_calls <= 1u) ? cyc_rate
                                                             : (0.75f * pol_df_rate + 0.25f * cyc_rate);
                             float m1_rate_ref = (pol_m1_ms > 1.0f) ? (1.0f / pol_m1_ms) : 0.015f;
-                            if (cyc_rate < 0.98f * m1_rate_ref) {
+                            if (cyc_rate < 0.94f * m1_rate_ref) {
                                 df_consec_loss++;
-                                df_skip_rem = (df_consec_loss >= 3u) ? 8u : ((df_consec_loss == 2u) ? 4u : 2u);
+                                df_skip_rem = (df_consec_loss >= 3u) ? 3u : ((df_consec_loss == 2u) ? 2u : 1u);
                             } else {
                                 df_consec_loss = 0u;
                                 df_skip_rem    = 0u;
@@ -5242,19 +5313,21 @@ int main(int argc, char **argv) {
             spec_eps = 0.05f;
             preset_banner = 1;
         } else if (strcmp(argv[i], "--turbo") == 0) {
-            /* Opt-in max-speed preset (2K NIAH 724384 exact verified; keeps full 201K vocab; overridable by later flags!) */
+            /* Wave-7 quality-safe max-speed 2-pass decode preset (keeps 3-pass prefill to prevent repetition loops,
+             * disables DFlash2 to save 256 MiB VRAM and reach ~31.4+ tok/s; overridable by later flags!) */
             fast_moe_lut = 2;
             fast_dense_nvfp4 = true;
-            prefill_passes = 2u;
+            prefill_passes = 3u;
             loop_passes = 2u;
             loop_passes_explicit = true;
-            expert_top_p = 0.85f;
+            expert_top_p = 0.88f;
             turbo_topk = IK2_TOP_K;
-            spec_decode = true;
-            spec_adaptive = true;
+            spec_decode = false;
+            spec_adaptive = false;
             spec_tree = false;
-            cfg.use_dflash2 = true;
-            spec_eps = 0.25f;
+            cfg.use_dflash2 = false;
+            spec_eps = 0.0f;
+            if (rep_penalty == 1.0f) rep_penalty = 1.08f;
             preset_banner = 2;
         } else {
             fprintf(stderr, "[inkling2] Unknown option or missing value for: %s (use --help for usage)\n", argv[i]);
@@ -5267,7 +5340,8 @@ int main(int argc, char **argv) {
     } else if (preset_banner == 1) {
         fprintf(log_fp, "[inkling2] Preset --fast: --fast-moe-lut 1 --fast-dense-nvfp4 0 --prefill-passes 3 --loop-passes 3 --spec-decode 1 --spec-adaptive 1 --spec-eps 0.05\n");
     } else if (preset_banner == 2) {
-        fprintf(log_fp, "[inkling2] Preset --turbo: --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 2 --loop-passes 2 --expert-top-p 0.85 --spec-decode 1 --spec-adaptive 1 --spec-eps 0.25\n");
+        fprintf(log_fp, "[inkling2] Preset --turbo: --dflash2 0 --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 3 --loop-passes 2 --expert-top-p 0.88 --rep-penalty %.2f\n",
+                (double)rep_penalty);
     }
     if (use_userptr && !hybrid_resident_explicit) {
         hybrid_resident = false;
@@ -5489,7 +5563,7 @@ int main(int argc, char **argv) {
         gfx_device_close(&dev);
         return 1;
     }
-    fprintf(log_fp, "[inkling2] Loaded all 136 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
+    fprintf(log_fp, "[inkling2] Loaded all 140 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
 
     if (test_spec_kernels) {
         int trc = run_test_spec_kernels(&dev, &kernels);
@@ -5784,6 +5858,7 @@ int main(int argc, char **argv) {
     size_t off_dyn_sconv_w = scratch_off; scratch_off += align256(M_alloc * 32u * sizeof(float));
     size_t off_attn_rel_ex = scratch_off; scratch_off += align256(2u * IK2_NUM_VIRT_LAYERS * 64u);
     size_t off_qkvg_desc   = scratch_off; scratch_off += align256(9u * IK2_NUM_VIRT_LAYERS * 128u);
+    size_t off_sconv_dual  = scratch_off; scratch_off += align256(9u * IK2_NUM_VIRT_LAYERS * 128u);
     bool need_df_taps      = (spec_decode && df_ckpt.w.loaded);
     size_t off_df_taps     = scratch_off;
     if (need_df_taps) {
@@ -6043,6 +6118,8 @@ int main(int argc, char **argv) {
     rt.attn_rel_extra_cpu  = (uint8_t *)scratch_bo.cpu_ptr + off_attn_rel_ex;
     rt.qkvg_desc_va        = sb + off_qkvg_desc;
     rt.qkvg_desc_cpu       = (uint8_t *)scratch_bo.cpu_ptr + off_qkvg_desc;
+    rt.sconv_dual_desc_va  = sb + off_sconv_dual;
+    rt.sconv_dual_desc_cpu = (uint8_t *)scratch_bo.cpu_ptr + off_sconv_dual;
     rt.tree_extra_bank_off = IK2_NUM_VIRT_LAYERS * 64u;
     rt.tree_qkvg_bank_off  = IK2_NUM_VIRT_LAYERS * 128u;
     rt.tree_qkvg_bank_cap  = 8u;
@@ -6170,6 +6247,9 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_exl3_trellis_gemv_top8_pk.code_bo;
     resources[n_res++] = &kernels.k_exl3_trellis_gemv_top8_v2.code_bo;
     resources[n_res++] = &kernels.k_exl3_trellis_gemv_top8_v3.code_bo;
+    resources[n_res++] = &kernels.k_exl3_trellis_gate_up_top8_v4.code_bo;
+    resources[n_res++] = &kernels.k_exl3_lut3_gate_up_top8.code_bo;
+    resources[n_res++] = &kernels.k_exl3_lut2_gate_up_top8.code_bo;
     resources[n_res++] = &kernels.k_bf16_gemv_f32.code_bo;
     resources[n_res++] = &kernels.k_rmsnorm_bf16w_to_f16.code_bo;
     resources[n_res++] = &kernels.k_cast_f32_to_f16.code_bo;
@@ -6255,6 +6335,7 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_l2clip_kv_append_fp8_m.code_bo;
     resources[n_res++] = &kernels.k_sconv4_dynamic_kv_fp8_append_m.code_bo;
     resources[n_res++] = &kernels.k_sconv4_static_kv_fp8_append_m.code_bo;
+    resources[n_res++] = &kernels.k_sconv4_kv_dual_fp8_append_m.code_bo;
     resources[n_res++] = &kernels.k_spec_conf_gate_cond.code_bo;
     resources[n_res++] = &kernels.k_attn_res_mix_regcache_m.code_bo;
     resources[n_res++] = &kernels.k_block_fp8_qkvg_4desc_4row_m.code_bo;
@@ -6438,27 +6519,30 @@ int main(int argc, char **argv) {
         kernels.k_nvfp4_gemm_m.code_bo.bo_handle &&
         kernels.k_sconv4_bulk_copy_vec4.code_bo.bo_handle) {
         const size_t stage_bytes = 4ull * 1024ull * 1024ull; /* holds largest 3.98 MiB NVFP4 matrix */
-        const size_t desc_bytes  = 4096ull;                  /* 120 x 32 B copy descriptors */
+        const size_t desc_bytes  = 16384ull;                 /* up to 512 x 32 B copy descriptors */
         gfx_bo_t tmp_nv4_bo = {0};
         if (gfx_bo_alloc(&dev, stage_bytes + desc_bytes, false, &tmp_nv4_bo) == 0) {
-            typedef struct { uint64_t dst_va, src_va; uint32_t num_vec4, pad; } nv4_cp_desc_t;
+            typedef struct { uint64_t dst_va, src_va; uint32_t num_vec4, pad0, pad1, pad2; } nv4_cp_desc_t;
+            _Static_assert(sizeof(nv4_cp_desc_t) == 32u, "nv4_cp_desc_t must match 32-byte sconv4_bulk_copy_vec4 stride");
             nv4_cp_desc_t *cp_descs = (nv4_cp_desc_t *)((uint8_t *)tmp_nv4_bo.cpu_ptr + stage_bytes);
             uint64_t cp_descs_va    = tmp_nv4_bo.gpu_va + stage_bytes;
             pm4_ib_t nvib;
             pm4_ib_init(&nvib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
-            uint32_t n_mats = 0u;
+            uint32_t n_mats = 0u, n_wr = 0u;
             for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
                 ik2_layer_weights_t *lw = &rt.phys_layers[pl];
                 if (!lw->wq_fp8_va || !lw->wk_fp8_va || !lw->wv_fp8_va ||
                     !lw->gate_attn_fp8_va || !lw->dense_o_fp8_va) continue;
-                struct { uint64_t w_va, s_va; uint32_t N, K; } mats[5] = {
+                struct { uint64_t w_va, s_va; uint32_t N, K; } mats[6] = {
                     { lw->wq_fp8_va,        lw->wq_scale_va,        3072u, IK2_HIDDEN_DIM },
                     { lw->wk_fp8_va,        lw->wk_scale_va,        1024u, IK2_HIDDEN_DIM },
                     { lw->wv_fp8_va,        lw->wv_scale_va,        1024u, IK2_HIDDEN_DIM },
                     { lw->gate_attn_fp8_va, lw->gate_attn_scale_va, 3072u, IK2_HIDDEN_DIM },
                     { lw->dense_o_fp8_va,   lw->dense_o_scale_va,   IK2_HIDDEN_DIM, 3072u },
+                    { lw->wr_fp8_va,        lw->wr_scale_va,        384u,  IK2_HIDDEN_DIM },
                 };
-                for (int mi = 0; mi < 5; ++mi) {
+                for (int mi = 0; mi < 6; ++mi) {
+                    if (!mats[mi].w_va || !mats[mi].s_va) continue;
                     size_t fp4_b = (size_t)mats[mi].N * (size_t)(mats[mi].K / 2u);
                     size_t sc_b  = (size_t)mats[mi].N * (size_t)(mats[mi].K / 16u);
                     uint64_t sc_stage_va = tmp_nv4_bo.gpu_va + fp4_b;
@@ -6474,25 +6558,132 @@ int main(int argc, char **argv) {
                     cp_descs[n_mats].dst_va   = mats[mi].w_va;
                     cp_descs[n_mats].src_va   = tmp_nv4_bo.gpu_va;
                     cp_descs[n_mats].num_vec4 = (uint32_t)((fp4_b + sc_b) / 16u);
-                    cp_descs[n_mats].pad      = 0u;
+                    cp_descs[n_mats].pad0     = 0u;
+                    cp_descs[n_mats].pad1     = 0u;
+                    cp_descs[n_mats].pad2     = 0u;
                     uint64_t dva = cp_descs_va + (uint64_t)n_mats * sizeof(nv4_cp_desc_t);
                     uint32_t ud_cp[4] = {
                         (uint32_t)(dva & 0xFFFFFFFFu), (uint32_t)(dva >> 32), 1u, 0u
                     };
                     pm4_dispatch_kernel(&nvib, &kernels.k_sconv4_bulk_copy_vec4, 1, 1, 1, 64, 1, 1, ud_cp, 4);
+                    if (mi == 5) n_wr++;
                     n_mats++;
                 }
             }
-            size_t nr = ckpt.dense_bo_count + 3u;
+            /* 1. Repack 120 QKVG+O + 24 Wr matrices (using 8-WG parallel copy per matrix!) */
+            const uint32_t max_descs = (uint32_t)(desc_bytes / sizeof(nv4_cp_desc_t));
+            size_t nr = ckpt.dense_bo_count + 4u;
             gfx_bo_t **nv_res = (gfx_bo_t **)malloc(nr * sizeof(gfx_bo_t *));
-            if (nv_res && n_mats > 0u) {
+            bool dense_ok = false, lm_ok = false;
+            double nvms_total = 0.0;
+            if (nv_res) {
                 size_t k_i = 0;
                 for (size_t bi = 0; bi < ckpt.dense_bo_count; ++bi) nv_res[k_i++] = &ckpt.gpu_bos[bi];
                 nv_res[k_i++] = &tmp_nv4_bo;
                 nv_res[k_i++] = &kernels.k_fp8_to_nvfp4_repack.code_bo;
                 nv_res[k_i++] = &kernels.k_sconv4_bulk_copy_vec4.code_bo;
+
                 double nvms = 0.0;
-                if (gfx_submit_and_wait(&dev, &ib_bo, &nvib, nv_res, k_i, &nvms) == 0) {
+                if (n_mats > 0u && gfx_submit_and_wait(&dev, &ib_bo, &nvib, nv_res, k_i, &nvms) == 0) {
+                    dense_ok = true;
+                    nvms_total += nvms;
+                }
+
+                /* 2. Repack full 201K lm_head_fp8 in-place -> Block-16 NVFP4 (-43.8% BW, ~-2.6 ms/tok, +0 B steady RAM!)
+                 *    Uses 16-WG parallel copies and 16-chunk IB batches (< 15 ms/submit, zero watchdog risk). */
+                bool do_lm_nv4 = (dense_ok && rt.lm_head_fp8_va != 0ull && rt.lm_head_scale_va != 0ull &&
+                                  vocab_sz >= 128u && (vocab_sz % 16u) == 0u &&
+                                  !use_shortlist && (!cfg.use_dflash2 || rt.use_d2_draft));
+                gfx_bo_t sc_lm_bo = {0};
+                size_t lm_fp4_total = (size_t)vocab_sz * (size_t)(IK2_HIDDEN_DIM / 2u);
+                size_t lm_sc_total  = (size_t)vocab_sz * (size_t)(IK2_HIDDEN_DIM / 16u);
+                if (do_lm_nv4 && gfx_bo_alloc(&dev, align256(lm_sc_total), false, &sc_lm_bo) == 0) {
+                    nv_res[k_i++] = &sc_lm_bo;
+                    const uint32_t chunk_rows = 2048u; /* multiple of 128 -> exact FP8 scale boundary */
+                    const uint32_t cp_slices  = 16u;
+                    bool all_batches_ok = true;
+                    uint32_t r0 = 0u;
+                    while (r0 < vocab_sz && all_batches_ok) {
+                        pm4_ib_init(&nvib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                        uint32_t d_idx = 0u;
+                        while (r0 < vocab_sz && (d_idx + cp_slices) <= max_descs) {
+                            uint32_t nr_c = vocab_sz - r0;
+                            if (nr_c > chunk_rows) nr_c = chunk_rows;
+                            uint64_t w_src  = rt.lm_head_fp8_va + (uint64_t)r0 * (uint64_t)IK2_HIDDEN_DIM;
+                            uint64_t s_src  = rt.lm_head_scale_va + (uint64_t)(r0 / 128u) * (uint64_t)(IK2_HIDDEN_DIM / 128u) * sizeof(float);
+                            uint64_t sc_dst = sc_lm_bo.gpu_va + (uint64_t)r0 * (uint64_t)(IK2_HIDDEN_DIM / 16u);
+                            uint32_t ud_rp[10] = {
+                                (uint32_t)(w_src & 0xFFFFFFFFu),             (uint32_t)(w_src >> 32),
+                                (uint32_t)(s_src & 0xFFFFFFFFu),             (uint32_t)(s_src >> 32),
+                                (uint32_t)(tmp_nv4_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(tmp_nv4_bo.gpu_va >> 32),
+                                (uint32_t)(sc_dst & 0xFFFFFFFFu),            (uint32_t)(sc_dst >> 32),
+                                IK2_HIDDEN_DIM / 128u, nr_c
+                            };
+                            pm4_dispatch_kernel(&nvib, &kernels.k_fp8_to_nvfp4_repack,
+                                                nr_c, IK2_HIDDEN_DIM / 128u, 1, 32, 1, 1, ud_rp, 10);
+                            uint32_t total_v4 = (uint32_t)(((size_t)nr_c * (size_t)(IK2_HIDDEN_DIM / 2u)) / 16u);
+                            uint32_t per_s    = (total_v4 + cp_slices - 1u) / cp_slices;
+                            uint32_t d_base   = d_idx;
+                            uint32_t n_d      = 0u;
+                            uint64_t dst_base = rt.lm_head_fp8_va + (uint64_t)r0 * (uint64_t)(IK2_HIDDEN_DIM / 2u);
+                            for (uint32_t si = 0u; si < cp_slices; ++si) {
+                                uint32_t v0 = si * per_s;
+                                if (v0 >= total_v4) break;
+                                uint32_t vc = total_v4 - v0;
+                                if (vc > per_s) vc = per_s;
+                                cp_descs[d_idx].dst_va   = dst_base + (uint64_t)v0 * 16ull;
+                                cp_descs[d_idx].src_va   = tmp_nv4_bo.gpu_va + (uint64_t)v0 * 16ull;
+                                cp_descs[d_idx].num_vec4 = vc;
+                                cp_descs[d_idx].pad0     = 0u;
+                                cp_descs[d_idx].pad1     = 0u;
+                                cp_descs[d_idx].pad2     = 0u;
+                                d_idx++;
+                                n_d++;
+                            }
+                            uint64_t dva = cp_descs_va + (uint64_t)d_base * sizeof(nv4_cp_desc_t);
+                            uint32_t ud_cp[4] = { (uint32_t)(dva & 0xFFFFFFFFu), (uint32_t)(dva >> 32), n_d, 0u };
+                            pm4_dispatch_kernel(&nvib, &kernels.k_sconv4_bulk_copy_vec4, n_d, 1, 1, 64, 1, 1, ud_cp, 4);
+                            r0 += nr_c;
+                        }
+                        double bms = 0.0;
+                        int r_lm = gfx_submit_and_wait(&dev, &ib_bo, &nvib, nv_res, k_i, &bms);
+                        if (r_lm != 0) {
+                            fprintf(stderr, "[inkling2] lm_head nvfp4 batch failed at r0=%u (d_idx=%u, ib_cnt=%zu, rc=%d)\n",
+                                    r0, d_idx, nvib.count, r_lm);
+                            all_batches_ok = false;
+                        } else {
+                            nvms_total += bms;
+                        }
+                    }
+                    if (all_batches_ok) {
+                        pm4_ib_init(&nvib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                        uint32_t total_v4 = (uint32_t)(lm_sc_total / 16u);
+                        uint32_t per_s    = (total_v4 + cp_slices - 1u) / cp_slices;
+                        uint32_t n_sc_d   = 0u;
+                        for (uint32_t si = 0u; si < cp_slices; ++si) {
+                            uint32_t v0 = si * per_s;
+                            if (v0 >= total_v4) break;
+                            uint32_t vc = total_v4 - v0;
+                            if (vc > per_s) vc = per_s;
+                            cp_descs[n_sc_d].dst_va   = rt.lm_head_fp8_va + lm_fp4_total + (uint64_t)v0 * 16ull;
+                            cp_descs[n_sc_d].src_va   = sc_lm_bo.gpu_va + (uint64_t)v0 * 16ull;
+                            cp_descs[n_sc_d].num_vec4 = vc;
+                            cp_descs[n_sc_d].pad0     = 0u;
+                            cp_descs[n_sc_d].pad1     = 0u;
+                            cp_descs[n_sc_d].pad2     = 0u;
+                            n_sc_d++;
+                        }
+                        uint32_t ud_cp[4] = { (uint32_t)(cp_descs_va & 0xFFFFFFFFu), (uint32_t)(cp_descs_va >> 32), n_sc_d, 0u };
+                        pm4_dispatch_kernel(&nvib, &kernels.k_sconv4_bulk_copy_vec4, n_sc_d, 1, 1, 64, 1, 1, ud_cp, 4);
+                        double sms = 0.0;
+                        if (gfx_submit_and_wait(&dev, &ib_bo, &nvib, nv_res, k_i, &sms) == 0) {
+                            lm_ok = true;
+                            nvms_total += sms;
+                        }
+                    }
+                    gfx_bo_free(&sc_lm_bo);
+                }
+                if (dense_ok) {
                     for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
                         ik2_layer_weights_t *lw = &rt.phys_layers[pl];
                         if (!lw->wq_fp8_va || !lw->wk_fp8_va || !lw->wv_fp8_va ||
@@ -6503,9 +6694,17 @@ int main(int argc, char **argv) {
                         lw->gate_attn_nv_scale_va = lw->gate_attn_fp8_va + (uint64_t)3072u * (IK2_HIDDEN_DIM / 2u);
                         lw->dense_o_nv_scale_va   = lw->dense_o_fp8_va   + (uint64_t)IK2_HIDDEN_DIM * (3072u / 2u);
                         lw->dense_nvfp4           = true;
+                        if (lw->wr_fp8_va && lw->wr_scale_va) {
+                            lw->wr_nv_scale_va = lw->wr_fp8_va + (uint64_t)384u * (IK2_HIDDEN_DIM / 2u);
+                            lw->wr_nvfp4       = true;
+                        }
                     }
-                    fprintf(log_fp, "[inkling2] --fast-dense-nvfp4: repacked %u FP8 QKVG+O matrices -> Block-16 NVFP4 in-place (+0 B RAM, -43.8%% dense BW) in %.1f ms\n",
-                           n_mats, nvms);
+                    if (lm_ok) {
+                        rt.lm_head_nv_scale_va = rt.lm_head_fp8_va + lm_fp4_total;
+                        rt.lm_head_nvfp4       = true;
+                    }
+                    fprintf(log_fp, "[inkling2] --fast-dense-nvfp4: repacked 120 QKVG+O + %u Wr%s -> Block-16 NVFP4 in-place (+0 B RAM, -43.8%% BW) in %.1f ms\n",
+                           n_wr, lm_ok ? " + 201K LM-head" : "", nvms_total);
                 } else {
                     fprintf(stderr, "[inkling2] WARNING: --fast-dense-nvfp4 repack failed; keeping exact FP8.\n");
                 }

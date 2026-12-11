@@ -154,7 +154,9 @@ typedef struct {
     uint64_t wv_nv_scale_va;
     uint64_t gate_attn_nv_scale_va;
     uint64_t dense_o_nv_scale_va;
+    uint64_t wr_nv_scale_va;
     bool     dense_nvfp4;
+    bool     wr_nvfp4;
 
     uint32_t k_bits_gate_up;
     uint32_t k_bits_down;
@@ -211,6 +213,9 @@ typedef struct {
     gfx_kernel_t k_exl3_trellis_gemv_top8_pk;
     gfx_kernel_t k_exl3_trellis_gemv_top8_v2;
     gfx_kernel_t k_exl3_trellis_gemv_top8_v3;
+    gfx_kernel_t k_exl3_trellis_gate_up_top8_v4;
+    gfx_kernel_t k_exl3_lut3_gate_up_top8;
+    gfx_kernel_t k_exl3_lut2_gate_up_top8;
     gfx_kernel_t k_exl3_hadamard128_scale_top8;
     gfx_kernel_t k_moe_weighted_reduce8_f32;
     gfx_kernel_t k_exl3_h128_svh_reduce8_m;
@@ -329,6 +334,7 @@ typedef struct {
     gfx_kernel_t k_attn_res_mix_regcache_m;
     gfx_kernel_t k_sconv4_dynamic_kv_fp8_append_m;
     gfx_kernel_t k_sconv4_static_kv_fp8_append_m;
+    gfx_kernel_t k_sconv4_kv_dual_fp8_append_m;
     gfx_kernel_t k_spec_conf_gate_cond;
     /* Opt-in --fast-moe-lut: In-place 3.0-bpw LUT3 & 2.0-bpw LUT2 MoE kernels (+0 B RAM) */
     gfx_kernel_t k_exl3_k3_repack_lut3_inplace;
@@ -373,6 +379,8 @@ typedef struct {
     uint64_t            final_norm_va;    /* BF16[2304] model.llm.norm.weight */
     uint64_t            lm_head_fp8_va;   /* F8_E4M3[201024, 2304] */
     uint64_t            lm_head_scale_va; /* F32[1571, 18] */
+    uint64_t            lm_head_nv_scale_va; /* Optional in-place Block-16 NVFP4 scales */
+    bool                lm_head_nvfp4;    /* true when lm_head repacked in-place FP8->NVFP4 */
     uint64_t            shortlist_ids_va; /* Optional uint32[32768] df2-vocab-32k.u32 */
     uint32_t            shortlist_size;   /* 32768 when shortlist enabled, else 0 */
     uint64_t            d2_lm_codes_va;   /* Optional D2 2-bit codes uint8[d2_lm_n, 2304/4] */
@@ -400,6 +408,8 @@ typedef struct {
     void               *attn_rel_extra_cpu;     /* CPU pointer to attn_rel_extra_va */
     uint64_t            qkvg_desc_va;           /* 48 * 128 B 4-entry descriptors for block_fp8_qkvg_fused_m */
     void               *qkvg_desc_cpu;          /* CPU pointer to qkvg_desc_va */
+    uint64_t            sconv_dual_desc_va;     /* 9 * 48 * 128 B dual K+V descriptors for sconv4_kv_dual_fp8_append_m */
+    void               *sconv_dual_desc_cpu;    /* CPU pointer to sconv_dual_desc_va */
     uint64_t            dflash_taps_va;         /* FP32[4, M, 2304] tapped hidden states [5,23,41,48] */
     uint64_t            dflash_kv_va;           /* FP16/FP32[5, 2, cap+8, 1024] DFlash2 context+block KV cache */
     uint32_t            dflash_kv_cap;          /* 1024 FP16 (or 256 FP32) context slots (+ 8 block slots) */
@@ -661,6 +671,25 @@ void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t
                                 const uint16_t *tree_depth_cpu);
 
 /* Wave-5 / 5.5 Shifter-780M Learning helpers (exported for forward pass + E2E verification) */
+/* 64-byte per-side (K or V) descriptor for sconv4_kv_dual_fp8_append_m (128 B total per layer) */
+typedef struct {
+    uint64_t x_ptr;
+    uint64_t static_w_ptr;
+    uint64_t dyn_w_ptr;
+    uint64_t state_ptr;
+    uint64_t kv_cache_ptr;
+    uint64_t kv_scale_ptr;
+    uint32_t side_flags; /* bit0=is_full, bit1=is_v, bit4=is_dynamic */
+    uint32_t clip_bits;  /* K: FP32 clip bits (0=off), V: non-zero=RMSNorm */
+    uint32_t pad0;
+    uint32_t pad1;
+} ik2_sconv_dual_side_t;
+
+void ik2_emit_sconv4_kv_dual_fp8_append_m(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t desc_va, uint32_t seq_pos, uint32_t max_seq,
+    uint32_t M, uint32_t num_kv_heads, uint32_t rt_flags, bool barrier);
+
 void ik2_emit_sconv4_dynamic_kv_fp8_append_m(
     pm4_ib_t *ib, const ik2_kernels_t *k,
     uint64_t x_va, uint64_t sw_bf16_va, uint64_t dyn_w_va, uint64_t state_va,

@@ -15,14 +15,16 @@ On standard Arch Linux or another Linux distribution with `llvm-mc`, `ld.lld`, `
 
 ## Building and Verification
 
-All build and test targets live in `src/Makefile`:
+All build and test targets live in `src/Makefile` (use `make -j1` and strictly sequential live GPU runs on Steam Deck OLED's 16 GiB unified RAM):
 
 ```bash
 cd src
-make all             # Assemble all 16 gfx1033 .s modules and build C11 binaries
-make verify-kernels  # Run static ISA, zero-spill, VGPR/SGPR, and 32-bank LDS audits
-make test-cpu        # Run float64 reference decoders, safetensors/tokenizer tests, and dry-run
-make test-gpu        # Run live gfx1033 PM4 microbenchmarks and kernel verification (requires /dev/dri/renderD*)
+make -j1 all             # Assemble all 16 gfx1033 .s modules (140 CLI kernels) and build C11 binaries
+make -j1 verify-kernels  # Run static ISA, zero-spill, VGPR/SGPR, and 32-bank LDS audits
+python3 sim_wave32_gfx1033.py && python3 test_wave5_sim.py  # Delayed-VMEM Wave32 ISA simulation
+make -j1 test-cpu        # Run float64 refs, loader/tokenizer/AgentCore tests, dry-run & 36-task eval selftest
+make -j1 test-gpu        # Run live gfx1033 PM4 microbenchmarks and kernel verification (requires /dev/dri/renderD*)
+cd .. && python3 tools/test_compaction_and_serve.py         # Offline LSM compaction & HTTP/SSE proxy suite
 ```
 
 For end-to-end Needle-in-a-Haystack (NIAH) and speculative-decoding parity evaluation:
@@ -44,7 +46,7 @@ When adding or modifying `gfx1033` (RDNA 2 Wave32) assembly kernels in `src/*.s`
    - SGPRs: **≤ 106 SGPRs**
    - Keep `gfx_kernel_load_elf(...)` declarations in `src/inkling2_cli.c` in sync with actual disassembled register counts (`make verify-kernels` enforces `used <= hw_alloc`).
 4. **256-byte symbol alignment:** All PM4 entry points must be 256-byte aligned for `COMPUTE_PGM_LO`.
-5. **L2 cache hygiene:** Streaming expert weight loads (`EXL3`) should use `slc` (non-temporal) to avoid evicting activations, KV cache, and `suh`/`svh` scales from Van Gogh's ~1 MB L2 cache.
+5. **L2 cache hygiene:** Streaming weight loads (`EXL3`, `Block-FP8`, and `NVFP4`) should use `slc` (non-temporal, without `dlc`) to avoid evicting activations, KV cache, and `suh`/`svh` scales from Van Gogh's ~1 MB L2 cache.
 6. **Bit-exact / tolerance verification:** Add or update the corresponding `src/ref_*.py` reference script whenever introducing a new kernel or math path.
 7. **Default-safe opt-ins:** Any lossy optimization (e.g., in-place requantization, early loop exit, top-p expert pruning, relaxed speculative acceptance) must be opt-in and **OFF by default**, preserving bit-exact baseline behavior.
 

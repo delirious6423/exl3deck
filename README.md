@@ -14,16 +14,17 @@ Bare-metal AMD RDNA 2 (`gfx1033` / Steam Deck) **EXL3 inference engine** written
 
 ## Current Status & Performance
 
-> **Note:** `exl3deck` is under active optimization. All numbers below are **real, sequentially verified silicon measurements** on a **Steam Deck OLED** (`gfx1033`, 8 CUs, 16 GiB LPDDR5 / 12 GiB GTT cap, 100%-GTT Single-IB, full 201K vocab) running `grant-ai/Inkling-2-Mini-EXL3` (48 virtual layers, Wave-5.5/6 build).
+> **Note:** `exl3deck` is under active optimization. All numbers below are **real, sequentially verified silicon measurements** on a **Steam Deck OLED** (`gfx1033`, 8 CUs, 16 GiB LPDDR5 / 12 GiB GTT cap, 100%-GTT Single-IB, full 201K vocab) running `grant-ai/Inkling-2-Mini-EXL3` (48 virtual layers, Wave-7 build).
 
 | Workload / Mode | Measured Throughput | Notes |
 | :--- | :--- | :--- |
 | **LPDDR5 `slc` Bandwidth (`pm4_bench bw`)** | **79.78 GB/s** | 256 MB × 16 iters non-temporal streaming read |
-| **Plain `M=1` Lossless Decode (`--loop-passes 3`)** | **15.45 tok/s** | Exact lossless greedy baseline; Wave-5.5 cuts `-2.95 ms/tok` (`1474 → 1426` PM4 dispatches, `987 → 939` barriers) |
+| **Plain `M=1` Lossless Decode (`--loop-passes 3`)** | **16.31–16.37 tok/s** | Exact lossless greedy baseline; Wave-7 cuts `-96` PM4 dispatches/tok (`1426 → 1330`) via `sconv4_kv_dual_fp8_append_m` + fused Gate+Up MoE trampolines (`0-ULP`) |
+| **Lossless Speculative Decode (`--spec-decode 1 --spec-adaptive 1`)** | **16.30–16.39 tok/s** *(prose)* / **22.31 tok/s** *(tools)* | Compact `M=4`/`M=8` branching trees (`45.1%` prose / `63.8%` tool accept), exact bit-for-bit parity with `M=1` |
 | **3,177-Tok Prefill (`--layers-per-submit 8`)** | **117.6 tok/s** *(27.01 s)* | `-164 ms` faster than unchunked (`27.18 s`), exact 0-token parity, keeps SteamOS UI smooth |
-| **Recommended All-Rounder (`--fast --fast-dense-nvfp4 1 --rep-penalty 1.05`)** | **21.13 tok/s** *(prose)* | 3-pass prefill + 3-pass decode + adaptive DFlash2 (`54.7%` accept), crisp prose |
-| **Live OpenAI `--serve` Tool-Calling Turn (same preset)** | **26.42 tok/s** | `66.0%` spec accept, `33/47` tokens grammar-forced at `0 ms` neural cost, 100% valid JSON, `0` leaked BOs |
-| **Max-Speed Non-Breaking Prose (2-Pass Decode, 3-Pass Prefill)** | **31.42 tok/s** | `2.09×` vs baseline, `-256 MiB` VRAM (`--dflash2 0 --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 3 --loop-passes 2 --expert-top-p 0.88 --rep-penalty 1.08`) |
+| **Recommended All-Rounder (`--fast --fast-dense-nvfp4 1 --rep-penalty 1.05`)** | **23.25 tok/s** *(prose)* | 3-pass prefill + 3-pass decode + adaptive DFlash2 (`59.5%` accept) + in-place QKVG/O/Wr/201K-LM-head NVFP4 (`+0 B` RAM) |
+| **Live OpenAI `--serve` Tool-Calling Turn (same preset)** | **31.81 tok/s** | `75.4%` spec accept, `29` grammar-forced + `5` SAM tokens, 100% valid JSON, `255` LCP cached tokens on Turn 2 (`22.26 tok/s`), `0` leaked BOs |
+| **Max-Speed Non-Breaking Prose (`--turbo`, 2-Pass Decode / 3-Pass Prefill)** | **34.67–34.99 tok/s** | `2.2×` vs lossless baseline, `-256 MiB` VRAM, crisp prose without repetition loops |
 | **2K Chunked Prefill (`eval_niah.py`, lossless)** | **~115.5 tok/s** | 2,179 tokens in 18.86 s; exact 2K NIAH recall **PASS** (`logits_sane=YES`) |
 
 ---
@@ -46,9 +47,9 @@ Most of the engine is already **model-agnostic** (`amdgpu_pm4`, EXL3 `mcg` trell
 
 - **Zero-Abstraction GPU Stack:** Direct `libdrm_amdgpu` PM4 Type-3 compute submission (`src/amdgpu_pm4.c`) to `/dev/dri/renderD*` with refcounted shared-ELF executable BOs (`16` BOs total), Retained-IB replay, AMDGPU compute context priority (`--gpu-priority low` default), and non-blocking async sub-IB prefill pacing (`--layers-per-submit`).
 - **12 GiB Unified Memory Fit:** Keeps all active text + drafter weights resident under `10.72 GiB` even at 64K context + DFlash2 + Vision budget (2.67 bpw `mcg` EXL3 routed experts, `128×128` Block-FP8 dense/unembed linears, EXL3-K4 embeddings, and NVFP4-4/6 DFlash2 r4 drafter), alongside the FP8 KV cache (5:1 sliding-window 1,024 / full attention), 4-tap short-conv ring buffers, and compute scratch.
-- **Hand-Tuned `gfx1033` Assembly Kernels (16 `.s` modules, `136/136` CLI kernels audited):**
+- **Hand-Tuned `gfx1033` Assembly Kernels (16 `.s` modules, `140/140` CLI kernels audited):**
   - Non-temporal `slc` streaming loads across EXL3 experts, FP8 weights, and NVFP4 (`nvfp4_gemv.s`) weights/scales to protect Van Gogh's ~1 MB L2 cache while keeping activations pinned.
-  - Register-cached `attn_res_mix_regcache_m` v2 across all `168/168` attention-residual dispatches (single VMEM load burst + butterfly Wave32 DPP softmax) and fused `sconv4_{dynamic,static}_kv_fp8_append_m` across all 48 virtual layers (`-48` dispatches & `-48` barriers per token).
+  - Register-cached `attn_res_mix_regcache_m` v2 across all `168/168` attention-residual dispatches (single VMEM load burst + butterfly Wave32 DPP softmax), dual-head fused K+V `sconv4_kv_dual_fp8_append_m` across all 48 virtual layers (`-48` dispatches/tok), and fused Gate+Up top-8 MoE trampolines (`exl3_{trellis,lut3,lut2}_gate_up_top8*`, `-48` dispatches/tok).
   - In-register 16-point / 128-point Walsh-Hadamard transforms (`ds_swizzle_b32`, `v_permlane16_b32`) with zero LDS bank conflicts, plus compute-roof `v_dot2_f32_f16` / `v_pk_fma_f16` GEMMs and cooperative Flash-Attention.
   - Zero scratch spills, strict VGPR/SGPR/LDS static auditing (`src/verify_kernels.py`), and delayed-VMEM Wave32 cycle-accurate simulation (`src/sim_wave32_gfx1033.py`, `src/test_wave5_sim.py`).
 - **Local AI AgentCore & Structured Co-Drafting (`--serve` / `--agent-jsonl`):**
@@ -126,7 +127,7 @@ Launch one resident server instance (keeps weights pinned in unified RAM + 8-slo
 ```bash
 cd /path/to/exl3deck
 
-# Recommended all-rounder: ~21.1 tok/s prose, ~26.4 tok/s tool-calling, smooth desktop UI
+# Recommended all-rounder: ~23.3 tok/s prose, ~31.8 tok/s tool-calling, smooth desktop UI
 ./src/inkling2_cli \
   --model-dir ~/models/Inkling-2-Mini-EXL3 \
   --kernel-dir ./src \
@@ -153,14 +154,14 @@ cd src
 # Dry-run 12 GiB unified memory plan (no GPU required)
 ./inkling2_cli --dry-run --max-ctx 65536 --dflash2 1 --vision 1
 
-# Standard lossless decode (M=1, ~15.45 tok/s)
+# Standard lossless decode (M=1, ~16.3 tok/s; add --spec-decode 1 --spec-adaptive 1 for ~22.3 tok/s lossless tools)
 ./inkling2_cli \
   --model-dir ~/models/Inkling-2-Mini-EXL3 \
   --kernel-dir . \
   --prompt "Explain how a Walsh-Hadamard transform works in 3 sentences." \
   --max-tokens 128
 
-# Recommended high-speed 3-pass (~21.1 tok/s prose, ~26.4 tok/s structured tools)
+# Recommended high-speed 3-pass (~23.3 tok/s prose, ~31.8 tok/s structured tools)
 ./inkling2_cli \
   --model-dir ~/models/Inkling-2-Mini-EXL3 \
   --kernel-dir . \
@@ -168,13 +169,11 @@ cd src
   --prompt "Explain how a Walsh-Hadamard transform works in 3 sentences." \
   --max-tokens 128
 
-# Max-speed non-breaking 2-pass decode (~31.4 tok/s, -256 MiB VRAM)
-# Note: keep --prefill-passes 3 so initial KV states stay clean without repetition loops.
+# Max-speed non-breaking 2-pass decode (~34.7–35.0 tok/s, -256 MiB VRAM, keeps 3-pass prefill)
 ./inkling2_cli \
   --model-dir ~/models/Inkling-2-Mini-EXL3 \
   --kernel-dir . \
-  --dflash2 0 --fast-moe-lut 2 --fast-dense-nvfp4 1 \
-  --prefill-passes 3 --loop-passes 2 --expert-top-p 0.88 --rep-penalty 1.08 \
+  --turbo \
   --prompt "Explain how a Walsh-Hadamard transform works in 3 sentences." \
   --max-tokens 128
 ```
@@ -232,16 +231,16 @@ cd src
 | `--freq-penalty` / `--pres-penalty` | `0.0` | Windowed frequency and presence penalties |
 | `--prefix-cache <dir>` | — | Enable `IK2PFX03` incremental delta disk KV prefix cache |
 | `--gpu-priority <very_low\|low\|normal\|high>` | `low` | AMDGPU compute context priority via `amdgpu_cs_ctx_create2` (protects SteamOS compositor) |
-| `--layers-per-submit <N>` | `0` | Split long `M≥8` prefills into non-blocking async sub-IB slices of `N` virtual layers (`8` recommended) |
+| `--layers-per-submit <N>` | `0` | Split long `M≥16` prefills into non-blocking async sub-IB slices of `N` virtual layers (`8` recommended; keeps `M≤8` spec verify on Retained-Tree-IB) |
 
 ### Opt-In Speed Presets & Tuning (All Default OFF)
 
 | Flag | Description |
 | :--- | :--- |
-| `--fast` | High-quality speed preset: `--fast-moe-lut 1 --spec-decode 1 --spec-adaptive 1` (combine with `--fast-dense-nvfp4 1 --rep-penalty 1.05` for `~21.1–26.4 tok/s`) |
-| `--turbo` | Experimental aggressive preset (`--prefill-passes 2 --loop-passes 2`); for reliable 2-pass speed without repetition loops, keep `--prefill-passes 3` explicitly as shown in Quick Start |
+| `--fast` | High-quality speed preset: `--fast-moe-lut 1 --spec-decode 1 --spec-adaptive 1` (combine with `--fast-dense-nvfp4 1 --rep-penalty 1.05` for `~23.3 tok/s` prose / `~31.8 tok/s` tools) |
+| `--turbo` | Max-speed non-breaking 2-pass decode preset (`--dflash2 0 --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 3 --loop-passes 2 --expert-top-p 0.88 --rep-penalty 1.08`, `~34.7–35.0 tok/s`, `-256 MiB` VRAM) |
 | `--fast-moe-lut <0\|1\|2>` | In-place MoE repacking (`+0 B` RAM): `1` = 3.0-bpw 2D Pair-LUT (`K=3`), `2` = also 2.0-bpw 4D LUT2 (`K=2`) |
-| `--fast-dense-nvfp4 <0\|1>` | In-place FP8 → Block-16 NVFP4 repacking for dense QKVG+O (`+0 B` RAM, −43.8% dense bandwidth) |
+| `--fast-dense-nvfp4 <0\|1>` | In-place FP8 → Block-16 NVFP4 repacking for dense QKVG+O, 24 Wr matrices, and 201K LM head (`+0 B` RAM, −43.8% dense & unembed bandwidth) |
 | `--prefill-passes <1..3>` | Number of looped core passes during prefill (default `3`; keep `3` for quality stability) |
 | `--loop-passes <1..3>` | Number of looped core passes during decode (default `3`; `2` doubles decode speed with `--dflash2 0`) |
 | `--loop-exit-eps <float>` | Early-exit threshold for looped passes (default `0.0` = disabled) |
@@ -270,10 +269,10 @@ cd src
 > **Steam Deck 16 GiB / 12 GiB GTT Rule:** Run builds (`make -j1`) and live GPU tests **strictly sequentially** (one GPU process at a time) so the 10.7 GiB resident model never triggers an OOM.
 
 ```bash
-# 1. Static ISA, zero-spill, register-cap & 32-bank LDS audit (136/136 CLI kernels)
+# 1. Static ISA, zero-spill, register-cap & 32-bank LDS audit (140/140 CLI kernels)
 make -C src -j1 verify-kernels
 
-# 2. Delayed-VMEM Wave32 ISA simulator verification (Wave-3 & Wave-5.5/6 kernels)
+# 2. Delayed-VMEM Wave32 ISA simulator verification (Wave-3, Wave-5.5/6 & Wave-7 kernels)
 python3 src/sim_wave32_gfx1033.py
 python3 src/test_wave5_sim.py
 
@@ -309,7 +308,8 @@ python3 src/eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 204
 ├── SECURITY.md                    # Security policy & privileged script notes
 ├── setup_steamos_gtt_12gb.sh      # SteamOS 12 GiB GTT/TTM GRUB + systemd helper
 ├── docs/
-│   └── KERNELS.md                 # Inventory of all 16 gfx1033 assembly modules (136 kernels)
+│   ├── KERNELS.md                 # Inventory of all 16 gfx1033 assembly modules (140 CLI kernels)
+│   └── PLAN_WAVE7_LOSSLESS_ROOFLINE.md # Wave-7 roofline audit, 5-pillar plan & live silicon report
 ├── eval/
 │   ├── agent_eval_suite.py        # 36-task / 50-turn bilingual Agent & Call-Summary Q-Delta eval
 │   └── datasets/                  # Realistic tool-calling, safety & ASR call-summary fixtures
@@ -340,7 +340,7 @@ python3 src/eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 204
     ├── test_agent_workloads.c     # Wave-4 AgentCore grammar, ring & HTTP/SSE tests
     ├── *.s                        # 16 hand-written gfx1033 RDNA 2 assembly modules
     ├── sim_wave32_gfx1033.py      # Delayed-VMEM Wave32 ISA cycle simulator
-    ├── test_wave5_sim.py          # Wave-5.5/6 kernel simulator accuracy & speedup suite
+    ├── test_wave5_sim.py          # Wave-5.5/6 & Wave-7 kernel simulator accuracy & speedup suite
     ├── ref_*.py                   # Float64 CPU reference decoders & test generators
     ├── verify_kernels.py          # Static ISA, register & 32-bank LDS auditor
     ├── eval_niah.py               # 2K–32K NIAH & spec-decode parity harness
@@ -352,8 +352,9 @@ python3 src/eval_niah.py --model-dir ~/models/Inkling-2-Mini-EXL3 --contexts 204
 ## Further Documentation
 
 - **[Changelog (`CHANGELOG.md`)](CHANGELOG.md)** — Wave-by-wave engineering summary and real Steam Deck OLED benchmark history.
+- **[Wave-7 Engineering Plan & Live Report (`docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md`)](docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md)** — Ground-truth PM4 roofline audit, EXL3 VALU & `lm_head` findings, 5-pillar optimization plan, and live sequential Steam Deck OLED results.
 - **[Technical Specification (`SPEC.md`)](SPEC.md)** — Hardware envelope, `inkling2_loop` 24-layer / 48-virtual-pass topology, 12 GiB memory budget, PM4 dispatch design, and roofline model.
-- **[Kernel Reference (`docs/KERNELS.md`)](docs/KERNELS.md)** — Breakdown of all 16 `gfx1033` assembly modules, kernel families, register/LDS caps, and audit gates.
+- **[Kernel Reference (`docs/KERNELS.md`)](docs/KERNELS.md)** — Breakdown of all 16 `gfx1033` assembly modules (`140/140` CLI kernels), kernel families, register/LDS caps, and audit gates.
 - **[Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md)** — Distrobox setup, assembly rules, and PR checklist.
 
 ---

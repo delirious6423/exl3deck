@@ -184,6 +184,8 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
 
     def read_s(ws, tok):
         tok = tok.strip()
+        if tok == "null":
+            return 0
         if tok == "exec_lo":
             return int(ws.exec_lo)
         if tok == "vcc_lo":
@@ -194,6 +196,8 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
 
     def write_s(ws, tok, val):
         val = int(val) & 0xFFFFFFFF
+        if tok == "null":
+            return 0
         if tok == "exec_lo":
             ws.exec_lo = val
         elif tok == "vcc_lo":
@@ -398,7 +402,7 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 dst_regs = parse_reg_range(ops[0], "s")
                 sr = parse_reg_range(ops[1], "s")
                 base = read_s(ws, f"s{sr[0]}") | (read_s(ws, f"s{sr[1]}") << 32)
-                off = read_s(ws, ops[2]) if len(ops) >= 3 else offset_val
+                off = (read_s(ws, ops[2]) if len(ops) >= 3 else 0) + offset_val
                 for d_i, r_i in enumerate(dst_regs):
                     ws.s[r_i] = mem.read_u32(base + off + 4 * d_i)
 
