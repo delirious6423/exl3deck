@@ -1943,23 +1943,48 @@ int ik2_emit_layer_moe_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
                                   rt->router_idx_va, IK2_HIDDEN_DIM, h128_pre, 0u, true);
         }
 
-        /* 2. Batched gate_proj + up_proj EXL3 (or opt-in LUT3 / LUT2) GEMV concurrently */
+        /* 2. Batched gate_proj + up_proj EXL3 (or opt-in LUT3 / LUT2) GEMV
+         *    Wave-7 Pillar 3A: When shared_gu FP16 x_rot is active, fuse gate+up into ONE grid_y=16 dispatch! */
         const gfx_kernel_t *k_gu = (lw->lut3_gate_up && use_xrot_f16 &&
                                     k->k_exl3_lut3_gemv_top8.code_bo.bo_handle)
                                        ? &k->k_exl3_lut3_gemv_top8
                                        : ((lw->lut2_gate_up && use_xrot_f16 &&
                                            k->k_exl3_lut2_gemv_top8.code_bo.bo_handle)
                                               ? &k->k_exl3_lut2_gemv_top8 : k_top8);
-        emit_exl3_trellis_top8(ib, k_gu,
-                               lw->gate_trellis_ptrs_va, rt->router_idx_va,
-                               xrot_g_va, rt->ffn_gate_va,
-                               IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
-                               kb_gu, xrot_str, use_xrot_f16, false);
-        emit_exl3_trellis_top8(ib, k_gu,
-                               lw->up_trellis_ptrs_va, rt->router_idx_va,
-                               xrot_u_va, rt->ffn_up_va,
-                               IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
-                               kb_gu, xrot_str, use_xrot_f16, true);
+        const gfx_kernel_t *k_gu16 = NULL;
+        if (use_shared_gu) {
+            if (k_gu == &k->k_exl3_lut3_gemv_top8 && k->k_exl3_lut3_gate_up_top8.code_bo.bo_handle)
+                k_gu16 = &k->k_exl3_lut3_gate_up_top8;
+            else if (k_gu == &k->k_exl3_lut2_gemv_top8 && k->k_exl3_lut2_gate_up_top8.code_bo.bo_handle)
+                k_gu16 = &k->k_exl3_lut2_gate_up_top8;
+            else if (k_gu == &k->k_exl3_trellis_gemv_top8_v3 && k->k_exl3_trellis_gate_up_top8_v4.code_bo.bo_handle)
+                k_gu16 = &k->k_exl3_trellis_gate_up_top8_v4;
+        }
+        if (k_gu16 != NULL) {
+            uint32_t K_tiles = IK2_HIDDEN_DIM / 16u;
+            uint32_t N_tiles = IK2_EXPERT_INTER_DIM / 16u;
+            uint32_t ud_gu[16] = {
+                (uint32_t)(lw->gate_trellis_ptrs_va & 0xFFFFFFFFu), (uint32_t)(lw->gate_trellis_ptrs_va >> 32),
+                (uint32_t)(rt->router_idx_va & 0xFFFFFFFFu),        (uint32_t)(rt->router_idx_va >> 32),
+                (uint32_t)(xrot_g_va & 0xFFFFFFFFu),                (uint32_t)(xrot_g_va >> 32),
+                (uint32_t)(rt->ffn_gate_va & 0xFFFFFFFFu),          (uint32_t)(rt->ffn_gate_va >> 32),
+                K_tiles, N_tiles, kb_gu, xrot_str,
+                (uint32_t)(lw->up_trellis_ptrs_va & 0xFFFFFFFFu),   (uint32_t)(lw->up_trellis_ptrs_va >> 32),
+                (uint32_t)(rt->ffn_up_va & 0xFFFFFFFFu),            (uint32_t)(rt->ffn_up_va >> 32)
+            };
+            pm4_dispatch_kernel(ib, k_gu16, (N_tiles + 3u) / 4u, 2u * IK2_TOP_K, 1, 128, 1, 1, ud_gu, 16);
+        } else {
+            emit_exl3_trellis_top8(ib, k_gu,
+                                   lw->gate_trellis_ptrs_va, rt->router_idx_va,
+                                   xrot_g_va, rt->ffn_gate_va,
+                                   IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
+                                   kb_gu, xrot_str, use_xrot_f16, false);
+            emit_exl3_trellis_top8(ib, k_gu,
+                                   lw->up_trellis_ptrs_va, rt->router_idx_va,
+                                   xrot_u_va, rt->ffn_up_va,
+                                   IK2_HIDDEN_DIM, IK2_EXPERT_INTER_DIM,
+                                   kb_gu, xrot_str, use_xrot_f16, true);
+        }
 
         /* 3+4+5a. Fused H128(gate)*svh + H128(up)*svh + Softcap SwiGLU + H128(inter*down_suh) (4 dispatches -> 1!) */
         bool use_down_f16 = (use_xrot_f16 && k->k_exl3_h128_svh_swiglu_suh_m.code_bo.bo_handle != NULL);

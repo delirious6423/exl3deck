@@ -3175,6 +3175,7 @@ exl3_trellis_gemv_top8_v2:
 .type exl3_trellis_gemv_top8_v3,@function
 
 exl3_trellis_gemv_top8_v3:
+.Lv3_body:
     ; 4 waves/WG (block_x=128): wave_id = v0 >> 5, lane_id = v0 & 31, n_tile = tgid_x * 4 + wave_id
     v_lshrrev_b32       v1, 5, v0
     v_readfirstlane_b32 s26, v1
@@ -4262,6 +4263,7 @@ exl3_k3_repack_lut3_inplace:
 .endm
 
 exl3_lut3_gemv_top8:
+.Llut3v_body:
     s_cmp_eq_u32    s8, 0
     s_cbranch_scc1  .Llut3v_exit
 
@@ -5086,6 +5088,7 @@ exl3_k2_repack_lut2_inplace:
 .endm
 
 exl3_lut2_gemv_top8:
+.Llut2v_body:
     s_cmp_eq_u32    s8, 0
     s_cbranch_scc1  .Llut2v_exit
 
@@ -5453,3 +5456,61 @@ exl3_lut2_gemm_grouped16_m:
 
 .Llg2_exit:
     s_endpgm
+
+
+; ============================================================================
+; Wave-7 Pillar 3A: Fused Gate+Up Top-8 MoE GEMV Trampolines (grid_y = 16!)
+;   Merges gate_proj (tgid_y = 0..7) and up_proj (tgid_y = 8..15) into ONE single
+;   PM4 dispatch per virtual layer across all 48 layers (-48 dispatches/tok!).
+;   Zero extra VGPRs, zero extra LDS, 0-ULP bit-exact jump into v3/lut3/lut2.
+;
+;   User SGPRs (16):
+;     s[0:1]   = gate_ptrs_va (uint64_t[128])
+;     s[2:3]   = router_idx_va (uint32_t[8])
+;     s[4:5]   = x_rot_g_va (shared FP16[2, K]: gate at +0, up at +K*2)
+;     s[6:7]   = y_gate_va (FP32[8, N])
+;     s8       = K_tiles
+;     s9       = N_tiles
+;     s10      = k_bits | flags (bit31=f16, bit30=shared_gu)
+;     s11      = x_stride_elems (0 when shared)
+;     s[12:13] = up_ptrs_va (uint64_t[128])
+;     s[14:15] = y_up_va (FP32[8, N])
+;   System SGPRs (needs_tgid_y=1): s16=tgid_x, s17=tgid_y (0..15)
+; ============================================================================
+.macro EXL3_GU16_TRAMPOLINE target_sym
+    s_cmp_lt_u32    s17, 8
+    s_cbranch_scc1  1f
+    s_mov_b32       s0, s12
+    s_mov_b32       s1, s13
+    s_mov_b32       s6, s14
+    s_mov_b32       s7, s15
+    s_sub_u32       s17, s17, 8
+    s_lshl_b32      s18, s8, 5                  ; K_tiles * 16 * 2 B = K * 2 B
+    s_add_u32       s4, s4, s18
+    s_addc_u32      s5, s5, 0
+1:
+    s_mov_b32       s12, s16
+    s_mov_b32       s13, s17
+    s_branch        \target_sym
+.endm
+
+.globl exl3_trellis_gate_up_top8_v4
+.p2align 8
+.type exl3_trellis_gate_up_top8_v4,@function
+exl3_trellis_gate_up_top8_v4:
+    EXL3_GU16_TRAMPOLINE .Lv3_body
+    .space 64, 0
+
+.globl exl3_lut3_gate_up_top8
+.p2align 8
+.type exl3_lut3_gate_up_top8,@function
+exl3_lut3_gate_up_top8:
+    EXL3_GU16_TRAMPOLINE .Llut3v_body
+    .space 64, 0
+
+.globl exl3_lut2_gate_up_top8
+.p2align 8
+.type exl3_lut2_gate_up_top8,@function
+exl3_lut2_gate_up_top8:
+    EXL3_GU16_TRAMPOLINE .Llut2v_body
+    .space 64, 0

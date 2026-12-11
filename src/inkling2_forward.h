@@ -213,6 +213,9 @@ typedef struct {
     gfx_kernel_t k_exl3_trellis_gemv_top8_pk;
     gfx_kernel_t k_exl3_trellis_gemv_top8_v2;
     gfx_kernel_t k_exl3_trellis_gemv_top8_v3;
+    gfx_kernel_t k_exl3_trellis_gate_up_top8_v4;
+    gfx_kernel_t k_exl3_lut3_gate_up_top8;
+    gfx_kernel_t k_exl3_lut2_gate_up_top8;
     gfx_kernel_t k_exl3_hadamard128_scale_top8;
     gfx_kernel_t k_moe_weighted_reduce8_f32;
     gfx_kernel_t k_exl3_h128_svh_reduce8_m;

@@ -152,6 +152,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_pk", 32, 32, 12, 0, &k->k_exl3_trellis_gemv_top8_pk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_v2", 32, 32, 12, 512, &k->k_exl3_trellis_gemv_top8_v2) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_v3", 40, 32, 12, 0, &k->k_exl3_trellis_gemv_top8_v3) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gate_up_top8_v4", 40, 32, 16, 0, &k->k_exl3_trellis_gate_up_top8_v4) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_lut3_gate_up_top8", 32, 40, 16, 256, &k->k_exl3_lut3_gate_up_top8) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_lut2_gate_up_top8", 32, 40, 16, 2048, &k->k_exl3_lut2_gate_up_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "bf16_gemv_f32", 32, 32, 11, 0, &k->k_bf16_gemv_f32) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "rmsnorm_bf16w_to_f16", 32, 32, 9, 0, &k->k_rmsnorm_bf16w_to_f16) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "cast_f32_to_f16", 32, 32, 5, 0, &k->k_cast_f32_to_f16) != 0) return -1;
@@ -305,6 +308,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_exl3_trellis_gemv_top8_pk.needs_tgid_y    = true;
     k->k_exl3_trellis_gemv_top8_v2.needs_tgid_y    = true;
     k->k_exl3_trellis_gemv_top8_v3.needs_tgid_y    = true;
+    k->k_exl3_trellis_gate_up_top8_v4.needs_tgid_y = true;
+    k->k_exl3_lut3_gate_up_top8.needs_tgid_y       = true;
+    k->k_exl3_lut2_gate_up_top8.needs_tgid_y       = true;
     k->k_exl3_trellis_gemm_top8_m.needs_tgid_y     = true;
     k->k_flash_attn_swa_gqa_splitk_m.needs_tgid_y  = true;
     k->k_flash_attn_swa_gqa_3q_splitk_m.needs_tgid_y = true;
@@ -442,6 +448,9 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_cast_f32_to_f16);
     gfx_kernel_free(&k->k_rmsnorm_bf16w_to_f16);
     gfx_kernel_free(&k->k_bf16_gemv_f32);
+    gfx_kernel_free(&k->k_exl3_lut2_gate_up_top8);
+    gfx_kernel_free(&k->k_exl3_lut3_gate_up_top8);
+    gfx_kernel_free(&k->k_exl3_trellis_gate_up_top8_v4);
     gfx_kernel_free(&k->k_exl3_trellis_gemv_top8_v3);
     gfx_kernel_free(&k->k_exl3_trellis_gemv_top8_v2);
     gfx_kernel_free(&k->k_exl3_trellis_gemv_top8_pk);
@@ -5554,7 +5563,7 @@ int main(int argc, char **argv) {
         gfx_device_close(&dev);
         return 1;
     }
-    fprintf(log_fp, "[inkling2] Loaded all 137 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
+    fprintf(log_fp, "[inkling2] Loaded all 140 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
 
     if (test_spec_kernels) {
         int trc = run_test_spec_kernels(&dev, &kernels);
@@ -6238,6 +6247,9 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_exl3_trellis_gemv_top8_pk.code_bo;
     resources[n_res++] = &kernels.k_exl3_trellis_gemv_top8_v2.code_bo;
     resources[n_res++] = &kernels.k_exl3_trellis_gemv_top8_v3.code_bo;
+    resources[n_res++] = &kernels.k_exl3_trellis_gate_up_top8_v4.code_bo;
+    resources[n_res++] = &kernels.k_exl3_lut3_gate_up_top8.code_bo;
+    resources[n_res++] = &kernels.k_exl3_lut2_gate_up_top8.code_bo;
     resources[n_res++] = &kernels.k_bf16_gemv_f32.code_bo;
     resources[n_res++] = &kernels.k_rmsnorm_bf16w_to_f16.code_bo;
     resources[n_res++] = &kernels.k_cast_f32_to_f16.code_bo;
