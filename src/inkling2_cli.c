@@ -186,6 +186,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "l2clip_kv_append_fp8_m", 32, 32, 15, 0, &k->k_l2clip_kv_append_fp8_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_dynamic_kv_fp8_append_m", 48, 48, 16, 0, &k->k_sconv4_dynamic_kv_fp8_append_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_static_kv_fp8_append_m", 48, 48, 14, 0, &k->k_sconv4_static_kv_fp8_append_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "sconv4_kv_dual_fp8_append_m", 48, 48, 7, 0, &k->k_sconv4_kv_dual_fp8_append_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "spec_conf_gate_cond", 16, 24, 8, 0, &k->k_spec_conf_gate_cond) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_group_route_128_m",  32, 32,  6, 1536, &k->k_moe_group_route_128_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_grouped16_m", 96, 72, 11, 0, &k->k_exl3_trellis_gemm_grouped16_m) != 0) return -1;
@@ -281,6 +282,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_l2clip_kv_append_fp8_m.needs_tgid_y                = true;
     k->k_sconv4_dynamic_kv_fp8_append_m.needs_tgid_y        = true;
     k->k_sconv4_static_kv_fp8_append_m.needs_tgid_y         = true;
+    k->k_sconv4_kv_dual_fp8_append_m.needs_tgid_y           = true;
     k->k_exl3_trellis_gemm_grouped16_m.needs_tgid_y         = true;
     k->k_fp8_to_d2_requant.needs_tgid_y                     = true;
     k->k_exl3_h128_svh_swiglu_suh_m.needs_tgid_y   = true;
@@ -354,6 +356,7 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_block_fp8_qkvg_4desc_4row_m);
     gfx_kernel_free(&k->k_attn_res_mix_regcache_m);
     gfx_kernel_free(&k->k_spec_conf_gate_cond);
+    gfx_kernel_free(&k->k_sconv4_kv_dual_fp8_append_m);
     gfx_kernel_free(&k->k_sconv4_static_kv_fp8_append_m);
     gfx_kernel_free(&k->k_sconv4_dynamic_kv_fp8_append_m);
     gfx_kernel_free(&k->k_l2clip_kv_append_fp8_m);
@@ -5242,19 +5245,21 @@ int main(int argc, char **argv) {
             spec_eps = 0.05f;
             preset_banner = 1;
         } else if (strcmp(argv[i], "--turbo") == 0) {
-            /* Opt-in max-speed preset (2K NIAH 724384 exact verified; keeps full 201K vocab; overridable by later flags!) */
+            /* Wave-7 quality-safe max-speed 2-pass decode preset (keeps 3-pass prefill to prevent repetition loops,
+             * disables DFlash2 to save 256 MiB VRAM and reach ~31.4+ tok/s; overridable by later flags!) */
             fast_moe_lut = 2;
             fast_dense_nvfp4 = true;
-            prefill_passes = 2u;
+            prefill_passes = 3u;
             loop_passes = 2u;
             loop_passes_explicit = true;
-            expert_top_p = 0.85f;
+            expert_top_p = 0.88f;
             turbo_topk = IK2_TOP_K;
-            spec_decode = true;
-            spec_adaptive = true;
+            spec_decode = false;
+            spec_adaptive = false;
             spec_tree = false;
-            cfg.use_dflash2 = true;
-            spec_eps = 0.25f;
+            cfg.use_dflash2 = false;
+            spec_eps = 0.0f;
+            if (rep_penalty == 1.0f) rep_penalty = 1.08f;
             preset_banner = 2;
         } else {
             fprintf(stderr, "[inkling2] Unknown option or missing value for: %s (use --help for usage)\n", argv[i]);
@@ -5267,7 +5272,8 @@ int main(int argc, char **argv) {
     } else if (preset_banner == 1) {
         fprintf(log_fp, "[inkling2] Preset --fast: --fast-moe-lut 1 --fast-dense-nvfp4 0 --prefill-passes 3 --loop-passes 3 --spec-decode 1 --spec-adaptive 1 --spec-eps 0.05\n");
     } else if (preset_banner == 2) {
-        fprintf(log_fp, "[inkling2] Preset --turbo: --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 2 --loop-passes 2 --expert-top-p 0.85 --spec-decode 1 --spec-adaptive 1 --spec-eps 0.25\n");
+        fprintf(log_fp, "[inkling2] Preset --turbo: --dflash2 0 --fast-moe-lut 2 --fast-dense-nvfp4 1 --prefill-passes 3 --loop-passes 2 --expert-top-p 0.88 --rep-penalty %.2f\n",
+                (double)rep_penalty);
     }
     if (use_userptr && !hybrid_resident_explicit) {
         hybrid_resident = false;
@@ -5489,7 +5495,7 @@ int main(int argc, char **argv) {
         gfx_device_close(&dev);
         return 1;
     }
-    fprintf(log_fp, "[inkling2] Loaded all 136 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
+    fprintf(log_fp, "[inkling2] Loaded all 137 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
 
     if (test_spec_kernels) {
         int trc = run_test_spec_kernels(&dev, &kernels);
@@ -5784,6 +5790,7 @@ int main(int argc, char **argv) {
     size_t off_dyn_sconv_w = scratch_off; scratch_off += align256(M_alloc * 32u * sizeof(float));
     size_t off_attn_rel_ex = scratch_off; scratch_off += align256(2u * IK2_NUM_VIRT_LAYERS * 64u);
     size_t off_qkvg_desc   = scratch_off; scratch_off += align256(9u * IK2_NUM_VIRT_LAYERS * 128u);
+    size_t off_sconv_dual  = scratch_off; scratch_off += align256(9u * IK2_NUM_VIRT_LAYERS * 128u);
     bool need_df_taps      = (spec_decode && df_ckpt.w.loaded);
     size_t off_df_taps     = scratch_off;
     if (need_df_taps) {
@@ -6043,6 +6050,8 @@ int main(int argc, char **argv) {
     rt.attn_rel_extra_cpu  = (uint8_t *)scratch_bo.cpu_ptr + off_attn_rel_ex;
     rt.qkvg_desc_va        = sb + off_qkvg_desc;
     rt.qkvg_desc_cpu       = (uint8_t *)scratch_bo.cpu_ptr + off_qkvg_desc;
+    rt.sconv_dual_desc_va  = sb + off_sconv_dual;
+    rt.sconv_dual_desc_cpu = (uint8_t *)scratch_bo.cpu_ptr + off_sconv_dual;
     rt.tree_extra_bank_off = IK2_NUM_VIRT_LAYERS * 64u;
     rt.tree_qkvg_bank_off  = IK2_NUM_VIRT_LAYERS * 128u;
     rt.tree_qkvg_bank_cap  = 8u;
@@ -6255,6 +6264,7 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_l2clip_kv_append_fp8_m.code_bo;
     resources[n_res++] = &kernels.k_sconv4_dynamic_kv_fp8_append_m.code_bo;
     resources[n_res++] = &kernels.k_sconv4_static_kv_fp8_append_m.code_bo;
+    resources[n_res++] = &kernels.k_sconv4_kv_dual_fp8_append_m.code_bo;
     resources[n_res++] = &kernels.k_spec_conf_gate_cond.code_bo;
     resources[n_res++] = &kernels.k_attn_res_mix_regcache_m.code_bo;
     resources[n_res++] = &kernels.k_block_fp8_qkvg_4desc_4row_m.code_bo;

@@ -329,6 +329,7 @@ typedef struct {
     gfx_kernel_t k_attn_res_mix_regcache_m;
     gfx_kernel_t k_sconv4_dynamic_kv_fp8_append_m;
     gfx_kernel_t k_sconv4_static_kv_fp8_append_m;
+    gfx_kernel_t k_sconv4_kv_dual_fp8_append_m;
     gfx_kernel_t k_spec_conf_gate_cond;
     /* Opt-in --fast-moe-lut: In-place 3.0-bpw LUT3 & 2.0-bpw LUT2 MoE kernels (+0 B RAM) */
     gfx_kernel_t k_exl3_k3_repack_lut3_inplace;
@@ -400,6 +401,8 @@ typedef struct {
     void               *attn_rel_extra_cpu;     /* CPU pointer to attn_rel_extra_va */
     uint64_t            qkvg_desc_va;           /* 48 * 128 B 4-entry descriptors for block_fp8_qkvg_fused_m */
     void               *qkvg_desc_cpu;          /* CPU pointer to qkvg_desc_va */
+    uint64_t            sconv_dual_desc_va;     /* 9 * 48 * 128 B dual K+V descriptors for sconv4_kv_dual_fp8_append_m */
+    void               *sconv_dual_desc_cpu;    /* CPU pointer to sconv_dual_desc_va */
     uint64_t            dflash_taps_va;         /* FP32[4, M, 2304] tapped hidden states [5,23,41,48] */
     uint64_t            dflash_kv_va;           /* FP16/FP32[5, 2, cap+8, 1024] DFlash2 context+block KV cache */
     uint32_t            dflash_kv_cap;          /* 1024 FP16 (or 256 FP32) context slots (+ 8 block slots) */
@@ -661,6 +664,25 @@ void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t
                                 const uint16_t *tree_depth_cpu);
 
 /* Wave-5 / 5.5 Shifter-780M Learning helpers (exported for forward pass + E2E verification) */
+/* 64-byte per-side (K or V) descriptor for sconv4_kv_dual_fp8_append_m (128 B total per layer) */
+typedef struct {
+    uint64_t x_ptr;
+    uint64_t static_w_ptr;
+    uint64_t dyn_w_ptr;
+    uint64_t state_ptr;
+    uint64_t kv_cache_ptr;
+    uint64_t kv_scale_ptr;
+    uint32_t side_flags; /* bit0=is_full, bit1=is_v, bit4=is_dynamic */
+    uint32_t clip_bits;  /* K: FP32 clip bits (0=off), V: non-zero=RMSNorm */
+    uint32_t pad0;
+    uint32_t pad1;
+} ik2_sconv_dual_side_t;
+
+void ik2_emit_sconv4_kv_dual_fp8_append_m(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t desc_va, uint32_t seq_pos, uint32_t max_seq,
+    uint32_t M, uint32_t num_kv_heads, uint32_t rt_flags, bool barrier);
+
 void ik2_emit_sconv4_dynamic_kv_fp8_append_m(
     pm4_ib_t *ib, const ik2_kernels_t *k,
     uint64_t x_va, uint64_t sw_bf16_va, uint64_t dyn_w_va, uint64_t state_va,

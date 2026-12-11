@@ -403,9 +403,128 @@ def test_attn_res_mix_regcache_m():
         )
 
 
+def test_sconv4_kv_dual_fp8_append_m():
+    elf = os.path.join(THIS_DIR, "inkling2_spec_ops.elf")
+    insns_du, a2p_du = sim.parse_elf_function(elf, "sconv4_kv_dual_fp8_append_m")
+    insns_st, a2p_st = sim.parse_elf_function(elf, "sconv4_static_kv_fp8_append_m")
+    insns_dy, a2p_dy = sim.parse_elf_function(elf, "sconv4_dynamic_kv_fp8_append_m")
+    rng = np.random.default_rng(701)
+    H_kv = 2
+    D = H_kv * 128
+    max_seq = 32
+    seq_pos = 11
+    clip_bits = struct.unpack("<I", struct.pack("<f", 4.0))[0]
+
+    for is_dyn, M in ((False, 1), (False, 19), (True, 1), (True, 19)):
+        xk = rng.standard_normal((M, D)).astype(np.float32) * 1.4
+        xv = rng.standard_normal((M, D)).astype(np.float32) * 1.4
+        sk0 = rng.standard_normal((3, D)).astype(np.float32)
+        sv0 = rng.standard_normal((3, D)).astype(np.float32)
+        if is_dyn:
+            wk = bf16_round_f32(rng.standard_normal((4, D)).astype(np.float32) * 0.25)
+            wv = bf16_round_f32(rng.standard_normal((4, D)).astype(np.float32) * 0.25)
+            dk = rng.standard_normal((M, H_kv, 4)).astype(np.float32) * 0.3
+            dv = rng.standard_normal((M, H_kv, 4)).astype(np.float32) * 0.3
+        else:
+            wk = bf16_round_f32(rng.standard_normal((D, 4)).astype(np.float32) * 0.25)
+            wv = bf16_round_f32(rng.standard_normal((D, 4)).astype(np.float32) * 0.25)
+            dk = np.zeros((1,), dtype=np.float32)
+            dv = np.zeros((1,), dtype=np.float32)
+
+        def run_side_ref():
+            bm = BumpMem()
+            va_xk = bm.alloc(xk.tobytes()); va_xv = bm.alloc(xv.tobytes())
+            va_wk = bm.alloc(wk.tobytes()); va_wv = bm.alloc(wv.tobytes())
+            va_dk = bm.alloc(dk.tobytes()); va_dv = bm.alloc(dv.tobytes())
+            va_sk = bm.alloc(sk0.tobytes()); va_sv = bm.alloc(sv0.tobytes())
+            va_kc = bm.alloc(bytes(H_kv * max_seq * 128))
+            va_vc = bm.alloc(bytes(H_kv * max_seq * 128))
+            va_sc = bm.alloc(bytes(H_kv * max_seq * 8))
+            ro = 4 if M > 8 else 0
+            n_ty = (M + 7) // 8
+            for h in range(H_kv):
+                for ty in range(n_ty):
+                    if is_dyn:
+                        pk = (M & 0xFFFF) | ((H_kv & 0xFF) << 16) | (((1 | ro) & 0xFF) << 24)
+                        pv = (M & 0xFFFF) | ((H_kv & 0xFF) << 16) | (((1 | 2 | ro) & 0xFF) << 24)
+                        uk = [va_xk&0xFFFFFFFF, va_xk>>32, va_wk&0xFFFFFFFF, va_wk>>32, va_dk&0xFFFFFFFF, va_dk>>32,
+                              va_sk&0xFFFFFFFF, va_sk>>32, va_kc&0xFFFFFFFF, va_kc>>32, va_sc&0xFFFFFFFF, va_sc>>32,
+                              seq_pos, max_seq, pk, clip_bits]
+                        uv = [va_xv&0xFFFFFFFF, va_xv>>32, va_wv&0xFFFFFFFF, va_wv>>32, va_dv&0xFFFFFFFF, va_dv>>32,
+                              va_sv&0xFFFFFFFF, va_sv>>32, va_vc&0xFFFFFFFF, va_vc>>32, va_sc&0xFFFFFFFF, va_sc>>32,
+                              seq_pos, max_seq, pv, 1]
+                        sim.run_workgroup(insns_dy, a2p_dy, bm.mem, uk, tgid_x=h, tgid_y=ty, needs_tgid_y=True, block_x=32)
+                        sim.run_workgroup(insns_dy, a2p_dy, bm.mem, uv, tgid_x=h, tgid_y=ty, needs_tgid_y=True, block_x=32)
+                    else:
+                        pk = (M & 0xFFFF) | ((H_kv & 0xFF) << 16) | ((ro & 0xFF) << 24)
+                        pv = (M & 0xFFFF) | ((H_kv & 0xFF) << 16) | (((2 | ro) & 0xFF) << 24)
+                        uk = [va_xk&0xFFFFFFFF, va_xk>>32, va_wk&0xFFFFFFFF, va_wk>>32, va_sk&0xFFFFFFFF, va_sk>>32,
+                              va_kc&0xFFFFFFFF, va_kc>>32, va_sc&0xFFFFFFFF, va_sc>>32, seq_pos, max_seq, pk, clip_bits]
+                        uv = [va_xv&0xFFFFFFFF, va_xv>>32, va_wv&0xFFFFFFFF, va_wv>>32, va_sv&0xFFFFFFFF, va_sv>>32,
+                              va_vc&0xFFFFFFFF, va_vc>>32, va_sc&0xFFFFFFFF, va_sc>>32, seq_pos, max_seq, pv, 1]
+                        sim.run_workgroup(insns_st, a2p_st, bm.mem, uk, tgid_x=h, tgid_y=ty, needs_tgid_y=True, block_x=32)
+                        sim.run_workgroup(insns_st, a2p_st, bm.mem, uv, tgid_x=h, tgid_y=ty, needs_tgid_y=True, block_x=32)
+            if M > 8:
+                for h in range(H_kv):
+                    p8 = (M & 0xFFFF) | ((H_kv & 0xFF) << 16) | (8 << 24)
+                    if is_dyn:
+                        uk = [va_xk&0xFFFFFFFF, va_xk>>32, va_wk&0xFFFFFFFF, va_wk>>32, va_dk&0xFFFFFFFF, va_dk>>32,
+                              va_sk&0xFFFFFFFF, va_sk>>32, va_kc&0xFFFFFFFF, va_kc>>32, va_sc&0xFFFFFFFF, va_sc>>32,
+                              seq_pos, max_seq, p8, 0]
+                        uv = [va_xv&0xFFFFFFFF, va_xv>>32, va_wv&0xFFFFFFFF, va_wv>>32, va_dv&0xFFFFFFFF, va_dv>>32,
+                              va_sv&0xFFFFFFFF, va_sv>>32, va_vc&0xFFFFFFFF, va_vc>>32, va_sc&0xFFFFFFFF, va_sc>>32,
+                              seq_pos, max_seq, p8, 0]
+                        sim.run_workgroup(insns_dy, a2p_dy, bm.mem, uk, tgid_x=h, tgid_y=0, needs_tgid_y=True, block_x=32)
+                        sim.run_workgroup(insns_dy, a2p_dy, bm.mem, uv, tgid_x=h, tgid_y=0, needs_tgid_y=True, block_x=32)
+                    else:
+                        uk = [va_xk&0xFFFFFFFF, va_xk>>32, va_wk&0xFFFFFFFF, va_wk>>32, va_sk&0xFFFFFFFF, va_sk>>32,
+                              va_kc&0xFFFFFFFF, va_kc>>32, va_sc&0xFFFFFFFF, va_sc>>32, seq_pos, max_seq, p8, 0]
+                        uv = [va_xv&0xFFFFFFFF, va_xv>>32, va_wv&0xFFFFFFFF, va_wv>>32, va_sv&0xFFFFFFFF, va_sv>>32,
+                              va_vc&0xFFFFFFFF, va_vc>>32, va_sc&0xFFFFFFFF, va_sc>>32, seq_pos, max_seq, p8, 0]
+                        sim.run_workgroup(insns_st, a2p_st, bm.mem, uk, tgid_x=h, tgid_y=0, needs_tgid_y=True, block_x=32)
+                        sim.run_workgroup(insns_st, a2p_st, bm.mem, uv, tgid_x=h, tgid_y=0, needs_tgid_y=True, block_x=32)
+            return (bm.read(va_kc, H_kv*max_seq*128), bm.read(va_vc, H_kv*max_seq*128),
+                    bm.read(va_sc, H_kv*max_seq*8), bm.read(va_sk, sk0.nbytes), bm.read(va_sv, sv0.nbytes))
+
+        def run_dual():
+            bm = BumpMem()
+            va_xk = bm.alloc(xk.tobytes()); va_xv = bm.alloc(xv.tobytes())
+            va_wk = bm.alloc(wk.tobytes()); va_wv = bm.alloc(wv.tobytes())
+            va_dk = bm.alloc(dk.tobytes()); va_dv = bm.alloc(dv.tobytes())
+            va_sk = bm.alloc(sk0.tobytes()); va_sv = bm.alloc(sv0.tobytes())
+            va_kc = bm.alloc(bytes(H_kv * max_seq * 128))
+            va_vc = bm.alloc(bytes(H_kv * max_seq * 128))
+            va_sc = bm.alloc(bytes(H_kv * max_seq * 8))
+            bf = (1 | 16) if is_dyn else 0
+            desc = struct.pack(
+                "<6Q4I6Q4I",
+                va_xk, va_wk, va_dk if is_dyn else 0, va_sk, va_kc, va_sc, bf, clip_bits, 0, 0,
+                va_xv, va_wv, va_dv if is_dyn else 0, va_sv, va_vc, va_sc, bf | 2, 1, 0, 0,
+            )
+            va_desc = bm.alloc(desc)
+            ro = 4 if M > 8 else 0
+            n_ty = (M + 7) // 8
+            for gx in range(2 * H_kv):
+                for ty in range(n_ty):
+                    ud = [va_desc&0xFFFFFFFF, va_desc>>32, seq_pos, max_seq, M, H_kv, ro]
+                    sim.run_workgroup(insns_du, a2p_du, bm.mem, ud, tgid_x=gx, tgid_y=ty, needs_tgid_y=True, block_x=32)
+            if M > 8:
+                for gx in range(2 * H_kv):
+                    ud = [va_desc&0xFFFFFFFF, va_desc>>32, seq_pos, max_seq, M, H_kv, 8]
+                    sim.run_workgroup(insns_du, a2p_du, bm.mem, ud, tgid_x=gx, tgid_y=0, needs_tgid_y=True, block_x=32)
+            return (bm.read(va_kc, H_kv*max_seq*128), bm.read(va_vc, H_kv*max_seq*128),
+                    bm.read(va_sc, H_kv*max_seq*8), bm.read(va_sk, sk0.nbytes), bm.read(va_sv, sv0.nbytes))
+
+        ref = run_side_ref()
+        got = run_dual()
+        assert got == ref, f"sconv4_kv_dual mismatch for is_dyn={is_dyn}, M={M}!"
+        print(f"[PASS] sconv4_kv_dual_fp8_append_m ({'dynamic' if is_dyn else 'static'}, M={M}): 0-ULP bit-exact match on K/V cache, scales & states!")
+
+
 if __name__ == "__main__":
     test_spec_conf_gate_cond()
     test_sconv4_dynamic_kv_fp8_append_m()
     test_sconv4_static_kv_fp8_append_m()
+    test_sconv4_kv_dual_fp8_append_m()
     test_attn_res_mix_regcache_m()
-    print("[PASS] ALL WAVE-5.5 GFX1033 DELAYED-VMEM MACHINE-CODE SIMULATIONS PASSED!")
+    print("[PASS] ALL WAVE-5.5/7 GFX1033 DELAYED-VMEM MACHINE-CODE SIMULATIONS PASSED!")

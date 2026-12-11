@@ -6722,6 +6722,326 @@ sconv4_static_kv_fp8_append_m:
     .space 512, 0
 
 
+; ============================================================================
+; Wave-7 Pillar 1A: sconv4_kv_dual_fp8_append_m (All 48 Virtual Layers, 1 Dispatch!)
+;   Fuses BOTH K (tgid_x = 0..H_kv-1) and V (tgid_x = H_kv..2*H_kv-1) into ONE
+;   single PM4 dispatch per virtual layer (eliminating 48 dispatches & 1,200+
+;   SH_REG writes per token across all 40 SWA static + 8 Full-Attn dynamic layers!).
+;
+;   128-byte dual descriptor at desc_va (bytes 0..63 = K side, 64..127 = V side):
+;     +0x00: uint64_t x_ptr        (FP32[M, H_kv * 128])
+;     +0x08: uint64_t static_w_ptr (static: BF16[D, 4]; dynamic: BF16[4, D])
+;     +0x10: uint64_t dyn_w_ptr    (dynamic: FP32[M, H_kv, 4]; static: 0)
+;     +0x18: uint64_t state_ptr    (FP32[3, H_kv * 128])
+;     +0x20: uint64_t kv_cache_ptr (uint8_t[H_kv, max_seq, 128])
+;     +0x28: uint64_t kv_scale_ptr (float[H_kv, max_seq, 2])
+;     +0x30: uint32_t side_flags   (bit0=is_full, bit1=is_v, bit4=is_dynamic)
+;     +0x34: uint32_t clip_bits    (K: FP32 clip bits, 0=off; V: non-zero=RMSNorm)
+;
+;   User SGPRs (7):
+;     s[0:1] = desc_va
+;     s2     = seq_pos      (PATCHABLE in Retained-IB at ud[2] — 1 patch/layer!)
+;     s3     = max_seq
+;     s4     = M
+;     s5     = num_kv_heads (8)
+;     s6     = rt_flags     (bit2=read_only_state, bit3=tail3_copy)
+;   System SGPRs (needs_tgid_y=1):
+;     s7 = tgid_x (0 .. 2*num_kv_heads - 1)
+;     s8 = tgid_y (0 .. ceil(M/8) - 1)
+;   Launch: vgprs=48, sgprs=48, user_sgprs=7, lds_bytes=0,
+;           grid=(2 * num_kv_heads, (M + 7) / 8, 1), block=(32, 1, 1)
+; ============================================================================
+.macro SCONV_STATIC_DUAL_CH yreg, creg, r2reg, r1reg, r0reg, wlo, whi
+    v_lshlrev_b32   v38, 16, \wlo               ; w0 (lag3)
+    v_and_b32       v39, 0xFFFF0000, \wlo       ; w1 (lag2)
+    v_lshlrev_b32   v40, 16, \whi               ; w2 (lag1)
+    v_and_b32       v41, 0xFFFF0000, \whi       ; w3 (lag0)
+    v_mul_f32       \yreg, v38, \r0reg
+    v_fma_f32       \yreg, v39, \r1reg, \yreg
+    v_fma_f32       \yreg, v40, \r2reg, \yreg
+    v_fma_f32       \yreg, v41, \creg,  \yreg
+    v_add_f32       \yreg, \yreg, \creg
+    v_mul_f32       \yreg, s28, \yreg           ; * (1 / sqrt(5))
+.endm
+
+.globl sconv4_kv_dual_fp8_append_m
+.p2align 8
+.type sconv4_kv_dual_fp8_append_m,@function
+
+sconv4_kv_dual_fp8_append_m:
+    s_mov_b32       s42, s0
+    s_mov_b32       s43, s1
+    s_cmp_lt_u32    s7, s5
+    s_cbranch_scc1  .Lscdu_side_k
+    s_sub_u32       s16, s7, s5                 ; kv_head = tgid_x - num_kv_heads
+    s_cmp_lt_u32    s16, s5
+    s_cbranch_scc0  .Lscdu_exit
+    s_add_u32       s42, s42, 64                ; V side descriptor at +64 B
+    s_addc_u32      s43, s43, 0
+    s_branch        .Lscdu_desc_load
+.Lscdu_side_k:
+    s_mov_b32       s16, s7                     ; K side kv_head = tgid_x
+
+.Lscdu_desc_load:
+    s_mov_b32       s12, s2                     ; seq_pos
+    s_mov_b32       s13, s3                     ; max_seq
+    s_mov_b32       s18, s4                     ; M
+    s_mov_b32       s19, s5                     ; num_kv_heads
+    s_mov_b32       s20, s6                     ; rt_flags
+    s_mov_b32       s17, s8                     ; tgid_y
+    s_lshl_b32      s21, s17, 3                 ; m0 = tgid_y * 8
+
+    s_cmp_lt_u32    s21, s18
+    s_cbranch_scc0  .Lscdu_exit
+    s_cmp_eq_u32    s13, 0
+    s_cbranch_scc1  .Lscdu_exit
+
+    ; Fetch 64-byte side descriptor via Scalar Data Cache (K$)
+    s_load_dwordx4  s[0:3],   s[42:43], 0x00    ; s[0:1]=x_ptr, s[2:3]=static_w_ptr
+    s_load_dwordx4  s[4:7],   s[42:43], 0x10    ; s[4:5]=dyn_w_ptr, s[6:7]=state_ptr
+    s_load_dwordx4  s[8:11],  s[42:43], 0x20    ; s[8:9]=kv_cache_ptr, s[10:11]=kv_scale_ptr
+    s_load_dwordx2  s[14:15], s[42:43], 0x30    ; s14=side_flags, s15=clip_bits
+    s_waitcnt       lgkmcnt(0)
+    s_or_b32        s20, s20, s14               ; flags: bit0=full, bit1=is_v, bit2=ro, bit3=tail3, bit4=is_dyn
+
+    s_lshl_b32      s24, s19, 7                 ; D = num_kv_heads * 128
+    s_lshl_b32      s25, s24, 2                 ; D * 4 B (FP32 token/state stride)
+
+    s_lshl_b32      s27, s16, 7                 ; kv_head * 128
+    v_lshlrev_b32   v1, 2, v0                   ; lane * 4
+    v_add_nc_u32    v1, s27, v1                 ; c0 = kv_head * 128 + lane * 4
+    v_lshlrev_b32   v3, 2, v1                   ; c0 * 4 B (FP32 x/state offset)
+
+    ; flags bit3 (0x08): race-free tail-3 state commit for M >= 3 (after M > 8 parallel FIR!)
+    s_bitcmp1_b32   s20, 3
+    s_cbranch_scc0  .Lscdu_normal
+    s_cmp_ge_u32    s18, 3
+    s_cbranch_scc0  .Lscdu_exit
+    s_sub_u32       s27, s18, 3
+    s_mul_i32       s27, s27, s25               ; (M - 3) * D * 4 B
+    v_add_nc_u32    v36, s27, v3
+    global_load_dwordx4 v[4:7],   v36, s[0:1]
+    v_add_nc_u32    v36, s25, v36
+    global_load_dwordx4 v[8:11],  v36, s[0:1]
+    v_add_nc_u32    v36, s25, v36
+    global_load_dwordx4 v[12:15], v36, s[0:1]
+    s_waitcnt       vmcnt(0)
+    global_store_dwordx4 v3,  v[4:7],   s[6:7]
+    v_add_nc_u32    v36, s25, v3
+    global_store_dwordx4 v36, v[8:11],  s[6:7]
+    v_add_nc_u32    v36, s25, v36
+    global_store_dwordx4 v36, v[12:15], s[6:7]
+    s_endpgm
+
+.Lscdu_normal:
+    s_add_u32       s22, s21, 8
+    s_min_u32       s22, s22, s18               ; m_end = min(m0 + 8, M)
+
+    ; Load static tap weights (layout differs: dynamic=BF16[4,D], static=BF16[D,4])
+    s_bitcmp1_b32   s20, 4
+    s_cbranch_scc0  .Lscdu_w_static
+    s_lshl_b32      s26, s24, 1                 ; D * 2 B (BF16 row stride)
+    v_lshlrev_b32   v2, 1, v1                   ; c0 * 2 B
+    global_load_dwordx2 v[16:17], v2, s[2:3]    ; lag0
+    v_add_nc_u32    v37, s26, v2
+    global_load_dwordx2 v[18:19], v37, s[2:3]   ; lag1
+    v_add_nc_u32    v37, s26, v37
+    global_load_dwordx2 v[20:21], v37, s[2:3]   ; lag2
+    v_add_nc_u32    v37, s26, v37
+    global_load_dwordx2 v[22:23], v37, s[2:3]   ; lag3
+    s_mov_b32       s28, 0x3EAAAAAB             ; 1.0f / 3.0f
+    s_branch        .Lscdu_fir_init
+
+.Lscdu_w_static:
+    v_lshlrev_b32   v2, 3, v1                   ; c0 * 8 B (BF16[D, 4])
+    global_load_dwordx4 v[16:19], v2, s[2:3]
+    global_load_dwordx4 v[20:23], v2, s[2:3] offset:16
+    s_mov_b32       s28, 0x3EE4F92E             ; 1.0f / sqrt(5.0f)
+
+.Lscdu_fir_init:
+    s_cmp_eq_u32    s21, 0
+    s_cbranch_scc0  .Lscdu_fir_from_x
+    global_load_dwordx4 v[4:7],   v3, s[6:7]    ; r0 (t-3)
+    v_add_nc_u32    v36, s25, v3
+    global_load_dwordx4 v[8:11],  v36, s[6:7]   ; r1 (t-2)
+    v_add_nc_u32    v36, s25, v36
+    global_load_dwordx4 v[12:15], v36, s[6:7]   ; r2 (t-1)
+    s_branch        .Lscdu_init_wait
+
+.Lscdu_fir_from_x:
+    s_sub_u32       s27, s21, 3
+    s_mul_i32       s27, s27, s25               ; (m0 - 3) * D * 4 B
+    v_add_nc_u32    v36, s27, v3
+    global_load_dwordx4 v[4:7],   v36, s[0:1]   ; r0 = x[m0 - 3]
+    v_add_nc_u32    v36, s25, v36
+    global_load_dwordx4 v[8:11],  v36, s[0:1]   ; r1 = x[m0 - 2]
+    v_add_nc_u32    v36, s25, v36
+    global_load_dwordx4 v[12:15], v36, s[0:1]   ; r2 = x[m0 - 1]
+
+.Lscdu_init_wait:
+    s_waitcnt       vmcnt(0)
+
+    s_mov_b32       s29, 0x3B124925             ; 1.0f / 448.0f
+    s_mov_b32       s30, 0x2B8CBCCC             ; 1e-12f floor
+    s_lshl_b32      s27, s19, 4                 ; num_kv_heads * 16 B (dyn_w token stride)
+    s_mul_i32       s26, s21, s27               ; m0 * dyn_w_stride
+    s_lshl_b32      s40, s16, 4                 ; kv_head * 16 B
+    s_add_u32       s26, s26, s40               ; running dyn_w offset at (m0, kv_head)
+    s_mul_i32       s40, s21, s25               ; m0 * D * 4 B
+    v_add_nc_u32    v36, s40, v3                ; running x byte offset at m0
+    s_mov_b32       s23, s21                    ; m = m0 .. m_end - 1
+
+.Lscdu_loop:
+    s_bitcmp1_b32   s20, 4
+    s_cbranch_scc0  .Lscdu_step_static
+    s_load_dwordx4  s[36:39], s[4:5], s26
+    global_load_dwordx4 v[24:27], v36, s[0:1]
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    v_mov_b32       v32, s36
+    v_mov_b32       v33, s37
+    v_mov_b32       v34, s38
+    v_mov_b32       v35, s39
+    SCONV_FUSED_CH 0, v28, v24, v12, v8,  v4, v16, v18, v20, v22, 0
+    SCONV_FUSED_CH 1, v29, v25, v13, v9,  v5, v16, v18, v20, v22, 1
+    SCONV_FUSED_CH 2, v30, v26, v14, v10, v6, v17, v19, v21, v23, 0
+    SCONV_FUSED_CH 3, v31, v27, v15, v11, v7, v17, v19, v21, v23, 1
+    s_branch        .Lscdu_shift
+
+.Lscdu_step_static:
+    global_load_dwordx4 v[24:27], v36, s[0:1]
+    s_waitcnt       vmcnt(0)
+    SCONV_STATIC_DUAL_CH v28, v24, v12, v8,  v4, v16, v17
+    SCONV_STATIC_DUAL_CH v29, v25, v13, v9,  v5, v18, v19
+    SCONV_STATIC_DUAL_CH v30, v26, v14, v10, v6, v20, v21
+    SCONV_STATIC_DUAL_CH v31, v27, v15, v11, v7, v22, v23
+
+.Lscdu_shift:
+    v_mov_b32       v4,  v8
+    v_mov_b32       v5,  v9
+    v_mov_b32       v6,  v10
+    v_mov_b32       v7,  v11
+    v_mov_b32       v8,  v12
+    v_mov_b32       v9,  v13
+    v_mov_b32       v10, v14
+    v_mov_b32       v11, v15
+    v_mov_b32       v12, v24
+    v_mov_b32       v13, v25
+    v_mov_b32       v14, v26
+    v_mov_b32       v15, v27
+
+    s_add_u32       s31, s12, s23
+    s_bitcmp1_b32   s20, 0
+    s_cbranch_scc1  .Lscdu_full_chk
+    s_sub_u32       s32, s13, 1
+    s_and_b32       s33, s13, s32
+    s_cmp_eq_u32    s33, 0
+    s_cbranch_scc0  .Lscdu_mod_loop
+    s_and_b32       s31, s31, s32
+    s_branch        .Lscdu_pos_ok
+.Lscdu_mod_loop:
+    s_cmp_lt_u32    s31, s13
+    s_cbranch_scc1  .Lscdu_pos_ok
+    s_sub_u32       s31, s31, s13
+    s_branch        .Lscdu_mod_loop
+.Lscdu_full_chk:
+    s_cmp_lt_u32    s31, s13
+    s_cbranch_scc0  .Lscdu_next
+
+.Lscdu_pos_ok:
+    s_cmp_eq_u32    s15, 0
+    s_cbranch_scc1  .Lscdu_quant
+    v_mul_f32       v38, v28, v28
+    v_fma_f32       v38, v29, v29, v38
+    v_fma_f32       v38, v30, v30, v38
+    v_fma_f32       v38, v31, v31, v38
+    SPEC_DPP_WAVE32_SUM v38, v39
+    s_bitcmp1_b32   s20, 1
+    s_cbranch_scc1  .Lscdu_v_rmsnorm
+    v_sqrt_f32      v38, v38
+    v_add_f32       v38, 0x358637BD, v38
+    v_rcp_f32       v38, v38
+    v_mul_f32       v38, s15, v38
+    v_min_f32       v38, 1.0, v38
+    s_branch        .Lscdu_apply_post
+.Lscdu_v_rmsnorm:
+    v_mul_f32       v38, 0x3C000000, v38
+    v_add_f32       v38, 0x358637BD, v38
+    v_rsq_f32       v38, v38
+.Lscdu_apply_post:
+    v_mul_f32       v28, v28, v38
+    v_mul_f32       v29, v29, v38
+    v_mul_f32       v30, v30, v38
+    v_mul_f32       v31, v31, v38
+
+.Lscdu_quant:
+    v_and_b32       v38, 0x7FFFFFFF, v28
+    v_and_b32       v39, 0x7FFFFFFF, v29
+    v_max_f32       v38, v38, v39
+    v_and_b32       v39, 0x7FFFFFFF, v30
+    v_max_f32       v38, v38, v39
+    v_and_b32       v39, 0x7FFFFFFF, v31
+    v_max_f32       v38, v38, v39
+    SPEC_DPP_WAVE32_MAX v38, v39
+
+    v_mul_f32       v38, s29, v38
+    v_max_f32       v38, s30, v38
+    v_rcp_f32       v39, v38
+
+    v_mul_f32       v28, v28, v39
+    v_mul_f32       v29, v29, v39
+    v_mul_f32       v30, v30, v39
+    v_mul_f32       v31, v31, v39
+    SPEC_ENCODE_FP8_E4M3 v40, v28, v42, v43, v44
+    SPEC_ENCODE_FP8_E4M3 v41, v29, v42, v43, v44
+    v_lshlrev_b32   v41, 8, v41
+    v_or_b32        v40, v40, v41
+    SPEC_ENCODE_FP8_E4M3 v41, v30, v42, v43, v44
+    v_lshlrev_b32   v41, 16, v41
+    v_or_b32        v40, v40, v41
+    SPEC_ENCODE_FP8_E4M3 v41, v31, v42, v43, v44
+    v_lshlrev_b32   v41, 24, v41
+    v_or_b32        v40, v40, v41
+
+    s_mul_i32       s33, s16, s13
+    s_add_u32       s33, s33, s31               ; slot = kv_head * max_seq + p_m
+    s_lshl_b32      s34, s33, 7                 ; slot * 128 B
+    v_lshlrev_b32   v41, 2, v0
+    v_add_nc_u32    v41, s34, v41
+    global_store_dword v41, v40, s[8:9]
+
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s35, vcc_lo
+    s_lshl_b32      s34, s33, 3
+    s_bitcmp1_b32   s20, 1
+    s_cbranch_scc0  .Lscdu_sc_st
+    s_add_u32       s34, s34, 4
+.Lscdu_sc_st:
+    v_mov_b32       v41, s34
+    global_store_dword v41, v38, s[10:11]
+    s_or_b32        exec_lo, exec_lo, s35
+
+.Lscdu_next:
+    v_add_nc_u32    v36, s25, v36
+    s_add_u32       s26, s26, s27
+    s_add_u32       s23, s23, 1
+    s_cmp_lt_u32    s23, s22
+    s_cbranch_scc1  .Lscdu_loop
+
+    s_bitcmp1_b32   s20, 2
+    s_cbranch_scc1  .Lscdu_exit
+    s_cmp_eq_u32    s22, s18
+    s_cbranch_scc0  .Lscdu_exit
+    global_store_dwordx4 v3,  v[4:7],   s[6:7]
+    v_add_nc_u32    v36, s25, v3
+    global_store_dwordx4 v36, v[8:11],  s[6:7]
+    v_add_nc_u32    v36, s25, v36
+    global_store_dwordx4 v36, v[12:15], s[6:7]
+
+.Lscdu_exit:
+    s_endpgm
+    .space 512, 0
+
+
 
 
 
