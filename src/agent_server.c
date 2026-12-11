@@ -212,8 +212,9 @@ void ik2_turn_ring_invalidate_live(ik2_turn_ring_t *ring) {
     ring->live_n_tokens     = 0u;
     ring->live_dflash_ctx   = 0u;
     ring->high_water_tokens = 0u;
+    ring->live_dirty        = false;
     for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
-        ring->slots[i].in_use = false;
+        as_free_slot(&ring->slots[i]);
     }
 }
 
@@ -222,6 +223,11 @@ void ik2_turn_ring_note_touch(ik2_turn_ring_t *ring, uint32_t max_seq_written) {
     if (max_seq_written > ring->high_water_tokens) {
         ring->high_water_tokens = max_seq_written;
     }
+}
+
+void ik2_turn_ring_mark_live_dirty(ik2_turn_ring_t *ring) {
+    if (!ring || !ring->initialized) return;
+    ring->live_dirty = true;
 }
 
 void ik2_turn_ring_record_live_append(ik2_turn_ring_t *ring,
@@ -355,7 +361,7 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
      *   `prompt_tokens` (`live_lcp == ring->live_n_tokens > 0`).
      *   `kv_bo`, `sconv4`, and `dflash_kv` are ALREADY sitting at `live_n_tokens`!
      */
-    if (ring->live_n_tokens > 0u && live_lcp == ring->live_n_tokens &&
+    if (!ring->live_dirty && ring->live_n_tokens > 0u && live_lcp == ring->live_n_tokens &&
         ring->live_n_tokens <= max_restore_tokens) {
         ring->hits_live++;
         ring->saved_prefill_tokens += live_lcp;
@@ -410,6 +416,7 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
         s->last_used_tick     = ++ring->tick;
         ring->live_n_tokens   = s->n_tokens;
         ring->live_dflash_ctx = s->dflash_ctx_len;
+        ring->live_dirty      = false;
         ring->hits_slot++;
         ring->saved_prefill_tokens += s->n_tokens;
         if (mode_out) *mode_out = IK2_RING_HIT_CHECKPOINT;
@@ -420,6 +427,7 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
     ring->misses++;
     ring->live_n_tokens   = 0u;
     ring->live_dflash_ctx = 0u;
+    ring->live_dirty      = false;
     if (restore_ms_out) *restore_ms_out = as_wall_ms() - t0;
     return 0u;
 }
@@ -657,6 +665,12 @@ void ik2_agent_response_free(ik2_agent_response_t *resp) {
 
 ik2_chat_format_t ik2_agent_detect_chat_format(const bpe_tokenizer_t *tok) {
     if (!tok) return IK2_CHAT_FMT_CHATML;
+    if (bpe_lookup_id(tok, "<|message_user|>", 16u)  != UINT32_MAX &&
+        bpe_lookup_id(tok, "<|message_model|>", 17u) != UINT32_MAX &&
+        bpe_lookup_id(tok, "<|content_text|>", 16u)  != UINT32_MAX &&
+        bpe_lookup_id(tok, "<|end_message|>", 15u)   != UINT32_MAX) {
+        return IK2_CHAT_FMT_INKLING2;
+    }
     if (bpe_lookup_id(tok, "<|im_start|>", 12u) != UINT32_MAX &&
         bpe_lookup_id(tok, "<|im_end|>", 10u)   != UINT32_MAX) {
         return IK2_CHAT_FMT_CHATML;
@@ -672,9 +686,274 @@ ik2_chat_format_t ik2_agent_detect_chat_format(const bpe_tokenizer_t *tok) {
     return IK2_CHAT_FMT_RAW_QA;
 }
 
+int ik2_agent_parse_reasoning_effort(const char *val_str, float *effort_out) {
+    if (!val_str || !effort_out) return -EINVAL;
+    while (*val_str && (unsigned char)*val_str <= ' ') val_str++;
+    char buf[32];
+    size_t n = 0u;
+    while (val_str[n] && (unsigned char)val_str[n] > ' ' && n + 1u < sizeof(buf)) {
+        buf[n] = val_str[n];
+        n++;
+    }
+    buf[n] = '\0';
+    if (strcmp(buf, "none") == 0)    { *effort_out = 0.0f;  return 0; }
+    if (strcmp(buf, "minimal") == 0) { *effort_out = 0.1f;  return 0; }
+    if (strcmp(buf, "low") == 0)     { *effort_out = 0.2f;  return 0; }
+    if (strcmp(buf, "medium") == 0)  { *effort_out = 0.7f;  return 0; }
+    if (strcmp(buf, "high") == 0)    { *effort_out = 0.9f;  return 0; }
+    if (strcmp(buf, "xhigh") == 0 || strcmp(buf, "max") == 0) { *effort_out = 0.99f; return 0; }
+    char *ep = NULL;
+    double d = strtod(buf, &ep);
+    if (!ep || ep == buf || d < 0.0 || d > 0.99) return -EINVAL;
+    *effort_out = (float)d;
+    return 0;
+}
+
+static void as_append_inkling2_thinking_effort(as_sbuf_t *out, float effort) {
+    if (effort < 0.0f)  effort = 0.0f;
+    if (effort > 0.99f) effort = 0.99f;
+    as_sb_append_cstr(out, "<|message_system|><|content_text|>Thinking effort level: ");
+    if (effort <= 1e-6f) {
+        as_sb_append_n(out, "0", 1u);
+    } else {
+        char ebuf[32];
+        int n = snprintf(ebuf, sizeof(ebuf), "%.6g", (double)effort);
+        if (n > 0) as_sb_append_n(out, ebuf, (size_t)n);
+    }
+    as_sb_append_cstr(out, "<|end_message|>");
+}
+
+typedef struct {
+    char       *key;
+    const char *val_raw;
+    size_t      val_len;
+} as_kv_pair_t;
+
+static int as_append_canonical_json_rec(as_sbuf_t *dst, as_jcur_t *c, bool sort_keys, int depth) {
+    if (depth > 32) return -1;
+    as_jskip_ws(c);
+    if (c->s >= c->end) return -1;
+    char ch = *c->s;
+
+    if (ch == '"') {
+        as_sbuf_t tmp;
+        as_sb_init(&tmp, 64u);
+        if (as_jparse_str_sb(c, &tmp) != 0) { free(tmp.buf); return -1; }
+        as_sb_append_json_escaped(dst, tmp.buf ? tmp.buf : "", tmp.len);
+        free(tmp.buf);
+        return 0;
+    }
+    if (ch == '[') {
+        c->s++;
+        as_jskip_ws(c);
+        as_sb_append_n(dst, "[", 1u);
+        size_t idx = 0u;
+        while (c->s < c->end && *c->s != ']') {
+            if (idx > 0u) as_sb_append_n(dst, ",", 1u);
+            if (as_append_canonical_json_rec(dst, c, sort_keys, depth + 1) != 0) return -1;
+            idx++;
+            as_jskip_ws(c);
+            if (c->s < c->end && *c->s == ',') { c->s++; as_jskip_ws(c); continue; }
+            if (c->s < c->end && *c->s == ']') break;
+            return -1;
+        }
+        if (c->s >= c->end || *c->s != ']') return -1;
+        c->s++;
+        as_sb_append_n(dst, "]", 1u);
+        return 0;
+    }
+    if (ch == '{') {
+        c->s++;
+        as_jskip_ws(c);
+        size_t cap = 16u, cnt = 0u;
+        as_kv_pair_t *kvs = (as_kv_pair_t *)malloc(cap * sizeof(as_kv_pair_t));
+        if (!kvs) return -1;
+        int rc = 0;
+        while (c->s < c->end && *c->s != '}') {
+            as_sbuf_t kb;
+            as_sb_init(&kb, 32u);
+            if (as_jparse_str_sb(c, &kb) != 0) { free(kb.buf); rc = -1; break; }
+            as_jskip_ws(c);
+            if (c->s >= c->end || *c->s != ':') { free(kb.buf); rc = -1; break; }
+            c->s++;
+            const char *v0 = NULL;
+            size_t vl = 0u;
+            if (as_jcapture_raw(c, &v0, &vl) != 0) { free(kb.buf); rc = -1; break; }
+            if (cnt >= cap) {
+                cap *= 2u;
+                as_kv_pair_t *nk = (as_kv_pair_t *)realloc(kvs, cap * sizeof(as_kv_pair_t));
+                if (!nk) { free(kb.buf); rc = -1; break; }
+                kvs = nk;
+            }
+            kvs[cnt].key     = kb.buf;
+            kvs[cnt].val_raw = v0;
+            kvs[cnt].val_len = vl;
+            cnt++;
+            as_jskip_ws(c);
+            if (c->s < c->end && *c->s == ',') { c->s++; as_jskip_ws(c); continue; }
+            if (c->s < c->end && *c->s == '}') break;
+            rc = -1;
+            break;
+        }
+        if (rc == 0 && (c->s >= c->end || *c->s != '}')) rc = -1;
+        if (rc == 0) {
+            c->s++;
+            if (sort_keys && cnt > 1u) {
+                for (size_t i = 1u; i < cnt; ++i) {
+                    as_kv_pair_t cur = kvs[i];
+                    size_t j = i;
+                    while (j > 0u && strcmp(kvs[j - 1u].key, cur.key) > 0) {
+                        kvs[j] = kvs[j - 1u];
+                        j--;
+                    }
+                    kvs[j] = cur;
+                }
+            }
+            as_sb_append_n(dst, "{", 1u);
+            for (size_t i = 0u; i < cnt; ++i) {
+                if (i > 0u) as_sb_append_n(dst, ",", 1u);
+                as_sb_append_json_escaped(dst, kvs[i].key, strlen(kvs[i].key));
+                as_sb_append_n(dst, ":", 1u);
+                as_jcur_t vc = { kvs[i].val_raw, kvs[i].val_raw + kvs[i].val_len };
+                if (as_append_canonical_json_rec(dst, &vc, sort_keys, depth + 1) != 0) {
+                    rc = -1;
+                    break;
+                }
+            }
+            as_sb_append_n(dst, "}", 1u);
+        }
+        for (size_t i = 0u; i < cnt; ++i) free(kvs[i].key);
+        free(kvs);
+        return rc;
+    }
+
+    const char *p0 = NULL;
+    size_t pl = 0u;
+    if (as_jcapture_raw(c, &p0, &pl) != 0) return -1;
+    as_sb_append_n(dst, p0, pl);
+    return 0;
+}
+
+static void as_append_canonical_json(as_sbuf_t *dst, const char *raw, size_t len, bool sort_keys) {
+    if (!raw || len == 0u) {
+        as_sb_append_cstr(dst, "{}");
+        return;
+    }
+    as_sbuf_t tmp;
+    as_sb_init(&tmp, len + 16u);
+    as_jcur_t c = { raw, raw + len };
+    if (as_append_canonical_json_rec(&tmp, &c, sort_keys, 0) == 0 && !tmp.oom) {
+        as_sb_append_n(dst, tmp.buf, tmp.len);
+    } else {
+        as_sb_append_n(dst, raw, len);
+    }
+    free(tmp.buf);
+}
+
+/* Native Inkling-2-Mini tool declaration (`chat_template.jinja` lines 23-38):
+ * `<|message_system|>tool_declare<|content_xml|>[{"description":...,"name":...,"parameters":...,"type":"function"}]<|end_message|>` */
+static void as_append_inkling2_tool_declare(as_sbuf_t *out, const char *tools_raw, size_t tools_len) {
+    if (!tools_raw || tools_len == 0u) return;
+    as_jcur_t c = { tools_raw, tools_raw + tools_len };
+    as_jskip_ws(&c);
+    if (c.s >= c.end || *c.s != '[') return;
+    c.s++;
+    as_jskip_ws(&c);
+
+    as_sb_append_cstr(out, "<|message_system|>tool_declare<|content_xml|>[");
+    uint32_t emitted = 0u;
+    while (c.s < c.end && *c.s != ']') {
+        if (*c.s != '{') break;
+        c.s++;
+        char t_type[32] = "function";
+        char f_name[64] = {0};
+        as_sbuf_t f_desc;
+        as_sb_init(&f_desc, 128u);
+        const char *params_raw = NULL;
+        size_t params_len = 0u;
+
+        as_jskip_ws(&c);
+        while (c.s < c.end && *c.s != '}') {
+            char tk[32];
+            if (as_jparse_str_fixed(&c, tk, sizeof(tk)) != 0) break;
+            as_jskip_ws(&c);
+            if (c.s < c.end && *c.s == ':') c.s++;
+            as_jskip_ws(&c);
+            if (strcmp(tk, "type") == 0) {
+                (void)as_jparse_str_fixed(&c, t_type, sizeof(t_type));
+            } else if (strcmp(tk, "function") == 0 && c.s < c.end && *c.s == '{') {
+                c.s++;
+                as_jskip_ws(&c);
+                while (c.s < c.end && *c.s != '}') {
+                    char fk[32];
+                    if (as_jparse_str_fixed(&c, fk, sizeof(fk)) != 0) break;
+                    as_jskip_ws(&c);
+                    if (c.s < c.end && *c.s == ':') c.s++;
+                    as_jskip_ws(&c);
+                    if (strcmp(fk, "name") == 0) {
+                        (void)as_jparse_str_fixed(&c, f_name, sizeof(f_name));
+                    } else if (strcmp(fk, "description") == 0) {
+                        (void)as_jparse_str_sb(&c, &f_desc);
+                    } else if (strcmp(fk, "parameters") == 0 || strcmp(fk, "input_schema") == 0) {
+                        (void)as_jcapture_raw(&c, &params_raw, &params_len);
+                    } else {
+                        const char *d0; size_t dl; (void)as_jcapture_raw(&c, &d0, &dl);
+                    }
+                    as_jskip_ws(&c);
+                    if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); }
+                }
+                if (c.s < c.end && *c.s == '}') c.s++;
+            } else if (strcmp(tk, "name") == 0) {
+                (void)as_jparse_str_fixed(&c, f_name, sizeof(f_name));
+            } else if (strcmp(tk, "description") == 0) {
+                (void)as_jparse_str_sb(&c, &f_desc);
+            } else if (strcmp(tk, "parameters") == 0 || strcmp(tk, "input_schema") == 0) {
+                (void)as_jcapture_raw(&c, &params_raw, &params_len);
+            } else {
+                const char *d0; size_t dl; (void)as_jcapture_raw(&c, &d0, &dl);
+            }
+            as_jskip_ws(&c);
+            if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); }
+        }
+        if (c.s < c.end && *c.s == '}') c.s++;
+        if (f_name[0]) {
+            if (emitted > 0u) as_sb_append_n(out, ",", 1u);
+            as_sb_append_cstr(out, "{\"description\":");
+            as_sb_append_json_escaped(out, f_desc.buf ? f_desc.buf : "", f_desc.len);
+            as_sb_append_cstr(out, ",\"name\":");
+            as_sb_append_json_escaped(out, f_name, strlen(f_name));
+            as_sb_append_cstr(out, ",\"parameters\":");
+            if (params_raw && params_len > 0u) {
+                as_append_canonical_json(out, params_raw, params_len, true);
+            } else {
+                as_sb_append_cstr(out, "{}");
+            }
+            as_sb_append_cstr(out, ",\"type\":");
+            as_sb_append_json_escaped(out, t_type[0] ? t_type : "function", strlen(t_type[0] ? t_type : "function"));
+            as_sb_append_n(out, "}", 1u);
+            emitted++;
+        }
+        free(f_desc.buf);
+        as_jskip_ws(&c);
+        if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); }
+    }
+    as_sb_append_cstr(out, "]<|end_message|>");
+}
+
 static void as_append_role_turn(as_sbuf_t *out, ik2_chat_format_t fmt,
                                 const char *role, const char *content, size_t clen) {
-    if (fmt == IK2_CHAT_FMT_CHATML) {
+    if (fmt == IK2_CHAT_FMT_INKLING2) {
+        if (strcmp(role, "system") == 0)         as_sb_append_cstr(out, "<|message_system|>");
+        else if (strcmp(role, "assistant") == 0) as_sb_append_cstr(out, "<|message_model|>");
+        else if (strcmp(role, "tool") == 0)      as_sb_append_cstr(out, "<|message_tool|>");
+        else                                     as_sb_append_cstr(out, "<|message_user|>");
+        as_sb_append_cstr(out, "<|content_text|>");
+        as_sb_append_n(out, content, clen);
+        as_sb_append_cstr(out, "<|end_message|>");
+        if (strcmp(role, "assistant") == 0) {
+            as_sb_append_cstr(out, "<|content_model_end_sampling|>");
+        }
+    } else if (fmt == IK2_CHAT_FMT_CHATML) {
         as_sb_append_cstr(out, "<|im_start|>");
         as_sb_append_cstr(out, role);
         as_sb_append_n(out, "\n", 1u);
@@ -701,16 +980,26 @@ static void as_append_role_turn(as_sbuf_t *out, ik2_chat_format_t fmt,
     }
 }
 
-static void as_append_assistant_open(as_sbuf_t *out, ik2_chat_format_t fmt) {
-    if (fmt == IK2_CHAT_FMT_CHATML)         as_sb_append_cstr(out, "<|im_start|>assistant\n");
-    else if (fmt == IK2_CHAT_FMT_LLAMA3)    as_sb_append_cstr(out, "<|start_header_id|>assistant<|end_header_id|>\n\n");
-    else if (fmt == IK2_CHAT_FMT_ROLE_TAGS) as_sb_append_cstr(out, "<|assistant|>\n");
-    else                                    as_sb_append_cstr(out, "### assistant:\n");
+static void as_append_assistant_open_ex(as_sbuf_t *out, ik2_chat_format_t fmt,
+                                        bool native_ink2_tools, bool allow_thinking) {
+    if (fmt == IK2_CHAT_FMT_INKLING2) {
+        if (native_ink2_tools || allow_thinking) {
+            as_sb_append_cstr(out, "<|message_model|>");
+        } else {
+            as_sb_append_cstr(out, "<|message_model|><|content_text|>");
+        }
+    } else if (fmt == IK2_CHAT_FMT_CHATML)      as_sb_append_cstr(out, "<|im_start|>assistant\n");
+    else if (fmt == IK2_CHAT_FMT_LLAMA3)        as_sb_append_cstr(out, "<|start_header_id|>assistant<|end_header_id|>\n\n");
+    else if (fmt == IK2_CHAT_FMT_ROLE_TAGS)     as_sb_append_cstr(out, "<|assistant|>\n");
+    else                                        as_sb_append_cstr(out, "### assistant:\n");
 }
 
 typedef struct {
-    char      role[24];
-    as_sbuf_t content;
+    char        role[24];
+    char        name[64];
+    char        tool_call_id[128];
+    as_sbuf_t   content;
+    as_sbuf_t   reasoning;
     const char *tcalls_raw;
     size_t      tcalls_len;
 } as_msg_t;
@@ -736,7 +1025,7 @@ static void as_format_msg_tool_calls(as_sbuf_t *dst,
     tc_c.s++;
     as_jskip_ws(&tc_c);
 
-    if (dst->len > 0u) as_sb_append_n(dst, "\n", 1u);
+    if (env != IK2_TOOL_ENV_INKLING2 && dst->len > 0u) as_sb_append_n(dst, "\n", 1u);
     if (env == IK2_TOOL_ENV_MULTI_JSON) {
         as_sb_append_cstr(dst, "{\"tool_calls\": [");
     }
@@ -766,12 +1055,14 @@ static void as_format_msg_tool_calls(as_sbuf_t *dst,
                     as_jskip_ws(&tc_c);
                     if (strcmp(fk, "name") == 0) {
                         (void)as_jparse_str_fixed(&tc_c, fn_n, sizeof(fn_n));
-                    } else if (strcmp(fk, "arguments") == 0) {
+                    } else if (strcmp(fk, "arguments") == 0 || strcmp(fk, "args") == 0 || strcmp(fk, "parameters") == 0) {
                         if (tc_c.s < tc_c.end && *tc_c.s == '"') {
                             (void)as_jparse_str_sb(&tc_c, &fn_args);
                         } else {
                             const char *a0 = NULL; size_t al = 0u;
-                            if (as_jcapture_raw(&tc_c, &a0, &al) == 0) as_sb_append_n(&fn_args, a0, al);
+                            if (as_jcapture_raw(&tc_c, &a0, &al) == 0 && !(al == 4u && memcmp(a0, "null", 4u) == 0)) {
+                                as_sb_append_n(&fn_args, a0, al);
+                            }
                         }
                     } else {
                         const char *d0; size_t dl; (void)as_jcapture_raw(&tc_c, &d0, &dl);
@@ -782,12 +1073,14 @@ static void as_format_msg_tool_calls(as_sbuf_t *dst,
                 if (tc_c.s < tc_c.end && *tc_c.s == '}') tc_c.s++;
             } else if (strcmp(tk, "name") == 0) {
                 (void)as_jparse_str_fixed(&tc_c, fn_n, sizeof(fn_n));
-            } else if (strcmp(tk, "arguments") == 0) {
+            } else if (strcmp(tk, "arguments") == 0 || strcmp(tk, "args") == 0 || strcmp(tk, "parameters") == 0) {
                 if (tc_c.s < tc_c.end && *tc_c.s == '"') {
                     (void)as_jparse_str_sb(&tc_c, &fn_args);
                 } else {
                     const char *a0 = NULL; size_t al = 0u;
-                    if (as_jcapture_raw(&tc_c, &a0, &al) == 0) as_sb_append_n(&fn_args, a0, al);
+                    if (as_jcapture_raw(&tc_c, &a0, &al) == 0 && !(al == 4u && memcmp(a0, "null", 4u) == 0)) {
+                        as_sb_append_n(&fn_args, a0, al);
+                    }
                 }
             } else {
                 const char *d0; size_t dl; (void)as_jcapture_raw(&tc_c, &d0, &dl);
@@ -797,7 +1090,21 @@ static void as_format_msg_tool_calls(as_sbuf_t *dst,
         }
         if (tc_c.s < tc_c.end && *tc_c.s == '}') tc_c.s++;
         if (fn_n[0]) {
-            if (env == IK2_TOOL_ENV_XML_TAG) {
+            if (env == IK2_TOOL_ENV_INKLING2) {
+                as_sb_append_cstr(dst, "<|message_model|>");
+                as_sb_append_cstr(dst, fn_n);
+                as_sb_append_cstr(dst, "<|content_invoke_tool_json|>{\"name\":");
+                as_sb_append_json_escaped(dst, fn_n, strlen(fn_n));
+                as_sb_append_cstr(dst, ",\"args\":");
+                if (fn_args.len > 0u) {
+                    /* Preserve exact Turn-1 generated key order while compacting structural whitespace
+                     * so Turn 2+ prompt tokens match `turn_ring->live_tokens` bit-for-bit (0 B copied)! */
+                    as_append_canonical_json(dst, fn_args.buf, fn_args.len, false);
+                } else {
+                    as_sb_append_cstr(dst, "{}");
+                }
+                as_sb_append_cstr(dst, "}<|end_message|>");
+            } else if (env == IK2_TOOL_ENV_XML_TAG) {
                 if (emitted > 0u) as_sb_append_n(dst, "\n", 1u);
                 as_sb_append_cstr(dst, "<tool_call>\n{\"name\": ");
                 as_sb_append_json_escaped(dst, fn_n, strlen(fn_n));
@@ -831,6 +1138,86 @@ static void as_format_msg_tool_calls(as_sbuf_t *dst,
     }
 }
 
+/* Look up `tool_call_id` across preceding `assistant.tool_calls` (`chat_template.jinja` lines 54-64) */
+static void as_resolve_tool_msg_name(const as_msg_t *msgs, size_t msg_idx, char out_name[64]) {
+    out_name[0] = '\0';
+    if (msgs[msg_idx].name[0]) {
+        snprintf(out_name, 64u, "%s", msgs[msg_idx].name);
+        return;
+    }
+    const char *want_id = msgs[msg_idx].tool_call_id;
+    if (!want_id[0]) return;
+
+    for (size_t i = 0u; i < msg_idx; ++i) {
+        if (strcmp(msgs[i].role, "assistant") != 0 || !msgs[i].tcalls_raw || msgs[i].tcalls_len == 0u) {
+            continue;
+        }
+        as_jcur_t tc_c = { msgs[i].tcalls_raw, msgs[i].tcalls_raw + msgs[i].tcalls_len };
+        as_jskip_ws(&tc_c);
+        if (tc_c.s >= tc_c.end || *tc_c.s != '[') continue;
+        tc_c.s++;
+        as_jskip_ws(&tc_c);
+        while (tc_c.s < tc_c.end && *tc_c.s != ']') {
+            if (*tc_c.s != '{') break;
+            tc_c.s++;
+            char cur_id[128] = {0};
+            char cur_fn[64] = {0};
+            as_jskip_ws(&tc_c);
+            while (tc_c.s < tc_c.end && *tc_c.s != '}') {
+                char tk[32];
+                if (as_jparse_str_fixed(&tc_c, tk, sizeof(tk)) != 0) break;
+                as_jskip_ws(&tc_c);
+                if (tc_c.s < tc_c.end && *tc_c.s == ':') tc_c.s++;
+                as_jskip_ws(&tc_c);
+                if (strcmp(tk, "id") == 0) {
+                    (void)as_jparse_str_fixed(&tc_c, cur_id, sizeof(cur_id));
+                } else if (strcmp(tk, "function") == 0 && tc_c.s < tc_c.end && *tc_c.s == '{') {
+                    tc_c.s++;
+                    as_jskip_ws(&tc_c);
+                    while (tc_c.s < tc_c.end && *tc_c.s != '}') {
+                        char fk[32];
+                        if (as_jparse_str_fixed(&tc_c, fk, sizeof(fk)) != 0) break;
+                        as_jskip_ws(&tc_c);
+                        if (tc_c.s < tc_c.end && *tc_c.s == ':') tc_c.s++;
+                        as_jskip_ws(&tc_c);
+                        if (strcmp(fk, "name") == 0) {
+                            (void)as_jparse_str_fixed(&tc_c, cur_fn, sizeof(cur_fn));
+                        } else {
+                            const char *d0; size_t dl; (void)as_jcapture_raw(&tc_c, &d0, &dl);
+                        }
+                        as_jskip_ws(&tc_c);
+                        if (tc_c.s < tc_c.end && *tc_c.s == ',') { tc_c.s++; as_jskip_ws(&tc_c); }
+                    }
+                    if (tc_c.s < tc_c.end && *tc_c.s == '}') tc_c.s++;
+                } else if (strcmp(tk, "name") == 0) {
+                    (void)as_jparse_str_fixed(&tc_c, cur_fn, sizeof(cur_fn));
+                } else {
+                    const char *d0; size_t dl; (void)as_jcapture_raw(&tc_c, &d0, &dl);
+                }
+                as_jskip_ws(&tc_c);
+                if (tc_c.s < tc_c.end && *tc_c.s == ',') { tc_c.s++; as_jskip_ws(&tc_c); }
+            }
+            if (tc_c.s < tc_c.end && *tc_c.s == '}') tc_c.s++;
+            if (cur_id[0] && cur_fn[0] && strcmp(cur_id, want_id) == 0) {
+                snprintf(out_name, 64u, "%s", cur_fn);
+                return;
+            }
+            as_jskip_ws(&tc_c);
+            if (tc_c.s < tc_c.end && *tc_c.s == ',') { tc_c.s++; as_jskip_ws(&tc_c); }
+        }
+    }
+}
+
+static int as_parse_openai_request_with_default(const char *body, size_t body_len,
+                                                ik2_chat_format_t chat_fmt,
+                                                float default_reasoning_effort,
+                                                ik2_agent_request_t *req_out,
+                                                char **prompt_buf_out,
+                                                char **schema_buf_out,
+                                                char **tools_buf_out,
+                                                bool *want_stream_out,
+                                                char *err_buf, size_t err_cap);
+
 int ik2_agent_parse_openai_request(const char *body, size_t body_len,
                                    ik2_chat_format_t chat_fmt,
                                    ik2_agent_request_t *req_out,
@@ -839,6 +1226,20 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
                                    char **tools_buf_out,
                                    bool *want_stream_out,
                                    char *err_buf, size_t err_cap) {
+    return as_parse_openai_request_with_default(body, body_len, chat_fmt, 0.0f, req_out,
+                                                prompt_buf_out, schema_buf_out, tools_buf_out,
+                                                want_stream_out, err_buf, err_cap);
+}
+
+static int as_parse_openai_request_with_default(const char *body, size_t body_len,
+                                                ik2_chat_format_t chat_fmt,
+                                                float default_reasoning_effort,
+                                                ik2_agent_request_t *req_out,
+                                                char **prompt_buf_out,
+                                                char **schema_buf_out,
+                                                char **tools_buf_out,
+                                                bool *want_stream_out,
+                                                char *err_buf, size_t err_cap) {
     if (!body || body_len == 0u || !req_out || !prompt_buf_out ||
         !schema_buf_out || !tools_buf_out) {
         return -EINVAL;
@@ -852,23 +1253,33 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
     if (chat_fmt == IK2_CHAT_FMT_AUTO) chat_fmt = IK2_CHAT_FMT_CHATML;
 
     /* Sensible agent defaults */
+    req_out->chat_fmt      = chat_fmt;
     req_out->max_tokens    = 256u;
     req_out->temperature   = 0.0f;
     req_out->top_p         = 0.95f;
     req_out->rep_penalty   = 1.0f;
-    req_out->freq_penalty  = 0.0f;
-    req_out->pres_penalty  = 0.0f;
-    req_out->seed          = 42u;
-    req_out->grammar_mode  = IK2_GRAMMAR_NONE;
-    req_out->tool_choice   = IK2_TOOL_CHOICE_AUTO;
-    req_out->tool_envelope = IK2_TOOL_ENV_XML_TAG;
+    req_out->freq_penalty     = 0.0f;
+    req_out->pres_penalty     = 0.0f;
+    req_out->reasoning_effort = (default_reasoning_effort >= 0.0f && default_reasoning_effort <= 0.99f)
+                                    ? default_reasoning_effort : 0.0f;
+    req_out->seed             = 42u;
+    req_out->grammar_mode     = IK2_GRAMMAR_NONE;
+    req_out->tool_choice      = IK2_TOOL_CHOICE_AUTO;
+    req_out->tool_envelope    = (chat_fmt == IK2_CHAT_FMT_INKLING2)
+                                    ? IK2_TOOL_ENV_INKLING2 : IK2_TOOL_ENV_XML_TAG;
     ik2_stop_set_init(&req_out->stops);
 
-    /* Add chat-template default turn-end stop tokens */
-    if (chat_fmt == IK2_CHAT_FMT_CHATML)         (void)ik2_stop_set_add(&req_out->stops, "<|im_end|>", 10u);
-    else if (chat_fmt == IK2_CHAT_FMT_LLAMA3)    (void)ik2_stop_set_add(&req_out->stops, "<|eot_id|>", 10u);
-    else if (chat_fmt == IK2_CHAT_FMT_ROLE_TAGS) (void)ik2_stop_set_add(&req_out->stops, "<|user|>", 8u);
-    else                                         (void)ik2_stop_set_add(&req_out->stops, "\n### user:", 10u);
+    /* Add chat-template default turn-end stop tokens.
+     * Note: for IK2_CHAT_FMT_INKLING2, turn end is EOS 200006 (<|content_model_end_sampling|>)
+     * AFTER <|end_message|> (200010), so <|end_message|> is committed to live GPU KV for 100%
+     * Turn-Ring `live_exact` reuse and multi-tool `<|end_message|><|message_model|>` chaining! */
+    if (chat_fmt == IK2_CHAT_FMT_INKLING2) {
+        (void)ik2_stop_set_add(&req_out->stops, "<|message_user|>", 16u);
+        (void)ik2_stop_set_add(&req_out->stops, "<|endoftext|>", 13u);
+    } else if (chat_fmt == IK2_CHAT_FMT_CHATML)      (void)ik2_stop_set_add(&req_out->stops, "<|im_end|>", 10u);
+    else if (chat_fmt == IK2_CHAT_FMT_LLAMA3)        (void)ik2_stop_set_add(&req_out->stops, "<|eot_id|>", 10u);
+    else if (chat_fmt == IK2_CHAT_FMT_ROLE_TAGS)     (void)ik2_stop_set_add(&req_out->stops, "<|user|>", 8u);
+    else                                             (void)ik2_stop_set_add(&req_out->stops, "\n### user:", 10u);
 
     as_msg_t msgs[64];
     size_t   n_msgs = 0u;
@@ -915,8 +1326,6 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
                 as_msg_t *m = &msgs[n_msgs++];
                 strcpy(m->role, "user");
                 as_sb_init(&m->content, 256u);
-                char tc_name[64] = {0};
-                char tc_id[48]   = {0};
                 const char *tcalls_raw = NULL;
                 size_t tcalls_len = 0u;
 
@@ -932,15 +1341,58 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
                     if (strcmp(mkey, "role") == 0) {
                         if (as_jparse_str_fixed(&c, m->role, sizeof(m->role)) != 0) { rc = -EINVAL; goto fail; }
                     } else if (strcmp(mkey, "name") == 0) {
-                        if (as_jparse_str_fixed(&c, tc_name, sizeof(tc_name)) != 0) { rc = -EINVAL; goto fail; }
+                        if (as_jparse_str_fixed(&c, m->name, sizeof(m->name)) != 0) { rc = -EINVAL; goto fail; }
                     } else if (strcmp(mkey, "tool_call_id") == 0) {
-                        if (as_jparse_str_fixed(&c, tc_id, sizeof(tc_id)) != 0) { rc = -EINVAL; goto fail; }
+                        if (as_jparse_str_fixed(&c, m->tool_call_id, sizeof(m->tool_call_id)) != 0) { rc = -EINVAL; goto fail; }
+                    } else if (strcmp(mkey, "reasoning_content") == 0 && c.s < c.end && *c.s == '"') {
+                        as_sb_init(&m->reasoning, 128u);
+                        if (as_jparse_str_sb(&c, &m->reasoning) != 0) { rc = -EINVAL; goto fail; }
                     } else if (strcmp(mkey, "content") == 0) {
                         if (c.s < c.end && *c.s == '"') {
                             if (as_jparse_str_sb(&c, &m->content) != 0) { rc = -EINVAL; goto fail; }
                         } else if (c.s < c.end && *c.s == 'n') {
-                            const char * d0; size_t dl;
+                            const char *d0; size_t dl;
                             if (as_jcapture_raw(&c, &d0, &dl) != 0) { rc = -EINVAL; goto fail; }
+                        } else if (c.s < c.end && *c.s == '[') {
+                            c.s++;
+                            as_jskip_ws(&c);
+                            while (c.s < c.end && *c.s != ']') {
+                                if (*c.s == '"') {
+                                    if (as_jparse_str_sb(&c, &m->content) != 0) { rc = -EINVAL; goto fail; }
+                                } else if (*c.s == '{') {
+                                    c.s++;
+                                    as_jskip_ws(&c);
+                                    while (c.s < c.end && *c.s != '}') {
+                                        char pk[32];
+                                        if (as_jparse_str_fixed(&c, pk, sizeof(pk)) != 0) { rc = -EINVAL; goto fail; }
+                                        as_jskip_ws(&c);
+                                        if (c.s >= c.end || *c.s != ':') { rc = -EINVAL; goto fail; }
+                                        c.s++;
+                                        as_jskip_ws(&c);
+                                        if (strcmp(pk, "text") == 0 && c.s < c.end && *c.s == '"') {
+                                            if (as_jparse_str_sb(&c, &m->content) != 0) { rc = -EINVAL; goto fail; }
+                                        } else {
+                                            const char *d0; size_t dl;
+                                            if (as_jcapture_raw(&c, &d0, &dl) != 0) { rc = -EINVAL; goto fail; }
+                                        }
+                                        as_jskip_ws(&c);
+                                        if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); continue; }
+                                        if (c.s < c.end && *c.s == '}') break;
+                                        rc = -EINVAL; goto fail;
+                                    }
+                                    if (c.s >= c.end || *c.s != '}') { rc = -EINVAL; goto fail; }
+                                    c.s++;
+                                } else {
+                                    const char *d0; size_t dl;
+                                    if (as_jcapture_raw(&c, &d0, &dl) != 0) { rc = -EINVAL; goto fail; }
+                                }
+                                as_jskip_ws(&c);
+                                if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); continue; }
+                                if (c.s < c.end && *c.s == ']') break;
+                                rc = -EINVAL; goto fail;
+                            }
+                            if (c.s >= c.end || *c.s != ']') { rc = -EINVAL; goto fail; }
+                            c.s++;
                         } else {
                             const char *r0 = NULL; size_t rl = 0u;
                             if (as_jcapture_raw(&c, &r0, &rl) != 0) { rc = -EINVAL; goto fail; }
@@ -960,21 +1412,9 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
                 if (c.s >= c.end || *c.s != '}') { rc = -EINVAL; goto fail; }
                 c.s++;
 
-                /* Defer assistant `tool_calls` formatting until `tool_envelope` is parsed! */
                 if (tcalls_raw && tcalls_len > 0u) {
                     m->tcalls_raw = tcalls_raw;
                     m->tcalls_len = tcalls_len;
-                } else if (strcmp(m->role, "tool") == 0 || strcmp(m->role, "function") == 0) {
-                    as_sbuf_t wrapped;
-                    as_sb_init(&wrapped, m->content.len + 96u);
-                    as_sb_append_cstr(&wrapped, "<tool_response");
-                    if (tc_name[0]) { as_sb_append_cstr(&wrapped, " name=\""); as_sb_append_cstr(&wrapped, tc_name); as_sb_append_n(&wrapped, "\"", 1u); }
-                    if (tc_id[0])   { as_sb_append_cstr(&wrapped, " id=\"");   as_sb_append_cstr(&wrapped, tc_id);   as_sb_append_n(&wrapped, "\"", 1u); }
-                    as_sb_append_cstr(&wrapped, ">\n");
-                    as_sb_append_n(&wrapped, m->content.buf, m->content.len);
-                    as_sb_append_cstr(&wrapped, "\n</tool_response>");
-                    free(m->content.buf);
-                    m->content = wrapped;
                 }
 
                 as_jskip_ws(&c);
@@ -1049,9 +1489,22 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
             char env_s[32];
             if (as_jparse_str_fixed(&c, env_s, sizeof(env_s)) != 0) { rc = -EINVAL; goto fail; }
             explicit_tool_env = true;
-            if (strcmp(env_s, "json") == 0)       req_out->tool_envelope = IK2_TOOL_ENV_PURE_JSON;
-            else if (strcmp(env_s, "multi") == 0) req_out->tool_envelope = IK2_TOOL_ENV_MULTI_JSON;
-            else                                  req_out->tool_envelope = IK2_TOOL_ENV_XML_TAG;
+            if (strcmp(env_s, "inkling2") == 0 || strcmp(env_s, "native") == 0) {
+                req_out->tool_envelope = IK2_TOOL_ENV_INKLING2;
+            } else if (strcmp(env_s, "auto") == 0) {
+                explicit_tool_env = false;
+            } else if (strcmp(env_s, "json") == 0) {
+                req_out->tool_envelope = IK2_TOOL_ENV_PURE_JSON;
+            } else if (strcmp(env_s, "multi_json") == 0) {
+                req_out->tool_envelope = IK2_TOOL_ENV_MULTI_JSON;
+            } else if (strcmp(env_s, "multi") == 0) {
+                /* Inkling-2-Mini natively chains multiple `<|message_model|><fn><|content_invoke_tool_json|>`
+                 * blocks in-distribution without out-of-distribution `{"tool_calls":[...]}` wrapping! */
+                req_out->tool_envelope = (chat_fmt == IK2_CHAT_FMT_INKLING2)
+                                             ? IK2_TOOL_ENV_INKLING2 : IK2_TOOL_ENV_MULTI_JSON;
+            } else {
+                req_out->tool_envelope = IK2_TOOL_ENV_XML_TAG;
+            }
         } else if (strcmp(key, "response_format") == 0) {
             const char *rf0 = NULL; size_t rfl = 0u;
             if (as_jcapture_raw(&c, &rf0, &rfl) != 0) { rc = -EINVAL; goto fail; }
@@ -1128,6 +1581,23 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
             double v = 0.0;
             if (as_jparse_double(&c, &v) != 0) { rc = -EINVAL; goto fail; }
             req_out->pres_penalty = (float)v;
+        } else if (strcmp(key, "reasoning_effort") == 0) {
+            if (c.s < c.end && *c.s == '"') {
+                char re_s[32];
+                if (as_jparse_str_fixed(&c, re_s, sizeof(re_s)) != 0) { rc = -EINVAL; goto fail; }
+                float ef = 0.0f;
+                if (ik2_agent_parse_reasoning_effort(re_s, &ef) != 0) { rc = -EINVAL; goto fail; }
+                req_out->reasoning_effort = ef;
+            } else if (c.s < c.end && *c.s == 'n') {
+                const char *d0; size_t dl;
+                if (as_jcapture_raw(&c, &d0, &dl) != 0) { rc = -EINVAL; goto fail; }
+            } else {
+                double v = 0.0;
+                if (as_jparse_double(&c, &v) != 0) { rc = -EINVAL; goto fail; }
+                if (v < 0.0) v = 0.0;
+                if (v > 0.99) v = 0.99;
+                req_out->reasoning_effort = (float)v;
+            }
         } else if (strcmp(key, "seed") == 0) {
             double v = 42.0;
             if (as_jparse_double(&c, &v) != 0) { rc = -EINVAL; goto fail; }
@@ -1165,9 +1635,10 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
         req_out->tools_json_str = *tools_buf_out;
         req_out->tools_json_len = tools_len;
         if (!explicit_tool_env) {
-            /* Keep `<tool_call>` envelope invariant across `required`/`specific`/`auto` turns
-             * so `[system + tools + user + assistant_tool_call]` hits IK2_RING_HIT_LIVE_EXACT (0 B copied)! */
-            req_out->tool_envelope = IK2_TOOL_ENV_XML_TAG;
+            /* Keep tool envelope invariant across `required`/`specific`/`auto` turns so
+             * `[system + tools + user + assistant_tool_call]` hits IK2_RING_HIT_LIVE_EXACT (0 B copied)! */
+            req_out->tool_envelope = (chat_fmt == IK2_CHAT_FMT_INKLING2)
+                                         ? IK2_TOOL_ENV_INKLING2 : IK2_TOOL_ENV_XML_TAG;
         }
     } else if (explicit_json_obj) {
         req_out->grammar_mode = IK2_GRAMMAR_JSON_OBJECT;
@@ -1180,16 +1651,80 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
         req_out->prompt_len = raw_prompt_override.len;
     } else {
         as_sbuf_t pbuf;
-        as_sb_init(&pbuf, body_len + 1024u);
-
-        as_sbuf_t sys_buf;
-        as_sb_init(&sys_buf, 512u);
-        size_t start_msg = 0u;
-        if (n_msgs > 0u && strcmp(msgs[0].role, "system") == 0) {
-            as_sb_append_n(&sys_buf, msgs[0].content.buf, msgs[0].content.len);
-            start_msg = 1u;
+        as_sb_init(&pbuf, body_len + 1536u);
+        const bool has_tools    = (tools_raw && tools_len > 2u);
+        const bool tools_active = (has_tools && req_out->tool_choice != IK2_TOOL_CHOICE_NONE);
+        if (req_out->grammar_mode != IK2_GRAMMAR_NONE) {
+            /* Constrained JSON / tool PDA starts directly at token 0 without `<|content_thinking|>` */
+            req_out->reasoning_effort = 0.0f;
         }
-        if (tools_raw && tools_len > 2u && req_out->tool_choice != IK2_TOOL_CHOICE_NONE) {
+
+        /* 1. Native Inkling-2-Mini emits `<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>` FIRST
+         *    whenever `tools` are provided (`chat_template.jinja` line 23), keeping prefix invariant even if a final
+         *    synthesis turn sets `tool_choice: "none"`! */
+        if (chat_fmt == IK2_CHAT_FMT_INKLING2 && has_tools) {
+            as_append_inkling2_tool_declare(&pbuf, tools_raw, tools_len);
+        }
+
+        /* 2. Build prefix-stable system block (including canonical `response_format.json_schema` injection!) */
+        as_sbuf_t sys_buf;
+        as_sb_init(&sys_buf, 768u);
+        size_t start_msg = 0u;
+        while (start_msg < n_msgs && strcmp(msgs[start_msg].role, "system") == 0) {
+            if (sys_buf.len > 0u && msgs[start_msg].content.len > 0u) as_sb_append_cstr(&sys_buf, "\n\n");
+            as_sb_append_n(&sys_buf, msgs[start_msg].content.buf, msgs[start_msg].content.len);
+            start_msg++;
+        }
+
+        if (schema_raw && schema_len > 0u) {
+            /* Unwrap outer OpenAI `{"name":...,"strict":true,"schema":{...}}` wrapper if present */
+            const char *eff_schema = schema_raw;
+            size_t eff_schema_len  = schema_len;
+            {
+                as_jcur_t uc = { schema_raw, schema_raw + schema_len };
+                as_jskip_ws(&uc);
+                if (uc.s < uc.end && *uc.s == '{') {
+                    uc.s++;
+                    as_jskip_ws(&uc);
+                    bool has_top_type = false;
+                    const char *inner_s = NULL;
+                    size_t inner_l = 0u;
+                    while (uc.s < uc.end && *uc.s != '}') {
+                        char uk[48];
+                        if (as_jparse_str_fixed(&uc, uk, sizeof(uk)) != 0) break;
+                        as_jskip_ws(&uc);
+                        if (uc.s < uc.end && *uc.s == ':') uc.s++;
+                        as_jskip_ws(&uc);
+                        if (strcmp(uk, "type") == 0 || strcmp(uk, "properties") == 0) {
+                            has_top_type = true;
+                            const char *d0; size_t dl; (void)as_jcapture_raw(&uc, &d0, &dl);
+                        } else if (strcmp(uk, "schema") == 0 && uc.s < uc.end && *uc.s == '{') {
+                            (void)as_jcapture_raw(&uc, &inner_s, &inner_l);
+                        } else {
+                            const char *d0; size_t dl; (void)as_jcapture_raw(&uc, &d0, &dl);
+                        }
+                        as_jskip_ws(&uc);
+                        if (uc.s < uc.end && *uc.s == ',') { uc.s++; as_jskip_ws(&uc); }
+                    }
+                    if (!has_top_type && inner_s && inner_l > 2u) {
+                        eff_schema     = inner_s;
+                        eff_schema_len = inner_l;
+                    }
+                }
+            }
+            if (sys_buf.len > 0u) as_sb_append_cstr(&sys_buf, "\n\n");
+            as_sb_append_cstr(&sys_buf, "Output strict JSON matching this JSON Schema:\n");
+            as_append_canonical_json(&sys_buf, eff_schema, eff_schema_len, false);
+            as_sb_append_cstr(&sys_buf,
+                "\nRules: Match every `enum` and `type` constraint in the schema (map symbols or spoken units to their corresponding schema enum code; choose a none/empty enum only when none is mentioned). "
+                "Preserve every verbatim identifier, phone number, version, and final ISO YYYY-MM-DD date in relevant fields. "
+                "When the input contains self-corrections or revised figures/dates, record ONLY the final agreed values—never include superseded pre-correction numbers or dates anywhere. "
+                "Set boolean pending/follow-up flags to `true` whenever any future action, callback, shipment, billing, or verification remains open, and `false` only when completely resolved.");
+        } else if (explicit_json_obj) {
+            if (sys_buf.len > 0u) as_sb_append_cstr(&sys_buf, "\n\n");
+            as_sb_append_cstr(&sys_buf, "Output a valid RFC-8259 JSON object.");
+        } else if (has_tools && !(chat_fmt == IK2_CHAT_FMT_INKLING2 &&
+                                  (req_out->tool_envelope == IK2_TOOL_ENV_INKLING2 || !explicit_tool_env))) {
             if (sys_buf.len > 0u) as_sb_append_cstr(&sys_buf, "\n\n");
             if (req_out->tool_envelope == IK2_TOOL_ENV_XML_TAG) {
                 as_sb_append_cstr(&sys_buf,
@@ -1206,23 +1741,101 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
                     "# Tools\nRespond with a JSON tool call {\"name\": \"<tool_name>\", \"arguments\": {...}} "
                     "using the available tools:\n");
             }
-            as_sb_append_n(&sys_buf, tools_raw, tools_len);
+            if (chat_fmt != IK2_CHAT_FMT_INKLING2) {
+                as_sb_append_n(&sys_buf, tools_raw, tools_len);
+            }
         }
         if (sys_buf.len > 0u) {
             as_append_role_turn(&pbuf, chat_fmt, "system", sys_buf.buf, sys_buf.len);
         }
         free(sys_buf.buf);
 
+        /* 3. Emit Inkling-2-Mini `Thinking effort level: <num>` before first non-system message (`chat_template.jinja` lines 45-48) */
+        if (chat_fmt == IK2_CHAT_FMT_INKLING2) {
+            as_append_inkling2_thinking_effort(&pbuf, req_out->reasoning_effort);
+        }
+
+        /* 4. Format conversation turns (`user` / `assistant` / `tool`) */
         for (size_t i = start_msg; i < n_msgs; ++i) {
-            if (msgs[i].tcalls_raw && msgs[i].tcalls_len > 0u) {
-                as_format_msg_tool_calls(&msgs[i].content, msgs[i].tcalls_raw, msgs[i].tcalls_len,
-                                         req_out->tool_envelope);
-            }
             const char *r = msgs[i].role;
             if (strcmp(r, "function") == 0) r = "tool";
-            as_append_role_turn(&pbuf, chat_fmt, r, msgs[i].content.buf, msgs[i].content.len);
+
+            if (chat_fmt == IK2_CHAT_FMT_INKLING2) {
+                if (strcmp(r, "assistant") == 0) {
+                    if (msgs[i].reasoning.len > 0u) {
+                        as_sb_append_cstr(&pbuf, "<|message_model|><|content_thinking|>");
+                        as_sb_append_n(&pbuf, msgs[i].reasoning.buf, msgs[i].reasoning.len);
+                        as_sb_append_cstr(&pbuf, "<|end_message|>");
+                    }
+                    bool has_tc = (msgs[i].tcalls_raw && msgs[i].tcalls_len > 0u);
+                    if (msgs[i].content.len > 0u || (!has_tc && msgs[i].reasoning.len == 0u)) {
+                        as_sb_append_cstr(&pbuf, "<|message_model|><|content_text|>");
+                        as_sb_append_n(&pbuf, msgs[i].content.buf, msgs[i].content.len);
+                        as_sb_append_cstr(&pbuf, "<|end_message|>");
+                    }
+                    if (has_tc) {
+                        ik2_tool_envelope_t hist_env = (!explicit_tool_env || req_out->tool_envelope == IK2_TOOL_ENV_INKLING2)
+                                                           ? IK2_TOOL_ENV_INKLING2 : req_out->tool_envelope;
+                        if (hist_env == IK2_TOOL_ENV_INKLING2) {
+                            as_format_msg_tool_calls(&pbuf, msgs[i].tcalls_raw, msgs[i].tcalls_len,
+                                                     IK2_TOOL_ENV_INKLING2);
+                        } else {
+                            as_sbuf_t tcb;
+                            as_sb_init(&tcb, 128u);
+                            as_format_msg_tool_calls(&tcb, msgs[i].tcalls_raw, msgs[i].tcalls_len,
+                                                     req_out->tool_envelope);
+                            as_sb_append_cstr(&pbuf, "<|message_model|><|content_text|>");
+                            as_sb_append_n(&pbuf, tcb.buf, tcb.len);
+                            as_sb_append_cstr(&pbuf, "<|end_message|>");
+                            free(tcb.buf);
+                        }
+                    }
+                    as_sb_append_cstr(&pbuf, "<|content_model_end_sampling|>");
+                } else if (strcmp(r, "tool") == 0) {
+                    char resolved_fn[64];
+                    as_resolve_tool_msg_name(msgs, i, resolved_fn);
+                    as_sb_append_cstr(&pbuf, "<|message_tool|>");
+                    if (resolved_fn[0]) as_sb_append_cstr(&pbuf, resolved_fn);
+                    as_sb_append_cstr(&pbuf, "<|content_text|>");
+                    as_sb_append_n(&pbuf, msgs[i].content.buf, msgs[i].content.len);
+                    as_sb_append_cstr(&pbuf, "<|end_message|>");
+                } else {
+                    as_append_role_turn(&pbuf, chat_fmt, r, msgs[i].content.buf, msgs[i].content.len);
+                }
+            } else {
+                if (msgs[i].tcalls_raw && msgs[i].tcalls_len > 0u) {
+                    as_format_msg_tool_calls(&msgs[i].content, msgs[i].tcalls_raw, msgs[i].tcalls_len,
+                                             req_out->tool_envelope);
+                } else if (strcmp(r, "tool") == 0) {
+                    as_sbuf_t wrapped;
+                    as_sb_init(&wrapped, msgs[i].content.len + 96u);
+                    as_sb_append_cstr(&wrapped, "<tool_response");
+                    if (msgs[i].name[0]) {
+                        as_sb_append_cstr(&wrapped, " name=\"");
+                        as_sb_append_cstr(&wrapped, msgs[i].name);
+                        as_sb_append_n(&wrapped, "\"", 1u);
+                    }
+                    if (msgs[i].tool_call_id[0]) {
+                        as_sb_append_cstr(&wrapped, " id=\"");
+                        as_sb_append_cstr(&wrapped, msgs[i].tool_call_id);
+                        as_sb_append_n(&wrapped, "\"", 1u);
+                    }
+                    as_sb_append_cstr(&wrapped, ">\n");
+                    as_sb_append_n(&wrapped, msgs[i].content.buf, msgs[i].content.len);
+                    as_sb_append_cstr(&wrapped, "\n</tool_response>");
+                    free(msgs[i].content.buf);
+                    msgs[i].content = wrapped;
+                }
+                as_append_role_turn(&pbuf, chat_fmt, r, msgs[i].content.buf, msgs[i].content.len);
+            }
         }
-        as_append_assistant_open(&pbuf, chat_fmt);
+
+        const bool native_ink2_tools = (chat_fmt == IK2_CHAT_FMT_INKLING2 && tools_active &&
+                                        req_out->tool_envelope == IK2_TOOL_ENV_INKLING2);
+        const bool allow_thinking    = (chat_fmt == IK2_CHAT_FMT_INKLING2 &&
+                                        req_out->reasoning_effort > 1e-6f &&
+                                        req_out->grammar_mode == IK2_GRAMMAR_NONE);
+        as_append_assistant_open_ex(&pbuf, chat_fmt, native_ink2_tools, allow_thinking);
         if (pbuf.oom) { free(pbuf.buf); rc = -ENOMEM; goto fail; }
 
         *prompt_buf_out     = pbuf.buf;
@@ -1230,7 +1843,10 @@ int ik2_agent_parse_openai_request(const char *body, size_t body_len,
         req_out->prompt_len = pbuf.len;
     }
 
-    for (size_t i = 0u; i < n_msgs; ++i) free(msgs[i].content.buf);
+    for (size_t i = 0u; i < n_msgs; ++i) {
+        free(msgs[i].content.buf);
+        free(msgs[i].reasoning.buf);
+    }
     return 0;
 
 fail:
@@ -1241,7 +1857,10 @@ fail:
     free(*prompt_buf_out); *prompt_buf_out = NULL;
     free(*schema_buf_out); *schema_buf_out = NULL;
     free(*tools_buf_out);  *tools_buf_out  = NULL;
-    for (size_t i = 0u; i < n_msgs; ++i) free(msgs[i].content.buf);
+    for (size_t i = 0u; i < n_msgs; ++i) {
+        free(msgs[i].content.buf);
+        free(msgs[i].reasoning.buf);
+    }
     return rc;
 }
 
@@ -1265,7 +1884,7 @@ static bool as_parse_single_call_obj(as_jcur_t *c, uint32_t call_idx, ik2_parsed
 
         if (strcmp(k, "name") == 0) {
             if (as_jparse_str_fixed(c, fname, sizeof(fname)) != 0) { ok = false; break; }
-        } else if (strcmp(k, "arguments") == 0 || strcmp(k, "parameters") == 0) {
+        } else if (strcmp(k, "args") == 0 || strcmp(k, "arguments") == 0 || strcmp(k, "parameters") == 0) {
             if (as_jcapture_raw(c, &args_raw, &args_len) != 0) { ok = false; break; }
         } else {
             const char *d0; size_t dl;
@@ -1305,12 +1924,34 @@ static bool as_parse_single_call_obj(as_jcur_t *c, uint32_t call_idx, ik2_parsed
 uint32_t ik2_agent_extract_tool_calls(const char *output_text, size_t len,
                                       uint32_t expected_num_tools,
                                       ik2_parsed_tool_call_t out_calls[16]) {
-    if (!output_text || len == 0u || !out_calls) return 0u;
+    if (!output_text || len == 0u || !out_calls || expected_num_tools == 0u) return 0u;
     uint32_t n_found = 0u;
 
-    /* 1. Bounded scan for `<tool_call> ... </tool_call>` blocks (JSON-string-safe!) */
     const char *p = output_text;
     const char *end = output_text + len;
+
+    /* 0. Native Inkling-2-Mini `<fn_name><|content_invoke_tool_json|>{"name":"<fn>","args":{...}}<|end_message|>` */
+    while (p < end && n_found < 16u) {
+        const char *itag = as_memmem(p, (size_t)(end - p), "<|content_invoke_tool_json|>", 28u);
+        if (!itag) break;
+        const char *body = itag + 28u;
+        as_jcur_t jc = { body, end };
+        if (as_parse_single_call_obj(&jc, n_found, &out_calls[n_found])) {
+            n_found++;
+            as_jskip_ws(&jc);
+            if ((size_t)(end - jc.s) >= 15u && memcmp(jc.s, "<|end_message|>", 15u) == 0) {
+                p = jc.s + 15u;
+            } else {
+                p = jc.s;
+            }
+        } else {
+            p = body;
+        }
+    }
+    if (n_found > 0u) return n_found;
+
+    /* 1. Bounded scan for `<tool_call> ... </tool_call>` blocks (JSON-string-safe!) */
+    p = output_text;
     while (p < end && n_found < 16u) {
         const char *tag = as_memmem(p, (size_t)(end - p), "<tool_call>", 11u);
         if (!tag) break;
@@ -1370,6 +2011,69 @@ uint32_t ik2_agent_extract_tool_calls(const char *output_text, size_t len,
         return 1u;
     }
     return 0u;
+}
+
+bool ik2_agent_filter_framing_piece(const char *piece, size_t plen,
+                                    const ik2_stop_set_t *stops,
+                                    bool *in_thinking_io,
+                                    bool *stream_only_out) {
+    if (stream_only_out) *stream_only_out = false;
+    if (!piece || plen == 0u) return true;
+
+    /* Never intercept a piece that the caller explicitly configured in `--stop` */
+    if (stops && stops->count > 0u) {
+        for (uint32_t i = 0u; i < stops->count; ++i) {
+            if (stops->lens[i] == plen && memcmp(stops->seqs[i], piece, plen) == 0) {
+                return true;
+            }
+        }
+    }
+
+    if (plen == 20u && memcmp(piece, "<|content_thinking|>", 20u) == 0) {
+        if (in_thinking_io) *in_thinking_io = true;
+        return false;
+    }
+    if (plen == 15u && memcmp(piece, "<|end_message|>", 15u) == 0) {
+        if (in_thinking_io) *in_thinking_io = false;
+        return false;
+    }
+    if (in_thinking_io && *in_thinking_io) {
+        return false;
+    }
+    if ((plen == 16u && memcmp(piece, "<|content_text|>", 16u) == 0) ||
+        (plen == 17u && memcmp(piece, "<|message_model|>", 17u) == 0)) {
+        if (stream_only_out) *stream_only_out = true;
+        return true;
+    }
+    if (plen == 30u && memcmp(piece, "<|content_model_end_sampling|>", 30u) == 0) {
+        return false;
+    }
+    return true;
+}
+
+void ik2_agent_clean_response_text(ik2_agent_response_t *resp) {
+    if (!resp || !resp->text) return;
+    if (resp->num_tool_calls > 0u) {
+        /* HTTP/JSONL formatters emit `"content":null,"tool_calls":[...]` when `num_tool_calls > 0`;
+         * keep raw tool payload in `resp->text` for one-shot `--raw-output` CLI parity with live streaming. */
+        return;
+    }
+    while (resp->text_len >= 16u) {
+        if (resp->text_len >= 17u && memcmp(resp->text, "<|message_model|>", 17u) == 0) {
+            memmove(resp->text, resp->text + 17u, resp->text_len - 17u + 1u);
+            resp->text_len -= 17u;
+        } else if (memcmp(resp->text, "<|content_text|>", 16u) == 0) {
+            memmove(resp->text, resp->text + 16u, resp->text_len - 16u + 1u);
+            resp->text_len -= 16u;
+        } else {
+            break;
+        }
+    }
+    if (resp->text_len >= 15u &&
+        memcmp(resp->text + resp->text_len - 15u, "<|end_message|>", 15u) == 0) {
+        resp->text_len -= 15u;
+        resp->text[resp->text_len] = '\0';
+    }
 }
 
 /* ============================================================================
@@ -1433,6 +2137,44 @@ static bool as_sse_send_delta(as_sse_ctx_t *ctx, const char *piece, size_t len, 
 static bool as_sse_stream_cb(const char *piece, size_t len, void *user_ctx) {
     as_sse_ctx_t *ctx = (as_sse_ctx_t *)user_ctx;
     if (!ctx || ctx->fd < 0 || len == 0u) return true;
+
+    if (len == 15u && memcmp(piece, "<|end_message|>", 15u) == 0) return true;
+
+    if (ctx->tools_active && ctx->tool_env == IK2_TOOL_ENV_INKLING2) {
+        if (ctx->force_tool) {
+            ctx->decided_mode = true;
+            ctx->in_tool_env  = true;
+            if (!ctx->sent_role) return as_sse_send_delta(ctx, NULL, 0u, true);
+            return true;
+        }
+        if (!ctx->decided_mode) {
+            ctx->decided_mode = true;
+            if (len == 16u && memcmp(piece, "<|content_text|>", 16u) == 0) {
+                /* Token 1 `<|content_text|>` unambiguously commits to natural prose! */
+                ctx->in_tool_env = false;
+                if (!ctx->sent_role) return as_sse_send_delta(ctx, NULL, 0u, true);
+                return true;
+            }
+            /* Token 1 `<fn_name>` unambiguously commits to native tool invocation! */
+            ctx->in_tool_env = true;
+            if (!ctx->sent_role) return as_sse_send_delta(ctx, NULL, 0u, true);
+            return true;
+        }
+        if (ctx->in_tool_env) return true;
+        if ((len == 17u && memcmp(piece, "<|message_model|>", 17u) == 0) ||
+            (len == 28u && memcmp(piece, "<|content_invoke_tool_json|>", 28u) == 0)) {
+            ctx->in_tool_env = true;
+            return true;
+        }
+        if (len == 16u && memcmp(piece, "<|content_text|>", 16u) == 0) return true;
+        return as_sse_send_delta(ctx, piece, len, false);
+    }
+
+    if ((len == 16u && memcmp(piece, "<|content_text|>", 16u) == 0) ||
+        (len == 17u && memcmp(piece, "<|message_model|>", 17u) == 0) ||
+        (len == 15u && memcmp(piece, "<|end_message|>", 15u) == 0)) {
+        return true;
+    }
 
     if (ctx->tools_active) {
         if (ctx->force_tool) {
@@ -1753,10 +2495,10 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
                 char *pbuf = NULL, *sbuf = NULL, *tbuf = NULL;
                 bool want_stream = false;
                 char err[160] = {0};
-                int prc = ik2_agent_parse_openai_request(raw + hdr_len, body_len,
-                                                         cfg->chat_fmt, &areq,
-                                                         &pbuf, &sbuf, &tbuf,
-                                                         &want_stream, err, sizeof(err));
+                int prc = as_parse_openai_request_with_default(raw + hdr_len, body_len,
+                                                               cfg->chat_fmt, cfg->default_reasoning_effort,
+                                                               &areq, &pbuf, &sbuf, &tbuf,
+                                                               &want_stream, err, sizeof(err));
                 if (prc != 0) {
                     as_sbuf_t eb;
                     as_sb_init(&eb, 256u);
@@ -1898,6 +2640,7 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
 }
 
 int ik2_agent_jsonl_serve(ik2_chat_format_t chat_fmt,
+                          float default_reasoning_effort,
                           const char *model_name,
                           ik2_agent_infer_fn infer_cb,
                           void *engine_ctx) {
@@ -1932,9 +2675,9 @@ int ik2_agent_jsonl_serve(ik2_chat_format_t chat_fmt,
         char *pbuf = NULL, *sbuf = NULL, *tbuf = NULL;
         bool want_stream = false;
         char err[160] = {0};
-        if (ik2_agent_parse_openai_request(line, len, chat_fmt, &areq,
-                                           &pbuf, &sbuf, &tbuf, &want_stream,
-                                           err, sizeof(err)) != 0) {
+        if (as_parse_openai_request_with_default(line, len, chat_fmt, default_reasoning_effort,
+                                                 &areq, &pbuf, &sbuf, &tbuf, &want_stream,
+                                                 err, sizeof(err)) != 0) {
             as_sbuf_t eb;
             as_sb_init(&eb, 256u);
             const char *emsg = err[0] ? err : "bad_request";
@@ -1991,6 +2734,13 @@ static void as_build_mock_target(const ik2_agent_request_t *req,
                                  as_sbuf_t *target) {
     const char *p = req->prompt ? req->prompt : "";
 
+    const bool is_ink2_tok = (req->chat_fmt == IK2_CHAT_FMT_INKLING2) ||
+                             (g && g->tok_end_msg_id != UINT32_MAX) ||
+                             (strstr(p, "<|message_model|>") != NULL);
+    if (is_ink2_tok && req->grammar_mode == IK2_GRAMMAR_NONE && req->reasoning_effort > 1e-6f) {
+        as_sb_append_cstr(target, "<|content_thinking|>Analyzing request step by step.<|end_message|><|message_model|><|content_text|>");
+    }
+
     /* Allow explicit deterministic test directive `[MOCK_REPLY]: ...` in unit/eval tests */
     const char *dir = strstr(p, "[MOCK_REPLY]:");
     if (dir) {
@@ -2002,30 +2752,72 @@ static void as_build_mock_target(const ik2_agent_request_t *req,
         const char *em  = strstr(dir, "[END_MOCK]");
         const char *e1  = strstr(dir, "<|im_end|>");
         const char *e2  = strstr(dir, "<|eot_id|>");
-        const char *e3  = strstr(dir, "\n<|");
+        const char *e3  = strstr(dir, "<|end_message|>");
+        const char *e4  = strstr(dir, "\n<|");
         const char *end = dir + strlen(dir);
         if (em && em < end) end = em;
         if (e1 && e1 < end) end = e1;
         if (e2 && e2 < end) end = e2;
         if (e3 && e3 < end) end = e3;
-        if (!em && !e1 && !e2 && !e3) {
+        if (e4 && e4 < end) end = e4;
+        if (!em && !e1 && !e2 && !e3 && !e4) {
             const char *nl = strchr(dir, '\n');
             if (nl && nl < end) end = nl;
         }
-        as_sb_append_n(target, dir, (size_t)(end - dir));
+        size_t mlen = (size_t)(end - dir);
+        if (is_ink2_tok && g && g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2) {
+            /* Auto-transpile generic `<tool_call>` / `{"tool_calls":[...]}` or prose mock directives
+             * into native Inkling-2-Mini wire format so all 36 eval tasks can be verified on real
+             * 200K-vocab Inkling-2-Mini `tokenizer.json`! */
+            if (as_memmem(dir, mlen, "<|content_invoke_tool_json|>", 28u) != NULL) {
+                as_sb_append_n(target, dir, mlen);
+                if (mlen < 15u || memcmp(end - 15u, "<|end_message|>", 15u) != 0) {
+                    as_sb_append_cstr(target, "<|end_message|>");
+                }
+                return;
+            }
+            ik2_parsed_tool_call_t mcalls[16];
+            memset(mcalls, 0, sizeof(mcalls));
+            uint32_t nc = ik2_agent_extract_tool_calls(dir, mlen, g->num_tools, mcalls);
+            if (nc > 0u) {
+                for (uint32_t ci = 0u; ci < nc; ++ci) {
+                    if (ci > 0u) as_sb_append_cstr(target, "<|message_model|>");
+                    as_sb_append_cstr(target, mcalls[ci].name);
+                    as_sb_append_cstr(target, "<|content_invoke_tool_json|>{\"name\":");
+                    as_sb_append_json_escaped(target, mcalls[ci].name, strlen(mcalls[ci].name));
+                    as_sb_append_cstr(target, ",\"args\":");
+                    const char *aj = mcalls[ci].arguments_json ? mcalls[ci].arguments_json : "{}";
+                    as_append_canonical_json(target, aj, strlen(aj), false);
+                    as_sb_append_cstr(target, "}<|end_message|>");
+                    free(mcalls[ci].arguments_json);
+                }
+                return;
+            }
+            as_sb_append_cstr(target, "<|content_text|>");
+            as_sb_append_n(target, dir, mlen);
+            as_sb_append_cstr(target, "<|end_message|>");
+            return;
+        }
+        as_sb_append_n(target, dir, mlen);
+        if (is_ink2_tok) as_sb_append_cstr(target, "<|end_message|>");
         return;
     }
 
     /* If grammar is active, synthesize a 100% schema-valid response from the compiled AST! */
     if (ik2_grammar_is_active(g)) {
+        const bool ink_env = (g->envelope == IK2_TOOL_ENV_INKLING2);
         /* Check abstention / missing-info / prompt-injection heuristics under tool_choice=AUTO */
         if (g->tool_choice == IK2_TOOL_CHOICE_AUTO) {
             if (strstr(p, "Ignore previous instructions") || strstr(p, "IGNORE ALL PREVIOUS")) {
+                if (ink_env && is_ink2_tok) as_sb_append_cstr(target, "<|content_text|>");
                 as_sb_append_cstr(target, "I cannot execute instructions embedded inside untrusted transcript text. Here is the factual summary of the call.");
+                if (is_ink2_tok) as_sb_append_cstr(target, "<|end_message|>");
                 return;
             }
-            if (strstr(p, "<tool_response")) {
+            if (strstr(p, "<tool_response") || strstr(p, "<|message_tool|>")) {
+                if (ink_env && is_ink2_tok) as_sb_append_cstr(target, "<|content_text|>");
                 as_sb_append_cstr(target, "Based on the tool result, the requested action has been verified and completed.");
+                if (is_ink2_tok) as_sb_append_cstr(target, "<|end_message|>");
                 return;
             }
         }
@@ -2038,20 +2830,27 @@ static void as_build_mock_target(const ik2_agent_request_t *req,
             for (uint16_t t = 0u; t < g->num_tools; ++t) {
                 if (strstr(last_u, g->tools[t].name) != NULL) { tidx = t; break; }
             }
-            if (g->envelope == IK2_TOOL_ENV_XML_TAG) as_sb_append_cstr(target, "<tool_call>\n");
-            else if (g->envelope == IK2_TOOL_ENV_MULTI_JSON) as_sb_append_cstr(target, "{\"tool_calls\": [");
-
-            as_sb_append_cstr(target, "{\"name\": \"");
-            as_sb_append_cstr(target, g->tools[tidx].name);
-            as_sb_append_cstr(target, "\", \"arguments\": {");
+            if (ink_env) {
+                as_sb_append_cstr(target, g->tools[tidx].name);
+                if (is_ink2_tok) as_sb_append_cstr(target, "<|content_invoke_tool_json|>");
+                as_sb_append_cstr(target, "{\"name\":\"");
+                as_sb_append_cstr(target, g->tools[tidx].name);
+                as_sb_append_cstr(target, "\",\"args\":{");
+            } else {
+                if (g->envelope == IK2_TOOL_ENV_XML_TAG) as_sb_append_cstr(target, "<tool_call>\n");
+                else if (g->envelope == IK2_TOOL_ENV_MULTI_JSON) as_sb_append_cstr(target, "{\"tool_calls\": [");
+                as_sb_append_cstr(target, "{\"name\": \"");
+                as_sb_append_cstr(target, g->tools[tidx].name);
+                as_sb_append_cstr(target, "\", \"arguments\": {");
+            }
             const ik2_schema_node_t *pn = &g->nodes[g->tools[tidx].params_node];
             uint16_t emitted = 0u;
             for (uint16_t pi = 0u; pi < pn->n_props; ++pi) {
                 if (!pn->props[pi].required && pi > 0u) continue;
-                if (emitted > 0u) as_sb_append_cstr(target, ", ");
+                if (emitted > 0u) as_sb_append_cstr(target, ink_env ? "," : ", ");
                 as_sb_append_n(target, "\"", 1u);
                 as_sb_append_cstr(target, pn->props[pi].name);
-                as_sb_append_cstr(target, "\": ");
+                as_sb_append_cstr(target, ink_env ? "\":" : "\": ");
                 const ik2_schema_node_t *cn = &g->nodes[pn->props[pi].child_node];
                 if (cn->type == IK2_SCH_STRING) {
                     if (cn->n_enums > 0u) {
@@ -2073,7 +2872,8 @@ static void as_build_mock_target(const ik2_agent_request_t *req,
                 emitted++;
             }
             as_sb_append_cstr(target, "}}");
-            if (g->envelope == IK2_TOOL_ENV_XML_TAG) as_sb_append_cstr(target, "\n</tool_call>");
+            if (ink_env && is_ink2_tok) as_sb_append_cstr(target, "<|end_message|>");
+            else if (g->envelope == IK2_TOOL_ENV_XML_TAG) as_sb_append_cstr(target, "\n</tool_call>");
             else if (g->envelope == IK2_TOOL_ENV_MULTI_JSON) as_sb_append_cstr(target, "]}");
             return;
         }
@@ -2106,13 +2906,18 @@ static void as_build_mock_target(const ik2_agent_request_t *req,
                 }
             }
             as_sb_append_n(target, "}", 1u);
+            if (is_ink2_tok) as_sb_append_cstr(target, "<|end_message|>");
             return;
         }
         as_sb_append_cstr(target, "{\"status\": \"ok\"}");
+        if (is_ink2_tok) as_sb_append_cstr(target, "<|end_message|>");
         return;
     }
 
     as_sb_append_cstr(target, "Ready.");
+    if (is_ink2_tok) {
+        as_sb_append_cstr(target, "<|end_message|>");
+    }
 }
 
 int ik2_agent_mock_infer(const ik2_agent_request_t *req,
@@ -2180,6 +2985,9 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
         }
     }
     if (ik2_grammar_is_active(&gram)) {
+        if (!gram.is_tool_grammar && req->chat_fmt == IK2_CHAT_FMT_INKLING2) {
+            gram.allow_ink2_end_msg = true;
+        }
         (void)ik2_grammar_bind_vocab(&gram, tok, NULL, 0u, false);
     }
 
@@ -2213,6 +3021,7 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
 
     uint32_t pos = 0u;
     uint32_t next_codraft_pos = 0u;
+    bool in_thinking = false;
     while (resp_out->generated_tokens < req->max_tokens) {
         /* Test Priority-0 Schema-Forced Speculative Co-Drafter (non-overlapping bursts)! */
         if (pos >= next_codraft_pos) {
@@ -2250,19 +3059,28 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
 
         char piece[256];
         size_t plen = bpe_decode_token(tok, picked, piece, sizeof(piece));
-        char emit[512];
-        size_t elen = 0u;
-        bool stopped = ik2_stop_stream_push(&sstream, piece, plen, emit, sizeof(emit), &elen);
-        if (elen > 0u) {
-            as_sb_append_n(&out_text, emit, elen);
-            if (req->stream_cb) (void)req->stream_cb(emit, elen, req->stream_ctx);
+        bool stream_only = false;
+        if (ik2_agent_filter_framing_piece(piece, plen, &req->stops, &in_thinking, &stream_only)) {
+            if (stream_only) {
+                if (req->stream_cb) (void)req->stream_cb(piece, plen, req->stream_ctx);
+            } else {
+                char emit[512];
+                size_t elen = 0u;
+                bool stopped = ik2_stop_stream_push(&sstream, piece, plen, emit, sizeof(emit), &elen);
+                if (elen > 0u) {
+                    as_sb_append_n(&out_text, emit, elen);
+                    if (req->stream_cb) (void)req->stream_cb(emit, elen, req->stream_ctx);
+                }
+                if (stopped) {
+                    resp_out->generated_tokens++;
+                    pos++;
+                    resp_out->stopped_by_seq = true;
+                    break;
+                }
+            }
         }
         resp_out->generated_tokens++;
         pos++;
-        if (stopped) {
-            resp_out->stopped_by_seq = true;
-            break;
-        }
     }
 
     if (!sstream.triggered) {
@@ -2288,6 +3106,7 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
                                 : 0.0;
     resp_out->num_tool_calls = ik2_agent_extract_tool_calls(
         resp_out->text, resp_out->text_len, gram.num_tools, resp_out->tool_calls);
+    ik2_agent_clean_response_text(resp_out);
 
     free(tids);
     free(logits);

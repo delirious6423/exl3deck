@@ -325,6 +325,11 @@ typedef struct {
     gfx_kernel_t k_logits_topk_stats_m;
     gfx_kernel_t k_sconv4_bulk_copy_vec4;
     gfx_kernel_t k_dflash2_bidir_attn_gqa4_f16;
+    /* Wave-5 / 5.5 Shifter-780M Learnings: Register-cached AttnRes v2, Fused sconv4+FP8 KV (dyn+static), GPU Conf Gate */
+    gfx_kernel_t k_attn_res_mix_regcache_m;
+    gfx_kernel_t k_sconv4_dynamic_kv_fp8_append_m;
+    gfx_kernel_t k_sconv4_static_kv_fp8_append_m;
+    gfx_kernel_t k_spec_conf_gate_cond;
     /* Opt-in --fast-moe-lut: In-place 3.0-bpw LUT3 & 2.0-bpw LUT2 MoE kernels (+0 B RAM) */
     gfx_kernel_t k_exl3_k3_repack_lut3_inplace;
     gfx_kernel_t k_exl3_lut3_gemv_top8;
@@ -405,6 +410,9 @@ typedef struct {
     uint64_t            aux_scratch_va;         /* FP32[M, 256] parallel message_gate z[M,64] / attn_res scores[M,16,8] */
     uint64_t            moe_group_meta_va;      /* M*8*64 B grouped-MoE route metadata (+256B cond tail) */
     bool                moe_cond_exec;          /* Wave-3: GL2_WB-coherent PKT3_COND_EXEC Grouped-MoE skip */
+    bool                attn_res_regcache;      /* Wave-5.5: single-pass 576-thread register-cached AttnRes v2 (B <= 8) */
+    bool                fused_sconv_kv;         /* Wave-5.5: fused sconv4 (dyn+static) + K-clip/V-RMSNorm + FP8 KV append */
+    uint32_t            layers_per_submit;      /* Wave-5.5: async prefill sub-IB pacing (0 = single-IB) */
     uint64_t            router_counter_va;      /* U32[1] zero-init atomic counter for moe_router_fused_bf16_top8 */
 
     /* Activation & scratch GPU VAs */
@@ -586,6 +594,8 @@ typedef struct {
     uint32_t off_rel_pos[IK2_NUM_VIRT_LAYERS];
     uint32_t off_rel_gy[IK2_NUM_VIRT_LAYERS];
     uint32_t off_kv_pos[IK2_NUM_VIRT_LAYERS];
+    uint32_t off_kv_pos_v[IK2_NUM_VIRT_LAYERS];
+    uint8_t  fused_sconv_kv_vl[IK2_NUM_VIRT_LAYERS];
     uint8_t  has_rel[IK2_NUM_VIRT_LAYERS];
     uint8_t  is_full[IK2_NUM_VIRT_LAYERS];
     uint32_t kv_cap[IK2_NUM_VIRT_LAYERS];
@@ -627,6 +637,8 @@ typedef struct {
     uint8_t  rel_per_node[IK2_NUM_VIRT_LAYERS];
     uint32_t off_rel_gy[IK2_NUM_VIRT_LAYERS];
     uint32_t off_kv_pos[IK2_NUM_VIRT_LAYERS];
+    uint32_t off_kv_pos_v[IK2_NUM_VIRT_LAYERS];
+    uint8_t  fused_sconv_kv_vl[IK2_NUM_VIRT_LAYERS];
     uint8_t  has_rel[IK2_NUM_VIRT_LAYERS];
     uint8_t  is_full[IK2_NUM_VIRT_LAYERS];
     uint8_t  used_qkvg[IK2_NUM_VIRT_LAYERS];
@@ -647,6 +659,26 @@ int  ik2_build_retained_tree_ib(ik2_retained_tree_ib_t *ret, uint32_t *ib_backin
 void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t *rt,
                                 const uint32_t *token_ids, uint32_t seq_pos,
                                 const uint16_t *tree_depth_cpu);
+
+/* Wave-5 / 5.5 Shifter-780M Learning helpers (exported for forward pass + E2E verification) */
+void ik2_emit_sconv4_dynamic_kv_fp8_append_m(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t x_va, uint64_t sw_bf16_va, uint64_t dyn_w_va, uint64_t state_va,
+    uint64_t kv_cache_va, uint64_t kv_scale_va,
+    uint32_t seq_pos, uint32_t max_seq, uint32_t M, uint32_t num_kv_heads,
+    uint32_t flags, uint32_t clip_bits, bool barrier);
+
+void ik2_emit_sconv4_static_kv_fp8_append_m(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t x_va, uint64_t w_bf16_va, uint64_t state_va,
+    uint64_t kv_cache_va, uint64_t kv_scale_va,
+    uint32_t seq_pos, uint32_t max_seq, uint32_t M, uint32_t num_kv_heads,
+    uint32_t flags, uint32_t clip_bits, bool barrier);
+
+void ik2_emit_spec_conf_gate_cond(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t peaks_va, uint64_t cond_out_va,
+    uint32_t step, float threshold, bool adaptive_enable);
 
 #ifdef __cplusplus
 }

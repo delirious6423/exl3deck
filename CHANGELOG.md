@@ -1,5 +1,40 @@
 # Changelog
 
+## [2026-12-11] — Wave-5.5 & Wave-6 Steam Deck OLED Megapipeline, Native Inkling-2 Agent Protocol Hardening & Zero-Dependency Serving Tooling (over `929038d`)
+
+### Highlights
+- **Wave-5.5 / Wave-6 Bare-Metal `gfx1033` Kernel Fusions & Cache Discipline (`src/inkling2_aux_ops.s`, `src/inkling2_spec_ops.s`, `src/nvfp4_gemv.s`, `src/inkling2_forward.{h,c}`, `src/inkling2_cli.c`)**:
+  - **`attn_res_mix_regcache_m` v2 (`vgprs=64, sgprs=48, lds=3584 B`)**: Covers all `B <= 8` (9 states / all 48 virtual layers) with a single pipelined VMEM load burst and butterfly Wave32 DPP softmax (`v_max_f32_dpp ... row_xmask:1/2/4/8`). Wired across **all `168/168`** `attn_res` dispatches (both intra-pass and cross-pass calls; toggleable via `IK2_ATTN_RES_REGCACHE=0|1`, default `1`). Simulated `5.61×–11.70×` fewer cycles than `attn_res_mix_1wg_m` (`max_abs_vs_f64 <= 4.13e-7`).
+  - **Fused ShortConv4 + FP8 KV Append Across All 48 Virtual Layers**: Added `sconv4_dynamic_kv_fp8_append_m` v2 (8 Full-Attn layers; uniform `dyn_w` via Scalar Data Cache `s_load_dwordx4`) and `sconv4_static_kv_fp8_append_m` (40 SWA layers; `BF16[D,4]` PyTorch Conv1d order + `/sqrt(5)`), both with `vgprs=48, sgprs=48, lds=0`, 8-token causal FIR parallel tiling (`tgid_y`), race-free `flags bit3` tail-3 copy for `M > 8`, and full Retained-IB `seq_pos` patching (`IK2_FUSED_SCONV_KV=0|1`, default `1`). Eliminates **`-48` PM4 dispatches and `-48` barriers per token** (`-2.95 ms/tok` total decode savings with Wave-5.5 kernels).
+  - **Parallel 8-Lane Wave32 DPP Speculative Confidence Gate (`spec_conf_gate_cond` v2)**: Replaces serial prefix-product loop with 3 `row_shr` Wave32 DPP shifts (`vgprs=16, sgprs=24, lds=0`, `glc` condition store for MEC `PKT3_COND_EXEC`), keeping Van Gogh's verified `PKT3_COND_EXEC` path without relying on unsupported `PKT3_DISPATCH_INDIRECT`.
+  - **NVFP4 `slc` L2-Preserving Streaming (`src/nvfp4_gemv.s`)**: Added `slc` (GL2 evict-first without `dlc`) across all `112` streaming NVFP4 weight and scale loads while keeping activations pinned in GL2.
+  - **Full Static & Simulator Audit**: All **`136/136`** CLI kernels (`146` symbols) pass `verify_kernels.py` (`0` scratch spills, `0` forbidden ops, `0` LDS bank conflicts, decode VGPR `<= 64/64`, roof VGPR `<= 126/128`) and delayed-VMEM Wave32 simulation (`src/sim_wave32_gfx1033.py`, `src/test_wave5_sim.py`).
+- **SteamOS Compositor Priority & Non-Blocking Async Sub-IB Prefill Pacing (`src/amdgpu_pm4.{h,c}`, `src/inkling2_cli.c`)**:
+  - Added `gfx_device_open_ex()` with AMDGPU compute context priority (`--gpu-priority very_low|low|normal|high`, default `low` via `amdgpu_cs_ctx_create2` with graceful fallback to normal) so inference yields cleanly to the SteamOS Gamescope compositor.
+  - Added non-blocking `gfx_submit_slice_async()` + `gfx_wait_fence()` reusing `dev->cached_bo_list`, wired into `M >= 8` chunked prefill when `--layers-per-submit <N>` is set while keeping `M=1` (`g_retained_ib_bo`) and `M < 8` (`g_retained_tree_bo`) strictly on zero-overhead Retained-IB replay.
+- **Wave-4.1 Native Inkling-2 Agent Protocol, Grammar & Unified Memory Hardening (`src/agent_grammar.{h,c}`, `src/agent_server.{h,c}`, `src/checkpoint_loader.c`, `src/prefix_cache.c`, `eval/agent_eval_suite.py`)**:
+  - Full native Inkling-2-Mini chat & tool-calling protocol framing (`IK2_CHAT_FMT_INKLING2` / `IK2_TOOL_ENV_INKLING2` matching `chat_template.jinja`: `<|content_invoke_tool_json|>`, `<|end_message|>`, canonical tool declarations, `tool_call_id` resolution, prefix-invariant Turn-1 argument key preservation, and `reasoning_effort` thinking control).
+  - Hardened grammar safety gates: C2 shortlist validation for required Inkling-2 control tokens, padded LM-head column masking, multi-tool chaining guards, and `ik2_turn_ring_mark_live_dirty`.
+  - Unified 12 GiB memory hygiene: `MADV_DONTNEED` on dense shard after GTT copy, eviction of partial GTT experts on USERPTR boundary shards (eliminating double-pinning), on-demand HMM faulting for partial-GTT USERPTR shards, and `POSIX_FADV_DONTNEED` on `IK2PFX03` prefix-cache saves/restores.
+  - Expanded `src/test_agent_workloads.c` and `eval/agent_eval_suite.py` (native Inkling-2 tokenizer selftest, GPU RAM reclaim settling, stderr tails).
+- **Zero-Dependency Serving, LSM Sawtooth Compaction & Serial Deck Test Harness (`tools/`)**:
+  - `tools/exl3deck_compaction.py`: Sticky & multi-epoch **LSM Sawtooth Compactor** (`76.0%` avg KV prefix reuse vs `19.1%` naive), hysteresis `PressureBand`, and `SawtoothSessionForest`.
+  - `tools/exl3deck_serve.py`: Stdlib-only OpenAI HTTP/SSE proxy with `0.5 s` prefill heartbeats, ephemeral auto-title/summary isolation, ChatML injection sanitization, `tool_call_id` preservation, and `PersistentAgentJSONLBackend` (`--persistent-daemon`, `--max-inflight 1`).
+  - `tools/test_compaction_and_serve.py` & `tools/run_serial_deck_tests.sh`: Full offline unit/HTTP suite plus strictly sequential, memory-drain-guarded Steam Deck OLED hardware gate.
+
+### Verified Real Steam Deck OLED (`gfx1033`) Sequential Silicon Benchmarks (`grant-ai/Inkling-2-Mini-EXL3`)
+
+| Benchmark / Configuration | Baseline (`929038d`) | Wave-5.5/6 Build | Delta / Verification |
+| :--- | :---: | :---: | :--- |
+| **PM4 Profiled `M=1` (22-tok prompt, 3-pass)** | `65.603 ms/tok` (`1474` disp, `987` bar, `14.82 tok/s`) | **`62.658 ms/tok`** (`1426` disp, `939` bar, **`15.40 tok/s`**) | **`-2.95 ms/tok`**, `-48` dispatches/barriers, 0-token divergence |
+| **Unprofiled `M=1` Lossless (71-tok ChatML, 128 gen)** | `15.01 tok/s` (`1282.8 ms` prefill) | **`15.45 tok/s`** (`1243.4 ms` prefill) | Exact bit-for-bit lossless parity (`M=1` == spec) |
+| **3,177-Tok Prefill (`--layers-per-submit 0` vs `8`)** | `27,178.5 ms` (`14.78 tok/s` decode) | **`27,014.5 ms`** (`14.69 tok/s` decode) | **`-164 ms` faster**, exact 0-token parity, Retained-IB intact |
+| **`--fast --fast-dense-nvfp4 1 --rep-penalty 1.05` (3-pass)** | — | **`21.13 tok/s`** (`1001.7 ms` prefill, `54.7%` spec accept) | Best 3-pass speed/quality balance, crisp prose |
+| **Live `--serve` OpenAI Tool Call (`set_gpu_tdp`, same preset)** | — | **`26.42 tok/s`** (`66.0%` accept, `33/47` forced) | 100% valid JSON, `gpu_bo_active=35` steady, `0` leaked BOs |
+| **Max-Speed Non-Breaking Prose (2-pass decode, 3-pass prefill)** | `15.01 tok/s` (lossless) | **`31.42 tok/s`** (`873.4 ms` prefill) | **`2.09×` speedup**, `-256 MiB` VRAM, zero repetition collapse |
+
+---
+
 ## [2026-12-08] — Wave-4 "AgentCore" Local AI Agent Engine, Structured Tool/Schema Co-Drafter & Realistic Evaluation Suite (over `d70c660`)
 
 ### Highlights

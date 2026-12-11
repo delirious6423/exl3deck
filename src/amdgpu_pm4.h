@@ -104,6 +104,7 @@ typedef struct {
     uint32_t  cu_active_number;
     uint32_t  gpu_counter_freq_khz;
     bool      kfd_available;
+    int       ctx_priority;
     void     *cached_bo_list;
     void    **cached_bo_handles;
     size_t    cached_bo_count;
@@ -156,6 +157,26 @@ typedef struct {
     char      name[64];   /* ELF symbol, used as PM4 profiler tag */
 } gfx_kernel_t;
 
+/* AMDGPU compute context priority (matches AMDGPU_CTX_PRIORITY_*) */
+#define GFX_CTX_PRIO_VERY_LOW (-1023)
+#define GFX_CTX_PRIO_LOW      (-512)
+#define GFX_CTX_PRIO_NORMAL   (0)
+#define GFX_CTX_PRIO_HIGH     (512)
+
+static inline int gfx_parse_priority(const char *s) {
+    if (!s || !s[0]) return GFX_CTX_PRIO_LOW;
+    if (s[0] == 'v' || s[0] == 'V') return GFX_CTX_PRIO_VERY_LOW;
+    if ((s[0] == 'h' || s[0] == 'H') && (s[1] == 'i' || s[1] == 'I')) return GFX_CTX_PRIO_HIGH;
+    if ((s[0] == 'n' || s[0] == 'N') && (s[1] == 'o' || s[1] == 'O')) return GFX_CTX_PRIO_NORMAL;
+    return GFX_CTX_PRIO_LOW;
+}
+static inline const char *gfx_priority_name(int prio) {
+    if (prio >= GFX_CTX_PRIO_HIGH)     return "high";
+    if (prio <= GFX_CTX_PRIO_VERY_LOW) return "very_low";
+    if (prio <= GFX_CTX_PRIO_LOW)      return "low";
+    return "normal";
+}
+int  gfx_device_open_ex(gfx_device_t *dev, const char *render_node, int priority);
 int  gfx_device_open(gfx_device_t *dev, const char *render_node);
 void gfx_device_close(gfx_device_t *dev);
 bool gfx_probe_kfd(void);
@@ -232,6 +253,13 @@ static inline void pm4_ib_invalidate_state_cache(pm4_ib_t *ib) {
 int  gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
                          gfx_bo_t **resources, size_t num_resources,
                          double *elapsed_ms_out);
+
+/* Wave-5.5: Non-blocking async sub-IB slice submission & fence wait (Gamescope 90Hz pacing) */
+int  gfx_submit_slice_async(gfx_device_t *dev, gfx_bo_t *ib_bo,
+                            uint32_t offset_dw, uint32_t count_dw, bool is_final,
+                            gfx_bo_t **resources, size_t num_resources,
+                            uint64_t *fence_seq_out);
+int  gfx_wait_fence(gfx_device_t *dev, uint64_t fence_seq, double *elapsed_ms_out);
 
 #ifdef __cplusplus
 }

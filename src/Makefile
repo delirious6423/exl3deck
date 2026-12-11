@@ -87,4 +87,4 @@ test-gpu: all test-cpu
 	./inkling2_cli --model-dir . --kernel-dir . --prompt "hello world"
 
 clean:
-	rm -rf pm4_bench test_loader test_e2e_runtime test_deck_hw_regressions test_agent_workloads inkling2_cli *.o *.elf *.bin test_*.bin test_shard.safetensors test_tokenizer.json __pycache__
+	rm -rf pm4_bench test_loader test_e2e_runtime test_deck_hw_regressions test_agent_workloads inkling2_cli *.o *.elf *.bin test_*.bin test_shard.safetensors test_tokenizer.json test_pfx_*_tmp __pycache__

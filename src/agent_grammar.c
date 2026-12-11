@@ -260,6 +260,35 @@ static int ag_hex_val(char ch) {
  * Parse a JSON string literal into its exact JSON-escaped inner representation
  * (suitable for matching directly against model-emitted JSON string content!).
  */
+static int ag_parse_schema_kw(ag_jcur_t *c, char *out, size_t cap) {
+    ag_skip_ws(c);
+    if (c->s >= c->end || *c->s != '"') return -1;
+    c->s++;
+    size_t w = 0u;
+    while (c->s < c->end) {
+        char ch = *c->s++;
+        if (ch == '"') {
+            if (out && cap > 0u) out[(w < cap) ? w : (cap - 1u)] = '\0';
+            return 0;
+        }
+        if ((unsigned char)ch < 0x20u) return -1;
+        if (ch == '\\') {
+            if (c->s >= c->end) return -1;
+            char e = *c->s++;
+            if (e == 'u') {
+                if (c->s + 4 > c->end) return -1;
+                for (int k = 0; k < 4; ++k) if (ag_hex_val(c->s[k]) < 0) return -1;
+                c->s += 4;
+            }
+            if (w + 1u < cap && out) out[w++] = e;
+        } else {
+            if (w + 1u < cap && out) out[w++] = ch;
+            else w++;
+        }
+    }
+    return -1;
+}
+
 static int ag_parse_escaped_inner(ag_jcur_t *c, char *out, size_t cap, uint16_t *len_out) {
     ag_skip_ws(c);
     if (c->s >= c->end || *c->s != '"') return -1;
@@ -449,8 +478,7 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
 
     for (;;) {
         char key[64];
-        uint16_t klen = 0u;
-        if (ag_parse_escaped_inner(c, key, sizeof(key), &klen) != 0) {
+        if (ag_parse_schema_kw(c, key, sizeof(key)) != 0) {
             if (err_buf && err_cap) snprintf(err_buf, err_cap, "invalid property key in schema");
             return -EINVAL;
         }
@@ -746,8 +774,16 @@ void ik2_grammar_init_none(ik2_grammar_t *g) {
     g->mode = IK2_GRAMMAR_NONE;
     g->is_tool_grammar = false;
     g->tool_choice = IK2_TOOL_CHOICE_NONE;
-    g->forced_tool_idx = -1;
-    g->eos_col = UINT32_MAX;
+    g->forced_tool_idx     = -1;
+    g->eos_col             = UINT32_MAX;
+    g->tok_msg_model_id    = UINT32_MAX;
+    g->tok_content_text_id = UINT32_MAX;
+    g->tok_end_msg_id      = UINT32_MAX;
+    g->tok_invoke_json_id  = UINT32_MAX;
+    g->col_msg_model       = UINT32_MAX;
+    g->col_content_text    = UINT32_MAX;
+    g->col_end_msg         = UINT32_MAX;
+    g->col_invoke_json     = UINT32_MAX;
 }
 
 void ik2_grammar_free(ik2_grammar_t *g) {
@@ -756,11 +792,7 @@ void ik2_grammar_free(ik2_grammar_t *g) {
     free(g->empty_cols);
     free(g->safe_str_bits);
     free(g->safe_str_cp_len);
-    memset(g, 0, sizeof(*g));
-    g->is_tool_grammar = false;
-    g->tool_choice = IK2_TOOL_CHOICE_NONE;
-    g->forced_tool_idx = -1;
-    g->eos_col = UINT32_MAX;
+    ik2_grammar_init_none(g);
 }
 
 int ik2_grammar_init_json_object(ik2_grammar_t *g) {
@@ -904,6 +936,10 @@ int ik2_grammar_init_openai_tools(ik2_grammar_t *g,
         g->nodes[obj].props[0].child_node = (uint16_t)arr;
         g->nodes[obj].props[0].required   = true;
         g->root_node = (uint16_t)obj;
+    } else if (env == IK2_TOOL_ENV_INKLING2) {
+        g->ws_style           = IK2_WS_STYLE_COMPACT;
+        g->allow_ink2_end_msg = true;
+        g->root_node          = (uint16_t)td;
     } else {
         g->root_node = (uint16_t)td;
     }
@@ -968,9 +1004,19 @@ int ik2_grammar_bind_vocab(ik2_grammar_t *g,
     g->tok           = tok;
     g->shortlist_ids = (use_shortlist && shortlist_ids && shortlist_sz > 0u) ? shortlist_ids : NULL;
     g->shortlist_sz  = shortlist_sz;
-    g->use_shortlist = (g->shortlist_ids != NULL);
-    g->eff_vocab     = eff;
-    g->eos_col       = UINT32_MAX;
+    g->use_shortlist       = (g->shortlist_ids != NULL);
+    g->eff_vocab           = eff;
+    g->eos_col             = UINT32_MAX;
+    const bool is_ink_env  = (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2);
+    const bool use_end_msg = (is_ink_env || g->allow_ink2_end_msg);
+    g->tok_msg_model_id    = is_ink_env  ? bpe_lookup_id(tok, "<|message_model|>", 17u)            : UINT32_MAX;
+    g->tok_content_text_id = is_ink_env  ? bpe_lookup_id(tok, "<|content_text|>", 16u)             : UINT32_MAX;
+    g->tok_end_msg_id      = use_end_msg ? bpe_lookup_id(tok, "<|end_message|>", 15u)              : UINT32_MAX;
+    g->tok_invoke_json_id  = is_ink_env  ? bpe_lookup_id(tok, "<|content_invoke_tool_json|>", 28u) : UINT32_MAX;
+    g->col_msg_model       = UINT32_MAX;
+    g->col_content_text    = UINT32_MAX;
+    g->col_end_msg         = UINT32_MAX;
+    g->col_invoke_json     = UINT32_MAX;
 
     uint32_t counts[256];
     memset(counts, 0, sizeof(counts));
@@ -984,6 +1030,10 @@ int ik2_grammar_bind_vocab(ik2_grammar_t *g,
 
     for (uint32_t c = 0u; c < eff; ++c) {
         uint32_t tid = g->use_shortlist ? g->shortlist_ids[c] : c;
+        if (tid == g->tok_msg_model_id)    g->col_msg_model    = c;
+        if (tid == g->tok_content_text_id) g->col_content_text = c;
+        if (tid == g->tok_end_msg_id)      g->col_end_msg      = c;
+        if (tid == g->tok_invoke_json_id)  g->col_invoke_json  = c;
         if (tid == tok->eos_id) {
             g->eos_col = c;
             empty_cnt++;
@@ -1011,6 +1061,16 @@ int ik2_grammar_bind_vocab(ik2_grammar_t *g,
             g->safe_str_bits[c >> 6] |= (1ULL << (c & 63u));
             g->safe_str_cp_len[c] = cps;
         }
+    }
+
+    /* C2 Safety Gate: Reject incomplete target shortlists missing EOS or required Inkling-2 control tokens */
+    if (g->use_shortlist) {
+        if (g->eos_col >= eff) return -EINVAL;
+        if (is_ink_env && (g->tok_invoke_json_id != UINT32_MAX && g->col_invoke_json >= eff)) return -EINVAL;
+        if (is_ink_env && (g->tok_end_msg_id != UINT32_MAX && g->col_end_msg >= eff)) return -EINVAL;
+        if (is_ink_env && g->tool_choice == IK2_TOOL_CHOICE_AUTO &&
+            (g->tok_content_text_id != UINT32_MAX && g->col_content_text >= eff)) return -EINVAL;
+        if (use_end_msg && g->tok_end_msg_id != UINT32_MAX && g->col_end_msg >= eff) return -EINVAL;
     }
 
     g->empty_cols = (uint32_t *)malloc((size_t)(empty_cnt ? empty_cnt : 1u) * sizeof(uint32_t));
@@ -1102,6 +1162,15 @@ enum {
     PH_TD_CLOSE       = 40  /* Expecting outer '}' */
 };
 
+/* Inkling-2 Native Tool-Call & Content Framing Envelope Phases (`st->env_phase`) */
+enum {
+    INK_ENV_HEAD_FN      = 10u, /* After <|message_model|>: <fn_name> (or <|content_text|> when AUTO) */
+    INK_ENV_NEED_END_MSG = 11u, /* Immediately after tool JSON '}': requires <|end_message|> */
+    INK_ENV_AFTER_CALL   = 12u, /* After tool <|end_message|>: EOS or <|message_model|> (multi-tool) */
+    INK_ENV_AFTER_TEXT   = 13u, /* After text <|end_message|>: EOS or <|message_model|> (preamble->tool) */
+    INK_ENV_FREE_TEXT    = 14u  /* Inside <|content_text|>...: UTF-8 text until <|end_message|> */
+};
+
 static inline bool ag_is_json_ws(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r';
 }
@@ -1116,18 +1185,33 @@ bool ik2_grammar_is_active(const ik2_grammar_t *g) {
 
 uint64_t ik2_grammar_fingerprint(const ik2_grammar_t *g) {
     if (!ik2_grammar_is_active(g)) return 0ULL;
-    return g->schema_hash;
+    return g->schema_hash ^ (g->allow_ink2_end_msg ? 0x494E4B32454E444DULL : 0ULL);
+}
+
+static uint32_t ag_init_tool_cand_mask(const ik2_grammar_t *g) {
+    if (g->forced_tool_idx >= 0) {
+        return (1u << (uint32_t)g->forced_tool_idx);
+    }
+    return (g->num_tools >= 32u) ? 0xFFFFFFFFu : ((1u << g->num_tools) - 1u);
 }
 
 void ik2_grammar_reset_state(const ik2_grammar_t *g, ik2_grammar_state_t *st) {
     if (!st) return;
     memset(st, 0, sizeof(*st));
+    st->head_tool_idx = 0xFFu;
     if (!ik2_grammar_is_active(g)) {
         st->mode = IK2_GRAMMAR_NONE;
         st->sp   = -1;
         return;
     }
-    st->mode      = (uint8_t)g->mode;
+    st->mode = (uint8_t)g->mode;
+    if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2) {
+        st->env_phase          = INK_ENV_HEAD_FN;
+        st->sp                 = 0;
+        st->stack[0].cand_mask = ag_init_tool_cand_mask(g);
+        st->stack[0].match_pos = 0u;
+        return;
+    }
     st->env_phase = (g->env_prefix_len > 0u) ? 0u : 1u;
     st->env_pos   = 0u;
     st->sp        = 0;
@@ -1137,6 +1221,14 @@ void ik2_grammar_reset_state(const ik2_grammar_t *g, ik2_grammar_state_t *st) {
 
 bool ik2_grammar_is_complete(const ik2_grammar_t *g, const ik2_grammar_state_t *st) {
     if (!ik2_grammar_is_active(g) || !st) return true;
+    if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2) {
+        if (st->env_phase == INK_ENV_AFTER_CALL || st->env_phase == INK_ENV_AFTER_TEXT) return true;
+        if (st->env_phase == INK_ENV_FREE_TEXT) {
+            return (g->col_end_msg >= g->eff_vocab) && (st->has_text_byte != 0u) && (st->utf8_rem == 0u);
+        }
+        if (st->env_phase == 3u && st->root_done != 0u) return true;
+        return false;
+    }
     if (st->free_text) return st->utf8_rem == 0u;
     if (st->root_done != 0u) return true;
     if (st->env_phase == 1u && g->env_suffix_len == 0u && st->sp == 0) {
@@ -1162,7 +1254,16 @@ static void ag_pop_completed_value(const ik2_grammar_t *g, ik2_grammar_state_t *
     st->sp--;
     st->ws_run = 0u;
     if (st->sp < 0) {
-        if (g->env_suffix_len > 0u) {
+        if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2) {
+            if (st->n_calls_done < 255u) st->n_calls_done++;
+            if (g->col_end_msg < g->eff_vocab) {
+                st->env_phase = INK_ENV_NEED_END_MSG;
+                st->env_pos   = 0u;
+            } else {
+                st->env_phase = 3u;
+                st->root_done = 1u;
+            }
+        } else if (g->env_suffix_len > 0u) {
             st->env_phase = 2u;
             st->env_pos   = 0u;
         } else {
@@ -1225,19 +1326,54 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
                               ik2_grammar_state_t *st,
                               uint8_t b) {
     if (!g || !st || st->mode == IK2_GRAMMAR_NONE) return true;
+    if (st->end_msg_done) return false;
+
+    /* Inkling-2 Native Tool-Call Envelope Phases */
+    if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2) {
+        if (st->env_phase == INK_ENV_NEED_END_MSG ||
+            st->env_phase == INK_ENV_AFTER_CALL   ||
+            st->env_phase == INK_ENV_AFTER_TEXT) {
+            return false; /* Only special tokens (<|end_message|>, <|message_model|>, EOS) allowed */
+        }
+        if (st->env_phase == INK_ENV_HEAD_FN) {
+            ik2_gframe_t *f0 = &st->stack[0];
+            uint32_t next_m = 0u;
+            uint32_t m = f0->cand_mask;
+            while (m) {
+                uint32_t t = (uint32_t)__builtin_ctz(m);
+                m &= m - 1u;
+                const ik2_schema_tool_t *tl = &g->tools[t];
+                if (f0->match_pos < tl->name_len && (uint8_t)tl->name[f0->match_pos] == b) {
+                    next_m |= (1u << t);
+                }
+            }
+            if (next_m == 0u) return false;
+            f0->cand_mask = next_m;
+            f0->match_pos++;
+            return true;
+        }
+    }
 
     /* Free-text branch for tool_choice == AUTO when model chose natural language */
     if (st->free_text) {
         if (b == 0u) return false;
         if (st->utf8_rem > 0u) {
-            return ag_advance_str_utf8(st, b);
+            bool ok = ag_advance_str_utf8(st, b);
+            if (ok && st->utf8_rem == 0u) st->has_text_byte = 1u;
+            return ok;
         }
-        if (b == '\n' || b == '\r' || b == '\t') return true;
-        return ag_advance_str_utf8(st, b);
+        if (b == '\n' || b == '\r' || b == '\t') {
+            if (st->has_text_byte) return true;
+            return true;
+        }
+        bool ok = ag_advance_str_utf8(st, b);
+        if (ok && st->utf8_rem == 0u && b > (uint8_t)' ') st->has_text_byte = 1u;
+        return ok;
     }
 
-    /* Post-completion trailing whitespace (at most 2 trailing newline/space bytes) */
+    /* Post-completion trailing whitespace (at most 2 trailing newline/space bytes; 0 for Inkling-2 native) */
     if (st->root_done) {
+        if (g->envelope == IK2_TOOL_ENV_INKLING2) return false;
         if (ag_is_json_ws(b) && st->ws_run < 2u) {
             st->ws_run++;
             return true;
@@ -1307,13 +1443,13 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         switch (ph) {
         case PH_VAL_START: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
             /* tool_choice == AUTO at root pure-JSON tool start: non-'{' switches to natural prose */
-            if (st->sp == 0 && g->is_tool_grammar && g->tool_choice == IK2_TOOL_CHOICE_AUTO &&
-                g->env_prefix_len == 0u && b != '{') {
+            if (st->sp == 0 && g->is_tool_grammar && g->envelope != IK2_TOOL_ENV_INKLING2 &&
+                g->tool_choice == IK2_TOOL_CHOICE_AUTO && g->env_prefix_len == 0u && b != '{') {
                 st->free_text = 1u;
                 st->ws_run    = 0u;
                 return ag_advance_str_utf8(st, b);
@@ -1380,7 +1516,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         /* ---------------- Object States ---------------- */
         case PH_OBJ_OPEN: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1408,7 +1544,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
 
         case PH_OBJ_NEXT_QUOTE: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1566,7 +1702,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
 
         case PH_OBJ_COLON: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1585,7 +1721,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
 
         case PH_OBJ_AFTER_VAL: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1608,7 +1744,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         /* ---------------- Array States ---------------- */
         case PH_ARR_OPEN: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1628,7 +1764,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
 
         case PH_ARR_AFTER_ITEM: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1801,7 +1937,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         /* ---------------- OpenAI Dependent Tool Dispatch ---------------- */
         case PH_TD_NAME_Q: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1820,7 +1956,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         }
         case PH_TD_NAME_COLON: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1831,7 +1967,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         }
         case PH_TD_FN_Q: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1839,7 +1975,9 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             if (b != '"') return false;
             f->phase     = PH_TD_FN_STR;
             f->match_pos = 0u;
-            if (g->forced_tool_idx >= 0) {
+            if (g->envelope == IK2_TOOL_ENV_INKLING2 && st->head_tool_idx < g->num_tools) {
+                f->cand_mask = (1u << (uint32_t)st->head_tool_idx);
+            } else if (g->forced_tool_idx >= 0) {
                 f->cand_mask = (1u << (uint32_t)g->forced_tool_idx);
             } else {
                 f->cand_mask = (g->num_tools >= 32u) ? 0xFFFFFFFFu : ((1u << g->num_tools) - 1u);
@@ -1872,7 +2010,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         }
         case PH_TD_COMMA: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1883,7 +2021,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         }
         case PH_TD_ARGS_Q: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1894,15 +2032,16 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             return true;
         }
         case PH_TD_ARGS_KEY: {
-            static const char kargs[] = "arguments\"";
+            const char *kargs = (g->envelope == IK2_TOOL_ENV_INKLING2) ? "args\"" : "arguments\"";
+            uint16_t klen     = (g->envelope == IK2_TOOL_ENV_INKLING2) ? 5u : 10u;
             if (b != (uint8_t)kargs[f->match_pos]) return false;
             f->match_pos++;
-            if (f->match_pos == 10u) f->phase = PH_TD_ARGS_COLON;
+            if (f->match_pos == klen) f->phase = PH_TD_ARGS_COLON;
             return true;
         }
         case PH_TD_ARGS_COLON: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1914,7 +2053,7 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         }
         case PH_TD_CLOSE: {
             if (ag_is_json_ws(b)) {
-                if (st->ws_run >= 5u) return false;
+                if (g->envelope == IK2_TOOL_ENV_INKLING2 || st->ws_run >= 5u) return false;
                 st->ws_run++;
                 return true;
             }
@@ -1963,6 +2102,18 @@ static inline bool ag_is_fast_str_state(const ik2_grammar_t *g,
     return true;
 }
 
+static inline bool ag_is_special_control_tok(const ik2_grammar_t *g, uint32_t tok_id) {
+    if (!g || !g->tok) return false;
+    if (tok_id == g->tok->eos_id ||
+        tok_id == g->tok_msg_model_id ||
+        tok_id == g->tok_content_text_id ||
+        tok_id == g->tok_end_msg_id ||
+        tok_id == g->tok_invoke_json_id) {
+        return true;
+    }
+    return false;
+}
+
 bool ik2_grammar_accepts_token(const ik2_grammar_t *g,
                                const ik2_grammar_state_t *st,
                                uint32_t tok_id,
@@ -1977,14 +2128,137 @@ bool ik2_grammar_accepts_token(const ik2_grammar_t *g,
         if (next_st_out) *next_st_out = *st;
         return true;
     }
+
+    /* Handle Inkling-2 Native Framing & Tool-Call Control Special Tokens */
+    if (tok_id != UINT32_MAX) {
+        if (tok_id == g->tok_content_text_id && g->col_content_text < g->eff_vocab) {
+            if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2 &&
+                st->env_phase == INK_ENV_HEAD_FN && st->n_calls_done == 0u &&
+                st->saw_free_text == 0u && st->end_msg_done == 0u &&
+                st->stack[0].match_pos == 0u &&
+                g->tool_choice == IK2_TOOL_CHOICE_AUTO) {
+                if (next_st_out) {
+                    ik2_grammar_state_t tmp = *st;
+                    tmp.free_text       = 1u;
+                    tmp.saw_free_text   = 1u;
+                    tmp.has_text_byte   = 0u;
+                    tmp.env_phase       = INK_ENV_FREE_TEXT;
+                    tmp.ws_run          = 0u;
+                    tmp.utf8_rem        = 0u;
+                    tmp.utf8_constraint = 0u;
+                    *next_st_out        = tmp;
+                }
+                return true;
+            }
+            return false;
+        }
+        if (tok_id == g->tok_invoke_json_id) {
+            if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2 &&
+                st->env_phase == INK_ENV_HEAD_FN) {
+                int exact_t = -1;
+                uint32_t m = st->stack[0].cand_mask;
+                while (m) {
+                    uint32_t t = (uint32_t)__builtin_ctz(m);
+                    m &= m - 1u;
+                    if (st->stack[0].match_pos == g->tools[t].name_len) {
+                        exact_t = (int)t;
+                        break;
+                    }
+                }
+                if (exact_t >= 0) {
+                    if (next_st_out) {
+                        ik2_grammar_state_t tmp = *st;
+                        tmp.head_tool_idx = (uint8_t)exact_t;
+                        tmp.env_phase     = 1u;
+                        tmp.ws_run        = 0u;
+                        tmp.sp            = 0;
+                        memset(&tmp.stack[0], 0, sizeof(tmp.stack[0]));
+                        tmp.stack[0].schema_node = g->root_node;
+                        tmp.stack[0].phase       = PH_VAL_START;
+                        *next_st_out      = tmp;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (tok_id == g->tok_end_msg_id) {
+            if (st->end_msg_done) return false;
+            if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2) {
+                if (st->env_phase == INK_ENV_NEED_END_MSG) {
+                    if (next_st_out) {
+                        ik2_grammar_state_t tmp = *st;
+                        tmp.env_phase    = INK_ENV_AFTER_CALL;
+                        tmp.root_done    = 1u;
+                        tmp.end_msg_done = 1u;
+                        tmp.ws_run       = 0u;
+                        *next_st_out     = tmp;
+                    }
+                    return true;
+                }
+                if (st->env_phase == INK_ENV_FREE_TEXT && st->has_text_byte != 0u && st->utf8_rem == 0u) {
+                    if (next_st_out) {
+                        ik2_grammar_state_t tmp = *st;
+                        tmp.free_text    = 0u;
+                        tmp.env_phase    = INK_ENV_AFTER_TEXT;
+                        tmp.root_done    = 1u;
+                        tmp.end_msg_done = 1u;
+                        tmp.ws_run       = 0u;
+                        *next_st_out     = tmp;
+                    }
+                    return true;
+                }
+                return false;
+            }
+            if ((st->free_text && st->utf8_rem == 0u) || ik2_grammar_is_complete(g, st)) {
+                if (next_st_out) {
+                    ik2_grammar_state_t tmp = *st;
+                    tmp.free_text    = 0u;
+                    tmp.root_done    = 1u;
+                    tmp.end_msg_done = 1u;
+                    tmp.ws_run       = 0u;
+                    *next_st_out     = tmp;
+                }
+                return true;
+            }
+            return false;
+        }
+        if (tok_id == g->tok_msg_model_id && g->col_msg_model < g->eff_vocab) {
+            if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2) {
+                /* Multi-tool chaining ONLY after a completed tool call (`INK_ENV_AFTER_CALL`);
+                 * disallowing `INK_ENV_AFTER_TEXT -> <|message_model|>` prevents infinite prose loops
+                 * and guarantees 100% Turn-2 `IK2_RING_HIT_LIVE_EXACT` parity! */
+                bool can_chain = (st->env_phase == INK_ENV_AFTER_CALL &&
+                                  st->n_calls_done < 16u &&
+                                  g->tool_choice != IK2_TOOL_CHOICE_SPECIFIC);
+                if (can_chain) {
+                    if (next_st_out) {
+                        ik2_grammar_state_t tmp = *st;
+                        tmp.free_text     = 0u;
+                        tmp.root_done     = 0u;
+                        tmp.end_msg_done  = 0u;
+                        tmp.head_tool_idx = 0xFFu;
+                        tmp.env_phase     = INK_ENV_HEAD_FN;
+                        tmp.ws_run        = 0u;
+                        tmp.sp            = 0;
+                        memset(&tmp.stack[0], 0, sizeof(tmp.stack[0]));
+                        tmp.stack[0].cand_mask = ag_init_tool_cand_mask(g);
+                        tmp.stack[0].match_pos = 0u;
+                        *next_st_out      = tmp;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     if (tok_id >= tok->vocab_size || !tok->id_to_raw[tok_id] || tok->id_to_raw_len[tok_id] == 0u) {
         return false;
     }
-    /* Reject non-EOS special tokens inside structured JSON output */
-    if (!st->free_text) {
-        for (size_t sp = 0u; sp < tok->num_special; ++sp) {
-            if (tok->special_tokens[sp].id == tok_id) return false;
-        }
+    /* Reject all other special control tokens (<|message_user|>, <|endoftext|>, <|unused_*|>, etc.) */
+    for (size_t sp = 0u; sp < tok->num_special; ++sp) {
+        if (tok->special_tokens[sp].id == tok_id) return false;
     }
     ik2_grammar_state_t tmp = *st;
     if (!ik2_grammar_advance_bytes(g, &tmp, tok->id_to_raw[tok_id], tok->id_to_raw_len[tok_id])) {
@@ -2038,6 +2312,7 @@ void ik2_grammar_observe_token(ik2_grammar_t *g,
 
     /* Learn natural JSON spacing preference (`: ` vs `:`) on the first colon/comma! */
     if (g->ws_style == IK2_WS_STYLE_AUTO && !base.free_text &&
+        !ag_is_special_control_tok(g, tok_id) &&
         tok_id < g->tok->vocab_size && g->tok->id_to_raw[tok_id]) {
         const char *raw = g->tok->id_to_raw[tok_id];
         uint16_t rlen   = g->tok->id_to_raw_len[tok_id];
@@ -2134,6 +2409,21 @@ uint32_t ik2_grammar_argmax_fast(const ik2_grammar_t *g,
         best_col = g->eos_col;
         best_val = logits_row[g->eos_col];
     }
+    {
+        const uint32_t sp_cols[4] = {
+            g->col_end_msg, g->col_invoke_json, g->col_content_text, g->col_msg_model
+        };
+        for (uint32_t si = 0u; si < 4u; ++si) {
+            uint32_t sc = sp_cols[si];
+            if (sc < eff_vocab && ik2_grammar_accepts_col(g, st, sc, NULL)) {
+                float sv = logits_row[sc];
+                if (best_col == UINT32_MAX || sv > best_val || (sv == best_val && sc < best_col)) {
+                    best_val = sv;
+                    best_col = sc;
+                }
+            }
+        }
+    }
 
     uint16_t rem_cap = 0u;
     bool fast_str = (g->safe_str_bits != NULL) && ag_is_fast_str_state(g, st, &rem_cap);
@@ -2186,15 +2476,23 @@ uint32_t ik2_grammar_mask_logits(const ik2_grammar_t *g,
     uint16_t rem_cap   = 0u;
     bool fast_str      = (g->safe_str_bits != NULL) && ag_is_fast_str_state(g, st, &rem_cap);
 
-    /* Mask all empty/special columns except EOS when complete */
+    /* Mask all empty/special columns except currently legal protocol control tokens / EOS */
     for (uint32_t i = 0u; i < g->num_empty_cols; ++i) {
         uint32_t col = g->empty_cols[i];
         if (col >= eff_vocab) continue;
-        if (allow_eos && col == g->eos_col) {
+        bool sp_ok = (allow_eos && col == g->eos_col) ||
+                     ((col == g->col_end_msg || col == g->col_invoke_json ||
+                       col == g->col_content_text || col == g->col_msg_model) &&
+                      ik2_grammar_accepts_col(g, st, col, NULL));
+        if (sp_ok) {
             valid_cnt++;
         } else {
             logits_rw[col] = -1e30f;
         }
+    }
+    /* Mask padded checkpoint LM-head columns [g->eff_vocab .. eff_vocab) beyond unpadded BPE vocab */
+    for (uint32_t col = g->eff_vocab; col < eff_vocab; ++col) {
+        logits_rw[col] = -1e30f;
     }
 
     for (uint32_t b0 = 0u; b0 < 256u; ++b0) {
@@ -2247,10 +2545,16 @@ static size_t ag_extract_forced_bytes(const ik2_grammar_t *g,
         return 0u;
     }
     /* At start of AUTO tool_choice, do NOT force a tool call — let target decide tool vs text! */
-    if (g->is_tool_grammar && g->tool_choice == IK2_TOOL_CHOICE_AUTO &&
-        ((g->env_prefix_len > 0u && st->env_phase == 0u && st->env_pos == 0u) ||
-         (g->env_prefix_len == 0u && st->sp == 0 && st->stack[0].phase == PH_VAL_START))) {
-        return 0u;
+    if (g->is_tool_grammar && g->tool_choice == IK2_TOOL_CHOICE_AUTO) {
+        if (g->envelope == IK2_TOOL_ENV_INKLING2) {
+            if (st->env_phase == INK_ENV_HEAD_FN && st->stack[0].match_pos == 0u &&
+                st->n_calls_done == 0u && st->end_msg_done == 0u) {
+                return 0u;
+            }
+        } else if ((g->env_prefix_len > 0u && st->env_phase == 0u && st->env_pos == 0u) ||
+                   (g->env_prefix_len == 0u && st->sp == 0 && st->stack[0].phase == PH_VAL_START)) {
+            return 0u;
+        }
     }
 
     ik2_grammar_state_t cur = *st;
@@ -2258,6 +2562,45 @@ static size_t ag_extract_forced_bytes(const ik2_grammar_t *g,
     bool prefer_space = (g->ws_style != IK2_WS_STYLE_COMPACT); /* default ": " and ", " */
 
     while (n < max_bytes) {
+        if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2) {
+            if (cur.env_phase == INK_ENV_AFTER_CALL || cur.env_phase == INK_ENV_AFTER_TEXT) {
+                if (hits_complete_out) *hits_complete_out = true;
+                break;
+            }
+            if (cur.env_phase == INK_ENV_NEED_END_MSG) {
+                if (g->col_end_msg < g->eff_vocab && n + 15u <= max_bytes) {
+                    ik2_grammar_state_t nxt;
+                    if (ik2_grammar_accepts_token(g, &cur, g->tok_end_msg_id, &nxt)) {
+                        memcpy(out_buf + n, "<|end_message|>", 15u);
+                        n += 15u;
+                        cur = nxt;
+                        if (hits_complete_out) *hits_complete_out = true;
+                    }
+                }
+                break;
+            }
+            if (cur.env_phase == INK_ENV_HEAD_FN) {
+                bool can_invoke = (g->col_invoke_json < g->eff_vocab) &&
+                                  ik2_grammar_accepts_token(g, &cur, g->tok_invoke_json_id, NULL);
+                uint32_t m = cur.stack[0].cand_mask;
+                if (can_invoke && m != 0u && (m & (m - 1u)) == 0u) {
+                    uint32_t t = (uint32_t)__builtin_ctz(m);
+                    if (cur.stack[0].match_pos == g->tools[t].name_len) {
+                        if (n + 28u > max_bytes) break;
+                        ik2_grammar_state_t nxt;
+                        if (!ik2_grammar_accepts_token(g, &cur, g->tok_invoke_json_id, &nxt)) break;
+                        memcpy(out_buf + n, "<|content_invoke_tool_json|>", 28u);
+                        n += 28u;
+                        cur = nxt;
+                        continue;
+                    }
+                }
+                if (can_invoke) {
+                    /* Prefix-overlapping tool names: both <|content_invoke_tool_json|> and longer name bytes are valid */
+                    break;
+                }
+            }
+        }
         if (cur.root_done) {
             if (hits_complete_out) *hits_complete_out = true;
             break;
@@ -2481,8 +2824,15 @@ uint32_t ik2_grammar_splice_linear_chain(const ik2_grammar_t *g,
 
     for (uint32_t i = 0u; i < in_draft_k && out_k < max_draft_k; ++i) {
         if (ik2_grammar_is_complete(g, &cur)) {
-            /* Root JSON / tool call already closed! Append EOS once and stop wasting verify slots! */
-            if (g->tok && out_k < max_draft_k) {
+            /* Root JSON / tool call already closed! Splice <|end_message|> (if applicable) + EOS! */
+            if (!cur.end_msg_done && g->col_end_msg < g->eff_vocab && out_k < max_draft_k &&
+                ik2_grammar_accepts_token(g, &cur, g->tok_end_msg_id, &cur)) {
+                draft_toks_io[out_k] = g->tok_end_msg_id;
+                if (draft_probs_io) draft_probs_io[out_k] = 0.99f;
+                out_k++;
+                spliced++;
+            }
+            if (g->tok && g->eos_col < g->eff_vocab && out_k < max_draft_k) {
                 draft_toks_io[out_k] = g->tok->eos_id;
                 if (draft_probs_io) draft_probs_io[out_k] = 0.99f;
                 out_k++;
@@ -2513,11 +2863,20 @@ uint32_t ik2_grammar_splice_linear_chain(const ik2_grammar_t *g,
             }
             if (matched_neural < nf) {
                 /* Neural drafter diverged from forced spine; downstream neural tokens are stale, stop or extend forced! */
-                if (ik2_grammar_is_complete(g, &cur) && g->tok && out_k < max_draft_k) {
-                    draft_toks_io[out_k] = g->tok->eos_id;
-                    if (draft_probs_io) draft_probs_io[out_k] = 0.99f;
-                    out_k++;
-                    spliced++;
+                if (ik2_grammar_is_complete(g, &cur)) {
+                    if (!cur.end_msg_done && g->col_end_msg < g->eff_vocab && out_k < max_draft_k &&
+                        ik2_grammar_accepts_token(g, &cur, g->tok_end_msg_id, &cur)) {
+                        draft_toks_io[out_k] = g->tok_end_msg_id;
+                        if (draft_probs_io) draft_probs_io[out_k] = 0.99f;
+                        out_k++;
+                        spliced++;
+                    }
+                    if (g->tok && g->eos_col < g->eff_vocab && out_k < max_draft_k) {
+                        draft_toks_io[out_k] = g->tok->eos_id;
+                        if (draft_probs_io) draft_probs_io[out_k] = 0.99f;
+                        out_k++;
+                        spliced++;
+                    }
                 }
                 if (spliced_extra_out) *spliced_extra_out = spliced;
                 return out_k;
@@ -2560,11 +2919,20 @@ uint32_t ik2_grammar_splice_linear_chain(const ik2_grammar_t *g,
             spliced++;
         }
     }
-    if (out_k < max_draft_k && ik2_grammar_is_complete(g, &cur) && g->tok) {
-        draft_toks_io[out_k] = g->tok->eos_id;
-        if (draft_probs_io) draft_probs_io[out_k] = 0.99f;
-        out_k++;
-        spliced++;
+    if (ik2_grammar_is_complete(g, &cur)) {
+        if (!cur.end_msg_done && g->col_end_msg < g->eff_vocab && out_k < max_draft_k &&
+            ik2_grammar_accepts_token(g, &cur, g->tok_end_msg_id, &cur)) {
+            draft_toks_io[out_k] = g->tok_end_msg_id;
+            if (draft_probs_io) draft_probs_io[out_k] = 0.99f;
+            out_k++;
+            spliced++;
+        }
+        if (out_k < max_draft_k && g->tok && g->eos_col < g->eff_vocab) {
+            draft_toks_io[out_k] = g->tok->eos_id;
+            if (draft_probs_io) draft_probs_io[out_k] = 0.99f;
+            out_k++;
+            spliced++;
+        }
     }
 
     if (spliced_extra_out) *spliced_extra_out = spliced;

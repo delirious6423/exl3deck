@@ -58,6 +58,7 @@ typedef struct {
     uint32_t        live_n_tokens;
     uint32_t        live_dflash_ctx;
     uint32_t        high_water_tokens; /* Max seq_pos written to GPU BOs since full zero */
+    bool            live_dirty;        /* True when decode ran fewer loop_passes than prefill (`--turbo`) */
 
     size_t          sconv_bytes;
     size_t          swa_total_bytes;
@@ -82,6 +83,9 @@ void     ik2_turn_ring_invalidate_live(ik2_turn_ring_t *ring);
 
 /* Record physical high-water mark `[0 .. max_seq_written)` touched by GPU verify/prefill */
 void     ik2_turn_ring_note_touch(ik2_turn_ring_t *ring, uint32_t max_seq_written);
+
+/* Mark live GPU sconv4/KV tail dirty (forces Case-2 checkpoint restore on next turn when loop_passes != prefill_passes) */
+void     ik2_turn_ring_mark_live_dirty(ik2_turn_ring_t *ring);
 
 /* Record appended tokens `[old_live .. old_live + n_added)` committed to live GPU BOs */
 void     ik2_turn_ring_record_live_append(ik2_turn_ring_t *ring,
@@ -114,7 +118,8 @@ typedef enum {
     IK2_CHAT_FMT_CHATML    = 1, /* <|im_start|>role\n...<|im_end|> */
     IK2_CHAT_FMT_LLAMA3    = 2, /* <|start_header_id|>role<|end_header_id|>\n\n...<|eot_id|> */
     IK2_CHAT_FMT_ROLE_TAGS = 3, /* <|system|>\n...<|user|>\n...<|assistant|>\n */
-    IK2_CHAT_FMT_RAW_QA    = 4  /* Plain System/User/Assistant sections */
+    IK2_CHAT_FMT_RAW_QA    = 4, /* Plain System/User/Assistant sections */
+    IK2_CHAT_FMT_INKLING2  = 5  /* Native Inkling-2-Mini (<|message_*|><|content_*|>...<|end_message|>) */
 } ik2_chat_format_t;
 
 typedef bool (*ik2_stream_token_cb_t)(const char *utf8_piece, size_t len, void *user_ctx);
@@ -128,6 +133,8 @@ typedef struct {
     float                 rep_penalty;
     float                 freq_penalty;
     float                 pres_penalty;
+    float                 reasoning_effort;   /* [0.0 .. 0.99] Inkling-2 thinking effort (default 0.0) */
+    ik2_chat_format_t     chat_fmt;           /* Active wire framing (controls <|end_message|> on response_format) */
     uint32_t              seed;
 
     /* Grammar / Schema / Tool constraints */
@@ -149,7 +156,7 @@ typedef struct {
 } ik2_agent_request_t;
 
 typedef struct {
-    char     id[40];
+    char     id[128];
     char     name[64];
     char    *arguments_json; /* Heap-allocated compact JSON string */
 } ik2_parsed_tool_call_t;
@@ -201,10 +208,22 @@ int      ik2_agent_parse_openai_request(const char *body, size_t body_len,
                                         bool *want_stream_out,
                                         char *err_buf, size_t err_cap);
 
-/* Extract structured tool call(s) from model output (`<tool_call>`, `{"name":...}`, or `{"tool_calls":[...]}`) */
+/* Extract structured tool call(s) from model output (`<|content_invoke_tool_json|>`, `<tool_call>`, `{"name":...}`, or `{"tool_calls":[...]}`) */
 uint32_t ik2_agent_extract_tool_calls(const char *output_text, size_t len,
                                       uint32_t expected_num_tools,
                                       ik2_parsed_tool_call_t out_calls[16]);
+
+/* Parse `reasoning_effort` level name ("none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max") or float [0.0..0.99] */
+int      ik2_agent_parse_reasoning_effort(const char *val_str, float *effort_out);
+
+/* Filter Inkling-2 framing pieces (<|content_thinking|>...<|end_message|>, <|content_text|>) during streaming decode */
+bool     ik2_agent_filter_framing_piece(const char *piece, size_t plen,
+                                        const ik2_stop_set_t *stops,
+                                        bool *in_thinking_io,
+                                        bool *stream_only_out);
+
+/* Clean raw tool-invocation suffixes / framing tags from final response text after tool extraction */
+void     ik2_agent_clean_response_text(ik2_agent_response_t *resp);
 
 /* ============================================================================
  * 3. Persistent HTTP/1.1 (`/v1/chat/completions` + SSE) & JSONL Stdio Daemons
@@ -215,6 +234,7 @@ typedef struct {
     uint16_t              port;          /* e.g. 8080 (0 = auto-ephemeral, written to bound_port_out) */
     const char           *model_name;    /* Default "grant-ai/Inkling-2-Mini-EXL3" */
     ik2_chat_format_t     chat_fmt;
+    float                 default_reasoning_effort; /* CLI `--reasoning-effort` default when omitted in JSON */
     const ik2_turn_ring_t *turn_ring;    /* Optional pointer for /health telemetry */
     uint32_t              max_requests;  /* 0 = unlimited daemon; >0 exits cleanly after N requests */
     uint16_t             *bound_port_out;/* Optional output for ephemeral port tests */
@@ -225,6 +245,7 @@ int      ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
                               void *engine_ctx);
 
 int      ik2_agent_jsonl_serve(ik2_chat_format_t chat_fmt,
+                               float default_reasoning_effort,
                                const char *model_name,
                                ik2_agent_infer_fn infer_cb,
                                void *engine_ctx);

@@ -9,6 +9,7 @@
 
 #include "inkling2_forward.h"
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define IK2_RMS_EPS_BITS      0x358637BDu /* 1e-6f */
@@ -431,6 +432,7 @@ static void emit_sconv4_dynamic_kv_tree_m(pm4_ib_t *ib, const ik2_kernels_t *k,
 }
 
 static void emit_attn_res_mix_1wg_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                     const ik2_runtime_t *rt,
                                      uint64_t blocks_va, uint64_t partial_va,
                                      uint64_t queries_va, uint64_t out_va,
                                      uint32_t B, uint32_t Q, uint32_t D, uint32_t M,
@@ -442,6 +444,13 @@ static void emit_attn_res_mix_1wg_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
         (uint32_t)(out_va & 0xFFFFFFFFu),     (uint32_t)(out_va >> 32),
         B, Q, D, M
     };
+    if (rt && rt->attn_res_regcache &&
+        k->k_attn_res_mix_regcache_m.code_bo.bo_handle &&
+        M > 0u && B <= 8u && Q >= 1u && Q <= 4u && D > 0u && D <= 2304u && (D & 3u) == 0u) {
+        if (barrier) pm4_dispatch_kernel(ib, &k->k_attn_res_mix_regcache_m, M, 1, 1, 576, 1, 1, ud, 12);
+        else         pm4_dispatch_kernel_nobarrier(ib, &k->k_attn_res_mix_regcache_m, M, 1, 1, 576, 1, 1, ud, 12);
+        return;
+    }
     if (barrier) pm4_dispatch_kernel(ib, &k->k_attn_res_mix_1wg_m, M, 1, 1, 128, 1, 1, ud, 12);
     else         pm4_dispatch_kernel_nobarrier(ib, &k->k_attn_res_mix_1wg_m, M, 1, 1, 128, 1, 1, ud, 12);
 }
@@ -451,6 +460,31 @@ static void emit_attn_res_mix_m(pm4_ib_t *ib, const ik2_kernels_t *k,
                                 uint64_t blocks_va, uint64_t partial_va,
                                 uint64_t queries_va, uint64_t out_va,
                                 uint32_t B, uint32_t Q, uint32_t D, uint32_t M) {
+    /* Wave-5.5: Single-pass 576-thread register-cached AttnRes v2 (B <= 8, ALL 48 vlayers!) */
+    bool allow_rc = false;
+    if (rt != NULL) {
+        allow_rc = rt->attn_res_regcache;
+    } else {
+        static int s_rc_env_cached = -1;
+        if (s_rc_env_cached < 0) {
+            const char *env_rc = getenv("IK2_ATTN_RES_REGCACHE");
+            s_rc_env_cached = (!env_rc || atoi(env_rc) != 0) ? 1 : 0;
+        }
+        allow_rc = (s_rc_env_cached != 0);
+    }
+    if (allow_rc &&
+        k->k_attn_res_mix_regcache_m.code_bo.bo_handle &&
+        M > 0u && B <= 8u && Q >= 1u && Q <= 4u && D > 0u && D <= 2304u && (D & 3u) == 0u) {
+        uint32_t ud[12] = {
+            (uint32_t)(blocks_va & 0xFFFFFFFFu),  (uint32_t)(blocks_va >> 32),
+            (uint32_t)(partial_va & 0xFFFFFFFFu), (uint32_t)(partial_va >> 32),
+            (uint32_t)(queries_va & 0xFFFFFFFFu), (uint32_t)(queries_va >> 32),
+            (uint32_t)(out_va & 0xFFFFFFFFu),     (uint32_t)(out_va >> 32),
+            B, Q, D, M
+        };
+        pm4_dispatch_kernel(ib, &k->k_attn_res_mix_regcache_m, M, 1, 1, 576, 1, 1, ud, 12);
+        return;
+    }
     if (k->k_attn_res_mix_1wg_m.code_bo.bo_handle && B <= 8u && Q >= 1u && Q <= 4u) {
         uint32_t ud[12] = {
             (uint32_t)(blocks_va & 0xFFFFFFFFu),  (uint32_t)(blocks_va >> 32),
@@ -980,10 +1014,10 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 uint64_t msg_q  = rt->x_rot_va;
                 uint64_t msg_kv = rt->x_rot_va + h_bytes; /* contiguous [msg_k, msg_v] */
                 if (k->k_attn_res_mix_1wg_m.code_bo.bo_handle) {
-                    emit_attn_res_mix_1wg_ex(ib, k, rt->prev_pass_blocks_va, prev_partial_va,
+                    emit_attn_res_mix_1wg_ex(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
                                              rt->cross_pass_q_va + (uint64_t)(2u * ci) * h_bytes,
                                              msg_q, 2u, 1u, IK2_HIDDEN_DIM, 1u, false);
-                    emit_attn_res_mix_1wg_ex(ib, k, rt->prev_pass_blocks_va, prev_partial_va,
+                    emit_attn_res_mix_1wg_ex(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
                                              rt->cross_pass_kv_q_va + (uint64_t)(2u * ci) * h_bytes,
                                              msg_kv, 2u, 2u, IK2_HIDDEN_DIM, 1u, true);
                 } else {
@@ -1048,6 +1082,11 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                            k->k_block_fp8_qkvg_fused_m.code_bo.bo_handle != NULL);
         bool use_qkvg_multi = (!shared_kv && has_qkvg_k && rt->qkvg_desc_cpu != NULL &&
                                rt->x_rot_va != 0ull && k->k_rmsnorm_bf16w_h128_f32_m.code_bo.bo_handle != NULL);
+        bool fuse_dyn_kv = (rt->fused_sconv_kv && use_qkvg_multi && has_k_dyn && has_v_dyn &&
+                            k->k_sconv4_dynamic_kv_fp8_append_m.code_bo.bo_handle != NULL);
+        bool fuse_stat_kv = (rt->fused_sconv_kv && !lw->is_full_attn && lw->k_sconv_w_va && lw->v_sconv_w_va &&
+                             k->k_sconv4_static_kv_fp8_append_m.code_bo.bo_handle != NULL);
+        uint64_t m1_dyn_w_k = 0ull, m1_dyn_w_v = 0ull;
         if (use_qkvg_multi) {
             const uint64_t f16_s = (uint64_t)IK2_HIDDEN_DIM * sizeof(uint16_t);
             uint64_t x_qkv_f16 = rt->x_rot_va;              /* slots 0, 1, 2 at +0, +4608, +9216 */
@@ -1056,6 +1095,8 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             uint64_t x_v_f32   = x_k_f32 + h_bytes;         /* 9216 B */
             uint64_t dyn_w_k   = rt->dyn_sconv_w_va;
             uint64_t dyn_w_v   = x_v_f32 + h_bytes;         /* 128 B */
+            m1_dyn_w_k = dyn_w_k;
+            m1_dyn_w_v = dyn_w_v;
             emit_rmsnorm_bf16w_h128_m_ex(ib, k, h_q_va, q_norm_va, 0ull, x_q_f32, x_qkv_f16, IK2_HIDDEN_DIM, 1u, 2u, false);
             emit_rmsnorm_bf16w_h128_m_ex(ib, k, h_k_va, k_norm_va, 0ull, has_k_dyn ? x_k_f32 : 0ull, x_qkv_f16 + f16_s, IK2_HIDDEN_DIM, 1u, 2u, false);
             emit_rmsnorm_bf16w_h128_m_ex(ib, k, h_v_va, v_norm_va, 0ull, has_v_dyn ? x_v_f32 : 0ull, x_qkv_f16 + 2u * f16_s, IK2_HIDDEN_DIM, 1u, 2u, true);
@@ -1095,13 +1136,15 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 pm4_dispatch_kernel_nobarrier(ib, &k->k_bf16_gemv_f32, 32u, 1, 1, 32, 1, 1, ud_vp, 11);
             }
             pm4_cs_partial_flush_and_acquire(ib);
-            if (has_k_dyn) {
-                emit_sconv4_dynamic_kv_m_ex(ib, k, rt->k_buf_va, lw->k_sconv_w_va, dyn_w_k,
-                                            vs->k_sconv_state_va, rt->k_buf_va, 1024u, 1u, !has_v_dyn);
-            }
-            if (has_v_dyn) {
-                emit_sconv4_dynamic_kv_m_ex(ib, k, rt->v_buf_va, lw->v_sconv_w_va, dyn_w_v,
-                                            vs->v_sconv_state_va, rt->v_buf_va, 1024u, 1u, true);
+            if (!fuse_dyn_kv) {
+                if (has_k_dyn) {
+                    emit_sconv4_dynamic_kv_m_ex(ib, k, rt->k_buf_va, lw->k_sconv_w_va, dyn_w_k,
+                                                vs->k_sconv_state_va, rt->k_buf_va, 1024u, 1u, !has_v_dyn);
+                }
+                if (has_v_dyn) {
+                    emit_sconv4_dynamic_kv_m_ex(ib, k, rt->v_buf_va, lw->v_sconv_w_va, dyn_w_v,
+                                                vs->v_sconv_state_va, rt->v_buf_va, 1024u, 1u, true);
+                }
             }
         } else {
             emit_rmsnorm_bf16w_dual_m(ib, k, h_q_va, q_norm_va, rt->x_norm_f32_va, rt->x_norm_f16_va, IK2_HIDDEN_DIM, 1u);
@@ -1169,7 +1212,7 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 }
             }
         }
-        if (!lw->is_full_attn && lw->k_sconv_w_va && lw->v_sconv_w_va) {
+        if (!lw->is_full_attn && lw->k_sconv_w_va && lw->v_sconv_w_va && !fuse_stat_kv) {
             emit_sconv4_static_m_ex(ib, k, rt->k_buf_va, lw->k_sconv_w_va, vs->k_sconv_state_va, rt->k_buf_va, 1024u, 1u, false);
             emit_sconv4_static_m_ex(ib, k, rt->v_buf_va, lw->v_sconv_w_va, vs->v_sconv_state_va, rt->v_buf_va, 1024u, 1u, true);
         }
@@ -1180,13 +1223,14 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
         uint32_t kv_pos = lw->is_full_attn ? seq_pos : (seq_pos % kv_cap);
         uint32_t logical_seq_len = seq_len;
         if (lw->is_full_attn && logical_seq_len > kv_cap) logical_seq_len = kv_cap;
-        bool use_fused_kv = (k->k_l2clip_kv_append_fp8_m.code_bo.bo_handle != NULL);
+        bool use_fused_sconv_kv_here = (fuse_dyn_kv || fuse_stat_kv);
+        bool use_fused_kv = (!use_fused_sconv_kv_here && k->k_l2clip_kv_append_fp8_m.code_bo.bo_handle != NULL);
 
         emit_l2_clip_logscale_m_ex(ib, k, rt->q_buf_va, lw->q_l2_clip_scale_va, rt->q_buf_va,
                                    128u, IK2_Q_HEADS, IK2_QK_CLIP_BITS, seq_pos, 1u,
                                    (lw->q_l2_clip_scale_va ? 1u : 0u) | full_flag, false);
         if (rec) rec->off_q_l2_pos[vlayer] = pm4_ib_last_user_data_dw(ib) + 9u;
-        if (!use_fused_kv) {
+        if (!use_fused_kv && !use_fused_sconv_kv_here) {
             emit_l2_clip_logscale_m_ex(ib, k, rt->k_buf_va, 0ull, rt->k_buf_va,
                                        128u, IK2_KV_HEADS, IK2_QK_CLIP_BITS, seq_pos, 1u, 0u, false);
             emit_l2_clip_logscale_m_ex(ib, k, rt->v_buf_va, 0ull, rt->v_buf_va,
@@ -1230,7 +1274,41 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 }
             }
         }
-        if (use_fused_kv) {
+        if (fuse_dyn_kv) {
+            ik2_emit_sconv4_dynamic_kv_fp8_append_m(
+                ib, k, rt->k_buf_va, lw->k_sconv_w_va, m1_dyn_w_k, vs->k_sconv_state_va,
+                vs->k_cache_va, vs->kv_scale_va,
+                seq_pos, kv_cap, 1u, IK2_KV_HEADS, 1u, IK2_QK_CLIP_BITS, false);
+            if (rec) rec->off_kv_pos[vlayer] = pm4_ib_last_user_data_dw(ib) + 12u;
+            ik2_emit_sconv4_dynamic_kv_fp8_append_m(
+                ib, k, rt->v_buf_va, lw->v_sconv_w_va, m1_dyn_w_v, vs->v_sconv_state_va,
+                vs->v_cache_va, vs->kv_scale_va,
+                seq_pos, kv_cap, 1u, IK2_KV_HEADS, 1u | 2u, 1u, true);
+            if (rec) {
+                rec->used_fused_kv             = true;
+                rec->fused_sconv_kv_vl[vlayer] = 1u;
+                rec->is_full[vlayer]           = 1u;
+                rec->kv_cap[vlayer]            = kv_cap;
+                rec->off_kv_pos_v[vlayer]      = pm4_ib_last_user_data_dw(ib) + 12u;
+            }
+        } else if (fuse_stat_kv) {
+            ik2_emit_sconv4_static_kv_fp8_append_m(
+                ib, k, rt->k_buf_va, lw->k_sconv_w_va, vs->k_sconv_state_va,
+                vs->k_cache_va, vs->kv_scale_va,
+                seq_pos, kv_cap, 1u, IK2_KV_HEADS, 0u, IK2_QK_CLIP_BITS, false);
+            if (rec) rec->off_kv_pos[vlayer] = pm4_ib_last_user_data_dw(ib) + 10u;
+            ik2_emit_sconv4_static_kv_fp8_append_m(
+                ib, k, rt->v_buf_va, lw->v_sconv_w_va, vs->v_sconv_state_va,
+                vs->v_cache_va, vs->kv_scale_va,
+                seq_pos, kv_cap, 1u, IK2_KV_HEADS, 2u, 1u, true);
+            if (rec) {
+                rec->used_fused_kv             = true;
+                rec->fused_sconv_kv_vl[vlayer] = 1u;
+                rec->is_full[vlayer]           = 0u;
+                rec->kv_cap[vlayer]            = kv_cap;
+                rec->off_kv_pos_v[vlayer]      = pm4_ib_last_user_data_dw(ib) + 10u;
+            }
+        } else if (use_fused_kv) {
             uint32_t ud_fkv[15] = {
                 (uint32_t)(rt->k_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->k_buf_va >> 32),
                 (uint32_t)(rt->v_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->v_buf_va >> 32),
@@ -4018,10 +4096,10 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             uint64_t msg_q  = rt->x_rot_va;
             uint64_t msg_kv = rt->x_rot_va + h_m_bytes;
             if (k->k_attn_res_mix_1wg_m.code_bo.bo_handle) {
-                emit_attn_res_mix_1wg_ex(ib, k, rt->prev_pass_blocks_va, prev_partial_va,
+                emit_attn_res_mix_1wg_ex(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
                                          rt->cross_pass_q_va + (uint64_t)(2u * ci) * h_bytes,
                                          msg_q, 2u, 1u, IK2_HIDDEN_DIM, M, false);
-                emit_attn_res_mix_1wg_ex(ib, k, rt->prev_pass_blocks_va, prev_partial_va,
+                emit_attn_res_mix_1wg_ex(ib, k, rt, rt->prev_pass_blocks_va, prev_partial_va,
                                          rt->cross_pass_kv_q_va + (uint64_t)(2u * ci) * h_bytes,
                                          msg_kv, 2u, 2u, IK2_HIDDEN_DIM, M, true);
             } else {
@@ -4093,6 +4171,11 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                        (M >= 2u && M <= qkvg_max_m && k->k_block_fp8_qkvg_4desc_4row_m.code_bo.bo_handle != NULL));
     bool use_qkvg_multi = (!shared_kv && has_qkvg_m && rt->qkvg_desc_cpu != NULL &&
                            rt->x_rot_va != 0ull && k->k_rmsnorm_bf16w_h128_f32_m.code_bo.bo_handle != NULL);
+    bool tree_fuse_dyn_kv = (rt->fused_sconv_kv && sconv_inplace && use_qkvg_multi && has_k_dyn && has_v_dyn &&
+                             M <= 0xFFFFu && k->k_sconv4_dynamic_kv_fp8_append_m.code_bo.bo_handle != NULL);
+    bool tree_fuse_stat_kv = (rt->fused_sconv_kv && sconv_inplace && has_kv_loc &&
+                              M <= 0xFFFFu && k->k_sconv4_static_kv_fp8_append_m.code_bo.bo_handle != NULL);
+    uint64_t tm_dyn_w_k = 0ull, tm_dyn_w_v = 0ull;
     if (use_qkvg_multi) {
         const uint64_t f16_ms = (uint64_t)M * (uint64_t)IK2_HIDDEN_DIM * sizeof(uint16_t);
         uint64_t x_qkv_f16 = rt->x_rot_va;
@@ -4101,6 +4184,8 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
         uint64_t x_v_f32   = x_k_f32 + h_m_bytes;
         uint64_t dyn_w_k   = rt->dyn_sconv_w_va;
         uint64_t dyn_w_v   = x_v_f32 + h_m_bytes;
+        tm_dyn_w_k = dyn_w_k;
+        tm_dyn_w_v = dyn_w_v;
         emit_rmsnorm_bf16w_h128_m_ex(ib, k, h_q_va, q_norm_va, 0ull, x_q_f32, x_qkv_f16, IK2_HIDDEN_DIM, M, 2u, false);
         emit_rmsnorm_bf16w_h128_m_ex(ib, k, h_k_va, k_norm_va, 0ull, has_k_dyn ? x_k_f32 : 0ull, x_qkv_f16 + f16_ms, IK2_HIDDEN_DIM, M, 2u, false);
         emit_rmsnorm_bf16w_h128_m_ex(ib, k, h_v_va, v_norm_va, 0ull, has_v_dyn ? x_v_f32 : 0ull, x_qkv_f16 + 2u * f16_ms, IK2_HIDDEN_DIM, M, 2u, true);
@@ -4125,22 +4210,24 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             emit_bf16_gemm_m_ex(ib, k, lw->v_sconv_proj_va, x_v_f32, 0ull, dyn_w_v, IK2_HIDDEN_DIM, 32u, 0u, M, false);
         }
         pm4_cs_partial_flush_and_acquire(ib);
-        if (has_k_dyn) {
-            if (sconv_inplace) {
-                emit_sconv4_dynamic_kv_m_ex(ib, k, rt->k_buf_va, lw->k_sconv_w_va, dyn_w_k,
-                                            vs->k_sconv_state_va, rt->k_buf_va, 1024u, M, !has_v_dyn);
-            } else {
-                emit_sconv4_dynamic_kv_tree_m_ex(ib, k, k_raw_va, lw->k_sconv_w_va, dyn_w_k,
-                                                 vs->k_sconv_state_va, rt->k_buf_va, tree_parent_va, 1024u, M, !has_v_dyn);
+        if (!tree_fuse_dyn_kv) {
+            if (has_k_dyn) {
+                if (sconv_inplace) {
+                    emit_sconv4_dynamic_kv_m_ex(ib, k, rt->k_buf_va, lw->k_sconv_w_va, dyn_w_k,
+                                                vs->k_sconv_state_va, rt->k_buf_va, 1024u, M, !has_v_dyn);
+                } else {
+                    emit_sconv4_dynamic_kv_tree_m_ex(ib, k, k_raw_va, lw->k_sconv_w_va, dyn_w_k,
+                                                     vs->k_sconv_state_va, rt->k_buf_va, tree_parent_va, 1024u, M, !has_v_dyn);
+                }
             }
-        }
-        if (has_v_dyn) {
-            if (sconv_inplace) {
-                emit_sconv4_dynamic_kv_m_ex(ib, k, rt->v_buf_va, lw->v_sconv_w_va, dyn_w_v,
-                                            vs->v_sconv_state_va, rt->v_buf_va, 1024u, M, true);
-            } else {
-                emit_sconv4_dynamic_kv_tree_m_ex(ib, k, v_raw_va, lw->v_sconv_w_va, dyn_w_v,
-                                                 vs->v_sconv_state_va, rt->v_buf_va, tree_parent_va, 1024u, M, true);
+            if (has_v_dyn) {
+                if (sconv_inplace) {
+                    emit_sconv4_dynamic_kv_m_ex(ib, k, rt->v_buf_va, lw->v_sconv_w_va, dyn_w_v,
+                                                vs->v_sconv_state_va, rt->v_buf_va, 1024u, M, true);
+                } else {
+                    emit_sconv4_dynamic_kv_tree_m_ex(ib, k, v_raw_va, lw->v_sconv_w_va, dyn_w_v,
+                                                     vs->v_sconv_state_va, rt->v_buf_va, tree_parent_va, 1024u, M, true);
+                }
             }
         }
     } else {
@@ -4216,7 +4303,7 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             }
         }
     }
-    if (has_kv_loc) {
+    if (has_kv_loc && !tree_fuse_stat_kv) {
         if (sconv_inplace) {
             emit_sconv4_static_m_ex(ib, k, rt->k_buf_va, lw->k_sconv_w_va, vs->k_sconv_state_va,
                                     rt->k_buf_va, 1024u, M, false);
@@ -4256,9 +4343,10 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
         if (rec) rec->off_q_l2_pos[vlayer][0] = pm4_ib_last_user_data_dw(ib) + 9u;
     }
     uint32_t kv_cap = vs->kv_cap ? vs->kv_cap : rt->max_seq;
-    bool use_fused_kv = (k->k_l2clip_kv_append_fp8_m.code_bo.bo_handle != NULL);
-    if (rec) rec->used_fused_kv = use_fused_kv;
-    if (!use_fused_kv) {
+    bool tree_fused_sconv_here = (tree_fuse_dyn_kv || tree_fuse_stat_kv);
+    bool use_fused_kv = (!tree_fused_sconv_here && k->k_l2clip_kv_append_fp8_m.code_bo.bo_handle != NULL);
+    if (rec) rec->used_fused_kv = (use_fused_kv || tree_fused_sconv_here);
+    if (!use_fused_kv && !tree_fused_sconv_here) {
         emit_l2_clip_logscale_m_ex(ib, k, rt->k_buf_va, 0ull, rt->k_buf_va,
                                    128u, IK2_KV_HEADS, IK2_QK_CLIP_BITS, seq_pos, M, 0u, false);
         emit_l2_clip_logscale_m_ex(ib, k, rt->v_buf_va, 0ull, rt->v_buf_va,
@@ -4312,8 +4400,58 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
         }
     }
 
-    /* 4. Append all M tree nodes' K/V to FP8 KV cache (fused l2clip+rmsnorm+append!) + attention */
-    if (use_fused_kv) {
+    /* 4. Append all M tree nodes' K/V to FP8 KV cache (fused sconv+l2clip+rmsnorm+append!) + attention */
+    if (tree_fuse_dyn_kv) {
+        uint32_t ro_flag = (M > 8u) ? 4u : 0u;
+        ik2_emit_sconv4_dynamic_kv_fp8_append_m(
+            ib, k, rt->k_buf_va, lw->k_sconv_w_va, tm_dyn_w_k, vs->k_sconv_state_va,
+            vs->k_cache_va, vs->kv_scale_va,
+            seq_pos, kv_cap, M, IK2_KV_HEADS, 1u | ro_flag, IK2_QK_CLIP_BITS, false);
+        if (rec) rec->off_kv_pos[vlayer] = pm4_ib_last_user_data_dw(ib) + 12u;
+        ik2_emit_sconv4_dynamic_kv_fp8_append_m(
+            ib, k, rt->v_buf_va, lw->v_sconv_w_va, tm_dyn_w_v, vs->v_sconv_state_va,
+            vs->v_cache_va, vs->kv_scale_va,
+            seq_pos, kv_cap, M, IK2_KV_HEADS, 1u | 2u | ro_flag, 1u, true);
+        if (rec) {
+            rec->fused_sconv_kv_vl[vlayer] = 1u;
+            rec->off_kv_pos_v[vlayer]      = pm4_ib_last_user_data_dw(ib) + 12u;
+        }
+        if (M > 8u) {
+            ik2_emit_sconv4_dynamic_kv_fp8_append_m(
+                ib, k, rt->k_buf_va, lw->k_sconv_w_va, tm_dyn_w_k, vs->k_sconv_state_va,
+                vs->k_cache_va, vs->kv_scale_va,
+                seq_pos, kv_cap, M, IK2_KV_HEADS, 8u, 0u, false);
+            ik2_emit_sconv4_dynamic_kv_fp8_append_m(
+                ib, k, rt->v_buf_va, lw->v_sconv_w_va, tm_dyn_w_v, vs->v_sconv_state_va,
+                vs->v_cache_va, vs->kv_scale_va,
+                seq_pos, kv_cap, M, IK2_KV_HEADS, 8u, 0u, true);
+        }
+    } else if (tree_fuse_stat_kv) {
+        uint32_t ro_flag = (M > 8u) ? 4u : 0u;
+        ik2_emit_sconv4_static_kv_fp8_append_m(
+            ib, k, rt->k_buf_va, lw->k_sconv_w_va, vs->k_sconv_state_va,
+            vs->k_cache_va, vs->kv_scale_va,
+            seq_pos, kv_cap, M, IK2_KV_HEADS, ro_flag, IK2_QK_CLIP_BITS, false);
+        if (rec) rec->off_kv_pos[vlayer] = pm4_ib_last_user_data_dw(ib) + 10u;
+        ik2_emit_sconv4_static_kv_fp8_append_m(
+            ib, k, rt->v_buf_va, lw->v_sconv_w_va, vs->v_sconv_state_va,
+            vs->v_cache_va, vs->kv_scale_va,
+            seq_pos, kv_cap, M, IK2_KV_HEADS, 2u | ro_flag, 1u, true);
+        if (rec) {
+            rec->fused_sconv_kv_vl[vlayer] = 1u;
+            rec->off_kv_pos_v[vlayer]      = pm4_ib_last_user_data_dw(ib) + 10u;
+        }
+        if (M > 8u) {
+            ik2_emit_sconv4_static_kv_fp8_append_m(
+                ib, k, rt->k_buf_va, lw->k_sconv_w_va, vs->k_sconv_state_va,
+                vs->k_cache_va, vs->kv_scale_va,
+                seq_pos, kv_cap, M, IK2_KV_HEADS, 8u, 0u, false);
+            ik2_emit_sconv4_static_kv_fp8_append_m(
+                ib, k, rt->v_buf_va, lw->v_sconv_w_va, vs->v_sconv_state_va,
+                vs->v_cache_va, vs->kv_scale_va,
+                seq_pos, kv_cap, M, IK2_KV_HEADS, 8u, 0u, true);
+        }
+    } else if (use_fused_kv) {
         uint32_t ud_fkv[15] = {
             (uint32_t)(rt->k_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->k_buf_va >> 32),
             (uint32_t)(rt->v_buf_va & 0xFFFFFFFFu),    (uint32_t)(rt->v_buf_va >> 32),
@@ -5269,6 +5407,9 @@ void ik2_patch_retained_m1_ib(ik2_retained_m1_ib_t *ret, const ik2_runtime_t *rt
         bool used_sk = (ret->is_full[vl] & 2u) != 0u;
         uint32_t kv_pos = ret->used_fused_kv ? seq_pos : (is_full ? seq_pos : (seq_pos % kv_cap));
         pm4_ib_patch_u32(&ret->ib, ret->off_kv_pos[vl], kv_pos);
+        if (ret->fused_sconv_kv_vl[vl]) {
+            pm4_ib_patch_u32(&ret->ib, ret->off_kv_pos_v[vl], seq_pos);
+        }
 
         uint32_t logical_seq_len = seq_len;
         if (is_full && logical_seq_len > kv_cap) logical_seq_len = kv_cap;
@@ -5382,6 +5523,9 @@ void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t
             pm4_ib_patch_u32(&ret->ib, ret->off_rel_gy[vl], rel_gy);
         }
         pm4_ib_patch_u32(&ret->ib, ret->off_kv_pos[vl], seq_pos);
+        if (ret->fused_sconv_kv_vl[vl]) {
+            pm4_ib_patch_u32(&ret->ib, ret->off_kv_pos_v[vl], seq_pos);
+        }
 
         size_t ex_byte_off = (size_t)rt->tree_extra_bank_off + (size_t)vl * 64u;
         ik2_attn_rel_extra_t *ex = (ik2_attn_rel_extra_t *)((uint8_t *)rt->attn_rel_extra_cpu + ex_byte_off);
@@ -5397,4 +5541,66 @@ void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t
             ex_u32[10] = (ret->is_full[vl] && ret->tree_splitk_mode == 2u) ? 16u : 8u;
         }
     }
+}
+
+/* ============================================================================
+ * Wave-5 / 5.5 Shifter-780M Learning Helpers
+ * ============================================================================ */
+void ik2_emit_sconv4_dynamic_kv_fp8_append_m(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t x_va, uint64_t sw_bf16_va, uint64_t dyn_w_va, uint64_t state_va,
+    uint64_t kv_cache_va, uint64_t kv_scale_va,
+    uint32_t seq_pos, uint32_t max_seq, uint32_t M, uint32_t num_kv_heads,
+    uint32_t flags, uint32_t clip_bits, bool barrier) {
+    if (!ib || !k || M == 0u || M > 0xFFFFu || num_kv_heads == 0u || num_kv_heads > 0xFFu || max_seq == 0u) return;
+    uint32_t packed = (M & 0xFFFFu) | ((num_kv_heads & 0xFFu) << 16) | ((flags & 0xFFu) << 24);
+    uint32_t grid_y = (flags & 8u) ? 1u : ((M + 7u) / 8u);
+    uint32_t ud[16] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),        (uint32_t)(x_va >> 32),
+        (uint32_t)(sw_bf16_va & 0xFFFFFFFFu),  (uint32_t)(sw_bf16_va >> 32),
+        (uint32_t)(dyn_w_va & 0xFFFFFFFFu),    (uint32_t)(dyn_w_va >> 32),
+        (uint32_t)(state_va & 0xFFFFFFFFu),    (uint32_t)(state_va >> 32),
+        (uint32_t)(kv_cache_va & 0xFFFFFFFFu), (uint32_t)(kv_cache_va >> 32),
+        (uint32_t)(kv_scale_va & 0xFFFFFFFFu), (uint32_t)(kv_scale_va >> 32),
+        seq_pos, max_seq, packed, clip_bits
+    };
+    if (barrier) pm4_dispatch_kernel(ib, &k->k_sconv4_dynamic_kv_fp8_append_m, num_kv_heads, grid_y, 1, 32, 1, 1, ud, 16);
+    else         pm4_dispatch_kernel_nobarrier(ib, &k->k_sconv4_dynamic_kv_fp8_append_m, num_kv_heads, grid_y, 1, 32, 1, 1, ud, 16);
+}
+
+void ik2_emit_sconv4_static_kv_fp8_append_m(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t x_va, uint64_t w_bf16_va, uint64_t state_va,
+    uint64_t kv_cache_va, uint64_t kv_scale_va,
+    uint32_t seq_pos, uint32_t max_seq, uint32_t M, uint32_t num_kv_heads,
+    uint32_t flags, uint32_t clip_bits, bool barrier) {
+    if (!ib || !k || M == 0u || M > 0xFFFFu || num_kv_heads == 0u || num_kv_heads > 0xFFu || max_seq == 0u) return;
+    uint32_t packed = (M & 0xFFFFu) | ((num_kv_heads & 0xFFu) << 16) | ((flags & 0xFFu) << 24);
+    uint32_t grid_y = (flags & 8u) ? 1u : ((M + 7u) / 8u);
+    uint32_t ud[14] = {
+        (uint32_t)(x_va & 0xFFFFFFFFu),        (uint32_t)(x_va >> 32),
+        (uint32_t)(w_bf16_va & 0xFFFFFFFFu),   (uint32_t)(w_bf16_va >> 32),
+        (uint32_t)(state_va & 0xFFFFFFFFu),    (uint32_t)(state_va >> 32),
+        (uint32_t)(kv_cache_va & 0xFFFFFFFFu), (uint32_t)(kv_cache_va >> 32),
+        (uint32_t)(kv_scale_va & 0xFFFFFFFFu), (uint32_t)(kv_scale_va >> 32),
+        seq_pos, max_seq, packed, clip_bits
+    };
+    if (barrier) pm4_dispatch_kernel(ib, &k->k_sconv4_static_kv_fp8_append_m, num_kv_heads, grid_y, 1, 32, 1, 1, ud, 14);
+    else         pm4_dispatch_kernel_nobarrier(ib, &k->k_sconv4_static_kv_fp8_append_m, num_kv_heads, grid_y, 1, 32, 1, 1, ud, 14);
+}
+
+void ik2_emit_spec_conf_gate_cond(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t peaks_va, uint64_t cond_out_va,
+    uint32_t step, float threshold, bool adaptive_enable) {
+    if (!ib || !k) return;
+    uint32_t thr_bits = 0u;
+    memcpy(&thr_bits, &threshold, sizeof(thr_bits));
+    uint32_t ud[8] = {
+        (uint32_t)(peaks_va & 0xFFFFFFFFu),    (uint32_t)(peaks_va >> 32),
+        (uint32_t)(cond_out_va & 0xFFFFFFFFu), (uint32_t)(cond_out_va >> 32),
+        step, thr_bits, adaptive_enable ? 1u : 0u, 0u
+    };
+    pm4_dispatch_kernel_nobarrier(ib, &k->k_spec_conf_gate_cond, 1, 1, 1, 32, 1, 1, ud, 8);
+    pm4_cs_partial_flush_gl2_wb(ib);
 }

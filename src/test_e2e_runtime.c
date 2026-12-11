@@ -979,6 +979,79 @@ int main(int argc, char **argv) {
         printf("[e2e] Wave-3 Kilofold Suite (COND_EXEC Retained-IB + IK2BPE02 + O(V) Radix + IK2SAM01/Relay + IK2PFX03 + IK2MEMO1) PASS\n");
     }
 
+    /* ----------------------------------------------------------------------
+     * Wave-5 / 5.5 Shifter-780M Learnings Runtime & PM4 Emission Suite:
+     *   1. GPU context priority parsing & naming (VERY_LOW/LOW/NORMAL/HIGH)
+     *   2. sconv4_dynamic_kv_fp8_append_m & sconv4_static_kv_fp8_append_m PM4 emission
+     *   3. spec_conf_gate_cond + nested PKT3_COND_EXEC GPU confidence gate emission
+     * -------------------------------------------------------------------- */
+    {
+        assert(gfx_parse_priority("very_low") == GFX_CTX_PRIO_VERY_LOW);
+        assert(gfx_parse_priority("low") == GFX_CTX_PRIO_LOW);
+        assert(gfx_parse_priority("LOW") == GFX_CTX_PRIO_LOW);
+        assert(gfx_parse_priority("normal") == GFX_CTX_PRIO_NORMAL);
+        assert(gfx_parse_priority("high") == GFX_CTX_PRIO_HIGH);
+        assert(gfx_parse_priority("unknown_val") == GFX_CTX_PRIO_LOW);
+        assert(gfx_parse_priority(NULL) == GFX_CTX_PRIO_LOW);
+        assert(strcmp(gfx_priority_name(GFX_CTX_PRIO_VERY_LOW), "very_low") == 0);
+        assert(strcmp(gfx_priority_name(GFX_CTX_PRIO_LOW), "low") == 0);
+        assert(strcmp(gfx_priority_name(GFX_CTX_PRIO_NORMAL), "normal") == 0);
+        assert(strcmp(gfx_priority_name(GFX_CTX_PRIO_HIGH), "high") == 0);
+
+        uint32_t w5_ib_buf[2048];
+        pm4_ib_t w5_ib;
+        pm4_ib_init(&w5_ib, w5_ib_buf, 2048u);
+
+        ik2_kernels_t wk;
+        memset(&wk, 0, sizeof(wk));
+        wk.k_sconv4_dynamic_kv_fp8_append_m.code_bo.gpu_va = 0x55550000ull;
+        wk.k_sconv4_dynamic_kv_fp8_append_m.vgprs = 48u;
+        wk.k_sconv4_dynamic_kv_fp8_append_m.sgprs = 48u;
+        wk.k_sconv4_dynamic_kv_fp8_append_m.user_sgprs = 16u;
+        wk.k_sconv4_dynamic_kv_fp8_append_m.needs_tgid_y = true;
+        wk.k_sconv4_static_kv_fp8_append_m.code_bo.gpu_va = 0x55560000ull;
+        wk.k_sconv4_static_kv_fp8_append_m.vgprs = 48u;
+        wk.k_sconv4_static_kv_fp8_append_m.sgprs = 48u;
+        wk.k_sconv4_static_kv_fp8_append_m.user_sgprs = 14u;
+        wk.k_sconv4_static_kv_fp8_append_m.needs_tgid_y = true;
+        wk.k_spec_conf_gate_cond.code_bo.gpu_va = 0x66660000ull;
+        wk.k_spec_conf_gate_cond.vgprs = 16u;
+        wk.k_spec_conf_gate_cond.sgprs = 24u;
+        wk.k_spec_conf_gate_cond.user_sgprs = 8u;
+
+        size_t len0 = w5_ib.count;
+        ik2_emit_sconv4_dynamic_kv_fp8_append_m(
+            &w5_ib, &wk,
+            0x100000ull, 0x200000ull, 0x300000ull, 0x400000ull,
+            0x500000ull, 0x600000ull,
+            14u, 2048u, 19u, 8u, 4u, 0x41200000u, true);
+        assert(w5_ib.count > len0 && !w5_ib.overflow);
+
+        size_t len1 = w5_ib.count;
+        ik2_emit_sconv4_static_kv_fp8_append_m(
+            &w5_ib, &wk,
+            0x100000ull, 0x200000ull, 0x400000ull,
+            0x500000ull, 0x600000ull,
+            14u, 1024u, 19u, 8u, 2u | 4u, 1u, false);
+        assert(w5_ib.count > len1 && !w5_ib.overflow);
+
+        /* Test nested spec_conf_gate_cond + PKT3_COND_EXEC emission (zero CPU sync) */
+        size_t len2 = w5_ib.count;
+        ik2_emit_spec_conf_gate_cond(&w5_ib, &wk, 0x700000ull, 0x701000ull, 0u, 0.35f, true);
+        assert(w5_ib.count > len2 && !w5_ib.overflow);
+        size_t cond_outer = pm4_emit_cond_exec_begin(&w5_ib, 0x701000ull);
+        ik2_emit_spec_conf_gate_cond(&w5_ib, &wk, 0x700000ull, 0x701040ull, 1u, 0.45f, true);
+        size_t cond_inner = pm4_emit_cond_exec_begin(&w5_ib, 0x701040ull);
+        ik2_emit_spec_conf_gate_cond(&w5_ib, &wk, 0x700000ull, 0x701080ull, 2u, 0.50f, true);
+        pm4_emit_cond_exec_end(&w5_ib, cond_inner);
+        pm4_emit_cond_exec_end(&w5_ib, cond_outer);
+        assert(!w5_ib.overflow);
+        assert(((w5_ib.dwords[cond_outer - 4u] >> 8) & 0xFFu) == 0x22u);
+        assert(((w5_ib.dwords[cond_inner - 4u] >> 8) & 0xFFu) == 0x22u);
+        assert(w5_ib.dwords[cond_outer] > w5_ib.dwords[cond_inner]);
+        printf("[e2e] Wave-5.5 Shifter-Learnings Suite (Priority + Fused Dyn/Stat KV-FP8 SConv + Nested COND_EXEC) PASS\n");
+    }
+
     ik2_checkpoint_free(&ckpt);
     bpe_free(&tok);
     printf("[e2e] ALL END-TO-END RUNTIME CHECKS PASSED.\n");

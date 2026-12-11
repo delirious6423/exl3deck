@@ -1385,6 +1385,7 @@ int ik2_pfx_cache_save_v2(const char *cache_dir,
 
     int rc = writev_all(fd, iov, total_iov);
     free(iov);
+    if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     if (close(fd) != 0 && rc == 0) rc = -errno;
 
     if (rc != 0) {
@@ -2275,6 +2276,7 @@ static int ik2_pfx_cache_save_delta_v3(const char *cache_dir,
 
     int rc = writev_all(fd, iov, total_iov);
     free(iov);
+    if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     if (close(fd) != 0 && rc == 0) rc = -errno;
     free(plan);
 
@@ -2603,6 +2605,7 @@ static int restore_from_snapshot_file(ik2_prefix_session_t *sess,
                         sess->last_base_hi     = want_hi;
                         sess->last_base_lo     = want_lo;
                     }
+                    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
                     close(fd);
                     bind->dflash_ctx_len = hdr0.dflash_ctx_len;
                     if (stats_out) {
