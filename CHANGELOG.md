@@ -1,5 +1,35 @@
 # Changelog
 
+## [2026-12-15] — P0–P3 Hardening, Decode/Prefill Roofline, Sparse 64K KV, Calibration, Multi-Model Qwen4 ISA & 23-Layer NVFP4 ViT (PRs #4–#7, merged into `main`, over `ade1873`)
+
+### Highlights
+- **P0 — Correctness, Security, Verifier & VMEM Pipeline Fixes (PR #4, `af94e4c`)**:
+  - Fixed BPE punctuation/operator merge bypass (`src/bpe_tokenizer.c`), `sample_verified_tree_swor` `top64` truncation + `Philox4x32-10` counter RNG + `min_p`, disabled corrupted `--loop-exit-eps` mid-sequence Pass-3 skip, fixed `M > 64` `top8_all` stack overflow, Retained-Tree `sconv_dual_desc_cpu` multi-slot patch, double logit softcap, router raw-prob `--expert-top-p` sorting, and `nvfp4_gemm_m`/`d2_gemm_m`/`exl3_lut{2,3}_gemm_grouped16_m` VMEM prefetch-defeat bugs.
+  - Hardened `src/verify_kernels.py` (fatal disassembled-ELF 32-bank LDS audit across all ELFs, CFG trampoline following, ABI `user_sgprs`/`lds_bytes` validation) and `src/sim_wave32_gfx1033.py` (fixed DPP `src0` + `v_permlanex16`, added delayed `lgkm_fifo` `0xDEAD1D50` poison queue).
+  - Hardened `agent_server.c` (`/shutdown` auth + CORS, disconnect cancellation, Turn-Ring leaks, removed call-summary prompt injection from generic schemas) and `tools/exl3deck_serve.py`/`exl3deck_compaction.py` (`--raw-output`, cancel framing drain, CJK token estimation, `SawtoothSessionForest`).
+- **P1 — Lossless Decode & Agent Speedups (PR #5, `bb40671`)**:
+  - Zero-DS pure-VALU DPP16 `row_xmask` sweep across router, WHT128, `logits_topk_stats_m`, and `block_fp8_gemv.s`, plus `v_perm_b32` 0-LDS NVFP4/D2 register-LUT unpack (`nvfp4_gemv.s`, `block_fp8_gemv.s`), fused 3-desc DFlash2 QKV, and `apply_sparse_penalties_m` GPU sparse CSR penalty + grammar bitset kernel (eliminating 804 KiB CPU logit readback on `--turbo` / `--rep-penalty`).
+  - Added Pillar 2A dynamic grammar-shortlist fast path (`agent_grammar.{h,c}`), Ratio-of-Sums `ms/tok` speculation governor with exponential probe backoff, fixed power-of-2 `W_ring = 2048` SWA ring, `PIN_SLOTS = 2` Turn Ring, and Shadow-SAM (`json_escape` + `diff` + O(1) `cur_q` cursor lock-on).
+- **P2 — Prefill Roofline, Long-Context Sparse KV, VRAM Tiering & TDR Guard (PR #6, `9ee9b26`)**:
+  - Added `src/inkling2_dp4a_ops.s` (dual-plane residual INT8 `v_dot4_i32_i8` `64×128×64` prefill GEMMs with `72 B` conflict-free LDS stride + fused `H128*svh`, plus 3.125-bpe Hadamard-Lloyd-Max aged KV `kv_{compress,dequant}_aged_3bpe`), `rmsnorm_bf16w_dual_i8_m`, tiled `nvfp4_gemm_tiled_m` (`1.93×`), LPT reverse Q-tiles + L10 reverse K-tiles/deferred sink, Wave32-parallel `moe_group_route_m`, batched `exl3_k4_embed_lookup_m`, hot-first UMA `VRAM` tiering, sparse `SlabTokens=1024` GPUVM KV (`AMDGPU_VA_OP_MAP`), and `amdgpu_cs_query_reset_state2` TDR guard.
+- **P3 — Calibration, Stock 8 GiB Repacker, Multi-Model Qwen4 ISA/Engram & 23-Layer NVFP4 ViT (PR #7, `9cd8049`)**:
+  - Added `src/model_arch.{h,c}` (runtime `inkling2_loop`/`qwen4_moe`/mainline EXL3 descriptor from `config.json` + safetensors `__metadata__`, `IK2_MAX_SHARDS = 128`, `mtp.*` head discovery), zero-dep base64-rank `.tiktoken` loader (`bpe_load_tiktoken` / `bpe_load_auto`, bit-exact 9/9 parity on bilingual `zh-TW`+`en`), `src/exl3_mul1_ops.s` (zero-LUT `mul1` EXL3 `K=2..8` + Qwen4 `qsa_sparse_flash_attn_f16`), `fp8_to_nvfp4_repack_calib`, and `src/engram_loader.{h,c}` (`MADV_RANDOM` + async `POSIX_FADV_WILLNEED` BF16 NVMe SSD LRU loader).
+  - Added offline stdlib calibration/repack tools: `tools/calibrate_loop3_hessian.py` (`IK2LH01`, 121 real matrices @ mean `20.49 dB` SQNR), `tools/build_bilingual_draft_vocab.py` (`IK2DV01`, 49,152 tokens / 14,420 pinned CJK), and `tools/repack_cold_experts_k2.py` (64-beam Viterbi `K=3→K=2`, `tile_cos = 0.9503`, projecting `8.898 → 7.475 GiB` stock 8 GiB SteamOS fit), plus `setup_steamos_gtt_12gb.sh` read-only rootfs hardening.
+  - Added real on-demand 23-layer NVFP4 ViT encoder (`src/inkling2_vision_ops.s`, `src/inkling2_vision.{h,c}` for `dense-00002.safetensors`, zero-dep PPM/BMP/stored-PNG/Base64 codecs, `5` TDR-safe sub-IB submits) and OpenAI multipart `image_url` support across `agent_server.c`, `inkling2_cli.c`, and `tools/exl3deck_{serve,compaction}.py`.
+
+### Verified Live Steam Deck OLED (`gfx1033`) Benchmarks (`9cd8049`, 100%-GTT Single-IB Resident)
+
+| Benchmark / Mode | Measured Result | Verification / Delta vs `ade1873` |
+| :--- | :--- | :--- |
+| **`verify-kernels` & `--test-spec-kernels`** | **147/147 CLI kernels** (19 `.s`, 167 ELF symbols) / **16/16 live GPU PASS** | `0` spills, `0` hard LDS conflicts, `0` ASan/UBSan/LSan leaks, `0` leaked BOs |
+| **DFlash2 r4 5-Layer Draft (`--bench-spec-32k`)** | **`5.05 ms`** (`33.46 tok/s` @ 32K, 85% accept) | **`-41.3%`** draft latency (`8.60 → 5.05 ms`); Sparse KV `66 MiB` live of `528 MiB` VA |
+| **M=1 Decode (`--bench-2k`, 32 iters)** | `lossless`: **`15.63`** (`16.55` sl) \| `--fast`+`IK2LH01`: **`21.87`** \| `--turbo`+`IK2LH01`: **`25.62 tok/s`** | `Aux+Norm+Rtr` **`6.97 → 2.53–3.89 ms`**; `--turbo` hits **`72.02 GB/s` (`90.0%` BW)** |
+| **Live 5-Turn Agent Sweep (`--agent-jsonl`, 4K)** | `lossless`: `19.66` \| `--fast`: **`22.42`** \| `--turbo`: **`35.00 tok/s`** (`48.21` peak) | `--fast`: **`0.0000` Q-Delta**, **`144.8 ms`** Turn-2+ TTFT (`99.8%` LCP `live-exact`) |
+| **Bilingual `zh-TW` JSON (`IK2LH01` + 49K `IK2DV01`)** | **`18.21 tok/s`** (`+34.8%` vs `13.51` lossless) | Draft accept `33.6% → 39.5%`, **100% zero-hallucination** numeric/entity extraction |
+| **Live 23-Layer NVFP4 ViT (`--test-vision`)** | `80×80`: **`64.8 ms`** \| `160×160`: **`112.4 ms`** \| `320×320`: **`304.5 ms`** \| `640×640`: `3.37 s` | `170.0 MiB` on-demand slab, `5` sub-IB submits, `nans=0`, `0` leaked BOs |
+
+---
+
 ## [2026-12-11] — Wave-7 Roofline & Lossless Speculative Breakthrough (PR #3, merged into `main`, over `56f8293`)
 
 ### Highlights

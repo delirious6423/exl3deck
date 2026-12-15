@@ -14,18 +14,18 @@ Bare-metal AMD RDNA 2 (`gfx1033` / Steam Deck) **EXL3 inference engine** written
 
 ## Current Status & Performance
 
-> **Note:** `exl3deck` is under active optimization. All numbers below are **real, sequentially verified silicon measurements** on a **Steam Deck OLED** (`gfx1033`, 8 CUs, 16 GiB LPDDR5 / 12 GiB GTT cap, 100%-GTT Single-IB, full 201K vocab) running `grant-ai/Inkling-2-Mini-EXL3` (48 virtual layers, Wave-7 build).
+> **Note:** `exl3deck` is under active optimization. All numbers below are **real, sequentially verified silicon measurements** on a **Steam Deck OLED** (`gfx1033`, 8 CUs, 16 GiB LPDDR5 / 12 GiB GTT cap, 100%-GTT Single-IB, full 201K vocab) running `grant-ai/Inkling-2-Mini-EXL3` (48 virtual layers, `main` after P0–P3 PRs #4–#7).
 
 | Workload / Mode | Measured Throughput | Notes |
 | :--- | :--- | :--- |
-| **LPDDR5 `slc` Bandwidth (`pm4_bench bw`)** | **79.78 GB/s** | 256 MB × 16 iters non-temporal streaming read |
-| **Plain `M=1` Lossless Decode (`--loop-passes 3`)** | **16.31–16.37 tok/s** | Exact lossless greedy baseline; Wave-7 cuts `-96` PM4 dispatches/tok (`1426 → 1330`) via `sconv4_kv_dual_fp8_append_m` + fused Gate+Up MoE trampolines (`0-ULP`) |
-| **Lossless Speculative Decode (`--spec-decode 1 --spec-adaptive 1`)** | **16.30–16.39 tok/s** *(prose)* / **22.31 tok/s** *(tools)* | Compact `M=4`/`M=8` branching trees (`45.1%` prose / `63.8%` tool accept), exact bit-for-bit parity with `M=1` |
-| **3,177-Tok Prefill (`--layers-per-submit 8`)** | **117.6 tok/s** *(27.01 s)* | `-164 ms` faster than unchunked (`27.18 s`), exact 0-token parity, keeps SteamOS UI smooth |
-| **Recommended All-Rounder (`--fast --fast-dense-nvfp4 1 --rep-penalty 1.05`)** | **23.25 tok/s** *(prose)* | 3-pass prefill + 3-pass decode + adaptive DFlash2 (`59.5%` accept) + in-place QKVG/O/Wr/201K-LM-head NVFP4 (`+0 B` RAM) |
-| **Live OpenAI `--serve` Tool-Calling Turn (same preset)** | **31.81 tok/s** | `75.4%` spec accept, `29` grammar-forced + `5` SAM tokens, 100% valid JSON, `255` LCP cached tokens on Turn 2 (`22.26 tok/s`), `0` leaked BOs |
-| **Max-Speed Non-Breaking Prose (`--turbo`, 2-Pass Decode / 3-Pass Prefill)** | **34.67–34.99 tok/s** | `2.2×` vs lossless baseline, `-256 MiB` VRAM, crisp prose without repetition loops |
-| **2K Chunked Prefill (`eval_niah.py`, lossless)** | **~115.5 tok/s** | 2,179 tokens in 18.86 s; exact 2K NIAH recall **PASS** (`logits_sane=YES`) |
+| **LPDDR5 `slc` Bandwidth (`pm4_bench bw`)** | **79.78 GB/s** *(67.6 GB/s desktop)* | 256 MB × 16–32 iters non-temporal streaming read |
+| **Plain `M=1` Lossless Decode (`--bench-2k`, 3-pass)** | **15.63–16.37 tok/s** *(16.55 w/ shortlist)* | Exact FP8 + exact EXL3 + 201K unembed (`Aux+Norm+Rtr` cut `6.97 → 2.53–3.89 ms`; 32K Pillar 2A shortlist cuts Unembed `6.90 → 1.40 ms`) |
+| **Plain `M=1` Fast / Turbo (`--bench-2k`, 100%-GTT)** | **20.41–21.87 tok/s** (`--fast` + `IK2LH01`) / **25.62 tok/s** (`--turbo`) | `--turbo + IK2LH01` hits **`72.02 GB/s` (`90.0%` LPDDR5 BW!)** pure M=1; `--fast-dense-nvfp4` startup repack `115–123 ms` |
+| **DFlash2 r4 5-Layer Draft & 32K Long-Context Spec** | **5.05 ms draft** / **33.46 tok/s @ 32K** *(85% acc)* | `-41.3%` draft latency (`8.60 → 5.05 ms`) via `v_perm_b32` + 3-desc QKV; P2 Sparse GPUVM KV fits 32K 100%-GTT (`66 MiB` live of `528 MiB` VA) |
+| **Live 5-Turn Agent Sweep (`--agent-jsonl`, 4K ctx)** | **19.66 tok/s** (`lossless`) / **22.42 tok/s** (`--fast`) / **35.00 tok/s** (`--turbo`, **48.21** peak) | **`0.0000` Q-Delta** on `--fast` (`100%` entity recall & numeric grounding); **`144.8 ms`** multi-turn follow-up TTFT (`99.8%` Turn-2+ LCP `live-exact` hit) |
+| **Bilingual `zh-TW` JSON Call Summary (`IK2LH01` + 49K `IK2DV01`)** | **18.21 tok/s** (`+34.8%` vs lossless `13.51`) | 14,420 pinned CJK draft tokens raise draft accept `33.6% → 39.5%` with **zero numeric/entity hallucination** |
+| **Real 1K Prefill (`996` tok, 48 vlayers)** | **123.5 tok/s** (`lossless`) / **134.4 tok/s** (`--turbo`) | TDR-proof async sub-IB slicing + LPT reverse Q-tiles + reverse K-tiles/deferred sink |
+| **On-Demand 23-Layer NVFP4 ViT (`dense-00002.safetensors`)** | **64.8 ms** (`80×80`) / **112.4 ms** (`160×160`) / **304.5 ms** (`320×320`, 64 tok) | `170.0 MiB` on-demand slab, `5` TDR-safe sub-IB submits, `nans=0`, `0` leaked BOs (native `640×640` = `3.37 s`, 256 tok) |
 
 ---
 
@@ -35,11 +35,9 @@ Most of the engine is already **model-agnostic** (`amdgpu_pm4`, EXL3 `mcg` trell
 
 | Status | Architecture / Feature | Notes |
 | :--- | :--- | :--- |
-| **Supported** | `inkling2_loop` (Inkling 2 Mini EXL3) | Full 48-virtual-layer looped MoE, 5:1 SWA/full attention, relative-position bias, fused 4-tap short-conv + FP8 KV append, DFlash2 r4 drafter, `--fast` & 2-pass decode presets |
-| **Supported** | OpenAI-Compatible Local Server & AgentCore | Built-in C11 HTTP/1.1 + SSE daemon (`--serve`), `--agent-jsonl` pipe, 8-slot in-VRAM LCP turn ring, pushdown JSON-Schema & OpenAI `tools` grammar co-drafter, plus optional Python LSM sawtooth compaction proxy (`tools/exl3deck_serve.py`) |
-| **Planned** | Standard Dense Transformers (Llama, Qwen, Mistral, Gemma) | Reuse existing EXL3 `mcg` + FP8/BF16 + GQA Flash-Attention + RoPE kernels via a generic config-driven forward graph |
-| **Planned** | Standard MoE Transformers (Qwen-MoE, Mixtral, DeepSeek-style) | Reuse grouped top-`k` MoE routing + EXL3 `K=2..4` trellis GEMV/GEMM |
-| **Planned** | Additional EXL3 Codebooks & Bitrates (`K=1..8`) | Generalize beyond `K=2, 3, 4` `mcg` single-codebook checkpoints |
+| **Supported** | `inkling2_loop` (Inkling 2 Mini EXL3 + 23-Layer NVFP4 ViT) | Full 48-virtual-layer looped MoE, 5:1 SWA@2048/full sparse-GPUVM attention, calibrated `IK2LH01` NVFP4 & bilingual 49K `IK2DV01` sidecars, offline stock-8GB `K=3→K=2` cold-expert repacker, and on-demand 23-layer NVFP4 ViT encoder |
+| **Supported** | OpenAI-Compatible Local Server & AgentCore | Hardened C11 HTTP/1.1 + SSE daemon (`--serve`, `image_url` multipart parsing, `/shutdown` auth, disconnect cancel), `--agent-jsonl` pipe, `PIN_SLOTS=2` 8-slot in-VRAM LCP turn ring, pushdown JSON-Schema + Pillar 2A dynamic shortlist co-drafter, plus zero-dep Python LSM sawtooth compaction proxy (`tools/exl3deck_serve.py`) |
+| **ISA + Loaders Ready** | Qwen4-MoE & Mainline `mul1` EXL3 (`K=2..8`) | Runtime `model_arch_t` (`config.json` + safetensors `__metadata__`), zero-dep `.tiktoken` loader, zero-LUT `exl3_mul1_ops.s` (`K=2..8`), `qsa_sparse_flash_attn_f16`, `mtp.*` head discovery, and `MADV_RANDOM` async-prefetch BF16 NVMe SSD Engram LRU loader (generic non-looped forward graph planned next) |
 
 ---
 
@@ -47,11 +45,10 @@ Most of the engine is already **model-agnostic** (`amdgpu_pm4`, EXL3 `mcg` trell
 
 - **Zero-Abstraction GPU Stack:** Direct `libdrm_amdgpu` PM4 Type-3 compute submission (`src/amdgpu_pm4.c`) to `/dev/dri/renderD*` with refcounted shared-ELF executable BOs (`16` BOs total), Retained-IB replay, AMDGPU compute context priority (`--gpu-priority low` default), and non-blocking async sub-IB prefill pacing (`--layers-per-submit`).
 - **12 GiB Unified Memory Fit:** Keeps all active text + drafter weights resident under `10.72 GiB` even at 64K context + DFlash2 + Vision budget (2.67 bpw `mcg` EXL3 routed experts, `128×128` Block-FP8 dense/unembed linears, EXL3-K4 embeddings, and NVFP4-4/6 DFlash2 r4 drafter), alongside the FP8 KV cache (5:1 sliding-window 1,024 / full attention), 4-tap short-conv ring buffers, and compute scratch.
-- **Hand-Tuned `gfx1033` Assembly Kernels (16 `.s` modules, `140/140` CLI kernels audited):**
+- **Hand-Tuned `gfx1033` Assembly Kernels (19 `.s` modules, `147/147` CLI kernels / 167 ELF symbols audited):**
+  - Pure-VALU DPP16 `row_xmask` reductions & WHT128 butterflies (`-2,700+ lgkmcnt(0)` stalls/tok), `v_perm_b32` 0-LDS NVFP4/D2 register-LUT unpack, tiled `M>=32` NVFP4 prefill (`1.93×`), dual-plane INT8 `dp4a` `64×128×64` prefill GEMMs (`72 B` conflict-free stride), GPU sparse CSR penalties, zero-LUT `mul1` EXL3 (`K=2..8`), Qwen4 QSA sparse Flash-Attention, 3.125-bpe Hadamard-Lloyd-Max aged KV, and 23-layer NVFP4 ViT ops.
   - Non-temporal `slc` streaming loads across EXL3 experts, FP8 weights, and NVFP4 (`nvfp4_gemv.s`) weights/scales to protect Van Gogh's ~1 MB L2 cache while keeping activations pinned.
-  - Register-cached `attn_res_mix_regcache_m` v2 across all `168/168` attention-residual dispatches (single VMEM load burst + butterfly Wave32 DPP softmax), dual-head fused K+V `sconv4_kv_dual_fp8_append_m` across all 48 virtual layers (`-48` dispatches/tok), and fused Gate+Up top-8 MoE trampolines (`exl3_{trellis,lut3,lut2}_gate_up_top8*`, `-48` dispatches/tok).
-  - In-register 16-point / 128-point Walsh-Hadamard transforms (`ds_swizzle_b32`, `v_permlane16_b32`) with zero LDS bank conflicts, plus compute-roof `v_dot2_f32_f16` / `v_pk_fma_f16` GEMMs and cooperative Flash-Attention.
-  - Zero scratch spills, strict VGPR/SGPR/LDS static auditing (`src/verify_kernels.py`), and delayed-VMEM Wave32 cycle-accurate simulation (`src/sim_wave32_gfx1033.py`, `src/test_wave5_sim.py`).
+  - Zero scratch spills, strict VGPR/SGPR/ABI and **fatal disassembled-ELF 32-bank LDS auditing** (`src/verify_kernels.py`), and delayed-VMEM + delayed-LGKM Wave32 cycle-accurate simulation (`src/sim_wave32_gfx1033.py`, `src/test_wave5_sim.py`).
 - **Local AI AgentCore & Structured Co-Drafting (`--serve` / `--agent-jsonl`):**
   - Persistent C11 OpenAI HTTP/1.1 + SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/shutdown`) with an 8-slot in-VRAM Longest-Common-Prefix (LCP) turn ring for near-instant multi-turn tool loops.
   - Pure-C11 pushdown JSON-Schema & OpenAI `tools` grammar automaton (supporting both native Inkling-2 tool framing and XML/JSON envelopes) that splices forced structural tokens directly into speculative draft chains at `0 ms` neural cost.
