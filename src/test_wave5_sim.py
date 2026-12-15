@@ -816,6 +816,698 @@ def test_p1_apply_sparse_penalties_m():
     print(f"[PASS] apply_sparse_penalties_m (per-row CSR + shared + NaN/Inf): max_err={max_err:.2e}, sim_cycles={tot_cyc}")
 
 
+def _wht128_ref(x128: np.ndarray) -> np.ndarray:
+    """Exact orthonormal 128-pt Walsh-Hadamard Transform in float64."""
+    v = x128.astype(np.float64).copy()
+    h = 1
+    while h < 128:
+        v = v.reshape(-1, 2, h)
+        a = v[:, 0, :].copy()
+        b = v[:, 1, :].copy()
+        v[:, 0, :] = a + b
+        v[:, 1, :] = a - b
+        v = v.reshape(128)
+        h *= 2
+    return v / np.sqrt(128.0)
+
+
+def _decode_exl3_mcg_f16(cw16: int) -> float:
+    """Exact procedural EXL3 MCG codebook (0xCBAC1FED, 0x8FFF8FFF, 0x3B603B60)."""
+    prod = (int(cw16) * 0xCBAC1FED) & 0xFFFFFFFF
+    bits = (prod & 0x8FFF8FFF) ^ 0x3B603B60
+    lo_f16 = np.uint16(bits & 0xFFFF).view(np.float16)
+    hi_f16 = np.uint16((bits >> 16) & 0xFFFF).view(np.float16)
+    return float(np.float16(lo_f16 + hi_f16))
+
+
+def _decode_exl3_trellis_matrix(trellis_u8: np.ndarray, K_tiles: int, N_tiles: int, k_bits: int) -> np.ndarray:
+    """Decode packed EXL3 trellis uint8[K_tiles, N_tiles, 32*k_bits] -> exact W[K, N] in float64."""
+    tile_bytes = 32 * k_bits
+    tile_dwords = 8 * k_bits
+    W = np.zeros((K_tiles * 16, N_tiles * 16), dtype=np.float64)
+    for kt in range(K_tiles):
+        for nt in range(N_tiles):
+            off = (kt * N_tiles + nt) * tile_bytes
+            dws = np.frombuffer(trellis_u8[off:off + tile_bytes], dtype=np.uint32)
+            for lane in range(32):
+                v_end = (lane + 1) * tile_dwords
+                s2 = (-v_end) & 31
+                i2 = (v_end - 1) >> 5
+                i0 = ((lane * 8 + 1) * k_bits + (tile_dwords * 32 - 16)) >> 5
+                if i0 >= tile_dwords:
+                    i0 -= tile_dwords
+                b_dw = int(dws[i2])
+                a_dw = int(dws[i0])
+                comb = ((a_dw << 32) | b_dw) >> s2
+                col0 = lane >> 2
+                col1 = col0 + 8
+                r0 = (lane & 3) * 2
+                # m = 0..7: (r0+9,c1), (r0+8,c1), (r0+1,c1), (r0,c1), (r0+9,c0), (r0+8,c0), (r0+1,c0), (r0,c0)
+                coords = [
+                    (r0 + 9, col1), (r0 + 8, col1), (r0 + 1, col1), (r0, col1),
+                    (r0 + 9, col0), (r0 + 8, col0), (r0 + 1, col0), (r0, col0),
+                ]
+                for m_i, (rr, cc) in enumerate(coords):
+                    cw = (comb >> (m_i * k_bits)) & 0xFFFF
+                    W[kt * 16 + rr, nt * 16 + cc] = _decode_exl3_mcg_f16(cw)
+    return W
+
+
+def _encode_fp8_e4m3fn_arr(x: np.ndarray) -> np.ndarray:
+    """Quantize float values in [-448, 448] to nearest valid FP8 E4M3FN byte."""
+    lut = decode_fp8_e4m3fn(np.arange(256, dtype=np.uint8))
+    valid = np.isfinite(lut)
+    v_vals = lut[valid]
+    v_idx = np.arange(256, dtype=np.uint8)[valid]
+    flat = x.ravel().astype(np.float64)
+    out = np.zeros(flat.shape, dtype=np.uint8)
+    for i, val in enumerate(flat):
+        j = int(np.argmin(np.abs(v_vals - val)))
+        out[i] = v_idx[j]
+    return out.reshape(x.shape)
+
+
+def test_p2_flash_attn_prefill_l10_sink():
+    """Verify P2 S5+L10 flash_attn_swa_gqa_rel_3q_prefill (reverse Q/K tiles + deferred FP32 sink merge)."""
+    elf = os.path.join(THIS_DIR, "inkling2_aux_ops.elf")
+    insns, a2p = sim.parse_elf_function(elf, "flash_attn_swa_gqa_rel_3q_prefill")
+    rng = np.random.default_rng(8001)
+
+    for mode_name, M, seq_len, window, max_seq, sink_bias in [
+        ("FULL_L10_LARGE_SINK", 16, 36, 0, 48, 14.0),
+        ("SWA_WRAP_REL_BIAS",   11, 38, 24, 24, 9.5),
+    ]:
+        # Q[M, 24, 128], K/V[8, max_seq, 128] FP8, scale[8, max_seq, 2], rel_bias[M, 24, 1024]
+        Q = (rng.standard_normal((M, 24, 128)) * 0.35).astype(np.float32)
+        K_fp8 = _encode_fp8_e4m3fn_arr(rng.standard_normal((8, max_seq, 128)) * 1.2)
+        V_fp8 = _encode_fp8_e4m3fn_arr(rng.standard_normal((8, max_seq, 128)) * 1.2)
+        KV_sc = rng.uniform(0.25, 0.85, size=(8, max_seq, 2)).astype(np.float32)
+        RB = (rng.standard_normal((M, 24, 1024)) * 0.25).astype(np.float32)
+        Gate = (rng.standard_normal((M, 24, 128)) * 0.8).astype(np.float32)
+        # Adversarial large sink logit (+14.0) vs modest early key logits (~0.0) -> proves L10 zero RTZ underflow!
+        Sink = (rng.uniform(-0.5, 0.5, size=(M, 24)) + sink_bias).astype(np.float32)
+
+        bm = BumpMem()
+        va_q = bm.alloc(Q.tobytes())
+        va_k = bm.alloc(K_fp8.tobytes())
+        va_v = bm.alloc(V_fp8.tobytes())
+        va_sc = bm.alloc(KV_sc.tobytes())
+        va_rb = bm.alloc(RB.tobytes())
+        va_g = bm.alloc(Gate.tobytes())
+        va_o = bm.alloc(bytes(M * 24 * 128 * 4))
+        va_sk = bm.alloc(Sink.tobytes())
+        extra = struct.pack("<QIIIIQQI", va_sk, seq_len, window, max_seq, M, 0, 0, 0)
+        va_ex = bm.alloc(extra)
+
+        ud = [
+            va_q & 0xFFFFFFFF, va_q >> 32,
+            va_k & 0xFFFFFFFF, va_k >> 32,
+            va_v & 0xFFFFFFFF, va_v >> 32,
+            va_sc & 0xFFFFFFFF, va_sc >> 32,
+            va_rb & 0xFFFFFFFF, va_rb >> 32,
+            va_g & 0xFFFFFFFF, va_g >> 32,
+            va_o & 0xFFFFFFFF, va_o >> 32,
+            va_ex & 0xFFFFFFFF, va_ex >> 32,
+        ]
+        kvh_test = 1  # test non-zero kv_head (Q heads 3,4,5) across ALL Q-tiles!
+        n_qt = (M + 7) // 8
+        tot_cyc = 0
+        for ty in range(n_qt):
+            tot_cyc += sim.run_workgroup(
+                insns, a2p, bm.mem, ud, tgid_x=kvh_test, tgid_y=ty,
+                needs_tgid_y=True, block_x=192, lds_bytes=7680
+            )
+        got = np.frombuffer(bm.read(va_o, M * 24 * 128 * 4), dtype=np.float32).reshape(M, 24, 128)
+
+        K_f64 = decode_fp8_e4m3fn(K_fp8[kvh_test]) * KV_sc[kvh_test, :, 0:1].astype(np.float64)
+        V_f64 = decode_fp8_e4m3fn(V_fp8[kvh_test]) * KV_sc[kvh_test, :, 1:2].astype(np.float64)
+        inv_s = 1.0 / np.sqrt(128.0)
+        base_seq = seq_len - M
+        max_err = 0.0
+        for m in range(M):
+            pos_m = base_seq + m
+            t_start = max(0, pos_m + 1 - window) if window > 0 else 0
+            ts = np.arange(t_start, pos_m + 1)
+            slots = ts % max_seq
+            for hl in range(3):
+                qh = kvh_test * 3 + hl
+                q_v = Q[m, qh].astype(np.float64) * inv_s
+                dots = K_f64[slots] @ q_v
+                dists = pos_m - ts
+                rb_v = np.where(dists < 1024, RB[m, qh, np.minimum(dists, 1023)].astype(np.float64), 0.0)
+                logits = dots + rb_v
+                sk = float(Sink[m, qh])
+                m_all = max(float(np.max(logits)), sk)
+                w = np.exp(logits - m_all)
+                denom = float(np.sum(w)) + np.exp(sk - m_all)
+                out_ref = (w @ V_f64[slots]) / denom
+                sig_g = 1.0 / (1.0 + np.exp(-Gate[m, qh].astype(np.float64)))
+                out_ref *= sig_g
+                err = float(np.max(np.abs(got[m, qh].astype(np.float64) - out_ref)))
+                max_err = max(max_err, err)
+        assert max_err < 1.5e-2, f"flash_attn_prefill {mode_name} max_err={max_err}"
+        print(f"[PASS] flash_attn_swa_gqa_rel_3q_prefill ({mode_name}, M={M}, seq={seq_len}): max_err={max_err:.4e}, sim_cycles={tot_cyc}")
+
+
+def test_p2_flash_attn_tree_splitk_l10_l11():
+    """Verify P2 L10+L11 flash_attn_swa_gqa_rel_3q_tree_splitk (reverse coop8 + s_ff1_i32_b64 ping-pong tree)."""
+    elf = os.path.join(THIS_DIR, "inkling2_aux_ops.elf")
+    ins_sk, map_sk = sim.parse_elf_function(elf, "flash_attn_swa_gqa_rel_3q_tree_splitk")
+    ins_mg, map_mg = sim.parse_elf_function(elf, "flash_attn_rel_merge_splitk")
+    rng = np.random.default_rng(8002)
+
+    M = 6
+    base_seq = 24
+    seq_len = base_seq + M
+    max_seq = 32
+    window = 24  # SWA wrap + left fringe + coop8 tiles + tree ancestors!
+    # Branching 6-node tree: 0 -> 1 -> 2 -> 3, 0 -> 4 -> 5
+    tree_mask = np.array([
+        0b000001,
+        0b000011,
+        0b000111,
+        0b001111,
+        0b010001,
+        0b110001,
+    ], dtype=np.uint16)
+    tree_depth = np.array([0, 1, 2, 3, 1, 2], dtype=np.uint16)
+
+    Q = (rng.standard_normal((M, 24, 128)) * 0.4).astype(np.float32)
+    K_fp8 = _encode_fp8_e4m3fn_arr(rng.standard_normal((8, max_seq, 128)) * 1.1)
+    V_fp8 = _encode_fp8_e4m3fn_arr(rng.standard_normal((8, max_seq, 128)) * 1.1)
+    KV_sc = rng.uniform(0.3, 0.9, size=(8, max_seq, 2)).astype(np.float32)
+    RB = (rng.standard_normal((M, 24, 1024)) * 0.25).astype(np.float32)
+    Gate = (rng.standard_normal((M, 24, 128)) * 0.7).astype(np.float32)
+    Sink = (rng.uniform(-0.5, 0.5, size=(M, 24)) + 8.0).astype(np.float32)
+
+    kvh_test = 2  # Q heads 6, 7, 8
+    K_f64 = decode_fp8_e4m3fn(K_fp8[kvh_test]) * KV_sc[kvh_test, :, 0:1].astype(np.float64)
+    V_f64 = decode_fp8_e4m3fn(V_fp8[kvh_test]) * KV_sc[kvh_test, :, 1:2].astype(np.float64)
+    inv_s = 1.0 / np.sqrt(128.0)
+
+    for S_splits in (1, 2):
+        bm = BumpMem()
+        va_q = bm.alloc(Q.tobytes())
+        va_k = bm.alloc(K_fp8.tobytes())
+        va_v = bm.alloc(V_fp8.tobytes())
+        va_sc = bm.alloc(KV_sc.tobytes())
+        va_rb = bm.alloc(RB.tobytes())
+        va_g = bm.alloc(Gate.tobytes())
+        va_sk = bm.alloc(Sink.tobytes())
+        va_tm = bm.alloc(tree_mask.tobytes())
+        va_td = bm.alloc(tree_depth.tobytes())
+        va_po = bm.alloc(bytes(M * 24 * S_splits * 128 * 4))
+        va_pm = bm.alloc(bytes(M * 24 * S_splits * 2 * 4))
+        va_out = bm.alloc(bytes(M * 24 * 128 * 4))
+        extra = struct.pack("<QIIIIQQI", va_sk, seq_len, window, max_seq, M, va_tm, va_td, S_splits)
+        va_ex = bm.alloc(extra)
+
+        ud_sk = [
+            va_q & 0xFFFFFFFF, va_q >> 32,
+            va_k & 0xFFFFFFFF, va_k >> 32,
+            va_v & 0xFFFFFFFF, va_v >> 32,
+            va_sc & 0xFFFFFFFF, va_sc >> 32,
+            va_rb & 0xFFFFFFFF, va_rb >> 32,
+            va_po & 0xFFFFFFFF, va_po >> 32,
+            va_pm & 0xFFFFFFFF, va_pm >> 32,
+            va_ex & 0xFFFFFFFF, va_ex >> 32,
+        ]
+        tot_cyc = 0
+        for sp in range(S_splits):
+            tot_cyc += sim.run_workgroup(
+                ins_sk, map_sk, bm.mem, ud_sk, tgid_x=kvh_test, tgid_y=sp,
+                needs_tgid_y=True, block_x=256, lds_bytes=5632
+            )
+        ud_mg = [
+            va_po & 0xFFFFFFFF, va_po >> 32,
+            va_pm & 0xFFFFFFFF, va_pm >> 32,
+            va_sk & 0xFFFFFFFF, va_sk >> 32,
+            va_g & 0xFFFFFFFF, va_g >> 32,
+            va_out & 0xFFFFFFFF, va_out >> 32,
+            S_splits | (M << 16),
+        ]
+        for m in range(M):
+            for hl in range(3):
+                sim.run_workgroup(
+                    ins_mg, map_mg, bm.mem, ud_mg, tgid_x=kvh_test * 3 + hl, tgid_y=m,
+                    needs_tgid_y=True, block_x=32, lds_bytes=0
+                )
+        got = np.frombuffer(bm.read(va_out, M * 24 * 128 * 4), dtype=np.float32).reshape(M, 24, 128)
+
+        max_err = 0.0
+        for m in range(M):
+            pos_m = base_seq + int(tree_depth[m])
+            start_p = max(0, pos_m + 1 - window)
+            for hl in range(3):
+                qh = kvh_test * 3 + hl
+                q_v = Q[m, qh].astype(np.float64) * inv_s
+                slots = []
+                dists = []
+                for t in range(start_p, base_seq):
+                    slots.append(t % max_seq)
+                    dists.append(pos_m - t)
+                for j in range(M):
+                    if (int(tree_mask[m]) >> j) & 1:
+                        dist = int(tree_depth[m]) - int(tree_depth[j])
+                        if dist < window:
+                            slots.append((base_seq + j) % max_seq)
+                            dists.append(dist)
+                slots = np.array(slots, dtype=np.int64)
+                dists = np.array(dists, dtype=np.int64)
+                logits = K_f64[slots] @ q_v + RB[m, qh, dists].astype(np.float64)
+                sk = float(Sink[m, qh])
+                m_all = max(float(np.max(logits)), sk)
+                w = np.exp(logits - m_all)
+                denom = float(np.sum(w)) + np.exp(sk - m_all)
+                out_ref = (w @ V_f64[slots]) / denom
+                out_ref *= 1.0 / (1.0 + np.exp(-Gate[m, qh].astype(np.float64)))
+                max_err = max(max_err, float(np.max(np.abs(got[m, qh].astype(np.float64) - out_ref))))
+        assert max_err < 1.5e-2, f"tree_splitk S={S_splits} max_err={max_err}"
+        print(f"[PASS] flash_attn_swa_gqa_rel_3q_tree_splitk (S={S_splits}, M={M}, seq={seq_len}, L10+L11): max_err={max_err:.4e}, sim_cycles={tot_cyc}")
+
+
+def test_p2_dp4a_prefill_and_h128():
+    """Verify P2 S1+S2 exl3_trellis_gemm_dp4a_64x128 & exl3_trellis_gemm_dp4a_h128_64x128 (K2 & K3, count=19 & 48)."""
+    elf = os.path.join(THIS_DIR, "inkling2_dp4a_ops.elf")
+    ins_dp, map_dp = sim.parse_elf_function(elf, "exl3_trellis_gemm_dp4a_64x128")
+    ins_dh, map_dh = sim.parse_elf_function(elf, "exl3_trellis_gemm_dp4a_h128_64x128")
+    rng = np.random.default_rng(8003)
+
+    K_tiles, N_tiles = 4, 8
+    K, N = K_tiles * 16, N_tiles * 16
+    for k_bits, count in [(3, 19), (3, 48), (2, 48)]:
+        trellis = rng.integers(0, 256, size=(K_tiles * N_tiles * 32 * k_bits,), dtype=np.uint8)
+        W_ref = _decode_exl3_trellis_matrix(trellis, K_tiles, N_tiles, k_bits)
+        M_pool = 64
+        X_f16 = (rng.standard_normal((M_pool, K)) * 0.4).astype(np.float16)
+        svh_f16 = rng.uniform(0.5, 1.5, size=(N,)).astype(np.float16)
+
+        # Build big_meta[u=0] (512 B: [eid, count, 0, 0, tok_slot[0..63]])
+        tok_slots = rng.choice(M_pool, size=count, replace=False).astype(np.uint32)
+        bmeta = np.zeros(128, dtype=np.uint32)
+        bmeta[0] = 3  # eid
+        bmeta[1] = count
+        bmeta[4:4 + count] = tok_slots
+
+        # 1. Plain exl3_trellis_gemm_dp4a_64x128
+        bm = BumpMem()
+        va_tr = bm.alloc(trellis.tobytes())
+        ptrs = np.zeros(128, dtype=np.uint64); ptrs[3] = va_tr
+        va_ptrs = bm.alloc(ptrs.tobytes())
+        va_bm = bm.alloc(bmeta.tobytes())
+        va_x = bm.alloc(X_f16.tobytes())
+        va_y = bm.alloc(bytes(M_pool * N * 4))
+        ud = [
+            va_ptrs & 0xFFFFFFFF, va_ptrs >> 32,
+            va_bm & 0xFFFFFFFF, va_bm >> 32,
+            va_x & 0xFFFFFFFF, va_x >> 32,
+            va_y & 0xFFFFFFFF, va_y >> 32,
+            K_tiles, N_tiles, k_bits | 0x80000000, 0, 1,
+        ]
+        cyc = sim.run_workgroup(ins_dp, map_dp, bm.mem, ud, tgid_x=0, tgid_y=0, needs_tgid_y=True, block_x=256, lds_bytes=14080)
+        Y_got = np.frombuffer(bm.read(va_y, M_pool * N * 4), dtype=np.float32).reshape(M_pool, N)
+        Y_ref = X_f16.astype(np.float64) @ W_ref
+        got_sel = Y_got[tok_slots].astype(np.float64)
+        ref_sel = Y_ref[tok_slots]
+        cos = float(np.sum(got_sel * ref_sel) / (np.linalg.norm(got_sel) * np.linalg.norm(ref_sel) + 1e-12))
+        rel_rms = float(np.linalg.norm(got_sel - ref_sel) / (np.linalg.norm(ref_sel) + 1e-12))
+        assert cos > 0.999 and rel_rms < 0.035, f"dp4a k={k_bits} cnt={count}: cos={cos:.6f}, rel_rms={rel_rms:.4f}"
+        # Untouched rows must stay exactly zero
+        untouched = np.setdiff1d(np.arange(M_pool), tok_slots)
+        assert np.all(Y_got[untouched] == 0.0), "dp4a wrote to untouched token slots!"
+
+        # 2. S2 Fused WHT128 * svh epilogue: exl3_trellis_gemm_dp4a_h128_64x128
+        bm2 = BumpMem()
+        va_tr2 = bm2.alloc(trellis.tobytes())
+        ptrs2 = np.zeros(128, dtype=np.uint64); ptrs2[3] = va_tr2
+        va_ptrs2 = bm2.alloc(ptrs2.tobytes())
+        va_svh = bm2.alloc(svh_f16.tobytes())
+        svh_ptrs = np.zeros(128, dtype=np.uint64); svh_ptrs[3] = va_svh
+        va_svhp = bm2.alloc(svh_ptrs.tobytes())
+        va_bm2 = bm2.alloc(bmeta.tobytes())
+        va_x2 = bm2.alloc(X_f16.tobytes())
+        va_y2 = bm2.alloc(bytes(M_pool * N * 4))
+        ud2 = [
+            va_ptrs2 & 0xFFFFFFFF, va_ptrs2 >> 32,
+            va_bm2 & 0xFFFFFFFF, va_bm2 >> 32,
+            va_x2 & 0xFFFFFFFF, va_x2 >> 32,
+            va_y2 & 0xFFFFFFFF, va_y2 >> 32,
+            K_tiles, N_tiles, k_bits | 0x80000000, 0, 1,
+            va_svhp & 0xFFFFFFFF, va_svhp >> 32,
+        ]
+        cyc2 = sim.run_workgroup(ins_dh, map_dh, bm2.mem, ud2, tgid_x=0, tgid_y=0, needs_tgid_y=True, block_x=256, lds_bytes=14080)
+        Y_got2 = np.frombuffer(bm2.read(va_y2, M_pool * N * 4), dtype=np.float32).reshape(M_pool, N)
+        # Apply exact WHT128 * svh to Y_got (from plain dp4a) -> MUST match Y_got2 to ~1e-5!
+        ref_h128_from_dp4a = np.zeros((count, N), dtype=np.float64)
+        for i, ts in enumerate(tok_slots):
+            ref_h128_from_dp4a[i] = _wht128_ref(Y_got[ts]) * svh_f16.astype(np.float64)
+        h128_err = float(np.max(np.abs(Y_got2[tok_slots].astype(np.float64) - ref_h128_from_dp4a)))
+        assert h128_err < 5e-5, f"dp4a_h128 k={k_bits} cnt={count} fused WHT128 err={h128_err}"
+        print(f"[PASS] exl3_trellis_gemm_dp4a[_h128]_64x128 (K{k_bits}, cnt={count}): cos={cos:.6f}, rel_rms={rel_rms:.4f}, h128_err={h128_err:.2e}, cyc={cyc}/{cyc2}")
+
+
+def test_p2_nvfp4_gemm_tiled_m():
+    """Verify P2 tiled 64x64x32 nvfp4_gemm_tiled_m (M=70 tail tile, N=64, K=64)."""
+    elf = os.path.join(THIS_DIR, "inkling2_dp4a_ops.elf")
+    insns, a2p = sim.parse_elf_function(elf, "nvfp4_gemm_tiled_m")
+    rng = np.random.default_rng(8004)
+    M, N, K = 70, 64, 64
+    w_bytes = rng.integers(0, 256, size=(N, K // 2), dtype=np.uint8)
+    s_bytes = rng.integers(0x20, 0x48, size=(N, K // 16), dtype=np.uint8)
+    s_dec = decode_fp8_e4m3fn(s_bytes)
+    gs = 0.25
+    w_ref = np.zeros((N, K), dtype=np.float64)
+    for r in range(N):
+        for c in range(K // 2):
+            b = int(w_bytes[r, c])
+            w_ref[r, 2 * c] = _decode_e2m1_nib(b & 0xF) * s_dec[r, (2 * c) // 16] * gs
+            w_ref[r, 2 * c + 1] = _decode_e2m1_nib(b >> 4) * s_dec[r, (2 * c + 1) // 16] * gs
+    x_f16 = (rng.standard_normal((M, K)) * 0.25).astype(np.float16)
+
+    bm = BumpMem()
+    va_w = bm.alloc(w_bytes.tobytes())
+    va_s = bm.alloc(s_bytes.tobytes())
+    va_x = bm.alloc(x_f16.tobytes())
+    va_y = bm.alloc(bytes(M * N * 4))
+    ud = [
+        va_w & 0xFFFFFFFF, va_w >> 32,
+        va_s & 0xFFFFFFFF, va_s >> 32,
+        va_x & 0xFFFFFFFF, va_x >> 32,
+        va_y & 0xFFFFFFFF, va_y >> 32,
+        K // 16, N, f32_to_u32(gs), M,
+    ]
+    tot_cyc = 0
+    for ty in range((M + 63) // 64):
+        tot_cyc += sim.run_workgroup(
+            insns, a2p, bm.mem, ud, tgid_x=0, tgid_y=ty,
+            needs_tgid_y=True, block_x=128, lds_bytes=10240
+        )
+    got = np.frombuffer(bm.read(va_y, M * N * 4), dtype=np.float32).reshape(M, N)
+    ref = x_f16.astype(np.float64) @ w_ref.T
+    max_err = float(np.max(np.abs(got.astype(np.float64) - ref)))
+    assert max_err < 2e-2, f"nvfp4_gemm_tiled_m max_err={max_err}"
+    print(f"[PASS] nvfp4_gemm_tiled_m (M={M}, N={N}, K={K}, 2 M-tiles incl tail): max_err={max_err:.4e}, sim_cycles={tot_cyc}")
+
+
+def test_p2_rmsnorm_bf16w_dual_i8_m():
+    """Verify P2 S1 rmsnorm_bf16w_dual_i8_m (14-bit dual-plane residual INT8, < 2e-4 err)."""
+    elf = os.path.join(THIS_DIR, "inkling2_fused_ops.elf")
+    insns, a2p = sim.parse_elf_function(elf, "rmsnorm_bf16w_dual_i8_m")
+    rng = np.random.default_rng(8005)
+    M, D = 2, 256
+    x = (rng.standard_normal((M, D)) * 2.0).astype(np.float32)
+    w_u16 = bf16_round_f32((rng.standard_normal(D) * 0.7 + 1.0).astype(np.float32))
+    w_f64 = bf16_to_f32(w_u16).astype(np.float64)
+
+    bm = BumpMem()
+    va_x = bm.alloc(x.tobytes())
+    va_w = bm.alloc(w_u16.tobytes())
+    va_q1 = bm.alloc(bytes(M * D))
+    va_q2 = bm.alloc(bytes(M * D))
+    va_sc = bm.alloc(bytes(M * (D // 128) * 8))
+    ud = [
+        va_x & 0xFFFFFFFF, va_x >> 32,
+        va_w & 0xFFFFFFFF, va_w >> 32,
+        va_q1 & 0xFFFFFFFF, va_q1 >> 32,
+        va_q2 & 0xFFFFFFFF, va_q2 >> 32,
+        va_sc & 0xFFFFFFFF, va_sc >> 32,
+        D, M,
+    ]
+    tot_cyc = 0
+    for m in range(M):
+        tot_cyc += sim.run_workgroup(insns, a2p, bm.mem, ud, tgid_x=m, block_x=256, lds_bytes=128)
+    q1 = np.frombuffer(bm.read(va_q1, M * D), dtype=np.int8).reshape(M, D).astype(np.float64)
+    q2 = np.frombuffer(bm.read(va_q2, M * D), dtype=np.int8).reshape(M, D).astype(np.float64)
+    sc = np.frombuffer(bm.read(va_sc, M * (D // 128) * 8), dtype=np.float32).reshape(M, D // 128, 2).astype(np.float64)
+
+    max_err = 0.0
+    max_rel = 0.0
+    for m in range(M):
+        xf = x[m].astype(np.float64)
+        y_ref = xf / np.sqrt(np.mean(xf * xf) + 1e-6) * w_f64
+        for blk in range(D // 128):
+            sl = slice(blk * 128, (blk + 1) * 128)
+            y_rec = q1[m, sl] * sc[m, blk, 0] + q2[m, sl] * sc[m, blk, 1]
+            e = float(np.max(np.abs(y_rec - y_ref[sl])))
+            max_err = max(max_err, e)
+            max_rel = max(max_rel, e / max(float(np.max(np.abs(y_ref[sl]))), 1e-6))
+    assert max_rel < 6e-5 and max_err < 5e-4, f"rmsnorm_bf16w_dual_i8_m max_err={max_err}, max_rel={max_rel}"
+    print(f"[PASS] rmsnorm_bf16w_dual_i8_m (M={M}, D={D}): 14-bit reconstruction max_rel={max_rel:.2e} (abs={max_err:.2e}), sim_cycles={tot_cyc}")
+
+
+def test_p2_moe_group_route_and_grouped16_fastpaths():
+    """Verify Wave32-parallel moe_group_route_m, grouped16 count=1/2 fast paths, & batched embed/WHT128."""
+    elf_sp = os.path.join(THIS_DIR, "inkling2_spec_ops.elf")
+    ins_gr, map_gr = sim.parse_elf_function(elf_sp, "moe_group_route_m")
+    rng = np.random.default_rng(8006)
+
+    # 1. Wave32-parallel moe_group_route_m (M=1, 4, 16 with -1 sentinels, >8 expert split, & bit-30 cond flag)
+    for M in (1, 4, 16):
+        total = M * 8
+        ridx = rng.integers(0, 32, size=(total,), dtype=np.uint32)
+        if M == 16:
+            # Force expert 7 to appear 14 times (-> 2 groups of 8 + 6) and insert -1 sentinels!
+            ridx[:14] = 7
+            ridx[20] = 0xFFFFFFFF
+            ridx[77] = 0xFFFFFFFF
+            ridx[127] = 0xFFFFFFFF
+        bm = BumpMem()
+        va_r = bm.alloc(ridx.tobytes())
+        # Allocate 160 KiB so +0x24080 cond flag is inside buffer!
+        va_g = bm.alloc(bytes(0x25000))
+        ud = [va_r & 0xFFFFFFFF, va_r >> 32, va_g & 0xFFFFFFFF, va_g >> 32, M | 0x40000000]
+        cyc = sim.run_workgroup(ins_gr, map_gr, bm.mem, ud, tgid_x=0, block_x=32, lds_bytes=1024)
+        gmeta = np.frombuffer(bm.read(va_g, total * 64), dtype=np.uint32).reshape(total, 16)
+        cond_flag = bm.mem.read_u32(va_g + 0x24080)
+
+        # Reconstruct mapping (eid -> sorted set of tok_slots) and verify group invariants!
+        got_map = {}
+        active_grps = 0
+        for u in range(total):
+            cnt = int(gmeta[u, 1])
+            if cnt == 0:
+                continue
+            assert 1 <= cnt <= 8, f"M={M} u={u} invalid cnt={cnt}"
+            active_grps += 1
+            eid = int(gmeta[u, 0])
+            assert 0 <= eid < 128
+            got_map.setdefault(eid, []).extend(int(gmeta[u, 4 + k]) for k in range(cnt))
+        exp_map = {}
+        for ts, eid in enumerate(ridx):
+            if int(eid) != 0xFFFFFFFF:
+                exp_map.setdefault(int(eid), []).append(ts)
+        assert set(got_map.keys()) == set(exp_map.keys()), f"M={M} expert set mismatch!"
+        for eid in exp_map:
+            assert sorted(got_map[eid]) == sorted(exp_map[eid]), f"M={M} eid={eid} tok_slot mismatch!"
+        exp_cond = 1 if active_grps > (total // 2) else 0
+        assert cond_flag == exp_cond, f"M={M} cond_flag={cond_flag} expected {exp_cond} (active_grps={active_grps})"
+        print(f"[PASS] moe_group_route_m Wave32-parallel (M={M}, groups={active_grps}, cond={cond_flag}): exact, sim_cycles={cyc}")
+
+    # 2. exl3_trellis_gemm_grouped16_m count=1 & count=2 fast paths vs count=3/9 (0-ULP bit-exact!)
+    ins_g16, map_g16 = sim.parse_elf_function(elf_sp, "exl3_trellis_gemm_grouped16_m")
+    K_tiles, N_tiles, k_bits = 3, 4, 3
+    K, N = K_tiles * 16, N_tiles * 16
+    trellis = rng.integers(0, 256, size=(K_tiles * N_tiles * 32 * k_bits,), dtype=np.uint8)
+    X_f16 = (rng.standard_normal((16, K)) * 0.5).astype(np.float16)
+
+    ref_rows = np.zeros((16, N), dtype=np.float32)
+    for t in range(16):
+        bm = BumpMem()
+        va_w = bm.alloc(trellis.tobytes())
+        ptrs = np.zeros(128, dtype=np.uint64); ptrs[2] = va_w
+        va_ptrs = bm.alloc(ptrs.tobytes())
+        gm = np.zeros(32, dtype=np.uint32); gm[0] = 2; gm[1] = 1; gm[4] = t
+        va_gm = bm.alloc(gm.tobytes())
+        va_x = bm.alloc(X_f16.tobytes())
+        va_y = bm.alloc(bytes(16 * N * 4))
+        ud = [
+            va_ptrs & 0xFFFFFFFF, va_ptrs >> 32, va_gm & 0xFFFFFFFF, va_gm >> 32,
+            va_x & 0xFFFFFFFF, va_x >> 32, va_y & 0xFFFFFFFF, va_y >> 32,
+            K_tiles, N_tiles, k_bits | 0x80000000,
+        ]
+        sim.run_workgroup(ins_g16, map_g16, bm.mem, ud, tgid_x=0, tgid_y=0, needs_tgid_y=True, block_x=128, lds_bytes=0)
+        ref_rows[t] = np.frombuffer(bm.read(va_y, 16 * N * 4), dtype=np.float32).reshape(16, N)[t]
+
+    for cnt in (2, 3, 9):
+        bm = BumpMem()
+        va_w = bm.alloc(trellis.tobytes())
+        ptrs = np.zeros(128, dtype=np.uint64); ptrs[2] = va_w
+        va_ptrs = bm.alloc(ptrs.tobytes())
+        gm = np.zeros(32, dtype=np.uint32); gm[0] = 2; gm[1] = cnt
+        for i in range(cnt):
+            gm[4 + i] = i
+        va_gm = bm.alloc(gm.tobytes())
+        va_x = bm.alloc(X_f16.tobytes())
+        va_y = bm.alloc(bytes(16 * N * 4))
+        ud = [
+            va_ptrs & 0xFFFFFFFF, va_ptrs >> 32, va_gm & 0xFFFFFFFF, va_gm >> 32,
+            va_x & 0xFFFFFFFF, va_x >> 32, va_y & 0xFFFFFFFF, va_y >> 32,
+            K_tiles, N_tiles, k_bits | 0x80000000,
+        ]
+        sim.run_workgroup(ins_g16, map_g16, bm.mem, ud, tgid_x=0, tgid_y=0, needs_tgid_y=True, block_x=128, lds_bytes=0)
+        got = np.frombuffer(bm.read(va_y, 16 * N * 4), dtype=np.float32).reshape(16, N)
+        assert np.array_equal(got[:cnt], ref_rows[:cnt]), f"grouped16 count={cnt} mismatch vs count=1!"
+    print("[PASS] exl3_trellis_gemm_grouped16_m (count=1,2,3,9 fast paths): 0-ULP bit-exact!")
+
+    # 3. Batched exl3_k4_embed_lookup_m & exl3_hadamard128_scale_f32_m vs single-token kernels (0-ULP!)
+    elf_dec = os.path.join(THIS_DIR, "inkling2_decode_ops.elf")
+    ins_e1, map_e1 = sim.parse_elf_function(elf_dec, "exl3_k4_embed_lookup")
+    ins_em, map_em = sim.parse_elf_function(elf_dec, "exl3_k4_embed_lookup_m")
+    ins_h1, map_h1 = sim.parse_elf_function(elf_dec, "exl3_hadamard128_scale_f32")
+    ins_hm, map_hm = sim.parse_elf_function(elf_dec, "exl3_hadamard128_scale_f32_m")
+
+    M_emb, V_tiles, D_tiles = 4, 4, 8
+    D_emb = D_tiles * 16
+    emb_tr = rng.integers(0, 256, size=(V_tiles * D_tiles * 128,), dtype=np.uint8)
+    suh = rng.uniform(0.5, 1.5, size=(V_tiles * 16,)).astype(np.float16)
+    svh = rng.uniform(0.5, 1.5, size=(D_emb,)).astype(np.float16)
+    tids = np.array([3, 19, 41, 62], dtype=np.uint32)
+
+    bm_1 = BumpMem(); bm_m = BumpMem()
+    va_tr1, va_su1, va_sv1 = bm_1.alloc(emb_tr.tobytes()), bm_1.alloc(suh.tobytes()), bm_1.alloc(svh.tobytes())
+    va_pre1, va_out1 = bm_1.alloc(bytes(M_emb * D_emb * 4)), bm_1.alloc(bytes(M_emb * D_emb * 4))
+    for m in range(M_emb):
+        vp = va_pre1 + m * D_emb * 4
+        vo = va_out1 + m * D_emb * 4
+        ud_e = [va_tr1 & 0xFFFFFFFF, va_tr1 >> 32, va_su1 & 0xFFFFFFFF, va_su1 >> 32, vp & 0xFFFFFFFF, vp >> 32, D_tiles, int(tids[m])]
+        for dt in range(D_tiles):
+            sim.run_workgroup(ins_e1, map_e1, bm_1.mem, ud_e, tgid_x=dt, block_x=32, lds_bytes=0)
+        ud_h = [vp & 0xFFFFFFFF, vp >> 32, va_sv1 & 0xFFFFFFFF, va_sv1 >> 32, vo & 0xFFFFFFFF, vo >> 32, D_emb, 0]
+        sim.run_workgroup(ins_h1, map_h1, bm_1.mem, ud_h, tgid_x=0, block_x=32, lds_bytes=0)
+
+    va_trm, va_sum, va_svm = bm_m.alloc(emb_tr.tobytes()), bm_m.alloc(suh.tobytes()), bm_m.alloc(svh.tobytes())
+    va_tidm = bm_m.alloc(tids.tobytes())
+    va_prem, va_outm = bm_m.alloc(bytes(M_emb * D_emb * 4)), bm_m.alloc(bytes(M_emb * D_emb * 4))
+    ud_em = [va_trm & 0xFFFFFFFF, va_trm >> 32, va_sum & 0xFFFFFFFF, va_sum >> 32, va_prem & 0xFFFFFFFF, va_prem >> 32, va_tidm & 0xFFFFFFFF, va_tidm >> 32, D_tiles]
+    ud_hm = [va_prem & 0xFFFFFFFF, va_prem >> 32, va_svm & 0xFFFFFFFF, va_svm >> 32, va_outm & 0xFFFFFFFF, va_outm >> 32, D_emb, 0]
+    for m in range(M_emb):
+        for dt in range(D_tiles):
+            sim.run_workgroup(ins_em, map_em, bm_m.mem, ud_em, tgid_x=dt, tgid_y=m, needs_tgid_y=True, block_x=32, lds_bytes=0)
+        sim.run_workgroup(ins_hm, map_hm, bm_m.mem, ud_hm, tgid_x=0, tgid_y=m, needs_tgid_y=True, block_x=32, lds_bytes=0)
+    assert bm_1.read(va_out1, M_emb * D_emb * 4) == bm_m.read(va_outm, M_emb * D_emb * 4), "Batched embed/WHT128 mismatch!"
+    print(f"[PASS] exl3_k4_embed_lookup_m + exl3_hadamard128_scale_f32_m (M={M_emb}): 0-ULP bit-exact vs single-token!")
+
+
+def test_p2_kv_aged_3bpe_roundtrip():
+    """Verify P2 L7 kv_compress_aged_3bpe -> kv_dequant_aged_3bpe (direct FP32 + zero vec + FP8 KV cache wrap)."""
+    elf = os.path.join(THIS_DIR, "inkling2_aux_ops.elf")
+    ins_c, map_c = sim.parse_elf_function(elf, "kv_compress_aged_3bpe")
+    ins_d, map_d = sim.parse_elf_function(elf, "kv_dequant_aged_3bpe")
+    rng = np.random.default_rng(8007)
+
+    # 1. Direct FP32 mode (M=3, H=2; include an all-zero vector and a spiky outlier vector!)
+    M, H = 3, 2
+    x = (rng.standard_normal((M, H, 128)) * 1.5).astype(np.float32)
+    x[1, 0, :] = 0.0        # zero vector NaN guard test
+    x[2, 1, 7] = 18.0       # outlier test (WHT128 spreads energy evenly!)
+    bm = BumpMem()
+    va_x = bm.alloc(x.tobytes())
+    va_codes = bm.alloc(bytes(M * H * 48))
+    va_sc = bm.alloc(bytes(M * H * 2))
+    va_rec = bm.alloc(bytes(M * H * 128 * 4))
+    packed = (M << 16) | (H << 8)
+    ud_c = [
+        va_x & 0xFFFFFFFF, va_x >> 32,
+        0, 0,
+        va_codes & 0xFFFFFFFF, va_codes >> 32,
+        va_sc & 0xFFFFFFFF, va_sc >> 32,
+        0, 0, packed,
+    ]
+    ud_d = [
+        va_codes & 0xFFFFFFFF, va_codes >> 32,
+        va_sc & 0xFFFFFFFF, va_sc >> 32,
+        va_rec & 0xFFFFFFFF, va_rec >> 32,
+        H, M,
+    ]
+    tot_cyc = 0
+    for m in range(M):
+        for h in range(H):
+            tot_cyc += sim.run_workgroup(ins_c, map_c, bm.mem, ud_c, tgid_x=h, tgid_y=m, needs_tgid_y=True, block_x=32, lds_bytes=128)
+            tot_cyc += sim.run_workgroup(ins_d, map_d, bm.mem, ud_d, tgid_x=h, tgid_y=m, needs_tgid_y=True, block_x=32, lds_bytes=128)
+    def _lm3_ref(vec128: np.ndarray) -> np.ndarray:
+        """Exact float64 reference of WHT128 -> FP16-scale 8-level Lloyd-Max 3-bit -> inverse WHT128."""
+        y = _wht128_ref(vec128)
+        sig = float(np.float16(np.sqrt(float(np.mean(y * y)) + 1e-12)))
+        if sig < 1e-12:
+            return np.zeros(128, dtype=np.float64)
+        z = y / sig
+        thr = [0.500550, 1.049957, 1.747951]
+        cen = [0.245094, 0.756005, 1.343909, 2.151993]
+        q = np.zeros(128, dtype=np.float64)
+        for i in range(128):
+            az = abs(float(z[i]))
+            idx = 0
+            if az > thr[0]: idx = 1
+            if az > thr[1]: idx = 2
+            if az > thr[2]: idx = 3
+            q[i] = (cen[idx] if z[i] >= 0.0 else -cen[idx]) * sig
+        return _wht128_ref(q)
+
+    rec = np.frombuffer(bm.read(va_rec, M * H * 128 * 4), dtype=np.float32).reshape(M, H, 128)
+    assert np.all(np.isfinite(rec)), "NaN/Inf in kv_dequant_aged_3bpe output!"
+    assert float(np.max(np.abs(rec[1, 0]))) < 1e-4, f"Zero vector drift: {np.max(np.abs(rec[1, 0]))}"
+    min_cos = 1.0
+    max_lm_err = 0.0
+    for m in range(M):
+        for h in range(H):
+            if m == 1 and h == 0:
+                continue
+            a, b = x[m, h].astype(np.float64), rec[m, h].astype(np.float64)
+            ref_lm = _lm3_ref(a)
+            max_lm_err = max(max_lm_err, float(np.max(np.abs(b - ref_lm))))
+            c = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+            min_cos = min(min_cos, c)
+    assert max_lm_err < 1e-3, f"kv_aged_3bpe FP32 vs Lloyd-Max ref err={max_lm_err}"
+    assert min_cos > 0.975, f"kv_aged_3bpe direct FP32 min_cos={min_cos:.4f}"
+
+    # 2. FP8+scale KV cache wrap mode (is_v=1, start_pos=14, kv_cap=16, M=4 -> wraps 14,15,0,1!)
+    M2, H2, kv_cap, start_pos = 4, 2, 16, 14
+    kv_fp8 = _encode_fp8_e4m3fn_arr(rng.standard_normal((H2, kv_cap, 128)) * 1.2)
+    kv_sc = rng.uniform(0.3, 1.2, size=(H2, kv_cap, 2)).astype(np.float32)
+    bm2 = BumpMem()
+    va_kv = bm2.alloc(kv_fp8.tobytes())
+    va_kvs = bm2.alloc(kv_sc.tobytes())
+    va_c2 = bm2.alloc(bytes(M2 * H2 * 48))
+    va_s2 = bm2.alloc(bytes(M2 * H2 * 2))
+    va_r2 = bm2.alloc(bytes(M2 * H2 * 128 * 4))
+    packed2 = (M2 << 16) | (H2 << 8) | 1  # is_v=1
+    ud_c2 = [
+        va_kv & 0xFFFFFFFF, va_kv >> 32,
+        va_kvs & 0xFFFFFFFF, va_kvs >> 32,
+        va_c2 & 0xFFFFFFFF, va_c2 >> 32,
+        va_s2 & 0xFFFFFFFF, va_s2 >> 32,
+        start_pos, kv_cap, packed2,
+    ]
+    ud_d2 = [
+        va_c2 & 0xFFFFFFFF, va_c2 >> 32,
+        va_s2 & 0xFFFFFFFF, va_s2 >> 32,
+        va_r2 & 0xFFFFFFFF, va_r2 >> 32,
+        H2, M2,
+    ]
+    for m in range(M2):
+        for h in range(H2):
+            sim.run_workgroup(ins_c, map_c, bm2.mem, ud_c2, tgid_x=h, tgid_y=m, needs_tgid_y=True, block_x=32, lds_bytes=128)
+            sim.run_workgroup(ins_d, map_d, bm2.mem, ud_d2, tgid_x=h, tgid_y=m, needs_tgid_y=True, block_x=32, lds_bytes=128)
+    rec2 = np.frombuffer(bm2.read(va_r2, M2 * H2 * 128 * 4), dtype=np.float32).reshape(M2, H2, 128)
+    min_cos2 = 1.0
+    cos2_list = []
+    max_lm_err2 = 0.0
+    for m in range(M2):
+        slot = (start_pos + m) % kv_cap
+        for h in range(H2):
+            ref_v = decode_fp8_e4m3fn(kv_fp8[h, slot]) * float(kv_sc[h, slot, 1])
+            b = rec2[m, h].astype(np.float64)
+            ref_lm2 = _lm3_ref(ref_v)
+            max_lm_err2 = max(max_lm_err2, float(np.max(np.abs(b - ref_lm2))))
+            c = float(np.dot(ref_v, b) / (np.linalg.norm(ref_v) * np.linalg.norm(b) + 1e-12))
+            min_cos2 = min(min_cos2, c)
+            cos2_list.append(c)
+    mean_cos2 = float(np.mean(cos2_list))
+    assert max_lm_err2 < 1e-3, f"kv_aged_3bpe FP8 wrap vs Lloyd-Max ref err={max_lm_err2}"
+    assert min_cos2 > 0.975 and mean_cos2 > 0.980, f"kv_aged_3bpe FP8 KV wrap min={min_cos2:.4f} mean={mean_cos2:.4f}"
+    print(f"[PASS] kv_compress_aged_3bpe + kv_dequant_aged_3bpe (50 B/head/tok = 3.125 bpe): lm_ref_err={max(max_lm_err, max_lm_err2):.2e}, min_cos_f32={min_cos:.4f}, mean_cos_fp8={mean_cos2:.4f} (min={min_cos2:.4f}), sim_cycles={tot_cyc}")
+
+
 if __name__ == "__main__":
     test_spec_conf_gate_cond()
     test_sconv4_dynamic_kv_fp8_append_m()
@@ -826,4 +1518,11 @@ if __name__ == "__main__":
     test_p0_nvfp4_and_d2_prefetch_pipelines()
     test_p0_lut_grouped16_prefetch_pipelines()
     test_p1_apply_sparse_penalties_m()
-    print("[PASS] ALL WAVE-5.5/7 + P0/P1 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")
+    test_p2_flash_attn_prefill_l10_sink()
+    test_p2_flash_attn_tree_splitk_l10_l11()
+    test_p2_dp4a_prefill_and_h128()
+    test_p2_nvfp4_gemm_tiled_m()
+    test_p2_rmsnorm_bf16w_dual_i8_m()
+    test_p2_moe_group_route_and_grouped16_fastpaths()
+    test_p2_kv_aged_3bpe_roundtrip()
+    print("[PASS] ALL WAVE-5.5/7 + P0/P1/P2 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")

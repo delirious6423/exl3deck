@@ -189,7 +189,9 @@ typedef struct {
 
     /* Real-checkpoint decode ops from inkling2_decode_ops.elf */
     gfx_kernel_t k_exl3_k4_embed_lookup;
+    gfx_kernel_t k_exl3_k4_embed_lookup_m;
     gfx_kernel_t k_exl3_hadamard128_scale_f32;
+    gfx_kernel_t k_exl3_hadamard128_scale_f32_m;
     gfx_kernel_t k_exl3_trellis_gemv;
     gfx_kernel_t k_bf16_gemv_f32;
     gfx_kernel_t k_rmsnorm_bf16w_to_f16;
@@ -351,6 +353,14 @@ typedef struct {
     gfx_kernel_t k_fp8_to_nvfp4_repack;
     /* P1 Step 2: GPU Sparse CSR Penalty Kernel (<5 us before logits_topk_stats_m) */
     gfx_kernel_t k_apply_sparse_penalties_m;
+    /* P2 Step 2: Dual-rate INT8 dp4a 64x128 prefill GEMM (+S2 H128*svh), tiled NVFP4 prefill, S1 Dual-Plane INT8 */
+    gfx_kernel_t k_exl3_trellis_gemm_dp4a_64x128;
+    gfx_kernel_t k_exl3_trellis_gemm_dp4a_h128_64x128;
+    gfx_kernel_t k_nvfp4_gemm_tiled_m;
+    gfx_kernel_t k_rmsnorm_bf16w_dual_i8_m;
+    /* P2 Step 4 (L7): Opt-in 3.125-bpe WHT128 Lloyd-Max aged KV compress/dequant */
+    gfx_kernel_t k_kv_compress_aged_3bpe;
+    gfx_kernel_t k_kv_dequant_aged_3bpe;
 } ik2_kernels_t;
 
 #define IK2_SPARSE_PEN_MAX_ROWS    64u
@@ -493,7 +503,29 @@ typedef struct {
     uint32_t            tree_qkvg_bank_off;  /* byte offset in qkvg_desc for M>=2 tree/linear verify (0 = shared) */
     uint32_t            tree_qkvg_bank_cap;  /* # of 48*128 B QKVG banks available for chunked M=9..32 (0 = M<=8) */
     uint32_t            tree_splitk_max_m;   /* max M supported by attn_partial_out/ml for tree_splitk (0 -> 16) */
+    bool                prefill_dp4a;        /* P2: use 64x128x64 v_dot4_i32_i8 dp4a prefill GEMM for big MoE groups */
+    bool                kv_aged_3bit;        /* P2 L7: opt-in 3.125-bpe WHT128 Lloyd-Max aged KV (default 0 = lossless FP8) */
+    uint64_t            embed_tok_ids_va;    /* P2: U32[512] token IDs buffer for batched exl3_k4_embed_lookup_m */
+    uint32_t           *embed_tok_ids_cpu;   /* CPU pointer to embed_tok_ids_va */
 } ik2_runtime_t;
+
+/* P2 L11: Shared adaptive tree_splitk tier selection (threshold lowered 64 -> 16, S_splits = 1/4/8/16) */
+static inline uint8_t ik2_tree_splitk_mode(uint32_t seq_pos, uint32_t M) {
+    if (seq_pos < 16u) return 0u;
+    if (seq_pos < 32u) return 1u;
+    if (seq_pos < 128u) return 2u;
+    return ((seq_pos + M) >= 4096u) ? 4u : 3u;
+}
+
+static inline uint32_t ik2_tree_splitk_splits(uint8_t mode, bool is_full) {
+    switch (mode) {
+        case 1u: return 1u;
+        case 2u: return 4u;
+        case 3u: return 8u;
+        case 4u: return is_full ? 16u : 8u;
+        default: return 0u;
+    }
+}
 
 void ik2_virt_to_phys(uint32_t vlayer, uint32_t *phys_layer_out, uint32_t *pass_out);
 
@@ -655,7 +687,7 @@ typedef struct {
     uint32_t max_vlayers;
     bool     use_shortlist;
     bool     is_tree;
-    uint8_t  tree_splitk_mode; /* 0=off (<64), 1=S8 all (>=64,<4096), 2=S8 SWA / S16 Full (>=4096) */
+    uint8_t  tree_splitk_mode; /* 0=off (<16), 1=S1 (16..31), 2=S4 (32..127), 3=S8 (128..4095-M), 4=S8 SWA/S16 Full (>=4096-M) */
     bool     greedy_argmax_only;
     bool     sparse_pen_active;
     int32_t  unembed_row;
@@ -686,6 +718,7 @@ typedef struct {
     uint64_t qkvg_v_dst[IK2_NUM_VIRT_LAYERS];
     bool     used_fused_kv;
     bool     has_nv4_qkvg;
+    bool     used_batched_embed;
 } ik2_retained_tree_ib_t;
 
 int  ik2_build_retained_tree_ib(ik2_retained_tree_ib_t *ret, uint32_t *ib_backing, size_t ib_cap_dw,

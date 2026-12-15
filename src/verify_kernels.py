@@ -31,6 +31,7 @@ from collections import defaultdict, deque
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 
 ROOF_ELFS = {
+    "inkling2_dp4a_ops.elf",
     "inkling2_pk16_max.elf",
     "inkling2_pk16_ops.elf",
     "inkling2_ultra_ops.elf",

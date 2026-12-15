@@ -36,7 +36,8 @@ def parse_elf_function(elf_path, sym_name):
             env=env, text=True
         )
     out = _ELF_CACHE[elf_path]
-    insns = []
+    fn_insns = []
+    other_insns = []
     addr_to_pc = {}
     lbl_re = re.compile(r"^([0-9a-fA-F]+)\s+<([^>]+)>:")
     ins_re = re.compile(r"^\t(.+?)\s*//\s*([0-9a-fA-F]+):")
@@ -48,19 +49,22 @@ def parse_elf_function(elf_path, sym_name):
             if nm == sym_name:
                 in_fn = True
             elif in_fn and not nm.startswith(".L"):
-                break
-            continue
-        if not in_fn:
+                in_fn = False
             continue
         m = ins_re.match(line)
         if not m:
             continue
         text = m.group(1).strip()
         addr = int(m.group(2), 16)
-        addr_to_pc[addr] = len(insns)
-        insns.append((addr, text))
-    if not insns:
+        if in_fn:
+            fn_insns.append((addr, text))
+        else:
+            other_insns.append((addr, text))
+    if not fn_insns:
         raise RuntimeError(f"No instructions parsed for {elf_path}:{sym_name}")
+    insns = fn_insns + other_insns
+    for pc, (addr, _) in enumerate(insns):
+        addr_to_pc[addr] = pc
     return insns, addr_to_pc
 
 
@@ -106,6 +110,10 @@ class Gfx1033Memory:
     def write_u16(self, addr, val):
         ba, off = self._find(addr, 2)
         struct.pack_into("<H", ba, off, int(val) & 0xFFFF)
+
+    def write_u8(self, addr, val):
+        ba, off = self._find(addr, 1)
+        ba[off] = int(val) & 0xFF
 
     def dump_region(self, base_va):
         for base, ba in self.regions:
@@ -174,7 +182,7 @@ def parse_imm_u32(tok):
     return int(tok, 10) & 0xFFFFFFFF
 
 
-def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_tgid_y=False, block_x=32, lds_bytes=0):
+def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_tgid_y=False, block_x=32, lds_bytes=0, tgid_z=0, needs_tgid_z=False):
     n_waves = block_x // 32
     lds = bytearray(max(lds_bytes, 65536))
     waves = []
@@ -186,6 +194,8 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
         ws.s[sys_idx] = np.uint32(tgid_x)
         if needs_tgid_y:
             ws.s[sys_idx + 1] = np.uint32(tgid_y)
+        if needs_tgid_z:
+            ws.s[sys_idx + (2 if needs_tgid_y else 1)] = np.uint32(tgid_z)
         waves.append(ws)
 
     def read_s(ws, tok):
@@ -215,8 +225,14 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
 
     def read_v(ws, tok):
         tok = tok.strip()
+        if tok.startswith("abs(v") and tok.endswith(")") and tok[5:-1].isdigit():
+            return ws.v[int(tok[5:-1])] & np.uint32(0x7FFFFFFF)
+        if tok.startswith("|v") and tok.endswith("|") and tok[2:-1].isdigit():
+            return ws.v[int(tok[2:-1])] & np.uint32(0x7FFFFFFF)
         if tok.startswith("-v") and tok[2:].isdigit():
             return ws.v[int(tok[2:])] ^ np.uint32(0x80000000)
+        if tok.startswith("-s") and tok[2:].isdigit():
+            return np.full(32, int(ws.s[int(tok[2:])]) ^ 0x80000000, dtype=np.uint32)
         if tok.startswith("v") and tok[1:].isdigit():
             return ws.v[int(tok[1:])].copy()
         sv = read_s(ws, tok)
@@ -385,6 +401,23 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
             # Scalar ALU
             if op == "s_mov_b32":
                 write_s(ws, ops[0], read_s(ws, ops[1]))
+            elif op == "s_mov_b64":
+                d0, _ = parse_reg_range(ops[0], "s")
+                sr = parse_reg_range(ops[1], "s")
+                if sr is not None:
+                    ws.s[d0] = ws.s[sr[0]]
+                    ws.s[d0 + 1] = ws.s[sr[1]]
+                else:
+                    v64 = int(ops[1].strip(), 0) & 0xFFFFFFFFFFFFFFFF
+                    ws.s[d0] = np.uint32(v64 & 0xFFFFFFFF)
+                    ws.s[d0 + 1] = np.uint32((v64 >> 32) & 0xFFFFFFFF)
+            elif op == "s_ff1_i32_b64":
+                sr = parse_reg_range(ops[1], "s")
+                v64 = (int(ws.s[sr[0]]) | (int(ws.s[sr[1]]) << 32)) & 0xFFFFFFFFFFFFFFFF
+                if v64 == 0:
+                    write_s(ws, ops[0], 0xFFFFFFFF)
+                else:
+                    write_s(ws, ops[0], (v64 & -v64).bit_length() - 1)
             elif op == "s_and_b32":
                 v = read_s(ws, ops[1]) & read_s(ws, ops[2])
                 write_s(ws, ops[0], v)
@@ -434,6 +467,11 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 a, b = read_s(ws, ops[1]), read_s(ws, ops[2])
                 write_s(ws, ops[0], (a - b) & 0xFFFFFFFF)
                 ws.scc = int(a < b)
+            elif op == "s_subb_u32":
+                a, b = read_s(ws, ops[1]), read_s(ws, ops[2])
+                d = a - b - (1 if ws.scc else 0)
+                write_s(ws, ops[0], d & 0xFFFFFFFF)
+                ws.scc = int(d < 0)
             elif op == "s_mul_i32":
                 a, b = read_s(ws, ops[1]), read_s(ws, ops[2])
                 write_s(ws, ops[0], (a * b) & 0xFFFFFFFF)
@@ -475,6 +513,14 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 ws.scc = int(((read_s(ws, ops[0]) >> (read_s(ws, ops[1]) & 31)) & 1) == 1)
             elif op == "s_bitcmp0_b32":
                 ws.scc = int(((read_s(ws, ops[0]) >> (read_s(ws, ops[1]) & 31)) & 1) == 0)
+            elif op == "s_bitcmp1_b64":
+                sr = parse_reg_range(ops[0], "s")
+                v64 = int(ws.s[sr[0]]) | (int(ws.s[sr[1]]) << 32)
+                ws.scc = int(((v64 >> (read_s(ws, ops[1]) & 63)) & 1) == 1)
+            elif op == "s_bitcmp0_b64":
+                sr = parse_reg_range(ops[0], "s")
+                v64 = int(ws.s[sr[0]]) | (int(ws.s[sr[1]]) << 32)
+                ws.scc = int(((v64 >> (read_s(ws, ops[1]) & 63)) & 1) == 0)
             elif op in ("s_load_dword", "s_load_dwordx2", "s_load_dwordx4", "s_load_dwordx8", "s_load_dwordx16"):
                 dst_regs = parse_reg_range(ops[0], "s")
                 sr = parse_reg_range(ops[1], "s")
@@ -696,12 +742,24 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 dst = parse_reg_range(ops[0], "v")[0]
                 a, b = read_v(ws, ops[1]).astype(np.uint64), read_v(ws, ops[2]).astype(np.uint64)
                 write_v_masked(ws, dst, ((a - b) & 0xFFFFFFFF).astype(np.uint32))
+            elif op in ("v_subrev_nc_u32", "v_subrev_u32"):
+                dst = parse_reg_range(ops[0], "v")[0]
+                a, b = read_v(ws, ops[1]).astype(np.uint64), read_v(ws, ops[2]).astype(np.uint64)
+                write_v_masked(ws, dst, ((b - a) & 0xFFFFFFFF).astype(np.uint32))
             elif op == "v_min_u32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 write_v_masked(ws, dst, np.minimum(read_v(ws, ops[1]), read_v(ws, ops[2])))
             elif op == "v_max_u32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 write_v_masked(ws, dst, np.maximum(read_v(ws, ops[1]), read_v(ws, ops[2])))
+            elif op == "v_min_i32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a, b = read_v(ws, ops[1]).view(np.int32), read_v(ws, ops[2]).view(np.int32)
+                write_v_masked(ws, dst, np.minimum(a, b).view(np.uint32))
+            elif op == "v_max_i32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a, b = read_v(ws, ops[1]).view(np.int32), read_v(ws, ops[2]).view(np.int32)
+                write_v_masked(ws, dst, np.maximum(a, b).view(np.uint32))
             elif op == "v_mul_lo_u32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 a, b = read_v(ws, ops[1]).astype(np.uint64), read_v(ws, ops[2]).astype(np.uint64)
@@ -775,7 +833,7 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 if op.endswith("_u32"):
                     a, b = read_v(ws, a_tok), read_v(ws, b_tok)
                     if "_eq_" in op: c = (a == b)
-                    elif "_ne_" in op: c = (a != b)
+                    elif "_ne_" in op or "_neq_" in op: c = (a != b)
                     elif "_lt_" in op: c = (a < b)
                     elif "_le_" in op: c = (a <= b)
                     elif "_gt_" in op: c = (a > b)
@@ -784,7 +842,7 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 elif op.endswith("_f32"):
                     a, b = f32_from_u32(read_v(ws, a_tok)), f32_from_u32(read_v(ws, b_tok))
                     if "_eq_" in op: c = (a == b)
-                    elif "_ne_" in op: c = (a != b)
+                    elif "_ne_" in op or "_neq_" in op: c = (a != b)
                     elif "_lt_" in op: c = (a < b)
                     elif "_gt_" in op: c = (a > b)
                     elif "_ge_" in op: c = (a >= b)
@@ -807,6 +865,10 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 dst = parse_reg_range(ops[0], "v")[0]
                 a, b = f32_from_u32(read_v(ws, ops[1])), f32_from_u32(read_v(ws, ops[2]))
                 write_v_masked(ws, dst, u32_from_f32(np.float32(a - b)))
+            elif op == "v_subrev_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a, b = f32_from_u32(read_v(ws, ops[1])), f32_from_u32(read_v(ws, ops[2]))
+                write_v_masked(ws, dst, u32_from_f32(np.float32(b - a)))
             elif op == "v_mul_f32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 a, b = f32_from_u32(read_v(ws, ops[1])), f32_from_u32(read_v(ws, ops[2]))
@@ -859,7 +921,7 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 b4 = ub.view(np.uint8).reshape(32, 4).astype(np.uint64)
                 res = ((np.sum(a4 * b4, axis=1) + c) & 0xFFFFFFFF).astype(np.uint32)
                 write_v_masked(ws, dst, res)
-            elif op == "v_pk_mul_f16":
+            elif op in ("v_pk_mul_f16", "v_pk_add_f16", "v_pk_min_f16", "v_pk_max_f16"):
                 dst = parse_reg_range(ops[0], "v")[0]
                 ua, ub = read_v(ws, ops[1]), read_v(ws, ops[2])
                 os_lo = [0, 0]
@@ -875,8 +937,18 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 a1 = ((ua >> np.uint32(16 * os_hi[0])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
                 b1 = ((ub >> np.uint32(16 * os_hi[1])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
                 with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                    r0 = np.float16(a0 * b0).view(np.uint16).astype(np.uint32)
-                    r1 = np.float16(a1 * b1).view(np.uint16).astype(np.uint32)
+                    if op == "v_pk_mul_f16":
+                        r0 = np.float16(a0 * b0).view(np.uint16).astype(np.uint32)
+                        r1 = np.float16(a1 * b1).view(np.uint16).astype(np.uint32)
+                    elif op == "v_pk_add_f16":
+                        r0 = np.float16(a0 + b0).view(np.uint16).astype(np.uint32)
+                        r1 = np.float16(a1 + b1).view(np.uint16).astype(np.uint32)
+                    elif op == "v_pk_min_f16":
+                        r0 = np.float16(np.fmin(a0, b0)).view(np.uint16).astype(np.uint32)
+                        r1 = np.float16(np.fmin(a1, b1)).view(np.uint16).astype(np.uint32)
+                    else:
+                        r0 = np.float16(np.fmax(a0, b0)).view(np.uint16).astype(np.uint32)
+                        r1 = np.float16(np.fmax(a1, b1)).view(np.uint16).astype(np.uint32)
                 write_v_masked(ws, dst, r0 | (r1 << np.uint32(16)))
             elif op == "v_pack_b32_f16":
                 dst = parse_reg_range(ops[0], "v")[0]
@@ -964,6 +1036,11 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 a = f32_from_u32(read_v(ws, ops[1]))
                 a = np.where(np.isnan(a), 0.0, a)
                 write_v_masked(ws, dst, np.clip(np.trunc(a), 0.0, 4294967295.0).astype(np.uint32))
+            elif op == "v_cvt_i32_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = f32_from_u32(read_v(ws, ops[1]))
+                a = np.where(np.isnan(a), 0.0, a)
+                write_v_masked(ws, dst, np.clip(np.trunc(a), -2147483648.0, 2147483647.0).astype(np.int32).view(np.uint32))
             elif op == "v_cvt_f32_f16":
                 dst = parse_reg_range(ops[0], "v")[0]
                 u16 = (read_v(ws, ops[1]) & np.uint32(0xFFFF)).astype(np.uint16)
@@ -1176,7 +1253,12 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 for vr in vregs:
                     write_v_masked(ws, vr, poison, mask=exec_snap)
 
-                if kind == "ushort":
+                if kind == "ubyte":
+                    loaded = [np.zeros(32, dtype=np.uint32)]
+                    for ln in range(32):
+                        if (exec_snap >> ln) & 1:
+                            loaded[0][ln] = mem.read_u8(sbase + int(voff[ln]) + off_snap)
+                elif kind == "ushort":
                     loaded = [np.zeros(32, dtype=np.uint32)]
                     for ln in range(32):
                         if (exec_snap >> ln) & 1:
@@ -1211,7 +1293,11 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 off_snap = offset_val
                 def make_gstore_commit(k_str, vo, d_vecs, sb, ex_m, off_v):
                     def _commit():
-                        if k_str == "short":
+                        if k_str == "byte":
+                            for ln in range(32):
+                                if (ex_m >> ln) & 1:
+                                    mem.write_u8(sb + int(vo[ln]) + off_v, int(d_vecs[0][ln]))
+                        elif k_str == "short":
                             for ln in range(32):
                                 if (ex_m >> ln) & 1:
                                     mem.write_u16(sb + int(vo[ln]) + off_v, int(d_vecs[0][ln]))

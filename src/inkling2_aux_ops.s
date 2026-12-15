@@ -5432,10 +5432,52 @@ message_gate_r64_1wg_m:
 .endm
 
 .macro FAR3Q_EPILOGUE_STORE lbl
-    ; Normalize O0, O1, O2 by l_acc0..2, multiply by sigmoid(gate0..2), store FP32 or FP16!
-    v_rcp_f32       v32, s31
-    v_rcp_f32       v33, s33
-    v_rcp_f32       v34, s35
+    ; L10: Deferred attention sink merge in exact FP32 across all 3 Q heads (eliminates sink-induced underflow!)
+    s_lshl_b32      s38, s28, 2
+    s_load_dword    s44, s[20:21], s38          ; sink0
+    s_add_u32       s38, s38, 4
+    s_load_dword    s45, s[20:21], s38          ; sink1
+    s_add_u32       s38, s38, 4
+    s_load_dword    s46, s[20:21], s38          ; sink2
+    s_mov_b32       s41, 0x3FB8AA3B             ; log2(e)
+    s_waitcnt       lgkmcnt(0)
+
+    ; Head 0: scale0 = alpha0 / (l_acc0 * alpha0 + p_sink0) -> v32
+    v_max_f32       v35, s30, s44
+    v_sub_f32       v36, s30, v35
+    v_mul_f32       v36, s41, v36
+    v_exp_f32       v36, v36                    ; alpha0
+    v_sub_f32       v37, s44, v35
+    v_mul_f32       v37, s41, v37
+    v_exp_f32       v37, v37                    ; p_sink0
+    v_fma_f32       v32, s31, v36, v37          ; l_new0
+    v_rcp_f32       v32, v32
+    v_mul_f32       v32, v36, v32               ; scale0
+
+    ; Head 1 -> v33
+    v_max_f32       v35, s32, s45
+    v_sub_f32       v36, s32, v35
+    v_mul_f32       v36, s41, v36
+    v_exp_f32       v36, v36
+    v_sub_f32       v37, s45, v35
+    v_mul_f32       v37, s41, v37
+    v_exp_f32       v37, v37
+    v_fma_f32       v33, s33, v36, v37
+    v_rcp_f32       v33, v33
+    v_mul_f32       v33, v36, v33
+
+    ; Head 2 -> v34
+    v_max_f32       v35, s34, s46
+    v_sub_f32       v36, s34, v35
+    v_mul_f32       v36, s41, v36
+    v_exp_f32       v36, v36
+    v_sub_f32       v37, s46, v35
+    v_mul_f32       v37, s41, v37
+    v_exp_f32       v37, v37
+    v_fma_f32       v34, s35, v36, v37
+    v_rcp_f32       v34, v34
+    v_mul_f32       v34, v36, v34
+
     .irp k, 0,1,2,3
         v_mul_f32   v[12+\k], v[12+\k], v32
         v_mul_f32   v[16+\k], v[16+\k], v33
@@ -5529,21 +5571,17 @@ flash_attn_swa_gqa_rel_3q:
     s_add_u32       s28, s28, s38
     s_lshl_b32      s29, s28, 9                 ; flat_q0 * 512 B
 
-    ; Load dynamic sinks for all 3 Q heads -> s30, s32, s34; l_acc = 1.0 -> s31, s33, s35
-    s_lshl_b32      s38, s28, 2
-    s_load_dword    s30, s[20:21], s38
-    s_add_u32       s38, s38, 4
-    s_load_dword    s32, s[20:21], s38
-    s_add_u32       s38, s38, 4
-    s_load_dword    s34, s[20:21], s38
-    s_mov_b32       s31, 0x3F800000
-    s_mov_b32       s33, 0x3F800000
-    s_mov_b32       s35, 0x3F800000
+    ; L10: Defer attention sink merge to FAR3Q_EPILOGUE_STORE (init m=-6.34e29, l=0)
+    s_mov_b32       s30, 0xF1000000
+    s_mov_b32       s32, 0xF1000000
+    s_mov_b32       s34, 0xF1000000
+    s_mov_b32       s31, 0
+    s_mov_b32       s33, 0
+    s_mov_b32       s35, 0
 
     s_add_u32       s38, s0, s29
     s_addc_u32      s39, s1, 0
     FAR3Q_LOAD_PACK_Q3 38, 39
-    s_waitcnt       lgkmcnt(0)
 
     v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B (4 FP8 bytes)
 
@@ -5585,40 +5623,45 @@ flash_attn_swa_gqa_rel_3q:
     s_add_u32       s58, s56, 4096
     s_addc_u32      s59, s57, 0
 
+    ; L10: Reverse K-order (t_max -> start_pos) so recent/highest-logit keys anchor m_ref first!
+    s_mov_b32       s25, s37                    ; s25 = start_pos (M no longer needed!)
+    s_mov_b32       s37, s36                    ; t = t_max
+    s_sub_u32       s55, s24, 1                 ; max_seq - 1
     s_mov_b32       s41, 0x3FB8AA3B             ; log2(e)
     AUX_MOD_U32     s43, s37, s24, s38, v35, v36, far3q_start
 
     s_setprio       1
     FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s36, m_p0
-    s_add_u32       s43, s43, 1
-    s_cmp_ge_u32    s43, s24
-    s_cselect_b32   s43, 0, s43
-    s_add_u32       s37, s37, 1
-    s_cmp_le_u32    s37, s36
+    s_cmp_gt_u32    s37, s25
     s_cbranch_scc0  .Lfar3q_tail_A
+    s_sub_u32       s37, s37, 1
+    s_cmp_eq_u32    s43, 0
+    s_sub_u32       s38, s43, 1
+    s_cselect_b32   s43, s55, s38
 
 .Lfar3q_loop:
     FAR3Q_PREFETCH  v4, v5, 50, 51, s52, s53, s54, s36, m_pb
     s_waitcnt       vmcnt(2) lgkmcnt(0)
     FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, m_a
 
-    s_add_u32       s43, s43, 1
-    s_cmp_ge_u32    s43, s24
-    s_cselect_b32   s43, 0, s43
-    s_add_u32       s37, s37, 1
-    s_cmp_le_u32    s37, s36
+    s_cmp_gt_u32    s37, s25
     s_cbranch_scc0  .Lfar3q_tail_B
+    s_sub_u32       s37, s37, 1
+    s_cmp_eq_u32    s43, 0
+    s_sub_u32       s38, s43, 1
+    s_cselect_b32   s43, s55, s38
 
     FAR3Q_PREFETCH  v2, v3, 44, 45, s46, s47, s48, s36, m_pa
     s_waitcnt       vmcnt(2) lgkmcnt(0)
     FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, m_b
 
-    s_add_u32       s43, s43, 1
-    s_cmp_ge_u32    s43, s24
-    s_cselect_b32   s43, 0, s43
-    s_add_u32       s37, s37, 1
-    s_cmp_le_u32    s37, s36
-    s_cbranch_scc1  .Lfar3q_loop
+    s_cmp_gt_u32    s37, s25
+    s_cbranch_scc0  .Lfar3q_tail_A
+    s_sub_u32       s37, s37, 1
+    s_cmp_eq_u32    s43, 0
+    s_sub_u32       s38, s43, 1
+    s_cselect_b32   s43, s55, s38
+    s_branch        .Lfar3q_loop
 
 .Lfar3q_tail_A:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
@@ -6180,21 +6223,17 @@ flash_attn_swa_gqa_rel_3q_tree:
     s_add_u32       s28, s28, s38
     s_lshl_b32      s29, s28, 9
 
-    ; Load dynamic sinks -> s30, s32, s34; l_acc = 1.0 -> s31, s33, s35
-    s_lshl_b32      s38, s28, 2
-    s_load_dword    s30, s[20:21], s38
-    s_add_u32       s38, s38, 4
-    s_load_dword    s32, s[20:21], s38
-    s_add_u32       s38, s38, 4
-    s_load_dword    s34, s[20:21], s38
-    s_mov_b32       s31, 0x3F800000
-    s_mov_b32       s33, 0x3F800000
-    s_mov_b32       s35, 0x3F800000
+    ; L10: Defer attention sink merge to FAR3Q_EPILOGUE_STORE (init m=-6.34e29, l=0)
+    s_mov_b32       s30, 0xF1000000
+    s_mov_b32       s32, 0xF1000000
+    s_mov_b32       s34, 0xF1000000
+    s_mov_b32       s31, 0
+    s_mov_b32       s33, 0
+    s_mov_b32       s35, 0
 
     s_add_u32       s38, s0, s29
     s_addc_u32      s39, s1, 0
     FAR3Q_LOAD_PACK_Q3 38, 39
-    s_waitcnt       lgkmcnt(0)
 
     v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B
 
@@ -6840,7 +6879,7 @@ sconv4_static_res_m:
     global_load_dword v39, v38, s[4:5]          ; prefetch V[w] into v39
 .endm
 
-.macro FAR3Q_COOP8_TILE s_wid, s_active, s_tblk, s_tend, s_slot_blk, s_pos_m, s_b, s_perm_lo, s_perm_hi, lbl
+.macro FAR3Q_COOP8_TILE s_wid, s_active, s_tblk, s_tbegin, s_slot_blk, s_pos_m, s_b, s_perm_lo, s_perm_hi, lbl
     ; 1. Issue current tile's (k_sc[w], v_sc[w]) SMEM load + wait for already-prefetched (v1=K[w], v39=V[w])!
     s_add_u32       s38, \s_slot_blk, \s_wid
     s_sub_u32       s39, s38, s24
@@ -6901,23 +6940,23 @@ sconv4_static_res_m:
     s_waitcnt       lgkmcnt(0)
     s_barrier
 
-    ; 1b. Software-pipelined VMEM prefetch of NEXT 8-token tile into (v1, v39) BEFORE compute!
-    s_add_u32       s38, \s_tblk, 16
-    s_cmp_le_u32    s38, \s_tend
+    ; 1b. P2 L10: Software-pipelined VMEM prefetch of PREVIOUS 8-token tile (reverse K-order) BEFORE compute!
+    s_sub_u32       s38, \s_tblk, \s_tbegin
+    s_cmp_ge_u32    s38, 8
     s_cbranch_scc0  .Lcoop8_nopf_\lbl
-    s_add_u32       s38, \s_slot_blk, 8
-    s_sub_u32       s39, s38, s24
-    s_cmp_ge_u32    s38, s24
-    s_cselect_b32   s38, s39, s38               ; next_slot_blk in [0, max_seq)
+    s_sub_u32       s38, \s_slot_blk, 8
+    s_add_u32       s39, s38, s24
+    s_cmp_ge_u32    \s_slot_blk, 8
+    s_cselect_b32   s38, s38, s39               ; prev_slot_blk in [0, max_seq)
     s_add_u32       s38, s38, \s_wid
     s_sub_u32       s39, s38, s24
     s_cmp_ge_u32    s38, s24
-    s_cselect_b32   s38, s39, s38               ; next_slot_w in [0, max_seq)
+    s_cselect_b32   s38, s39, s38               ; prev_slot_w in [0, max_seq)
     s_lshl_b32      s39, s38, 7
     v_lshlrev_b32   v38, 2, v0
     v_add_nc_u32    v38, s39, v38
-    global_load_dword v1,  v38, s[2:3]          ; overlapped next K[w]
-    global_load_dword v39, v38, s[4:5]          ; overlapped next V[w]
+    global_load_dword v1,  v38, s[2:3]          ; overlapped prev K[w]
+    global_load_dword v39, v38, s[4:5]          ; overlapped prev V[w]
 .Lcoop8_nopf_\lbl:
 
     ; 2. Active waves consume all 4 pairs (b = 0, 2, 4, 6) from conflict-free LDS
@@ -7028,6 +7067,63 @@ sconv4_static_res_m:
 
 .Lcoop8_end_\lbl:
     s_barrier
+.endm
+
+
+.macro FTSK_TREE_NEXT_PREFETCH kv_k, kv_v, s_sc0, s_sc1, s_rb0, s_rb1, s_rb2, done_lbl, lbl
+.Lftsk_nxt_\lbl:
+    s_ff1_i32_b64   s75, s[76:77]               ; lowest set bit (0..63), or -1 if empty
+    s_cmp_lt_u32    s75, s25                    ; j < M? (also false when s75 == -1!)
+    s_cbranch_scc0  \done_lbl
+    s_sub_u32       s38, s76, 1
+    s_subb_u32      s39, s77, 0
+    s_and_b32       s76, s76, s38
+    s_and_b32       s77, s77, s39
+
+    ; depth[j] -> s73
+    s_or_b32        s38, s62, s63
+    s_cmp_eq_u32    s38, 0
+    s_cbranch_scc0  .Lftsk_ld_dj_\lbl
+    s_mov_b32       s73, s75
+    s_branch        .Lftsk_dj_ok_\lbl
+.Lftsk_ld_dj_\lbl:
+    s_lshl_b32      s38, s75, 1
+    s_and_b32       s39, s38, 0xFFFFFFFC
+    s_load_dword    s73, s[62:63], s39
+    s_waitcnt       lgkmcnt(0)
+    s_and_b32       s38, s75, 1
+    s_lshl_b32      s38, s38, 4
+    s_lshr_b32      s73, s73, s38
+    s_and_b32       s73, s73, 0xFFFF
+.Lftsk_dj_ok_\lbl:
+    s_sub_u32       s40, s65, s73               ; dist = depth[m] - depth[j]
+    s_cmp_gt_u32    s23, 0
+    s_cbranch_scc0  .Lftsk_tw_ok_\lbl
+    s_cmp_lt_u32    s40, s23
+    s_cbranch_scc0  .Lftsk_nxt_\lbl             ; out of SWA window -> skip to next set bit!
+.Lftsk_tw_ok_\lbl:
+    s_add_u32       s37, s68, s75
+    s_sub_u32       s38, s37, s24
+    s_cmp_ge_u32    s37, s24
+    s_cselect_b32   s37, s38, s37
+    s_lshl_b32      s38, s37, 7
+    v_add_nc_u32    v35, s38, v1
+    global_load_dword \kv_k, v35, s[2:3]
+    global_load_dword \kv_v, v35, s[4:5]
+    s_lshl_b32      s39, s37, 3
+    s_load_dwordx2  s[\s_sc0:\s_sc1], s[6:7], s39
+    s_mov_b32       \s_rb0, 0
+    s_mov_b32       \s_rb1, 0
+    s_mov_b32       \s_rb2, 0
+    s_cmp_eq_u32    s42, 0
+    s_cbranch_scc1  .Lftsk_nb_\lbl
+    s_cmp_lt_u32    s40, 1024
+    s_cbranch_scc0  .Lftsk_nb_\lbl
+    s_lshl_b32      s40, s40, 2
+    s_load_dword    \s_rb0, s[8:9],   s40
+    s_load_dword    \s_rb1, s[56:57], s40
+    s_load_dword    \s_rb2, s[58:59], s40
+.Lftsk_nb_\lbl:
 .endm
 
 
@@ -7195,27 +7291,31 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_cmp_lt_u32    s78, s79
     s_cbranch_scc0  .Lftsk_post_coop
 
-    ; Cooperative Bc=8 LDS tile loop over [s78 .. s79) while t_blk + 8 <= split_end (and max_seq >= 8)
-    s_mov_b32       s73, s78                    ; t_blk
+    ; P2 L10: Reverse cooperative Bc=8 LDS tile loop over [s78 .. s79) (last full 8-tok tile -> s78)
+    s_mov_b32       s72, s78                    ; tail start default = split_begin
     s_cmp_ge_u32    s24, 8
     s_cbranch_scc0  .Lftsk_post_coop
-    s_add_u32       s38, s73, 8
-    s_cmp_le_u32    s38, s79
-    s_cbranch_scc0  .Lftsk_post_coop
+    s_sub_u32       s38, s79, s78
+    s_and_b32       s38, s38, 0xFFFFFFF8        ; n_full = (split_end - split_begin) & ~7
+    s_cmp_eq_u32    s38, 0
+    s_cbranch_scc1  .Lftsk_post_coop
+    s_add_u32       s72, s78, s38               ; s72 = t_coop_end (tail = [s72 .. s79))
+    s_sub_u32       s73, s72, 8                 ; t_blk = t_coop_end - 8 (last full block)
 
     AUX_MOD_U32     s74, s73, s24, s38, v35, v36, ftsk_cslot
     FAR3Q_COOP8_PREFETCH s69, s74
     s_setprio       1
 .Lftsk_coop_loop:
-    FAR3Q_COOP8_TILE s69, s70, s73, s79, s74, s67, s75, s76, s77, tsk8
-    s_add_u32       s73, s73, 8
-    s_add_u32       s74, s74, 8
-    s_sub_u32       s38, s74, s24
-    s_cmp_ge_u32    s74, s24
-    s_cselect_b32   s74, s38, s74
-    s_add_u32       s38, s73, 8
-    s_cmp_le_u32    s38, s79
-    s_cbranch_scc1  .Lftsk_coop_loop
+    FAR3Q_COOP8_TILE s69, s70, s73, s78, s74, s67, s75, s76, s77, tsk8
+    s_cmp_gt_u32    s73, s78
+    s_cbranch_scc0  .Lftsk_coop_done
+    s_sub_u32       s73, s73, 8
+    s_sub_u32       s38, s74, 8
+    s_add_u32       s39, s38, s24
+    s_cmp_ge_u32    s74, 8
+    s_cselect_b32   s74, s38, s39
+    s_branch        .Lftsk_coop_loop
+.Lftsk_coop_done:
     v_lshlrev_b32   v1, 2, v0                   ; restore v1 = lane * 4 B for fringes!
 
 .Lftsk_post_coop:
@@ -7223,12 +7323,12 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_cmp_eq_u32    s70, 0
     s_cbranch_scc1  .Lftsk_exit
 
-    ; 1. Finish remaining < 8 tail tokens [s73 .. s79) of this split (if any)
+    ; 1. Finish remaining < 8 tail tokens [s72 .. s79) of this split (if any)
     s_cmp_lt_u32    s78, s79
     s_cbranch_scc0  .Lftsk_left_fringe
-    s_cmp_lt_u32    s73, s79
+    s_cmp_lt_u32    s72, s79
     s_cbranch_scc0  .Lftsk_left_fringe
-    s_mov_b32       s37, s73
+    s_mov_b32       s37, s72
     s_mov_b32       s36, s79
     AUX_MOD_U32     s43, s37, s24, s38, v35, v36, ftsk_tslot
 .Lftsk_tail_loop:
@@ -7291,63 +7391,24 @@ flash_attn_swa_gqa_rel_3q_tree_splitk:
     s_load_dwordx2  s[76:77], s[60:61], s38
     s_waitcnt       lgkmcnt(0)
 .Lftsk_mask_ok:
+    ; P2 L11: Bit-scan (s_ff1_i32_b64) + double-buffered ping-pong VMEM/SMEM prefetch across ancestors!
     AUX_MOD_U32     s68, s66, s24, s38, v35, v36, ftsk_bm
-    s_mov_b32       s75, 0                      ; j = 0..M-1
-.Lftsk_tree_loop:
-    s_bitcmp1_b64   s[76:77], s75
-    s_cbranch_scc0  .Lftsk_tree_next
-
-    ; depth[j] -> s73
-    s_or_b32        s38, s62, s63
-    s_cmp_eq_u32    s38, 0
-    s_cbranch_scc0  .Lftsk_ld_dj
-    s_mov_b32       s73, s75
-    s_branch        .Lftsk_dj_ok
-.Lftsk_ld_dj:
-    s_lshl_b32      s38, s75, 1
-    s_and_b32       s39, s38, 0xFFFFFFFC
-    s_load_dword    s73, s[62:63], s39
-    s_waitcnt       lgkmcnt(0)
-    s_and_b32       s38, s75, 1
-    s_lshl_b32      s38, s38, 4
-    s_lshr_b32      s73, s73, s38
-    s_and_b32       s73, s73, 0xFFFF
-.Lftsk_dj_ok:
-    s_sub_u32       s40, s65, s73               ; dist = depth[m] - depth[j]
-    s_cmp_gt_u32    s23, 0
-    s_cbranch_scc0  .Lftsk_tw_ok
-    s_cmp_lt_u32    s40, s23
-    s_cbranch_scc0  .Lftsk_tree_next
-.Lftsk_tw_ok:
-    s_add_u32       s37, s68, s75
-    s_sub_u32       s38, s37, s24
-    s_cmp_ge_u32    s37, s24
-    s_cselect_b32   s37, s38, s37
-    s_lshl_b32      s38, s37, 7
-    v_add_nc_u32    v35, s38, v1
-    global_load_dword v2, v35, s[2:3]
-    global_load_dword v3, v35, s[4:5]
-    s_lshl_b32      s39, s37, 3
-    s_load_dwordx2  s[44:45], s[6:7], s39
-
-    s_mov_b32       s46, 0
-    s_mov_b32       s47, 0
-    s_mov_b32       s48, 0
-    s_cmp_eq_u32    s42, 0
-    s_cbranch_scc1  .Lftsk_tree_nb
-    s_cmp_lt_u32    s40, 1024
-    s_cbranch_scc0  .Lftsk_tree_nb
-    s_lshl_b32      s40, s40, 2
-    s_load_dword    s46, s[8:9],   s40
-    s_load_dword    s47, s[56:57], s40
-    s_load_dword    s48, s[58:59], s40
-.Lftsk_tree_nb:
+    FTSK_TREE_NEXT_PREFETCH v2, v3, 44, 45, s46, s47, s48, .Lftsk_store, p0
+.Lftsk_tree_pp:
+    FTSK_TREE_NEXT_PREFETCH v4, v5, 50, 51, s52, s53, s54, .Lftsk_tree_tail_a, pb
+    s_waitcnt       vmcnt(2) lgkmcnt(0)
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_2a
+    FTSK_TREE_NEXT_PREFETCH v2, v3, 44, 45, s46, s47, s48, .Lftsk_tree_tail_b, pa
+    s_waitcnt       vmcnt(2) lgkmcnt(0)
+    FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, tsk_2b
+    s_branch        .Lftsk_tree_pp
+.Lftsk_tree_tail_a:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_2
-.Lftsk_tree_next:
-    s_add_u32       s75, s75, 1
-    s_cmp_lt_u32    s75, s25
-    s_cbranch_scc1  .Lftsk_tree_loop
+    FAR3Q_COMPUTE   v2, v3, s44, s45, s46, s47, s48, tsk_2ta
+    s_branch        .Lftsk_store
+.Lftsk_tree_tail_b:
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+    FAR3Q_COMPUTE   v4, v5, s50, s51, s52, s53, s54, tsk_2tb
     s_branch        .Lftsk_store
 
 .Lftsk_store_chk:
@@ -7660,6 +7721,14 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_lshr_b32      s27, s25, 31                ; out_is_f16
     s_and_b32       s25, s25, 0x7FFFFFFF        ; M
     s_or_b32        s26, s8, s9                 ; has_rel_bias
+    ; S5: LPT reverse causal Q-tile scheduling (heaviest deepest causal Q-tiles launch first!)
+    s_cmp_eq_u32    s25, 0
+    s_cbranch_scc1  .Lpf2_exit
+    s_sub_u32       s34, s25, 1                 ; M - 1
+    s_lshr_b32      s34, s34, 3                 ; n_q_tiles_m1 = (M - 1) >> 3
+    s_cmp_le_u32    s17, s34
+    s_cbranch_scc0  .Lpf2_exit
+    s_sub_u32       s17, s34, s17               ; rev_ty = n_q_tiles_m1 - tgid_y
 
     ; 192 threads build shared 1 KB FP8->FP16 LUT in LDS[0..1023]
     v_mov_b32       v60, v0
@@ -7733,10 +7802,9 @@ flash_attn_swa_gqa_rel_3q_prefill:
     v_add_nc_u32    v63, v62, v63               ; flat_q_safe
     v_lshlrev_b32   v7,  12, v63                ; v7 = flat_q_safe * 4096 B (rel_bias row offset!)
 
-    ; Load sink_logits[flat_q_safe] -> v1 (m_ref), init v2 (l_acc) = 1.0f
-    v_lshlrev_b32   v62, 2, v63
-    global_load_dword v1, v62, s[20:21]
-    v_mov_b32       v2, 0x3F800000
+    ; L10: Defer attention sink merge to epilogue (prevents FP16 RTZ flush-to-zero when sink > early keys!)
+    v_mov_b32       v1, 0xF1000000              ; m_ref = -6.34e29
+    v_mov_b32       v2, 0                       ; l_acc = 0.0f
 
     ; Load Q[flat_q_safe, lane8*16 + 0..15] -> scale by 1/sqrt(128) -> pack 8 f16vec2 in v[8:15]
     v_lshlrev_b32   v62, 9, v63                 ; flat_q_safe * 512 B
@@ -7781,13 +7849,15 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_sub_u32       s29, s39, s23               ; t_coop_begin = t_max_hi + 1 - window
 
 .Lpf2_coop_chk:
-    s_mov_b32       s31, s29                    ; t_blk = t_coop_begin
+    ; L10: Reverse K-tile order [t_coop_end - 12 .. t_coop_begin) so recent local tokens anchor m_ref first!
+    s_mov_b32       s31, s30                    ; s31 == s30 means 0 coop tiles executed
     s_cmp_ge_u32    s24, 12
     s_cbranch_scc0  .Lpf2_fringes
-    s_add_u32       s38, s31, 12
+    s_add_u32       s38, s29, 12
     s_cmp_le_u32    s38, s30
     s_cbranch_scc0  .Lpf2_fringes
 
+    s_sub_u32       s31, s30, 12                ; start at MOST RECENT 12-token cooperative tile!
     AUX_MOD_U32     s32, s31, s24, s38, v62, v63, pf2_cslot
     PF2_PREFETCH_KV12 s32
     s_setprio       1
@@ -7905,35 +7975,39 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_waitcnt       vmcnt(0)
 
 .Lpf2_rb_ready:
-    ; 3. Consume pairs 0..1 (consumes v[56:59]), then prefetch NEXT tile's KV into dead v[56:59]!
+    ; 3. Consume pairs 0..1 (consumes v[56:59]), then prefetch PREVIOUS (older) tile's KV into dead v[56:59]!
     PF2_PAIR_COMPUTE 0, cp
     PF2_PAIR_COMPUTE 1, cp
 
-    s_add_u32       s38, s31, 24
-    s_cmp_le_u32    s38, s30
+    s_sub_u32       s38, s31, s29
+    s_cmp_ge_u32    s38, 12
     s_cbranch_scc0  .Lpf2_nopf
-    s_add_u32       s36, s32, 12
-    s_sub_u32       s39, s36, s24
-    s_cmp_ge_u32    s36, s24
-    s_cselect_b32   s36, s39, s36               ; next_slot_blk in [0, max_seq) (NOT s38!)
+    s_add_u32       s39, s32, s24
+    s_sub_u32       s39, s39, 12
+    s_sub_u32       s36, s32, 12
+    s_cmp_ge_u32    s32, 12
+    s_cselect_b32   s36, s36, s39               ; prev_slot_blk in [0, max_seq) (since max_seq >= 12)
     PF2_PREFETCH_KV12 s36
 .Lpf2_nopf:
 
-    ; 4. Consume pairs 2..5 (240 VALU cycles completely hiding next-tile KV VMEM loads!)
+    ; 4. Consume pairs 2..5 (240 VALU cycles completely hiding prev-tile KV VMEM loads!)
     PF2_PAIR_COMPUTE 2, cp
     PF2_PAIR_COMPUTE 3, cp
     PF2_PAIR_COMPUTE 4, cp
     PF2_PAIR_COMPUTE 5, cp
 
     s_barrier
-    s_add_u32       s31, s31, 12
-    s_add_u32       s32, s32, 12
-    s_sub_u32       s38, s32, s24
-    s_cmp_ge_u32    s32, s24
-    s_cselect_b32   s32, s38, s32
-    s_add_u32       s38, s31, 12
-    s_cmp_le_u32    s38, s30
-    s_cbranch_scc1  .Lpf2_coop_loop
+    s_sub_u32       s38, s31, s29
+    s_cmp_ge_u32    s38, 12
+    s_cbranch_scc0  .Lpf2_coop_done
+    s_sub_u32       s31, s31, 12
+    s_add_u32       s39, s32, s24
+    s_sub_u32       s39, s39, 12
+    s_sub_u32       s36, s32, 12
+    s_cmp_ge_u32    s32, 12
+    s_cselect_b32   s32, s36, s39
+    s_branch        .Lpf2_coop_loop
+.Lpf2_coop_done:
     s_setprio       0
 
 .Lpf2_fringes:
@@ -7957,19 +8031,19 @@ flash_attn_swa_gqa_rel_3q_prefill:
     v_cndmask_b32   v51, v51, v60, vcc_lo       ; start_pos_m = max(0, pos_m + 1 - window)
 
 .Lpf2_fr_go:
-    ; Did cooperative loop run at least 1 tile (s31 > s29)?
-    s_cmp_gt_u32    s31, s29
+    ; Did cooperative loop run at least 1 tile (covered [s31 .. s30), so s31 < s30)?
+    s_cmp_lt_u32    s31, s30
     s_cbranch_scc0  .Lpf2_fr_full
 
-    ; 1. Left SWA fringe: [start_pos_m (v51) .. t_coop_begin (s29))
-    v_mov_b32       v48, v51
-    v_mov_b32       v49, s29
-    PF2_SCALAR_RANGE v48, v49, lf
-
-    ; 2. Right fringe (tail + causal diagonal): [t_blk (s31) .. pos_m + 1 (v52))
-    v_mov_b32       v48, s31
+    ; 1. Right fringe FIRST (causal diagonal, <= 7 tokens): [s30 .. pos_m + 1 (v52))
+    v_mov_b32       v48, s30
     v_mov_b32       v49, v52
     PF2_SCALAR_RANGE v48, v49, rf
+
+    ; 2. Left SWA + head-remainder fringe: [start_pos_m (v51) .. s31)
+    v_mov_b32       v48, v51
+    v_mov_b32       v49, s31
+    PF2_SCALAR_RANGE v48, v49, lf
     s_branch        .Lpf2_fin
 
 .Lpf2_fr_full:
@@ -7990,14 +8064,26 @@ flash_attn_swa_gqa_rel_3q_prefill:
     s_and_saveexec_b32 s36, vcc_lo
     s_cbranch_execz .Lpf2_exit
 
-    ; Normalize O[0..15] by 1 / l_acc (v2)
-    v_rcp_f32       v60, v2
+    ; L10: Deferred attention sink merge in exact FP32 + normalize O[0..15]
+    v_lshrrev_b32   v61, 12, v7                 ; flat_q
+    v_lshlrev_b32   v62, 2, v61                 ; flat_q * 4 B
+    global_load_dword v60, v62, s[20:21]        ; sink_logits[flat_q]
+    s_waitcnt       vmcnt(0)
+    v_max_f32       v62, v1, v60                ; m_new = max(m_ref, sink)
+    v_sub_f32       v63, v1, v62                ; m_ref - m_new (<= 0)
+    v_mul_f32       v63, s37, v63
+    v_exp_f32       v63, v63                    ; alpha in [0, 1]
+    v_sub_f32       v60, v60, v62               ; sink - m_new (<= 0)
+    v_mul_f32       v60, s37, v60
+    v_exp_f32       v60, v60                    ; p_sink in (0, 1]
+    v_fma_f32       v2,  v2, v63, v60           ; l_new = l_acc * alpha + p_sink
+    v_rcp_f32       v60, v2                     ; 1 / l_new
+    v_mul_f32       v60, v63, v60               ; scale_O = alpha / l_new
     .irp k, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         v_mul_f32   v[16+\k], v[16+\k], v60
     .endr
 
     ; Load gate[flat_q, lane8*16 + 0..15] via 4x coalesced global_load_dwordx4
-    v_lshrrev_b32   v61, 12, v7                 ; flat_q
     v_and_b32       v62, 7, v0                  ; lane8
     v_lshlrev_b32   v63, 9, v61                 ; flat_q * 512 B
     v_lshl_add_u32  v63, v62, 6, v63            ; + lane8 * 64 B
@@ -9036,21 +9122,17 @@ flash_attn_swa_gqa_rel_3q_tree64:
     s_add_u32       s28, s28, s38
     s_lshl_b32      s29, s28, 9
 
-    ; Load dynamic sinks -> s30, s32, s34; l_acc = 1.0 -> s31, s33, s35
-    s_lshl_b32      s38, s28, 2
-    s_load_dword    s30, s[20:21], s38
-    s_add_u32       s38, s38, 4
-    s_load_dword    s32, s[20:21], s38
-    s_add_u32       s38, s38, 4
-    s_load_dword    s34, s[20:21], s38
-    s_mov_b32       s31, 0x3F800000
-    s_mov_b32       s33, 0x3F800000
-    s_mov_b32       s35, 0x3F800000
+    ; L10: Defer attention sink merge to FAR3Q_EPILOGUE_STORE (init m=-6.34e29, l=0)
+    s_mov_b32       s30, 0xF1000000
+    s_mov_b32       s32, 0xF1000000
+    s_mov_b32       s34, 0xF1000000
+    s_mov_b32       s31, 0
+    s_mov_b32       s33, 0
+    s_mov_b32       s35, 0
 
     s_add_u32       s38, s0, s29
     s_addc_u32      s39, s1, 0
     FAR3Q_LOAD_PACK_Q3 38, 39
-    s_waitcnt       lgkmcnt(0)
 
     v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B
 
@@ -9790,5 +9872,377 @@ apply_sparse_penalties_m:
     s_cbranch_scc1  .Lasp_loop
 
 .Lasp_exit:
+    s_endpgm
+
+
+; ============================================================================
+; 38. P2 L7: 3.125-bpe Endpoint-Orthogonal Hadamard-Lloyd-Max Aged KV Kernels
+;     kv_compress_aged_3bpe & kv_dequant_aged_3bpe
+;     - Compresses 128-dim KV head vectors via orthogonal WHT128 + 8-level
+;       optimal Gaussian Lloyd-Max 3-bit quantization (48 B codes + 2 B FP16
+;       RMS scale = 50 B/head/tok = 3.125 bpe, 2.64x smaller than FP8+scale!).
+;     - Pure-VALU DPP16 WHT128 (0 spills, <=32 VGPRs, 128 B LDS, 0 conflicts).
+; ============================================================================
+.macro KV3_WHT32_DPP val, tmp, sm1, sm2, sm4, sm8, sm16, s_p0, s_p1
+    v_xor_b32       \tmp, \sm1, \val
+    v_add_f32_dpp   \val, \val, \tmp row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_xor_b32       \tmp, \sm2, \val
+    v_add_f32_dpp   \val, \val, \tmp row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_xor_b32       \tmp, \sm4, \val
+    v_add_f32_dpp   \val, \val, \tmp row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_xor_b32       \tmp, \sm8, \val
+    v_add_f32_dpp   \val, \val, \tmp row_xmask:8 row_mask:0xf bank_mask:0xf
+    v_permlanex16_b32 \tmp, \val, \s_p0, \s_p1
+    v_xor_b32       \val, \sm16, \val
+    v_add_f32       \val, \tmp, \val
+.endm
+
+.macro KV3_WHT128_F32 v_a, v_b, v_c, v_d, tmp, tmp2, sm1, sm2, sm4, sm8, sm16, s_inv_s128, s_p0, s_p1
+    KV3_WHT32_DPP   \v_a, \tmp, \sm1, \sm2, \sm4, \sm8, \sm16, \s_p0, \s_p1
+    KV3_WHT32_DPP   \v_b, \tmp, \sm1, \sm2, \sm4, \sm8, \sm16, \s_p0, \s_p1
+    KV3_WHT32_DPP   \v_c, \tmp, \sm1, \sm2, \sm4, \sm8, \sm16, \s_p0, \s_p1
+    KV3_WHT32_DPP   \v_d, \tmp, \sm1, \sm2, \sm4, \sm8, \sm16, \s_p0, \s_p1
+    ; Stage 32: (a <-> b), (c <-> d)
+    v_add_f32       \tmp,  \v_a, \v_b
+    v_sub_f32       \tmp2, \v_a, \v_b
+    v_mov_b32       \v_a,  \tmp
+    v_mov_b32       \v_b,  \tmp2
+    v_add_f32       \tmp,  \v_c, \v_d
+    v_sub_f32       \tmp2, \v_c, \v_d
+    v_mov_b32       \v_c,  \tmp
+    v_mov_b32       \v_d,  \tmp2
+    ; Stage 64: (a <-> c), (b <-> d)
+    v_add_f32       \tmp,  \v_a, \v_c
+    v_sub_f32       \tmp2, \v_a, \v_c
+    v_mov_b32       \v_a,  \tmp
+    v_mov_b32       \v_c,  \tmp2
+    v_add_f32       \tmp,  \v_b, \v_d
+    v_sub_f32       \tmp2, \v_b, \v_d
+    v_mov_b32       \v_b,  \tmp
+    v_mov_b32       \v_d,  \tmp2
+    ; Normalize by 1 / sqrt(128)
+    v_mul_f32       \v_a, \s_inv_s128, \v_a
+    v_mul_f32       \v_b, \s_inv_s128, \v_b
+    v_mul_f32       \v_c, \s_inv_s128, \v_c
+    v_mul_f32       \v_d, \s_inv_s128, \v_d
+.endm
+
+.macro KV3_INIT_SIGN_MASKS sm1, sm2, sm4, sm8, sm16
+    v_and_b32       \sm1,  1, v0
+    v_lshlrev_b32   \sm1,  31, \sm1
+    v_and_b32       \sm2,  2, v0
+    v_lshlrev_b32   \sm2,  30, \sm2
+    v_and_b32       \sm4,  4, v0
+    v_lshlrev_b32   \sm4,  29, \sm4
+    v_and_b32       \sm8,  8, v0
+    v_lshlrev_b32   \sm8,  28, \sm8
+    v_and_b32       \sm16, 16, v0
+    v_lshlrev_b32   \sm16, 27, \sm16
+.endm
+
+.macro KV3_QUANT_ELEM dst_q, val_f32, inv_sc, s_t0, s_t1, s_t2, t0, t1
+    v_mul_f32       \t0, \val_f32, \inv_sc
+    v_and_b32       \t1, 0x7FFFFFFF, \t0
+    v_mov_b32       \dst_q, 0
+    v_cmp_lt_f32    vcc_lo, \s_t0, \t1
+    v_cndmask_b32   \dst_q, \dst_q, 1, vcc_lo
+    v_cmp_lt_f32    vcc_lo, \s_t1, \t1
+    v_cndmask_b32   \dst_q, \dst_q, 2, vcc_lo
+    v_cmp_lt_f32    vcc_lo, \s_t2, \t1
+    v_cndmask_b32   \dst_q, \dst_q, 3, vcc_lo
+    v_add_nc_u32    \t1, 4, \dst_q
+    v_sub_nc_u32    \dst_q, 3, \dst_q
+    v_cmp_ge_f32    vcc_lo, \t0, 0
+    v_cndmask_b32   \dst_q, \dst_q, \t1, vcc_lo
+.endm
+
+.macro KV3_DEQUANT_ELEM dst_f32, code_u32, s_sc, s_c0, s_c1, s_c2, s_c3, t0, t1
+    ; q in 0..7: if q >= 4 -> pos, idx = q - 4; else neg, idx = 3 - q
+    v_sub_nc_u32    \t0, \code_u32, 4
+    v_sub_nc_u32    \t1, 3, \code_u32
+    v_cmp_ge_u32    vcc_lo, \code_u32, 4
+    v_cndmask_b32   \t0, \t1, \t0, vcc_lo       ; idx in 0..3
+    v_mov_b32       \dst_f32, \s_c0
+    v_cmp_eq_u32    vcc_lo, 1, \t0
+    v_cndmask_b32   \dst_f32, \dst_f32, \s_c1, vcc_lo
+    v_cmp_eq_u32    vcc_lo, 2, \t0
+    v_cndmask_b32   \dst_f32, \dst_f32, \s_c2, vcc_lo
+    v_cmp_eq_u32    vcc_lo, 3, \t0
+    v_cndmask_b32   \dst_f32, \dst_f32, \s_c3, vcc_lo
+    v_xor_b32       \t1, 0x80000000, \dst_f32
+    v_cmp_lt_u32    vcc_lo, \code_u32, 4
+    v_cndmask_b32   \dst_f32, \dst_f32, \t1, vcc_lo
+    v_mul_f32       \dst_f32, \s_sc, \dst_f32
+.endm
+
+; User SGPRs (11):
+;   s[0:1] = src_va        (FP8[num_heads, kv_cap, 128] if scale_va!=0, else FP32[M, num_heads, 128])
+;   s[2:3] = scale_va      (FP32[num_heads, kv_cap, 2] or 0 for direct FP32 input)
+;   s[4:5] = dst_codes_va  (uint32_t[M, num_heads, 12], 48 B/head/tok)
+;   s[6:7] = dst_scales_va (uint16_t[M, num_heads], FP16 RMS scale)
+;   s8     = start_pos
+;   s9     = kv_cap
+;   s10    = packed: bit0=is_v, [15:8]=num_heads, [31:16]=M
+; System SGPRs (needs_tgid_y=true): s11 = tgid_x (h), s12 = tgid_y (m)
+; Launch: vgprs=32, sgprs=32, user_sgprs=11, lds_bytes=128, needs_tgid_y=true,
+;         grid=(num_heads, M, 1), block=(32, 1, 1)
+.globl kv_compress_aged_3bpe
+.p2align 8
+.type kv_compress_aged_3bpe,@function
+
+kv_compress_aged_3bpe:
+    s_bfe_u32       s13, s10, 0x00080008        ; num_heads = (s10 >> 8) & 0xFF
+    s_lshr_b32      s14, s10, 16                ; M = s10 >> 16
+    s_cmp_lt_u32    s11, s13
+    s_cbranch_scc0  .Lkv3c_exit
+    s_cmp_lt_u32    s12, s14
+    s_cbranch_scc0  .Lkv3c_exit
+
+    ; Output index flat = m * num_heads + h -> s15
+    s_mul_i32       s15, s12, s13
+    s_add_u32       s15, s15, s11
+
+    ; Check FP8 KV cache mode (scale_va != 0) vs direct FP32 mode (scale_va == 0)
+    s_or_b32        s16, s2, s3
+    s_cmp_eq_u32    s16, 0
+    s_cbranch_scc1  .Lkv3c_load_f32
+
+    ; FP8 KV cache input: slot = (start_pos + m) % kv_cap
+    s_add_u32       s16, s8, s12
+    AUX_MOD_U32     s17, s16, s9, s18, v1, v2, kv3c_slot
+    ; head_slot = h * kv_cap + slot -> 64-bit byte offset * 128 for FP8, * 8 for scale
+    s_mul_i32       s18, s11, s9
+    s_mul_hi_u32    s19, s11, s9
+    s_add_u32       s18, s18, s17
+    s_addc_u32      s19, s19, 0
+    s_lshl_b64      s[20:21], s[18:19], 7       ; * 128 B
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, s21
+    s_lshl_b64      s[20:21], s[18:19], 3       ; * 8 B
+    s_and_b32       s22, s10, 1                 ; is_v
+    s_lshl_b32      s22, s22, 2                 ; +4 B if V
+    s_add_u32       s20, s20, s22
+    s_addc_u32      s21, s21, 0
+    s_add_u32       s2, s2, s20
+    s_addc_u32      s3, s3, s21
+    s_load_dword    s23, s[2:3], 0              ; kv_scale (FP32)
+
+    global_load_ubyte v8,  v0, s[0:1] offset:0
+    global_load_ubyte v9,  v0, s[0:1] offset:32
+    global_load_ubyte v10, v0, s[0:1] offset:64
+    global_load_ubyte v11, v0, s[0:1] offset:96
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+
+    AUX_DECODE_FP8  v4, v8,  v1, v2
+    AUX_DECODE_FP8  v5, v9,  v1, v2
+    AUX_DECODE_FP8  v6, v10, v1, v2
+    AUX_DECODE_FP8  v7, v11, v1, v2
+    v_mul_f32       v4, s23, v4
+    v_mul_f32       v5, s23, v5
+    v_mul_f32       v6, s23, v6
+    v_mul_f32       v7, s23, v7
+    s_branch        .Lkv3c_wht
+
+.Lkv3c_load_f32:
+    s_mul_i32       s16, s15, 512
+    s_mul_hi_u32    s17, s15, 512
+    s_add_u32       s0, s0, s16
+    s_addc_u32      s1, s1, s17
+    v_lshlrev_b32   v1, 2, v0
+    global_load_dword v4, v1, s[0:1] offset:0
+    global_load_dword v5, v1, s[0:1] offset:128
+    global_load_dword v6, v1, s[0:1] offset:256
+    global_load_dword v7, v1, s[0:1] offset:384
+    s_waitcnt       vmcnt(0)
+
+.Lkv3c_wht:
+    KV3_INIT_SIGN_MASKS v16, v17, v18, v19, v20
+    s_mov_b32       s20, 0x3DB504F3             ; 1 / sqrt(128)
+    s_mov_b32       s21, 0x76543210             ; v_permlanex16_b32 cross-half swap lo
+    s_mov_b32       s22, 0xFEDCBA98             ; v_permlanex16_b32 cross-half swap hi
+    KV3_WHT128_F32  v4, v5, v6, v7, v1, v2, v16, v17, v18, v19, v20, s20, s21, s22
+
+    ; RMS scale: sigma = sqrt(sum(y^2) / 128 + 1e-12), quantized to FP16 first
+    v_mul_f32       v8, v4, v4
+    v_fma_f32       v8, v5, v5, v8
+    v_fma_f32       v8, v6, v6, v8
+    v_fma_f32       v8, v7, v7, v8
+    AUX_WAVE32_SUM  v8, v9
+    s_mov_b32       s20, 0x2B8CBCCC             ; 1e-12f
+    v_fma_f32       v8, 0x3C000000, v8, s20     ; mean_sq + 1e-12
+    v_sqrt_f32      v8, v8
+    v_cvt_f16_f32   v9, v8                      ; FP16 scale bits
+    v_cvt_f32_f16   v10, v9                     ; exact dequantized FP16 scale
+    v_max_f32       v10, s20, v10               ; guard zero vector against 1/0 NaN
+    v_rcp_f32       v10, v10                    ; inv_sigma
+
+    ; Lane 0 stores FP16 scale to dst_scales_va[flat]
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s24, vcc_lo
+    s_lshl_b32      s16, s15, 1                 ; flat * 2 B
+    v_mov_b32       v1, s16
+    global_store_short v1, v9, s[6:7]
+    s_or_b32        exec_lo, exec_lo, s24
+
+    ; 8-level optimal Gaussian Lloyd-Max 3-bit quantization (pack 4 x 3-bit -> 12-bit v12)
+    s_mov_b32       s21, 0x3F00240B             ; 0.500550f
+    s_mov_b32       s22, 0x3F8664FE             ; 1.049957f
+    s_mov_b32       s23, 0x3FDFBCDC             ; 1.747951f
+    KV3_QUANT_ELEM  v12, v4, v10, s21, s22, s23, v1, v2
+    KV3_QUANT_ELEM  v13, v5, v10, s21, s22, s23, v1, v2
+    KV3_QUANT_ELEM  v14, v6, v10, s21, s22, s23, v1, v2
+    KV3_QUANT_ELEM  v15, v7, v10, s21, s22, s23, v1, v2
+    v_lshl_or_b32   v12, v13, 3, v12
+    v_lshl_or_b32   v12, v14, 6, v12
+    v_lshl_or_b32   v12, v15, 9, v12            ; 12-bit code c_l
+
+    ; Stage 32 x 12-bit codes in LDS[0..127] (0 bank conflicts) -> pack into 12 uint32s (48 B)
+    v_lshlrev_b32   v1, 2, v0
+    ds_write_b32    v1, v12
+    s_waitcnt       lgkmcnt(0)
+
+    v_cmp_lt_u32    vcc_lo, v0, 4               ; lanes 0..3 each pack 8 lanes -> 3 uint32s (12 B)
+    s_and_saveexec_b32 s24, vcc_lo
+    s_cbranch_execz .Lkv3c_exit
+
+    v_and_b32       v2, 3, v0                   ; clamp to 0..3 -> 4 distinct banks {0,8,16,24} (1-way broadcast!)
+    v_lshlrev_b32   v2, 5, v2                   ; g * 32 B (8 dwords)
+    ds_read_b32     v4,  v2 offset:0            ; c0
+    ds_read_b32     v5,  v2 offset:4            ; c1
+    ds_read_b32     v6,  v2 offset:8            ; c2
+    ds_read_b32     v7,  v2 offset:12           ; c3
+    ds_read_b32     v8,  v2 offset:16           ; c4
+    ds_read_b32     v9,  v2 offset:20           ; c5
+    ds_read_b32     v10, v2 offset:24           ; c6
+    ds_read_b32     v11, v2 offset:28           ; c7
+    s_waitcnt       lgkmcnt(0)
+
+    ; w0 = c0 | (c1 << 12) | ((c2 & 0xFF) << 24)
+    v_lshl_or_b32   v12, v5, 12, v4
+    v_lshl_or_b32   v12, v6, 24, v12
+    ; w1 = (c2 >> 8) | (c3 << 4) | (c4 << 16) | ((c5 & 0xF) << 28)
+    v_lshrrev_b32   v13, 8, v6
+    v_lshl_or_b32   v13, v7, 4, v13
+    v_lshl_or_b32   v13, v8, 16, v13
+    v_lshl_or_b32   v13, v9, 28, v13
+    ; w2 = (c5 >> 4) | (c6 << 8) | (c7 << 20)
+    v_lshrrev_b32   v14, 4, v9
+    v_lshl_or_b32   v14, v10, 8, v14
+    v_lshl_or_b32   v14, v11, 20, v14
+
+    ; Store to dst_codes_va + flat * 48 + g * 12
+    s_mul_i32       s16, s15, 48
+    s_mul_hi_u32    s17, s15, 48
+    s_add_u32       s4, s4, s16
+    s_addc_u32      s5, s5, s17
+    v_mul_u32_u24   v3, 12, v0
+    global_store_dword v3, v12, s[4:5] offset:0
+    global_store_dword v3, v13, s[4:5] offset:4
+    global_store_dword v3, v14, s[4:5] offset:8
+
+.Lkv3c_exit:
+    s_endpgm
+
+
+; User SGPRs (8):
+;   s[0:1] = src_codes_va  (uint32_t[M, num_heads, 12], 48 B/head/tok)
+;   s[2:3] = src_scales_va (uint16_t[M, num_heads], FP16 RMS scale)
+;   s[4:5] = dst_f32_va    (FP32[M, num_heads, 128])
+;   s6     = num_heads
+;   s7     = M
+; System SGPRs (needs_tgid_y=true): s8 = tgid_x (h), s9 = tgid_y (m)
+; Launch: vgprs=32, sgprs=32, user_sgprs=8, lds_bytes=128, needs_tgid_y=true,
+;         grid=(num_heads, M, 1), block=(32, 1, 1)
+.globl kv_dequant_aged_3bpe
+.p2align 8
+.type kv_dequant_aged_3bpe,@function
+
+kv_dequant_aged_3bpe:
+    s_cmp_lt_u32    s8, s6
+    s_cbranch_scc0  .Lkv3d_exit
+    s_cmp_lt_u32    s9, s7
+    s_cbranch_scc0  .Lkv3d_exit
+
+    s_mul_i32       s10, s9, s6
+    s_add_u32       s10, s10, s8                ; flat = m * num_heads + h
+
+    ; Load 12 uint32s (lanes 0..11) + FP16 scale (lane 0)
+    s_mul_i32       s12, s10, 48
+    s_mul_hi_u32    s13, s10, 48
+    s_add_u32       s0, s0, s12
+    s_addc_u32      s1, s1, s13
+
+    s_lshl_b32      s14, s10, 1                 ; flat * 2 B
+    v_mov_b32       v3, s14
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s15, vcc_lo
+    global_load_ushort v3, v3, s[2:3]
+    s_or_b32        exec_lo, exec_lo, s15
+
+    v_lshlrev_b32   v1, 2, v0                   ; lane * 4 B
+    v_cmp_lt_u32    vcc_lo, v0, 12
+    s_and_saveexec_b32 s15, vcc_lo
+    global_load_dword v2, v1, s[0:1]
+    s_waitcnt       vmcnt(0)
+    ds_write_b32    v1, v2
+    s_or_b32        exec_lo, exec_lo, s15
+    s_waitcnt       vmcnt(0) lgkmcnt(0)
+
+    v_cvt_f32_f16   v3, v3
+    v_readfirstlane_b32 s16, v3                 ; sigma_f16 (FP32)
+
+    ; Every lane l extracts its 12-bit code from LDS[0..47]:
+    ;   g = l >> 3 (0..3), r = l & 7 (0..7), bit_off = r * 12
+    ;   dw_idx = bit_off >> 5 (0..2), bit_sh = bit_off & 31
+    v_lshrrev_b32   v8, 3, v0                   ; g
+    v_and_b32       v9, 7, v0                   ; r
+    v_mul_u32_u24   v9, 12, v9                  ; bit_off = r * 12
+    v_lshrrev_b32   v10, 5, v9                  ; dw_idx (0..2)
+    v_and_b32       v11, 31, v9                 ; bit_sh
+    v_mul_u32_u24   v8, 3, v8                   ; g * 3
+    v_add_nc_u32    v12, v8, v10                ; dw0 = g*3 + dw_idx
+    v_add_nc_u32    v13, 1, v10
+    v_min_u32       v13, 2, v13
+    v_add_nc_u32    v13, v8, v13                ; dw1 = g*3 + min(dw_idx+1, 2)
+    v_lshlrev_b32   v12, 2, v12
+    v_lshlrev_b32   v13, 2, v13
+    ds_read_b32     v14, v12                    ; lo_dw
+    ds_read_b32     v15, v13                    ; hi_dw
+    s_waitcnt       lgkmcnt(0)
+
+    v_alignbit_b32  v12, v15, v14, v11          ; 12-bit code in low bits
+    v_and_b32       v8,  7, v12                 ; q0
+    v_bfe_u32       v9,  v12, 3, 3              ; q1
+    v_bfe_u32       v10, v12, 6, 3              ; q2
+    v_bfe_u32       v11, v12, 9, 3              ; q3
+
+    ; Dequantize 4 x 3-bit codes via 8-level optimal Gaussian Lloyd-Max centroids * sigma
+    s_mov_b32       s20, 0x3E7AF9EC             ; 0.245094f
+    s_mov_b32       s21, 0x3F41898B             ; 0.756005f
+    s_mov_b32       s22, 0x3FAC0536             ; 1.343909f
+    s_mov_b32       s23, 0x4009BA41             ; 2.151993f
+    KV3_DEQUANT_ELEM v4, v8,  s16, s20, s21, s22, s23, v2, v3
+    KV3_DEQUANT_ELEM v5, v9,  s16, s20, s21, s22, s23, v2, v3
+    KV3_DEQUANT_ELEM v6, v10, s16, s20, s21, s22, s23, v2, v3
+    KV3_DEQUANT_ELEM v7, v11, s16, s20, s21, s22, s23, v2, v3
+
+    ; Inverse WHT128 (orthogonal -> identical to forward WHT128!)
+    KV3_INIT_SIGN_MASKS v16, v17, v18, v19, v20
+    s_mov_b32       s24, 0x3DB504F3             ; 1 / sqrt(128)
+    s_mov_b32       s25, 0x76543210             ; v_permlanex16_b32 cross-half swap lo
+    s_mov_b32       s26, 0xFEDCBA98             ; v_permlanex16_b32 cross-half swap hi
+    KV3_WHT128_F32  v4, v5, v6, v7, v2, v3, v16, v17, v18, v19, v20, s24, s25, s26
+
+    ; Store reconstructed FP32[128] to dst_f32_va[flat]
+    s_mul_i32       s12, s10, 512
+    s_mul_hi_u32    s13, s10, 512
+    s_add_u32       s4, s4, s12
+    s_addc_u32      s5, s5, s13
+    global_store_dword v1, v4, s[4:5] offset:0
+    global_store_dword v1, v5, s[4:5] offset:128
+    global_store_dword v1, v6, s[4:5] offset:256
+    global_store_dword v1, v7, s[4:5] offset:384
+
+.Lkv3d_exit:
     s_endpgm
     .space 512, 0

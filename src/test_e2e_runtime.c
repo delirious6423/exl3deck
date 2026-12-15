@@ -256,19 +256,19 @@ int main(int argc, char **argv) {
         uint32_t *buf_b = (uint32_t *)calloc(262144u, sizeof(uint32_t));
         assert(buf_a && buf_b);
 
-        /* Case A: M=8 linear, build at seq_pos=27 (rel_gy=2, splitk=0) -> patch to seq_pos=50 (rel_gy=2, splitk=0) */
+        /* Case A: M=8 linear, build at seq_pos=4 (splitk=0) -> patch to seq_pos=12 (splitk=0) */
         uint32_t toks0[16] = { 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25 };
         uint32_t toks1[16] = { 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515 };
         ik2_retained_tree_ib_t ret_a, ret_b;
         memset(extra_a, 0, sizeof(extra_a)); memset(qkvg_a, 0, sizeof(qkvg_a));
         trt.attn_rel_extra_cpu = extra_a; trt.qkvg_desc_cpu = qkvg_a;
-        assert(ik2_build_retained_tree_ib(&ret_a, buf_a, 262144u, &tk, &trt, toks0, 8u, 27u,
+        assert(ik2_build_retained_tree_ib(&ret_a, buf_a, 262144u, &tk, &trt, toks0, 8u, 4u,
                                           48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
-        ik2_patch_retained_tree_ib(&ret_a, &trt, toks1, 50u, NULL);
+        ik2_patch_retained_tree_ib(&ret_a, &trt, toks1, 12u, NULL);
 
         memset(extra_b, 0, sizeof(extra_b)); memset(qkvg_b, 0, sizeof(qkvg_b));
         trt.attn_rel_extra_cpu = extra_b; trt.qkvg_desc_cpu = qkvg_b;
-        assert(ik2_build_retained_tree_ib(&ret_b, buf_b, 262144u, &tk, &trt, toks1, 8u, 50u,
+        assert(ik2_build_retained_tree_ib(&ret_b, buf_b, 262144u, &tk, &trt, toks1, 8u, 12u,
                                           48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
         assert(ret_a.ib.count == ret_b.ib.count);
         for (size_t i = 0; i < ret_a.ib.count; ++i) {
@@ -278,6 +278,22 @@ int main(int argc, char **argv) {
                 return 1;
             }
         }
+        assert(memcmp(extra_a, extra_b, sizeof(extra_a)) == 0);
+        assert(memcmp(qkvg_a, qkvg_b, sizeof(qkvg_a)) == 0);
+
+        /* Case A2: M=8 linear, P2 tier-1 splitk (seq_pos=18 -> 27, S=1 cooperative LDS!) */
+        memset(extra_a, 0, sizeof(extra_a)); memset(qkvg_a, 0, sizeof(qkvg_a));
+        trt.attn_rel_extra_cpu = extra_a; trt.qkvg_desc_cpu = qkvg_a;
+        assert(ik2_build_retained_tree_ib(&ret_a, buf_a, 262144u, &tk, &trt, toks0, 8u, 18u,
+                                          48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
+        assert(ret_a.tree_splitk_mode == 1u);
+        ik2_patch_retained_tree_ib(&ret_a, &trt, toks1, 27u, NULL);
+        memset(extra_b, 0, sizeof(extra_b)); memset(qkvg_b, 0, sizeof(qkvg_b));
+        trt.attn_rel_extra_cpu = extra_b; trt.qkvg_desc_cpu = qkvg_b;
+        assert(ik2_build_retained_tree_ib(&ret_b, buf_b, 262144u, &tk, &trt, toks1, 8u, 27u,
+                                          48u, false, -1, 0ull, 0ull, 0ull, NULL, 0x80000000ull, 65536u) == 0);
+        assert(ret_a.ib.count == ret_b.ib.count);
+        assert(memcmp(buf_a, buf_b, ret_a.ib.count * sizeof(uint32_t)) == 0);
         assert(memcmp(extra_a, extra_b, sizeof(extra_a)) == 0);
         assert(memcmp(qkvg_a, qkvg_b, sizeof(qkvg_a)) == 0);
 
@@ -480,7 +496,7 @@ int main(int argc, char **argv) {
         assert(ik2_build_retained_tree_ib(&ret32_a, t32_a, 262144u, &tk, &trt, t32_toks0, 32u, 256u,
                                           48u, false, -1, 0x90000300ull, 0x90000020ull, 0x900000A0ull,
                                           t32_dep0, 0x80000000ull, 131072u) == 0);
-        assert(ret32_a.tree_splitk_mode == 1u);
+        assert(ret32_a.tree_splitk_mode == 3u);
         ik2_patch_retained_tree_ib(&ret32_a, &trt, t32_toks1, 512u, t32_dep1);
 
         /* Bank 0 (M=1 descriptors) MUST remain 100% bit-untouched after M=32 build & patch! */
@@ -622,7 +638,7 @@ int main(int argc, char **argv) {
         assert(ik2_build_retained_tree_ib(&ret64_a, t64_a, 393216u, &tk, &trt, t64_toks0, 64u, 256u,
                                           48u, false, -1, 0x90000300ull, 0x90000020ull, 0x90000220ull,
                                           t64_dep0, 0x80000000ull, 262144u) == 0);
-        assert(ret64_a.tree_splitk_mode == 1u);
+        assert(ret64_a.tree_splitk_mode == 3u);
         ik2_patch_retained_tree_ib(&ret64_a, &trt, t64_toks1, 640u, t64_dep1);
 
         trt.attn_rel_extra_cpu = extra_ref;
@@ -1050,6 +1066,178 @@ int main(int argc, char **argv) {
         assert(((w5_ib.dwords[cond_inner - 4u] >> 8) & 0xFFu) == 0x22u);
         assert(w5_ib.dwords[cond_outer] > w5_ib.dwords[cond_inner]);
         printf("[e2e] Wave-5.5 Shifter-Learnings Suite (Priority + Fused Dyn/Stat KV-FP8 SConv + Nested COND_EXEC) PASS\n");
+    }
+
+    /* ----------------------------------------------------------------------
+     * P2 Prefill/Long-Context/Sparse-KV Runtime Unit Tests:
+     *   1. ik2_tree_splitk_mode & ik2_tree_splitk_splits boundary tiers (16/32/128/4096)
+     *   2. prefix_cache sparse full-attn slab <-> flat roundtrip + IK2PFX03 delta across slab boundary
+     * -------------------------------------------------------------------- */
+    {
+        /* 1. Tree Split-K adaptive tier boundaries */
+        assert(ik2_tree_splitk_mode(0u, 8u) == 0u);
+        assert(ik2_tree_splitk_mode(15u, 8u) == 0u);
+        assert(ik2_tree_splitk_mode(16u, 8u) == 1u);
+        assert(ik2_tree_splitk_mode(31u, 8u) == 1u);
+        assert(ik2_tree_splitk_mode(32u, 8u) == 2u);
+        assert(ik2_tree_splitk_mode(127u, 8u) == 2u);
+        assert(ik2_tree_splitk_mode(128u, 8u) == 3u);
+        assert(ik2_tree_splitk_mode(4087u, 8u) == 3u);
+        assert(ik2_tree_splitk_mode(4088u, 8u) == 4u);
+        assert(ik2_tree_splitk_mode(4096u, 8u) == 4u);
+        assert(ik2_tree_splitk_splits(0u, false) == 0u && ik2_tree_splitk_splits(0u, true) == 0u);
+        assert(ik2_tree_splitk_splits(1u, false) == 1u && ik2_tree_splitk_splits(1u, true) == 1u);
+        assert(ik2_tree_splitk_splits(2u, false) == 4u && ik2_tree_splitk_splits(2u, true) == 4u);
+        assert(ik2_tree_splitk_splits(3u, false) == 8u && ik2_tree_splitk_splits(3u, true) == 8u);
+        assert(ik2_tree_splitk_splits(4u, false) == 8u && ik2_tree_splitk_splits(4u, true) == 16u);
+
+        /* 2. Prefix cache sparse full-attn slab <-> flat byte-exact parity + IK2PFX03 cross-slab delta */
+        const char *spdir = "test_pfx_sparse_p2_tmp";
+        uint32_t stoks[256];
+        for (uint32_t i = 0u; i < 256u; ++i) stoks[i] = 500u + i * 11u;
+        const uint32_t f_cap = 320u, s_cap = 128u, slab_toks = 64u, n_slabs = 5u, n_full = 8u;
+        const size_t sconv_sz = (6u * IK2_HIDDEN_DIM + 6u * 1024u) * sizeof(float);
+        const size_t k_slice = (size_t)slab_toks * IK2_HEAD_DIM;
+        const size_t s_slice = (size_t)slab_toks * 2u * sizeof(float);
+        const size_t n_fh    = (size_t)n_full * IK2_KV_HEADS;
+        const size_t slab_bytes = 2u * n_fh * k_slice + n_fh * s_slice;
+
+        uint8_t *sc_flat = (uint8_t *)calloc(IK2_NUM_VIRT_LAYERS, sconv_sz);
+        uint8_t *sc_sp   = (uint8_t *)calloc(IK2_NUM_VIRT_LAYERS, sconv_sz);
+        uint8_t *kv_flat[IK2_NUM_VIRT_LAYERS], *kv_swa_sp[IK2_NUM_VIRT_LAYERS];
+        void    *slab_ptrs[5];
+        for (uint32_t s = 0u; s < n_slabs; ++s) slab_ptrs[s] = calloc(1u, slab_bytes);
+
+        ik2_prefix_binding_t bf, bs;
+        memset(&bf, 0, sizeof(bf)); memset(&bs, 0, sizeof(bs));
+        bf.model_fingerprint = bs.model_fingerprint = 0x1122334455667788ull;
+        bf.loop_passes = bs.loop_passes = 3u;
+        uint32_t full_idx = 0u;
+        for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            bool is_f = ((vl % 6u) == 5u);
+            uint32_t cap = is_f ? f_cap : s_cap;
+            size_t ke = 8ull * cap * 128ull, se = 8ull * cap * 8ull;
+            kv_flat[vl]   = (uint8_t *)calloc(1u, 2u * ke + se);
+            kv_swa_sp[vl] = is_f ? NULL : (uint8_t *)calloc(1u, 2u * ke + se);
+            for (size_t j = 0; j < 2u * ke + se; ++j) kv_flat[vl][j] = (uint8_t)((vl * 29u + j * 13u + 7u) & 0xFFu);
+
+            uint8_t *sbf = sc_flat + (size_t)vl * sconv_sz;
+            uint8_t *sbs = sc_sp   + (size_t)vl * sconv_sz;
+            bf.vl[vl].is_full_attn = bs.vl[vl].is_full_attn = is_f;
+            bf.vl[vl].kv_cap = bs.vl[vl].kv_cap = cap;
+            bf.vl[vl].k_cache = kv_flat[vl];
+            bf.vl[vl].v_cache = kv_flat[vl] + ke;
+            bf.vl[vl].kv_scale = kv_flat[vl] + 2u * ke;
+            bf.vl[vl].attn_sconv = sbf;
+            bf.vl[vl].mlp_sconv  = sbf + 3u * IK2_HIDDEN_DIM * sizeof(float);
+            bf.vl[vl].k_sconv    = sbf + 6u * IK2_HIDDEN_DIM * sizeof(float);
+            bf.vl[vl].v_sconv    = sbf + (6u * IK2_HIDDEN_DIM + 3u * 1024u) * sizeof(float);
+            bs.vl[vl].attn_sconv = sbs;
+            bs.vl[vl].mlp_sconv  = sbs + 3u * IK2_HIDDEN_DIM * sizeof(float);
+            bs.vl[vl].k_sconv    = sbs + 6u * IK2_HIDDEN_DIM * sizeof(float);
+            bs.vl[vl].v_sconv    = sbs + (6u * IK2_HIDDEN_DIM + 3u * 1024u) * sizeof(float);
+            if (is_f) {
+                bs.vl[vl].slab_cpus       = slab_ptrs;
+                bs.vl[vl].slab_tokens     = slab_toks;
+                bs.vl[vl].slab_count      = n_slabs;
+                bs.vl[vl].full_layer_idx  = full_idx++;
+                bs.vl[vl].num_full_layers = n_full;
+            } else {
+                bs.vl[vl].k_cache  = kv_swa_sp[vl];
+                bs.vl[vl].v_cache  = kv_swa_sp[vl] + ke;
+                bs.vl[vl].kv_scale = kv_swa_sp[vl] + 2u * ke;
+            }
+        }
+        assert(full_idx == n_full);
+        for (size_t j = 0; j < IK2_NUM_VIRT_LAYERS * sconv_sz; ++j) sc_flat[j] = (uint8_t)((j * 17u + 5u) & 0xFFu);
+
+        /* Save 192 tokens (3 full slabs) from FLAT binding, cold-restore into SPARSE binding! */
+        ik2_prefix_session_t ps_f, ps_s;
+        ik2_prefix_session_init(&ps_f);
+        ik2_prefix_session_init(&ps_s);
+        assert(ik2_prefix_cache_save_session(&ps_f, spdir, stoks, 192u, &bf) == 0);
+        uint32_t r_n = 0u;
+        ik2_pfx_restore_stats_t rst;
+        assert(ik2_prefix_cache_restore_session(&ps_s, spdir, stoks, 192u, &bs, &r_n, &rst) == 0);
+        assert(r_n == 192u && memcmp(sc_sp, sc_flat, IK2_NUM_VIRT_LAYERS * sconv_sz) == 0);
+        for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            if (!bf.vl[vl].is_full_attn) {
+                size_t ke = 8ull * s_cap * 128ull, se = 8ull * s_cap * 8ull;
+                assert(memcmp(kv_swa_sp[vl], kv_flat[vl], 2u * ke + se) == 0);
+            } else {
+                uint32_t fl = bs.vl[vl].full_layer_idx;
+                size_t ke = 8ull * f_cap * 128ull;
+                for (uint32_t h = 0u; h < 8u; ++h) {
+                    size_t idx = (size_t)fl * 8u + h;
+                    for (uint32_t s = 0u; s < 3u; ++s) {
+                        const uint8_t *sp = (const uint8_t *)slab_ptrs[s];
+                        const uint8_t *fk = kv_flat[vl] + ((size_t)h * f_cap + s * slab_toks) * 128u;
+                        const uint8_t *fv = kv_flat[vl] + ke + ((size_t)h * f_cap + s * slab_toks) * 128u;
+                        const uint8_t *fs = kv_flat[vl] + 2u * ke + ((size_t)h * f_cap + s * slab_toks) * 8u;
+                        assert(memcmp(sp + idx * k_slice, fk, k_slice) == 0);
+                        assert(memcmp(sp + n_fh * k_slice + idx * k_slice, fv, k_slice) == 0);
+                        assert(memcmp(sp + 2u * n_fh * k_slice + idx * s_slice, fs, s_slice) == 0);
+                    }
+                }
+            }
+        }
+
+        /* Mutate tokens [192..256) (slab 3!) in SPARSE binding + save IK2PFX03 delta -> restore into wiped FLAT! */
+        for (size_t j = 0; j < IK2_NUM_VIRT_LAYERS * sconv_sz; ++j) sc_sp[j] ^= 0x3Cu;
+        memset(slab_ptrs[3], 0x5A, slab_bytes);
+        for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            if (!bs.vl[vl].is_full_attn) {
+                for (uint32_t h = 0u; h < 8u; ++h) {
+                    memset((uint8_t *)bs.vl[vl].k_cache + ((size_t)h * s_cap + 64u) * 128u, 0x6B, 64u * 128u);
+                    memset((uint8_t *)bs.vl[vl].v_cache + ((size_t)h * s_cap + 64u) * 128u, 0x7C, 64u * 128u);
+                    memset((uint8_t *)bs.vl[vl].kv_scale + ((size_t)h * s_cap + 64u) * 8u, 0x41, 64u * 8u);
+                }
+            }
+        }
+        assert(ik2_prefix_cache_save_session(&ps_s, spdir, stoks, 256u, &bs) == 0);
+
+        ik2_prefix_session_free(&ps_f);
+        ik2_prefix_session_init(&ps_f);
+        memset(sc_flat, 0, IK2_NUM_VIRT_LAYERS * sconv_sz);
+        for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            uint32_t cap = bf.vl[vl].kv_cap;
+            memset(kv_flat[vl], 0, 8ull * cap * (256ull + 8ull));
+        }
+        assert(ik2_prefix_cache_restore_session(&ps_f, spdir, stoks, 256u, &bf, &r_n, &rst) == 0);
+        assert(r_n == 256u && memcmp(sc_flat, sc_sp, IK2_NUM_VIRT_LAYERS * sconv_sz) == 0);
+        for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            if (!bf.vl[vl].is_full_attn) {
+                size_t ke = 8ull * s_cap * 128ull, se = 8ull * s_cap * 8ull;
+                assert(memcmp(kv_flat[vl], kv_swa_sp[vl], 2u * ke + se) == 0);
+            } else {
+                uint32_t fl = bs.vl[vl].full_layer_idx;
+                size_t ke = 8ull * f_cap * 128ull;
+                for (uint32_t h = 0u; h < 8u; ++h) {
+                    size_t idx = (size_t)fl * 8u + h;
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const uint8_t *sp = (const uint8_t *)slab_ptrs[s];
+                        const uint8_t *fk = kv_flat[vl] + ((size_t)h * f_cap + s * slab_toks) * 128u;
+                        const uint8_t *fv = kv_flat[vl] + ke + ((size_t)h * f_cap + s * slab_toks) * 128u;
+                        const uint8_t *fs = kv_flat[vl] + 2u * ke + ((size_t)h * f_cap + s * slab_toks) * 8u;
+                        assert(memcmp(fk, sp + idx * k_slice, k_slice) == 0);
+                        assert(memcmp(fv, sp + n_fh * k_slice + idx * k_slice, k_slice) == 0);
+                        assert(memcmp(fs, sp + 2u * n_fh * k_slice + idx * s_slice, s_slice) == 0);
+                    }
+                }
+            }
+        }
+
+        ik2_prefix_session_free(&ps_f);
+        ik2_prefix_session_free(&ps_s);
+        ik2_prefix_cache_shutdown_pool();
+        for (uint32_t s = 0u; s < n_slabs; ++s) free(slab_ptrs[s]);
+        for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            free(kv_flat[vl]);
+            free(kv_swa_sp[vl]);
+        }
+        free(sc_flat);
+        free(sc_sp);
+        printf("[e2e] P2 Prefill/Long-Ctx Suite (Tree Split-K Tiers + Sparse Full-Attn KV Prefix Save/Delta/Restore) PASS\n");
     }
 
     ik2_checkpoint_free(&ckpt);

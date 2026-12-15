@@ -31,7 +31,7 @@ _Static_assert(sizeof(ik2_pfx_hdr_v2_t) == 1024u, "IK2PFX02 header must be 1024 
 /* Maximum iovec batch per writev syscall (stays well under Linux IOV_MAX=1024) */
 #define IK2_PFX_IOV_CHUNK     512u
 /* Upper bound on scatter-gather segments: 48*4 sconv + 40*2*24 wrapped SWA + 8*24 Full-Attn + dflash ring/pad (<= 2368) */
-#define IK2_PFX_MAX_SEGS      4096u
+#define IK2_PFX_MAX_SEGS      32768u
 /* Parallel copy chunk granularity across 4 worker threads */
 #define IK2_PFX_COPY_CHUNKS   16u
 /* Max single delta copy op size (256 KiB) for balanced multi-thread distribution */
@@ -628,13 +628,20 @@ static uint64_t compute_bind_ptr_fingerprint(const ik2_pfx_bind_t *bind) {
     uintptr_t ptrs[IK2_NUM_VIRT_LAYERS * 7u + 1u];
     size_t n = 0u;
     for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
-        ptrs[n++] = (uintptr_t)bind->vl[vl].k_cache;
-        ptrs[n++] = (uintptr_t)bind->vl[vl].v_cache;
-        ptrs[n++] = (uintptr_t)bind->vl[vl].kv_scale;
-        ptrs[n++] = (uintptr_t)bind->vl[vl].attn_sconv;
-        ptrs[n++] = (uintptr_t)bind->vl[vl].mlp_sconv;
-        ptrs[n++] = (uintptr_t)bind->vl[vl].k_sconv;
-        ptrs[n++] = (uintptr_t)bind->vl[vl].v_sconv;
+        const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
+        if (vb->is_full_attn && vb->slab_cpus != NULL) {
+            ptrs[n++] = (uintptr_t)vb->slab_cpus;
+            ptrs[n++] = (vb->slab_count > 0u) ? (uintptr_t)vb->slab_cpus[0] : (uintptr_t)0u;
+            ptrs[n++] = ((uintptr_t)vb->full_layer_idx << 16) ^ (uintptr_t)vb->slab_tokens;
+        } else {
+            ptrs[n++] = (uintptr_t)vb->k_cache;
+            ptrs[n++] = (uintptr_t)vb->v_cache;
+            ptrs[n++] = (uintptr_t)vb->kv_scale;
+        }
+        ptrs[n++] = (uintptr_t)vb->attn_sconv;
+        ptrs[n++] = (uintptr_t)vb->mlp_sconv;
+        ptrs[n++] = (uintptr_t)vb->k_sconv;
+        ptrs[n++] = (uintptr_t)vb->v_sconv;
     }
     ptrs[n++] = (uintptr_t)bind->dflash_kv;
     return ik2_hash64_span(ptrs, n * sizeof(uintptr_t), 0x494B325054524650ULL);
@@ -651,12 +658,26 @@ static int validate_bind(const ik2_pfx_bind_t *bind, uint32_t n_tokens_for_bound
 
     for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
         const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
-        if (!vb->k_cache || !vb->v_cache || !vb->kv_scale ||
-            !vb->attn_sconv || !vb->mlp_sconv || !vb->k_sconv || !vb->v_sconv) {
+        if (!vb->attn_sconv || !vb->mlp_sconv || !vb->k_sconv || !vb->v_sconv) {
             return -EINVAL;
         }
         if (vb->kv_cap == 0u) return -EINVAL;
         if (vb->is_full_attn && n_tokens_for_bounds > vb->kv_cap) return -EINVAL;
+        if (vb->is_full_attn && vb->slab_cpus != NULL) {
+            if (vb->slab_tokens == 0u || vb->num_full_layers == 0u ||
+                vb->full_layer_idx >= vb->num_full_layers) {
+                return -EINVAL;
+            }
+            uint32_t need_slabs = (n_tokens_for_bounds + vb->slab_tokens - 1u) / vb->slab_tokens;
+            if (need_slabs > vb->slab_count) return -EINVAL;
+            for (uint32_t s = 0u; s < need_slabs; ++s) {
+                if (!vb->slab_cpus[s]) return -EINVAL;
+            }
+        } else {
+            if (!vb->k_cache || !vb->v_cache || !vb->kv_scale) {
+                return -EINVAL;
+            }
+        }
     }
     return 0;
 }
@@ -725,9 +746,63 @@ static inline void plan_append_seg(ik2_pfx_plan_t *plan, void *ptr, size_t len) 
     plan->payload_bytes += len;
 }
 
+static void plan_append_sparse_full_kv_range(ik2_pfx_plan_t *plan,
+                                             const ik2_pfx_vlayer_bind_t *vb,
+                                             uint32_t tok_begin,
+                                             uint32_t tok_count) {
+    if (tok_count == 0u) return;
+    const uint32_t tok_end = tok_begin + tok_count;
+    const size_t k_slice   = (size_t)vb->slab_tokens * (size_t)IK2_HEAD_DIM;
+    const size_t s_slice   = (size_t)vb->slab_tokens * 2u * sizeof(float);
+    const size_t n_fh      = (size_t)vb->num_full_layers * (size_t)IK2_KV_HEADS;
+    const size_t v_base_bo = n_fh * k_slice;
+    const size_t s_base_bo = 2u * n_fh * k_slice;
+
+    for (uint32_t h = 0u; h < IK2_KV_HEADS; ++h) {
+        const size_t idx = (size_t)vb->full_layer_idx * (size_t)IK2_KV_HEADS + (size_t)h;
+        for (uint32_t t = tok_begin; t < tok_end; ) {
+            uint32_t s = t / vb->slab_tokens;
+            uint32_t r = t % vb->slab_tokens;
+            uint32_t rem = vb->slab_tokens - r;
+            uint32_t chunk = (tok_end - t < rem) ? (tok_end - t) : rem;
+            uint8_t *p = (uint8_t *)vb->slab_cpus[s] + idx * k_slice + (size_t)r * (size_t)IK2_HEAD_DIM;
+            plan_append_seg(plan, p, (size_t)chunk * (size_t)IK2_HEAD_DIM);
+            t += chunk;
+        }
+    }
+    for (uint32_t h = 0u; h < IK2_KV_HEADS; ++h) {
+        const size_t idx = (size_t)vb->full_layer_idx * (size_t)IK2_KV_HEADS + (size_t)h;
+        for (uint32_t t = tok_begin; t < tok_end; ) {
+            uint32_t s = t / vb->slab_tokens;
+            uint32_t r = t % vb->slab_tokens;
+            uint32_t rem = vb->slab_tokens - r;
+            uint32_t chunk = (tok_end - t < rem) ? (tok_end - t) : rem;
+            uint8_t *p = (uint8_t *)vb->slab_cpus[s] + v_base_bo + idx * k_slice + (size_t)r * (size_t)IK2_HEAD_DIM;
+            plan_append_seg(plan, p, (size_t)chunk * (size_t)IK2_HEAD_DIM);
+            t += chunk;
+        }
+    }
+    for (uint32_t h = 0u; h < IK2_KV_HEADS; ++h) {
+        const size_t idx = (size_t)vb->full_layer_idx * (size_t)IK2_KV_HEADS + (size_t)h;
+        for (uint32_t t = tok_begin; t < tok_end; ) {
+            uint32_t s = t / vb->slab_tokens;
+            uint32_t r = t % vb->slab_tokens;
+            uint32_t rem = vb->slab_tokens - r;
+            uint32_t chunk = (tok_end - t < rem) ? (tok_end - t) : rem;
+            uint8_t *p = (uint8_t *)vb->slab_cpus[s] + s_base_bo + idx * s_slice + (size_t)r * 2u * sizeof(float);
+            plan_append_seg(plan, p, (size_t)chunk * 2u * sizeof(float));
+            t += chunk;
+        }
+    }
+}
+
 static void plan_append_layer_kv(ik2_pfx_plan_t *plan,
                                  const ik2_pfx_vlayer_bind_t *vb,
                                  uint32_t live) {
+    if (vb->is_full_attn && vb->slab_cpus != NULL) {
+        plan_append_sparse_full_kv_range(plan, vb, 0u, live);
+        return;
+    }
     const size_t k_head_stride = (size_t)vb->kv_cap * (size_t)IK2_HEAD_DIM;
     const size_t s_head_stride = (size_t)vb->kv_cap * 2u * sizeof(float);
     const size_t k_live_bytes  = (size_t)live * (size_t)IK2_HEAD_DIM;
@@ -2242,6 +2317,10 @@ static void build_delta_plan_v3(ik2_pfx_plan_t *plan,
     for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
         const ik2_pfx_vlayer_bind_t *vb = &bind->vl[vl];
         if (!vb->is_full_attn) continue;
+        if (vb->slab_cpus != NULL) {
+            plan_append_sparse_full_kv_range(plan, vb, base_tokens, fa_cnt);
+            continue;
+        }
         const size_t k_stride = (size_t)vb->kv_cap * (size_t)IK2_HEAD_DIM;
         const size_t s_stride = (size_t)vb->kv_cap * 2u * sizeof(float);
         for (uint32_t h = 0; h < IK2_KV_HEADS; ++h) {
