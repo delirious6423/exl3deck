@@ -1,5 +1,24 @@
 # Changelog
 
+## [2026-12-15] — P4 Inkling-2-Mini Lossless Performance Levers (`p4/inkling-lossless-levers`)
+
+### Highlights
+- **Direct-INT8 `v_dot4_i32_i8` (`dp4a`) Dense & MoE Prefill (`S1`, `src/inkling2_dp4a_ops.s`, `src/inkling2_forward.{h,c}`, `src/inkling2_cli.c`)**:
+  - Upgraded `exl3_trellis_gemm_dp4a[_h128]_64x128` with 2-op IEEE-1024 FP16 magic-bias conversion (`v_pk_fma_f16(..., 32.0, 1152.0)` + `v_perm_b32` + `v_xor_b32 0x80808080`, mathematically exact across all 65,536 MCG codewords in `[-3.949, +3.949]`, `-248` VALU ops/K64 tile), batched 8× `DP4A_PRE_BPERMUTE_4W`, and hoisted parity masks (`1.08–1.11×` over `pk16max`, `cos = 0.999966`, `rel_rms = 0.0083`).
+  - Added `block_fp8_gemm_dp4a_64x128` (`120` VGPRs, `64` SGPRs, `14,080 B` 1-way conflict-free parity-swizzled LDS, `0` spills) using a 14-op branchless zero-LDS OCP FP8 E4M3FN → `int8(round(w/4))` formula bit-exact across all 254 finite FP8 values (`1.51–1.78×` over `pk16max`, `1.94–2.05 TOPS`, `cos = 0.999958`), wired across all 6 dense QKVG+O prefill projections under `--prefill-dp4a 1` (keeping exact FP8 `lm_head` and exact `--prefill-dp4a 0` default).
+  - Live Steam Deck OLED 996-token real prefill (`Inkling-2-Mini-EXL3`, 100%-GTT Single-IB): **`7,914.0 ms` (`125.9 tok/s`) → `6,239.4 ms` (`159.6 tok/s`, `1.27×` / `+26.8%` faster)**.
+- **Hot-First UMA `VRAM` Tiering & VRAM-Aware Residency Accounting (`S7`, `src/amdgpu_pm4.{h,c}`, `src/checkpoint_loader.c`, `src/inkling2_cli.c`)**:
+  - Added `GFX_BO_TIER_WARM_VRAM` (`384 MiB` reserve) alongside `GFX_BO_TIER_HOT_VRAM` (`128 MiB` Gamescope reserve) and per-BO `in_vram` tracking across `kv_bo`, sparse full-attention KV slabs (`gfx_sparse_kv_ensure`), `scratch_bo`, `shortlist_bo`, `expert_ptrs_bo`, retained IBs, and `df->bo` (`212.5–326.3 MiB` hot-resident in dedicated UMA VRAM on live Steam Deck OLED).
+  - Hoisted `kv_bo` / `sparse_kv` / `scratch_bo` allocation ahead of the C2 OOM guard so dedicated UMA VRAM BOs are never double-counted against `MemAvailable` or the 12 GiB GTT cap, restoring 100%-GTT Single-IB residency (`3,072/3,072` experts) with DFlash2 + M=512 prefill (`113.3 s` LRU fallback → `7.91 s` / `6.24 s` `dp4a`).
+- **Retained-DFlash2-IB Slot-Patched Replay (`S9`, `src/inkling2_forward.{h,c}`, `src/inkling2_cli.c`, `src/test_e2e_runtime.c`)**:
+  - Added `ik2_retained_df2_ib_t` (`g_retained_df2_bo[2]` in UMA VRAM for `n_prefix=1` main draft and `n_prefix=2` 2-step chain draft), patching `embed_tok`, per-layer `blk_k_va`/`blk_v_va`, `seq_pos`, and `kv_len` in-place (verified dword-for-dword bit-exact across 8/8 `(n_prefix, kv_f16, mask_cached)` configs in `test_e2e_runtime`).
+- **Dual-Accumulator Fused `exl3_trellis_gate_up_swiglu_top8` + Real RDNA 2 Simulator Hardening (`src/inkling2_decode_ops.s`, `src/sim_wave32_gfx1033.py`, `src/test_wave5_sim.py`)**:
+  - Added `exl3_trellis_gate_up_swiglu_top8` (`48` VGPRs, `48` SGPRs, `1024 B` 0-bank-conflict LDS, `0` spills, `0-ULP` bit-exact `diffs=0/9216` on live `gfx1033` silicon; gated on `IK2_FUSED_GU_SWIGLU=1` while preserving faster 3-slot depth-2 `exl3_trellis_gate_up_top8_v4` on cold 7.58 GiB GTT).
+  - Hardened `v_cvt_f16_f32` in `src/sim_wave32_gfx1033.py` to preserve `dst[31:16]` like real `gfx1033` hardware (preventing masked-pack regressions).
+  - `verify_kernels.py`: **149/149 CLI kernels** (`169` ELF symbols), **0 spills**, **0 hard LDS conflicts**, **18/18** live `--test-spec-kernels` PASS, **0** ASan/UBSan/LSan issues, **0** leaked BOs.
+
+---
+
 ## [2026-12-15] — P0–P3 Hardening, Decode/Prefill Roofline, Sparse 64K KV, Calibration, Multi-Model Qwen4 ISA & 23-Layer NVFP4 ViT (PRs #4–#7, merged into `main`, over `ade1873`)
 
 ### Highlights

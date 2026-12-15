@@ -216,6 +216,7 @@ int gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx
 
     bool executable = (tier_flags & GFX_BO_TIER_EXEC) != 0u;
     bool hot_vram   = (tier_flags & GFX_BO_TIER_HOT_VRAM) != 0u;
+    bool warm_vram  = (tier_flags & GFX_BO_TIER_WARM_VRAM) != 0u;
 
     /* P0 Hugepage TLB: align BOs >= 2 MiB to 2 MiB physical & GPU VA (graceful fallback to 4 KiB) */
     const size_t huge_align = (size_t)2u * 1024u * 1024u;
@@ -226,16 +227,17 @@ int gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx
     uint32_t preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
     if (executable) {
         preferred_heap = AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT;
-    } else if (hot_vram) {
-        /* P2 S7: Query live UMA VRAM headroom and always reserve >= 128 MiB for SteamOS/Gamescope */
+    } else if (hot_vram || warm_vram) {
+        /* P2/P4 S7: Query live UMA VRAM headroom (HOT keeps >= 128 MiB desktop; WARM keeps >= 384 MiB) */
         struct amdgpu_heap_info vi;
         memset(&vi, 0, sizeof(vi));
         if (amdgpu_query_heap_info((amdgpu_device_handle)dev->dev_handle,
                                    AMDGPU_GEM_DOMAIN_VRAM,
                                    AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, &vi) == 0) {
-            const uint64_t desktop_reserve = 128ull * 1024ull * 1024ull;
+            const uint64_t reserve = hot_vram ? (128ull * 1024ull * 1024ull)
+                                              : (384ull * 1024ull * 1024ull);
             uint64_t vfree = (vi.heap_size > vi.heap_usage) ? (vi.heap_size - vi.heap_usage) : 0ull;
-            if (vfree >= (uint64_t)aligned + desktop_reserve) {
+            if (vfree >= (uint64_t)aligned + reserve) {
                 preferred_heap = AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT;
             }
         }
@@ -259,7 +261,8 @@ int gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx
         r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
     }
     if (r && preferred_heap != AMDGPU_GEM_DOMAIN_GTT) {
-        req.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+        preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+        req.preferred_heap = preferred_heap;
         r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
     }
     if (r) {
@@ -318,6 +321,7 @@ int gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx
     out->kms_handle = kms_h;
     out->drm_fd = dev->drm_fd;
     out->is_userptr = false;
+    out->in_vram = (preferred_heap != AMDGPU_GEM_DOMAIN_GTT);
     __atomic_fetch_add(&g_bo_active_count, 1, __ATOMIC_RELAXED);
     return 0;
 }
@@ -492,15 +496,35 @@ int gfx_sparse_kv_ensure(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_t
     const uint64_t vm_flags    = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE;
 
     for (uint32_t s = skv->num_slabs; s < need_slabs; ++s) {
+        /* P4 S7: Place hot 16.5 MiB sparse Full-Attn KV slabs in UMA VRAM when >= 128 MiB free! */
+        uint32_t slab_heap = AMDGPU_GEM_DOMAIN_GTT;
+        {
+            struct amdgpu_heap_info vi;
+            memset(&vi, 0, sizeof(vi));
+            if (amdgpu_query_heap_info((amdgpu_device_handle)dev->dev_handle,
+                                       AMDGPU_GEM_DOMAIN_VRAM,
+                                       AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, &vi) == 0) {
+                const uint64_t desktop_reserve = 128ull * 1024ull * 1024ull;
+                uint64_t vfree = (vi.heap_size > vi.heap_usage) ? (vi.heap_size - vi.heap_usage) : 0ull;
+                if (vfree >= (uint64_t)skv->slab_bo_bytes + desktop_reserve) {
+                    slab_heap = AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT;
+                }
+            }
+        }
         struct amdgpu_bo_alloc_request req;
         memset(&req, 0, sizeof(req));
         req.alloc_size     = skv->slab_bo_bytes;
         req.phys_alignment = 4096u;
-        req.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+        req.preferred_heap = slab_heap;
         req.flags          = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
 
         amdgpu_bo_handle bo = NULL;
         int r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+        if (r != 0 && slab_heap != AMDGPU_GEM_DOMAIN_GTT) {
+            slab_heap = AMDGPU_GEM_DOMAIN_GTT;
+            req.preferred_heap = slab_heap;
+            r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+        }
         if (r != 0) {
             fprintf(stderr, "[pm4] sparse_kv slab %u amdgpu_bo_alloc(%zu) failed: %d\n",
                     s, skv->slab_bo_bytes, r);
@@ -556,6 +580,7 @@ int gfx_sparse_kv_ensure(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_t
         skv->slabs[s].kms_handle = kms_h;
         skv->slabs[s].drm_fd     = dev->drm_fd;
         skv->slabs[s].is_userptr = false;
+        skv->slabs[s].in_vram    = (slab_heap != AMDGPU_GEM_DOMAIN_GTT);
         skv->slab_cpus[s]        = cpu;
         skv->num_slabs           = s + 1u;
         __atomic_fetch_add(&g_bo_active_count, 1, __ATOMIC_RELAXED);

@@ -219,6 +219,7 @@ typedef struct {
     gfx_kernel_t k_exl3_trellis_gemv_top8_v2;
     gfx_kernel_t k_exl3_trellis_gemv_top8_v3;
     gfx_kernel_t k_exl3_trellis_gate_up_top8_v4;
+    gfx_kernel_t k_exl3_trellis_gate_up_swiglu_top8;
     gfx_kernel_t k_exl3_lut3_gate_up_top8;
     gfx_kernel_t k_exl3_lut2_gate_up_top8;
     gfx_kernel_t k_exl3_hadamard128_scale_top8;
@@ -359,6 +360,7 @@ typedef struct {
     /* P2 Step 2: Dual-rate INT8 dp4a 64x128 prefill GEMM (+S2 H128*svh), tiled NVFP4 prefill, S1 Dual-Plane INT8 */
     gfx_kernel_t k_exl3_trellis_gemm_dp4a_64x128;
     gfx_kernel_t k_exl3_trellis_gemm_dp4a_h128_64x128;
+    gfx_kernel_t k_block_fp8_gemm_dp4a_64x128;
     gfx_kernel_t k_nvfp4_gemm_tiled_m;
     gfx_kernel_t k_rmsnorm_bf16w_dual_i8_m;
     /* P2 Step 4 (L7): Opt-in 3.125-bpe WHT128 Lloyd-Max aged KV compress/dequant */
@@ -744,6 +746,36 @@ int  ik2_build_retained_tree_ib(ik2_retained_tree_ib_t *ret, uint32_t *ib_backin
 void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t *rt,
                                 const uint32_t *token_ids, uint32_t seq_pos,
                                 const uint16_t *tree_depth_cpu);
+
+/* P4 S9: Retained-DFlash2-IB Replay with Slot Patching (5-layer NVFP4 drafter, zero IB rebuild!) */
+typedef struct {
+    bool     valid;
+    uint32_t block_size;
+    uint32_t n_prefix;          /* 1 = root+masks, 2 = 2-step chain prefix+masks */
+    bool     use_shortlist;
+    bool     kv_f16;
+    bool     dflash_mask_cached;
+    bool     d2_active;
+    bool     lm_head_nvfp4;
+    uint64_t df_scratch_va;
+    pm4_ib_t ib;
+    uint32_t off_embed_tok[8];
+    uint32_t off_v_dst[IK2_DFLASH2_LAYERS];
+    uint32_t off_k_dst[IK2_DFLASH2_LAYERS];
+    uint32_t off_k_dst2[IK2_DFLASH2_LAYERS];
+    uint32_t off_q_pos[IK2_DFLASH2_LAYERS];
+    uint32_t off_k_pos[IK2_DFLASH2_LAYERS];
+    uint32_t off_kv_len[IK2_DFLASH2_LAYERS];
+} ik2_retained_df2_ib_t;
+
+int  ik2_build_retained_df2_ib(ik2_retained_df2_ib_t *ret, uint32_t *ib_backing, size_t ib_cap_dw,
+                               const ik2_kernels_t *k, const ik2_runtime_t *rt,
+                               const ik2_dflash2_weights_t *df, uint64_t df_scratch_va,
+                               const uint32_t *prefix_toks, uint32_t n_prefix,
+                               uint32_t seq_pos, uint32_t ctx_len,
+                               uint32_t block_size, bool use_shortlist);
+void ik2_patch_retained_df2_ib(ik2_retained_df2_ib_t *ret, const ik2_runtime_t *rt,
+                               const uint32_t *prefix_toks, uint32_t seq_pos, uint32_t ctx_len);
 
 /* Wave-5 / 5.5 Shifter-780M Learning helpers (exported for forward pass + E2E verification) */
 /* 64-byte per-side (K or V) descriptor for sconv4_kv_dual_fp8_append_m (128 B total per layer) */

@@ -570,7 +570,7 @@ int ik2_checkpoint_load_ex(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
             long ssz = ftell(sf);
             fseek(sf, 0, SEEK_SET);
             if (ssz > 0 && (ssz % 4) == 0) {
-                if (gfx_bo_alloc(dev, (size_t)ssz, false, &ckpt->shortlist_bo) == 0) {
+                if (gfx_bo_alloc_tiered(dev, (size_t)ssz, GFX_BO_TIER_HOT_VRAM, &ckpt->shortlist_bo) == 0) {
                     if (fread(ckpt->shortlist_bo.cpu_ptr, 1, (size_t)ssz, sf) == (size_t)ssz) {
                         ckpt->shortlist_ids_cpu = (uint32_t *)ckpt->shortlist_bo.cpu_ptr;
                         ckpt->shortlist_size = (uint32_t)(ssz / 4);
@@ -733,7 +733,7 @@ int ik2_checkpoint_load_ex(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
     /* 5. Build GPU-resident uint64_t[128] VA pointer tables (used by both USERPTR and LRU ecache) */
     if (!mock_cpu_mode && dev != NULL && has_any_experts) {
         size_t tbl_bytes = (size_t)IK2_NUM_PHYS_LAYERS * 9u * (size_t)IK2_NUM_EXPERTS * sizeof(uint64_t);
-        if (gfx_bo_alloc(dev, tbl_bytes, false, &ckpt->expert_ptrs_bo) == 0) {
+        if (gfx_bo_alloc_tiered(dev, tbl_bytes, GFX_BO_TIER_HOT_VRAM, &ckpt->expert_ptrs_bo) == 0) {
             uint64_t *p = (uint64_t *)ckpt->expert_ptrs_bo.cpu_ptr;
             uint64_t va = ckpt->expert_ptrs_bo.gpu_va;
             for (uint32_t l = 0; l < IK2_NUM_PHYS_LAYERS; ++l) {
@@ -1427,7 +1427,7 @@ int ik2_dflash2_load(ik2_dflash2_ckpt_t *df, gfx_device_t *dev, const char *mode
 
     /* Allocate single 256 MiB slab BO for all 5 DFlash2 r4 NVFP4 layers + convs + fc + selector_proj + norms */
     size_t slab_bytes = 256ull * 1024ull * 1024ull;
-    int r = gfx_bo_alloc(dev, slab_bytes, false, &df->bo);
+    int r = gfx_bo_alloc_tiered(dev, slab_bytes, GFX_BO_TIER_WARM_VRAM, &df->bo);
     if (r != 0) { st_close(&df->st); df->st_open_ok = false; return r; }
 
     size_t off = 0;
