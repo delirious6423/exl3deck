@@ -23,7 +23,7 @@ python3 sim_wave32_gfx1033.py
 python3 test_wave5_sim.py
 cd .. && python3 tools/test_compaction_and_serve.py
 ```
-`make -j1 verify-kernels` audits all **147/147 CLI kernels** (167 total ELF symbols across 19 `.s` modules, fatal disassembled-ELF 32-bank LDS audit, CFG trampoline target following, and ABI `user_sgprs`/`lds_bytes` checks), and `make -j1 test-cpu` automatically runs all C11 unit/E2E/hardware-regression tests, `test_agent_workloads` (all 11 AgentCore + adversarial + P0/P1/P3 suites), `--dry-run` (`10.72 GiB <= 12 GiB`), AND the 36-task / 50-turn `eval/agent_eval_suite.py --selftest` across HTTP SSE, JSONL Pipe (`--fast`), and One-Shot CLI (`--turbo`).
+`make -j1 verify-kernels` audits all **149/149 CLI kernels** (169 total ELF symbols across 19 `.s` modules, fatal disassembled-ELF 32-bank LDS audit, CFG trampoline target following, and ABI `user_sgprs`/`lds_bytes` checks), and `make -j1 test-cpu` automatically runs all C11 unit/E2E/hardware-regression tests, `test_agent_workloads` (all 11 AgentCore + adversarial + P0/P1/P3 suites), `--dry-run` (`10.72 GiB <= 12 GiB`), AND the 36-task / 50-turn `eval/agent_eval_suite.py --selftest` across HTTP SSE, JSONL Pipe (`--fast`), and One-Shot CLI (`--turbo`).
 
 Run AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer on any C runtime modification (strictly `make -j1` on 16 GiB Steam Deck):
 ```bash
@@ -34,7 +34,7 @@ make -j1 CFLAGS="$ASAN_FLAGS" LDFLAGS="-fsanitize=address,undefined -ldrm -ldrm_
 ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" make -j1 CFLAGS="$ASAN_FLAGS" LDFLAGS="-fsanitize=address,undefined -ldrm -ldrm_amdgpu -lm -pthread" test-cpu
 ```
 
-On live Steam Deck OLED hardware (`/dev/dri/renderD128` + `grant-ai/Inkling-2-Mini-EXL3`), run GPU kernel verification (`16/16` checks), live ViT smoke test, and the target-guided `Q-Delta` agent preset sweep:
+On live Steam Deck OLED hardware (`/dev/dri/renderD128` + `grant-ai/Inkling-2-Mini-EXL3`), run GPU kernel verification (`18/18` checks), live ViT smoke test, and the target-guided `Q-Delta` agent preset sweep:
 ```bash
 cd src && make -j1 test-gpu && ./inkling2_cli --kernel-dir . --test-spec-kernels
 ./inkling2_cli --model-dir /path/to/Inkling-2-Mini-EXL3 --kernel-dir . --test-vision /path/to/image.ppm
@@ -51,4 +51,4 @@ cd .. && python3 eval/agent_eval_suite.py --sweep-presets --model-dir /path/to/I
 7. **Wave-7 & P0–P3 Silicon Roofline Facts**: `exl3_trellis_gemv_top8_v3` is VALU-bound (`27.5–32.2 ms` floor across `11.94M` tiles on 16 SIMD32s), and all `201,024` rows of `model.llm.unembed.weight` are unit-normalized (`||W_v||_2 = 1.000 ± 0.008`), so opt-in `--fast-dense-nvfp4 1` (optionally paired with 3-loop joint Hessian `IK2LH01` calibration via `--nvfp4-calib`) repacks QKVG+O, 24 `Wr`, and the 201K LM head in-place (`+0 B` RAM) while keeping lossless `--fast-dense-nvfp4 0` 100% exact FP8. Keep all 40 SWA rings fixed at power-of-2 `W_ring = 2048` (`pos & 2047`), keep `PIN_SLOTS = 2` in `ik2_turn_ring_t`, and keep ViT / long-context prefill sliced across sub-IBs (`--layers-per-submit`) to prevent 2,000 ms AMDGPU TDR lockouts.
 
 ## 4. Detailed Findings & Handover Documentation
-Read [docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md](docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md) (Wave-7 roofline plan & live Steam Deck OLED report), [docs/KERNELS.md](docs/KERNELS.md) (`147/147` CLI kernel reference across 19 `.s` modules), [CHANGELOG.md](CHANGELOG.md) (P0–P3 merged changes & live benchmarks), [HANDOVER_Wave4_AgentCore_SteamDeck_OLED_AGY.md](HANDOVER_Wave4_AgentCore_SteamDeck_OLED_AGY.md), and [HANDOVER_Wave3_Kilofold_SteamDeck_OLED_AGY.md](HANDOVER_Wave3_Kilofold_SteamDeck_OLED_AGY.md) for complete architecture, bug-fix, and benchmark details.
+Read [docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md](docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md) (Wave-7 roofline plan & live Steam Deck OLED report), [docs/KERNELS.md](docs/KERNELS.md) (`149/149` CLI kernel reference across 19 `.s` modules), [CHANGELOG.md](CHANGELOG.md) (P0–P4 merged changes & live benchmarks), [HANDOVER_Wave4_AgentCore_SteamDeck_OLED_AGY.md](HANDOVER_Wave4_AgentCore_SteamDeck_OLED_AGY.md), and [HANDOVER_Wave3_Kilofold_SteamDeck_OLED_AGY.md](HANDOVER_Wave3_Kilofold_SteamDeck_OLED_AGY.md) for complete architecture, bug-fix, and benchmark details.

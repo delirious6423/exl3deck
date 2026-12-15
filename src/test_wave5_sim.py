@@ -1726,6 +1726,136 @@ def test_p3_qsa_sparse_attn_and_vit_ops():
     print(f"[PASS] P3 qsa_sparse_flash_attn_f16 (err={max_qsa_err:.2e}) + fp8_to_nvfp4_repack_calib (outlier={dec0:.2f}) + vit_ops (LN/GELU/MHSA/LS): sim_cycles={tot_cyc}")
 
 
+def test_p4_block_fp8_gemm_dp4a_64x128():
+    """Verify P4 S1 block_fp8_gemm_dp4a_64x128 (dense Block-FP8 direct-INT8 dp4a, tail M=19 & full M=70)."""
+    elf = os.path.join(THIS_DIR, "inkling2_dp4a_ops.elf")
+    ins_b, map_b = sim.parse_elf_function(elf, "block_fp8_gemm_dp4a_64x128")
+    rng = np.random.default_rng(9004)
+    K_blocks, N = 2, 128
+    K = K_blocks * 128
+
+    # Construct realistic Inkling-2 Block-FP8 weights (max=448, std~100 per 128x128 block)
+    w_raw_f = rng.standard_normal((N, K)).astype(np.float32) * 100.0
+    w_fp8 = _encode_fp8_e4m3fn_arr(w_raw_f)
+    w_sc = rng.uniform(0.002, 0.012, size=(N // 128, K_blocks)).astype(np.float32)
+    w_dec = decode_fp8_e4m3fn(w_fp8)
+    w_ref = np.zeros((N, K), dtype=np.float64)
+    for kb in range(K_blocks):
+        w_ref[:, kb * 128:(kb + 1) * 128] = w_dec[:, kb * 128:(kb + 1) * 128] * float(w_sc[0, kb])
+
+    for M in (19, 70):
+        X_f16 = (rng.standard_normal((M, K)) * 0.45).astype(np.float16)
+        bm = BumpMem()
+        va_w = bm.alloc(w_fp8.tobytes())
+        va_s = bm.alloc(w_sc.tobytes())
+        va_x = bm.alloc(X_f16.tobytes())
+        va_y = bm.alloc(bytes(M * N * 4))
+        ud = [
+            va_w & 0xFFFFFFFF, va_w >> 32,
+            va_s & 0xFFFFFFFF, va_s >> 32,
+            va_x & 0xFFFFFFFF, va_x >> 32,
+            va_y & 0xFFFFFFFF, va_y >> 32,
+            K_blocks, N, M,
+        ]
+        tot_cyc = 0
+        for ty in range((M + 63) // 64):
+            tot_cyc += sim.run_workgroup(
+                ins_b, map_b, bm.mem, ud, tgid_x=0, tgid_y=ty,
+                needs_tgid_y=True, block_x=256, lds_bytes=14080,
+            )
+        Y_got = np.frombuffer(bm.read(va_y, M * N * 4), dtype=np.float32).reshape(M, N).astype(np.float64)
+        Y_ref = X_f16.astype(np.float64) @ w_ref.T
+        cos = float(np.sum(Y_got * Y_ref) / (np.linalg.norm(Y_got) * np.linalg.norm(Y_ref) + 1e-12))
+        rel_rms = float(np.linalg.norm(Y_got - Y_ref) / (np.linalg.norm(Y_ref) + 1e-12))
+        assert cos > 0.9998 and rel_rms < 0.018, f"block_fp8_gemm_dp4a_64x128 M={M}: cos={cos:.6f}, rel_rms={rel_rms:.4f}"
+        print(f"[PASS] P4 block_fp8_gemm_dp4a_64x128 (M={M}, N={N}, K={K}): cos={cos:.6f}, rel_rms={rel_rms:.4f}, sim_cycles={tot_cyc}")
+
+
+def test_p4_exl3_trellis_gate_up_swiglu_top8():
+    """Verify P4 dual-acc fused exl3_trellis_gate_up_swiglu_top8 (K=2,3 x Kt=1,2,3 + sentinel -> 0-ULP bit-exact!)."""
+    elf_dec = os.path.join(THIS_DIR, "inkling2_decode_ops.elf")
+    elf_fus = os.path.join(THIS_DIR, "inkling2_fused_ops.elf")
+    ins_v3, map_v3 = sim.parse_elf_function(elf_dec, "exl3_trellis_gemv_top8_v3")
+    ins_sw, map_sw = sim.parse_elf_function(elf_fus, "exl3_h128_svh_swiglu_suh_m")
+    ins_gu, map_gu = sim.parse_elf_function(elf_dec, "exl3_trellis_gate_up_swiglu_top8")
+    rng = np.random.default_rng(9005)
+
+    Nt = 8  # 128 cols = 1 exact H128 block
+    N = Nt * 16
+    tot_cyc = 0
+    for kb in (3, 2):
+        for Kt in (1, 2, 3):
+            K = Kt * 16
+            tr_bytes = Kt * Nt * 32 * kb
+            wg = rng.integers(0, 256, size=(tr_bytes,), dtype=np.uint8)
+            wu = rng.integers(0, 256, size=(tr_bytes,), dtype=np.uint8)
+            g_svh = rng.uniform(0.6, 1.4, size=(N,)).astype(np.float16)
+            u_svh = rng.uniform(0.6, 1.4, size=(N,)).astype(np.float16)
+            d_suh = rng.uniform(0.6, 1.4, size=(N,)).astype(np.float16)
+            xrot = (rng.standard_normal((2, K)) * 0.3).astype(np.float16)  # [0]=gate, [1]=up
+
+            bm = BumpMem()
+            va_wg = bm.alloc(wg.tobytes())
+            va_wu = bm.alloc(wu.tobytes())
+            va_gsvh = bm.alloc(g_svh.tobytes())
+            va_usvh = bm.alloc(u_svh.tobytes())
+            va_dsuh = bm.alloc(d_suh.tobytes())
+            ptrs = np.zeros(9 * 128, dtype=np.uint64)
+            eid = 5
+            ptrs[0 * 128 + eid] = va_wg
+            ptrs[2 * 128 + eid] = va_gsvh
+            ptrs[3 * 128 + eid] = va_wu
+            ptrs[5 * 128 + eid] = va_usvh
+            ptrs[7 * 128 + eid] = va_dsuh
+            va_pt = bm.alloc(ptrs.tobytes())
+            ridx = np.array([eid, 0xFFFFFFFF, 0, 0, 0, 0, 0, 0], dtype=np.uint32)
+            va_ri = bm.alloc(ridx.tobytes())
+            va_xr = bm.alloc(xrot.tobytes())
+            va_fg = bm.alloc(bytes(8 * N * 4))
+            va_fu = bm.alloc(bytes(8 * N * 4))
+            va_oref = bm.alloc(bytes(8 * N * 2))
+            va_ofus = bm.alloc(bytes(8 * N * 2))
+
+            # Reference: v3(gate) + v3(up) + h128_svh_swiglu_suh_m (slot 0)
+            ud_g = [va_pt & 0xFFFFFFFF, va_pt >> 32, va_ri & 0xFFFFFFFF, va_ri >> 32,
+                    va_xr & 0xFFFFFFFF, va_xr >> 32, va_fg & 0xFFFFFFFF, va_fg >> 32,
+                    Kt, Nt, kb | 0xC0000000, 0]
+            va_pt_u = va_pt + 3072
+            va_xr_u = va_xr + K * 2
+            ud_u = [va_pt_u & 0xFFFFFFFF, va_pt_u >> 32, va_ri & 0xFFFFFFFF, va_ri >> 32,
+                    va_xr_u & 0xFFFFFFFF, va_xr_u >> 32, va_fu & 0xFFFFFFFF, va_fu >> 32,
+                    Kt, Nt, kb | 0xC0000000, 0]
+            for tx in range(Nt // 4):
+                sim.run_workgroup(ins_v3, map_v3, bm.mem, ud_g, tgid_x=tx, tgid_y=0, needs_tgid_y=True, block_x=128)
+                sim.run_workgroup(ins_v3, map_v3, bm.mem, ud_u, tgid_x=tx, tgid_y=0, needs_tgid_y=True, block_x=128)
+            ud_sw = [
+                va_fg & 0xFFFFFFFF, va_fg >> 32, va_fu & 0xFFFFFFFF, va_fu >> 32,
+                (va_pt + 2048) & 0xFFFFFFFF, (va_pt + 2048) >> 32,
+                (va_pt + 5120) & 0xFFFFFFFF, (va_pt + 5120) >> 32,
+                (va_pt + 7168) & 0xFFFFFFFF, (va_pt + 7168) >> 32,
+                va_oref & 0xFFFFFFFF, va_oref >> 32,
+                va_ri & 0xFFFFFFFF, va_ri >> 32, (1 << 16) | N, 2,
+            ]
+            sim.run_workgroup(ins_sw, map_sw, bm.mem, ud_sw, tgid_x=0, tgid_y=0, needs_tgid_y=True, block_x=32)
+
+            # Fused kernel: slot 0 (active) + slot 1 (0xFFFFFFFF sentinel -> must leave zeros!)
+            ud_fus = [
+                va_pt & 0xFFFFFFFF, va_pt >> 32, va_ri & 0xFFFFFFFF, va_ri >> 32,
+                va_xr & 0xFFFFFFFF, va_xr >> 32, va_ofus & 0xFFFFFFFF, va_ofus >> 32,
+                Kt, Nt, kb | 0xD0000000, 0,
+            ]
+            tot_cyc += sim.run_workgroup(ins_gu, map_gu, bm.mem, ud_fus, tgid_x=0, tgid_y=0, needs_tgid_y=True, block_x=256, lds_bytes=1024)
+            tot_cyc += sim.run_workgroup(ins_gu, map_gu, bm.mem, ud_fus, tgid_x=0, tgid_y=1, needs_tgid_y=True, block_x=256, lds_bytes=1024)
+
+            ref_b = bm.read(va_oref, N * 2)
+            fus_all = bm.read(va_ofus, 2 * N * 2)
+            fus_b = fus_all[:N * 2]
+            sen_b = fus_all[N * 2:]
+            assert ref_b == fus_b, f"exl3_trellis_gate_up_swiglu_top8 K={kb} Kt={Kt} not 0-ULP bit-exact!"
+            assert sen_b == bytes(N * 2), f"exl3_trellis_gate_up_swiglu_top8 sentinel slot wrote non-zero!"
+    print(f"[PASS] P4 exl3_trellis_gate_up_swiglu_top8 (K=2,3 x Kt=1,2,3 + sentinel): 0-ULP bit-exact, sim_cycles={tot_cyc}")
+
+
 if __name__ == "__main__":
     test_spec_conf_gate_cond()
     test_sconv4_dynamic_kv_fp8_append_m()
@@ -1745,4 +1875,6 @@ if __name__ == "__main__":
     test_p2_kv_aged_3bpe_roundtrip()
     test_p3_exl3_mul1_gemv_and_gemm()
     test_p3_qsa_sparse_attn_and_vit_ops()
-    print("[PASS] ALL WAVE-5.5/7 + P0/P1/P2/P3 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")
+    test_p4_block_fp8_gemm_dp4a_64x128()
+    test_p4_exl3_trellis_gate_up_swiglu_top8()
+    print("[PASS] ALL WAVE-5.5/7 + P0/P1/P2/P3/P4 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")

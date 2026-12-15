@@ -125,6 +125,10 @@ void pm4_ib_attach_active_profiler(pm4_ib_t *ib) {
     (void)ib;
 }
 
+int gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx_bo_t *out) {
+    (void)dev; (void)size; (void)tier_flags; (void)out;
+    return -1; /* Unused in mock_cpu_mode */
+}
 int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out) {
     (void)dev; (void)size; (void)executable; (void)out;
     return -1; /* Unused in mock_cpu_mode */
@@ -1361,6 +1365,95 @@ int main(int argc, char **argv) {
         free(loaded_ids);
         remove(dv_path);
         printf("[e2e] P3 Multi-Model Suite (safetensors __metadata__, Qwen4 arch/mul1/QSA/MTP, .tiktoken, IK2LH01 & IK2DV01) PASS\n");
+    }
+
+    /* ----------------------------------------------------------------------
+     * P4 Lossless Levers Suite:
+     *   1. Retained-DFlash2-IB (S9) dword-for-dword bit-exact parity vs fresh emit
+     *      across (n_prefix=1,2) x (kv_f16=true,false) x (mask_cached=true,false)
+     * -------------------------------------------------------------------- */
+    {
+        ik2_kernels_t dk;
+        memset(&dk, 0, sizeof(dk));
+        gfx_kernel_t *all_dk = (gfx_kernel_t *)&dk;
+        for (size_t ki = 0; ki < sizeof(dk) / sizeof(gfx_kernel_t); ++ki) {
+            all_dk[ki].code_bo.bo_handle = (void *)(uintptr_t)(0x400u + ki);
+            all_dk[ki].code_bo.gpu_va    = 0x10000000ull + (uint64_t)ki * 0x1000ull;
+        }
+        ik2_runtime_t drt = rt;
+        drt.vocab_size         = 201088u;
+        drt.embed_trellis_va   = 0x20000000ull;
+        drt.embed_suh_va       = 0x20100000ull;
+        drt.embed_svh_va       = 0x20200000ull;
+        drt.embed_norm_va      = 0x20300000ull;
+        drt.lm_head_fp8_va     = 0x21000000ull;
+        drt.lm_head_scale_va   = 0x22000000ull;
+        drt.shortlist_ids_va   = 0x23000000ull;
+        drt.shortlist_size     = 32768u;
+        drt.logits_out_va      = 0x24000000ull;
+        drt.logits_stats_va    = 0x25000000ull;
+        drt.dflash_kv_va       = 0x30000000ull;
+        drt.dflash_kv_cap      = 2048u;
+
+        ik2_dflash2_weights_t dw;
+        memset(&dw, 0, sizeof(dw));
+        dw.loaded              = true;
+        dw.hidden_norm_va      = 0x40001000ull;
+        dw.final_norm_va       = 0x40002000ull;
+        dw.selector_hidden_proj.w_va = 0x40003000ull;
+        dw.selector_hidden_proj.s_va = 0x40004000ull;
+        dw.selector_hidden_proj.scale2_bits = 0x3F800000u;
+        for (uint32_t l = 0; l < IK2_DFLASH2_LAYERS; ++l) {
+            uint64_t b = 0x41000000ull + (uint64_t)l * 0x100000ull;
+            dw.layers[l].in_norm_va        = b + 0x0100ull;
+            dw.layers[l].post_norm_va      = b + 0x0200ull;
+            dw.layers[l].q_norm_va         = b + 0x0300ull;
+            dw.layers[l].k_norm_va         = b + 0x0400ull;
+            dw.layers[l].attn_conv_base_va = b + 0x0500ull;
+            dw.layers[l].attn_conv_proj_va = b + 0x0600ull;
+            dw.layers[l].mlp_conv_base_va  = b + 0x0700ull;
+            dw.layers[l].mlp_conv_proj_va  = b + 0x0800ull;
+            dw.layers[l].q_proj.w_va = b + 0x1000ull; dw.layers[l].q_proj.s_va = b + 0x1800ull; dw.layers[l].q_proj.scale2_bits = 0x3F800000u;
+            dw.layers[l].k_proj.w_va = b + 0x2000ull; dw.layers[l].k_proj.s_va = b + 0x2800ull; dw.layers[l].k_proj.scale2_bits = 0x3F800000u;
+            dw.layers[l].v_proj.w_va = b + 0x3000ull; dw.layers[l].v_proj.s_va = b + 0x3800ull; dw.layers[l].v_proj.scale2_bits = 0x3F800000u;
+            dw.layers[l].o_proj.w_va = b + 0x4000ull; dw.layers[l].o_proj.s_va = b + 0x4800ull; dw.layers[l].o_proj.scale2_bits = 0x3F800000u;
+            dw.layers[l].gate_proj.w_va = b + 0x5000ull; dw.layers[l].gate_proj.s_va = b + 0x5800ull; dw.layers[l].gate_proj.scale2_bits = 0x3F800000u;
+            dw.layers[l].up_proj.w_va   = b + 0x6000ull; dw.layers[l].up_proj.s_va   = b + 0x6800ull; dw.layers[l].up_proj.scale2_bits   = 0x3F800000u;
+            dw.layers[l].down_proj.w_va = b + 0x7000ull; dw.layers[l].down_proj.s_va = b + 0x7800ull; dw.layers[l].down_proj.scale2_bits = 0x3F800000u;
+        }
+        uint32_t *buf_ret = (uint32_t *)calloc(16384u, sizeof(uint32_t));
+        uint32_t *buf_ref = (uint32_t *)calloc(16384u, sizeof(uint32_t));
+        assert(buf_ret && buf_ref);
+        uint64_t df_scr = 0x50000000ull;
+        for (int kv16 = 0; kv16 <= 1; ++kv16) {
+            for (int mc = 0; mc <= 1; ++mc) {
+                for (uint32_t npfx = 1u; npfx <= 2u; ++npfx) {
+                    drt.dflash_kv_is_f16   = (kv16 != 0);
+                    drt.dflash_mask_cached = (mc != 0);
+                    uint32_t t0[2] = { 101u, 202u };
+                    uint32_t t1[2] = { 9981u, 42424u };
+                    ik2_retained_df2_ib_t ret_df;
+                    assert(ik2_build_retained_df2_ib(&ret_df, buf_ret, 16384u, &dk, &drt, &dw, df_scr,
+                                                     t0, npfx, 17u, 16u, 8u, true) == 0);
+                    ik2_patch_retained_df2_ib(&ret_df, &drt, t1, 319u, 305u);
+
+                    pm4_ib_t ref_ib;
+                    pm4_ib_init(&ref_ib, buf_ref, 16384u);
+                    if (npfx == 1u) {
+                        assert(ik2_emit_dflash2_block_conv1ib(&ref_ib, &dk, &drt, &dw, df_scr,
+                                                              t1[0], 319u, 305u, 8u, true) == 0);
+                    } else {
+                        assert(ik2_emit_dflash2_block_conv1ib_prefix(&ref_ib, &dk, &drt, &dw, df_scr,
+                                                                     t1, 2u, 319u, 305u, 8u, true) == 0);
+                    }
+                    assert(ret_df.ib.count == ref_ib.count);
+                    assert(memcmp(ret_df.ib.dwords, ref_ib.dwords, ref_ib.count * sizeof(uint32_t)) == 0);
+                }
+            }
+        }
+        free(buf_ref);
+        free(buf_ret);
+        printf("[e2e] P4 Retained-DFlash2-IB (S9) 8/8 configs dword-for-dword bit-exact PASS\n");
     }
 
     ik2_checkpoint_free(&ckpt);

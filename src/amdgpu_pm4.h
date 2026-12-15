@@ -92,6 +92,7 @@ typedef struct {
     uint32_t  kms_handle;
     int       drm_fd;
     bool      is_userptr;
+    bool      in_vram;
 } gfx_bo_t;
 
 struct gfx_sparse_kv_s;
@@ -188,10 +189,11 @@ void gfx_device_close(gfx_device_t *dev);
 bool gfx_probe_kfd(void);
 int  gfx_query_reset_state(gfx_device_t *dev, uint64_t *flags_out);
 
-/* P2 S7: Hot-first UMA VRAM tiering flags (always preserves >= 128 MiB Gamescope VRAM headroom) */
+/* P2/P4 S7: Hot-first UMA VRAM tiering flags (always preserves Gamescope VRAM headroom) */
 #define GFX_BO_TIER_GTT       0u
 #define GFX_BO_TIER_EXEC      (1u << 0)
-#define GFX_BO_TIER_HOT_VRAM  (1u << 1)
+#define GFX_BO_TIER_HOT_VRAM  (1u << 1) /* reserve >= 128 MiB Gamescope VRAM headroom */
+#define GFX_BO_TIER_WARM_VRAM (1u << 2) /* reserve >= 384 MiB so hotter kv/scratch win VRAM first */
 
 /* P2 S7: Sparse GPUVM SlabTokens=1024 Full-Attn KV (16.5 MiB/slab across 8 full-attn layers) */
 #define GFX_SPARSE_KV_SLAB_TOKENS 1024u

@@ -1046,9 +1046,11 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 u16 = (read_v(ws, ops[1]) & np.uint32(0xFFFF)).astype(np.uint16)
                 write_v_masked(ws, dst, u32_from_f32(u16.view(np.float16).astype(np.float32)))
             elif op == "v_cvt_f16_f32":
+                # Real RDNA 2 / gfx1033 hardware writes D0[15:0] and PRESERVES D0[31:16]!
                 dst = parse_reg_range(ops[0], "v")[0]
-                f16 = f32_from_u32(read_v(ws, ops[1])).astype(np.float16).view(np.uint16)
-                write_v_masked(ws, dst, f16.astype(np.uint32))
+                f16 = f32_from_u32(read_v(ws, ops[1])).astype(np.float16).view(np.uint16).astype(np.uint32)
+                hi_keep = ws.v[dst] & np.uint32(0xFFFF0000)
+                write_v_masked(ws, dst, hi_keep | f16)
 
             # Delayed-writeback LDS / DS ops (FIFO lgkmcnt verification with 0xDEAD1D50 poison!)
             elif op == "ds_swizzle_b32":
