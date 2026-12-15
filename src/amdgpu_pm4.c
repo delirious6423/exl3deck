@@ -56,6 +56,19 @@ bool gfx_probe_kfd(void) {
     return false;
 }
 
+int gfx_query_reset_state(gfx_device_t *dev, uint64_t *flags_out) {
+    if (flags_out) *flags_out = 0ull;
+    if (!dev || !dev->ctx_handle) return -EINVAL;
+    uint64_t flags = 0ull;
+    int r = amdgpu_cs_query_reset_state2((amdgpu_context_handle)dev->ctx_handle, &flags);
+    if (flags_out) *flags_out = flags;
+    if (r != 0) return r;
+    if (flags & (AMDGPU_CTX_QUERY2_FLAGS_RESET | AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST)) {
+        return -ECANCELED;
+    }
+    return 0;
+}
+
 int gfx_device_open_ex(gfx_device_t *dev, const char *render_node, int priority) {
     memset(dev, 0, sizeof(*dev));
     dev->drm_fd = -1;
@@ -129,9 +142,30 @@ int gfx_device_open_ex(gfx_device_t *dev, const char *render_node, int priority)
     }
     dev->kfd_available = gfx_probe_kfd();
 
-    fprintf(stderr, "[pm4] opened %s (DRM %u.%u, family=0x%x, rev=0x%x, CUs=%u, prio=%s, /dev/kfd=%s)\n",
+    struct amdgpu_heap_info vram_info;
+    memset(&vram_info, 0, sizeof(vram_info));
+    if (amdgpu_query_heap_info(handle, AMDGPU_GEM_DOMAIN_VRAM,
+                               AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, &vram_info) == 0) {
+        const uint64_t desktop_reserve = 128ull * 1024ull * 1024ull;
+        dev->vram_total_bytes = vram_info.heap_size;
+        dev->vram_free_bytes  = (vram_info.heap_size > vram_info.heap_usage)
+                                    ? (vram_info.heap_size - vram_info.heap_usage) : 0ull;
+        dev->vram_budget_bytes = (dev->vram_free_bytes > desktop_reserve)
+                                     ? (dev->vram_free_bytes - desktop_reserve) : 0ull;
+    }
+
+    uint64_t rflags = 0ull;
+    int rstat = gfx_query_reset_state(dev, &rflags);
+    if (rstat == -ECANCELED) {
+        fprintf(stderr, "[pm4] WARNING: GPU context reports prior TDR/reset state (flags=0x%llx)\n",
+                (unsigned long long)rflags);
+    }
+
+    fprintf(stderr, "[pm4] opened %s (DRM %u.%u, family=0x%x, rev=0x%x, CUs=%u, prio=%s, VRAM=%.0f/%.0f MiB free, /dev/kfd=%s)\n",
             path, major, minor, dev->family_id, dev->chip_external_rev,
             dev->cu_active_number, gfx_priority_name(dev->ctx_priority),
+            (double)dev->vram_free_bytes / (1024.0 * 1024.0),
+            (double)dev->vram_total_bytes / (1024.0 * 1024.0),
             dev->kfd_available ? "yes" : "no");
     return 0;
 }
@@ -174,11 +208,14 @@ void gfx_device_close(gfx_device_t *dev) {
     }
 }
 
-int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out) {
+int gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx_bo_t *out) {
     memset(out, 0, sizeof(*out));
-    if (size == 0 || size > SIZE_MAX - (size_t)4095u) {
+    if (!dev || !dev->dev_handle || size == 0 || size > SIZE_MAX - (size_t)4095u) {
         return -EINVAL;
     }
+
+    bool executable = (tier_flags & GFX_BO_TIER_EXEC) != 0u;
+    bool hot_vram   = (tier_flags & GFX_BO_TIER_HOT_VRAM) != 0u;
 
     /* P0 Hugepage TLB: align BOs >= 2 MiB to 2 MiB physical & GPU VA (graceful fallback to 4 KiB) */
     const size_t huge_align = (size_t)2u * 1024u * 1024u;
@@ -186,11 +223,29 @@ int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out)
                        ? huge_align : (size_t)4096u;
     size_t aligned = (size + (align - 1u)) & ~(align - 1u);
 
+    uint32_t preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+    if (executable) {
+        preferred_heap = AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT;
+    } else if (hot_vram) {
+        /* P2 S7: Query live UMA VRAM headroom and always reserve >= 128 MiB for SteamOS/Gamescope */
+        struct amdgpu_heap_info vi;
+        memset(&vi, 0, sizeof(vi));
+        if (amdgpu_query_heap_info((amdgpu_device_handle)dev->dev_handle,
+                                   AMDGPU_GEM_DOMAIN_VRAM,
+                                   AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, &vi) == 0) {
+            const uint64_t desktop_reserve = 128ull * 1024ull * 1024ull;
+            uint64_t vfree = (vi.heap_size > vi.heap_usage) ? (vi.heap_size - vi.heap_usage) : 0ull;
+            if (vfree >= (uint64_t)aligned + desktop_reserve) {
+                preferred_heap = AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT;
+            }
+        }
+    }
+
     struct amdgpu_bo_alloc_request req;
     memset(&req, 0, sizeof(req));
     req.alloc_size = aligned;
     req.phys_alignment = align;
-    req.preferred_heap = executable ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
+    req.preferred_heap = preferred_heap;
     req.flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
 
     amdgpu_bo_handle bo = NULL;
@@ -201,6 +256,10 @@ int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out)
         aligned = (size + (size_t)4095u) & ~(size_t)4095u;
         req.alloc_size = aligned;
         req.phys_alignment = align;
+        r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+    }
+    if (r && preferred_heap != AMDGPU_GEM_DOMAIN_GTT) {
+        req.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
         r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
     }
     if (r) {
@@ -263,6 +322,10 @@ int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out)
     return 0;
 }
 
+int gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out) {
+    return gfx_bo_alloc_tiered(dev, size, executable ? GFX_BO_TIER_EXEC : GFX_BO_TIER_GTT, out);
+}
+
 int gfx_bo_import_userptr(gfx_device_t *dev, void *cpu_ptr, size_t size, gfx_bo_t *out) {
     memset(out, 0, sizeof(*out));
     if (!cpu_ptr || size == 0 || size > SIZE_MAX - (size_t)4095u || ((uintptr_t)cpu_ptr & 4095u) != 0) {
@@ -283,11 +346,19 @@ int gfx_bo_import_userptr(gfx_device_t *dev, void *cpu_ptr, size_t size, gfx_bo_
         return r;
     }
 
+    /* P2: 2 MiB GPU VA alignment for >= 2 MiB USERPTR shards (graceful fallback to 4 KiB) */
+    const size_t huge_align = (size_t)2u * 1024u * 1024u;
+    size_t va_align = (aligned >= huge_align) ? huge_align : (size_t)4096u;
     uint64_t va = 0;
     amdgpu_va_handle va_h = NULL;
     r = amdgpu_va_range_alloc((amdgpu_device_handle)dev->dev_handle,
                               amdgpu_gpu_va_range_general,
-                              aligned, 4096, 0, &va, &va_h, 0);
+                              aligned, va_align, 0, &va, &va_h, 0);
+    if (r && va_align > (size_t)4096u) {
+        r = amdgpu_va_range_alloc((amdgpu_device_handle)dev->dev_handle,
+                                  amdgpu_gpu_va_range_general,
+                                  aligned, 4096, 0, &va, &va_h, 0);
+    }
     if (r) {
         struct drm_gem_close cl = { .handle = up.handle };
         (void)drmIoctl(dev->drm_fd, DRM_IOCTL_GEM_CLOSE, &cl);
@@ -350,6 +421,237 @@ void gfx_bo_free(gfx_bo_t *bo) {
     amdgpu_bo_free((amdgpu_bo_handle)bo->bo_handle);
     __atomic_fetch_sub(&g_bo_active_count, 1, __ATOMIC_RELAXED);
     memset(bo, 0, sizeof(*bo));
+}
+
+/* ============================================================================
+ * P2 S7: Sparse GPUVM Full-Attn KV Allocator (SlabTokens = 1024 -> 16.5 MiB/slab)
+ *   - Reserves one contiguous GPU VA range for all full-attention layers up to
+ *     max_ctx_aligned (zero physical RAM until slabs are mapped).
+ *   - Maps each 16.5 MiB physical slab BO into all (num_full_layers * num_kv_heads * 3)
+ *     exact 4 KiB-aligned GPU VA sub-ranges via amdgpu_bo_va_op(AMDGPU_VA_OP_MAP).
+ *   - Zero GPU kernel changes; saves ~990 MiB at <4K ctx for --max-ctx 65536 and
+ *     bypasses Van Gogh's 1000 MiB single-BO max_alloc ceiling at 96K-131K ctx!
+ * ============================================================================ */
+static void sparse_kv_unmap_slab_ranges(const gfx_sparse_kv_t *skv, amdgpu_bo_handle bo,
+                                        uint32_t slab_idx, uint32_t n_mapped) {
+    const size_t k_slice       = (size_t)skv->slab_tokens * (size_t)skv->head_dim;
+    const size_t s_slice       = (size_t)skv->slab_tokens * 2u * sizeof(float);
+    const size_t k_head_stride = (size_t)skv->max_ctx_aligned * (size_t)skv->head_dim;
+    const size_t s_head_stride = (size_t)skv->max_ctx_aligned * 2u * sizeof(float);
+    const size_t n_fh          = (size_t)skv->num_full_layers * (size_t)skv->num_kv_heads;
+    const size_t v_base_bo     = n_fh * k_slice;
+    const size_t s_base_bo     = 2u * n_fh * k_slice;
+
+    uint32_t done = 0u;
+    for (uint32_t f = 0u; f < skv->num_full_layers && done < n_mapped; ++f) {
+        const uint64_t lbase = skv->base_va + (uint64_t)f * (uint64_t)skv->layer_va_stride;
+        for (uint32_t h = 0u; h < skv->num_kv_heads && done < n_mapped; ++h) {
+            const size_t idx = (size_t)f * (size_t)skv->num_kv_heads + (size_t)h;
+            if (done < n_mapped) {
+                uint64_t va_k = lbase + (uint64_t)h * (uint64_t)k_head_stride + (uint64_t)slab_idx * (uint64_t)k_slice;
+                (void)amdgpu_bo_va_op(bo, idx * k_slice, k_slice, va_k, 0, AMDGPU_VA_OP_UNMAP);
+                done++;
+            }
+            if (done < n_mapped) {
+                uint64_t va_v = lbase + (uint64_t)skv->k_layer_bytes + (uint64_t)h * (uint64_t)k_head_stride +
+                                (uint64_t)slab_idx * (uint64_t)k_slice;
+                (void)amdgpu_bo_va_op(bo, v_base_bo + idx * k_slice, k_slice, va_v, 0, AMDGPU_VA_OP_UNMAP);
+                done++;
+            }
+            if (done < n_mapped) {
+                uint64_t va_s = lbase + 2ull * (uint64_t)skv->k_layer_bytes + (uint64_t)h * (uint64_t)s_head_stride +
+                                (uint64_t)slab_idx * (uint64_t)s_slice;
+                (void)amdgpu_bo_va_op(bo, s_base_bo + idx * s_slice, s_slice, va_s, 0, AMDGPU_VA_OP_UNMAP);
+                done++;
+            }
+        }
+    }
+}
+
+int gfx_sparse_kv_ensure(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_tokens) {
+    if (!skv || !dev || !dev->dev_handle || !skv->va_handle || skv->slab_tokens == 0u) {
+        return -EINVAL;
+    }
+    uint32_t need_slabs = (req_tokens == 0u)
+                              ? 1u
+                              : ((req_tokens + skv->slab_tokens - 1u) / skv->slab_tokens);
+    if (need_slabs > skv->max_slabs) {
+        return -ENOSPC;
+    }
+    if (need_slabs <= skv->num_slabs) {
+        return 0;
+    }
+
+    const size_t k_slice       = (size_t)skv->slab_tokens * (size_t)skv->head_dim;
+    const size_t s_slice       = (size_t)skv->slab_tokens * 2u * sizeof(float);
+    const size_t k_head_stride = (size_t)skv->max_ctx_aligned * (size_t)skv->head_dim;
+    const size_t s_head_stride = (size_t)skv->max_ctx_aligned * 2u * sizeof(float);
+    const size_t n_fh          = (size_t)skv->num_full_layers * (size_t)skv->num_kv_heads;
+    const size_t v_base_bo     = n_fh * k_slice;
+    const size_t s_base_bo     = 2u * n_fh * k_slice;
+    const uint64_t vm_flags    = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE;
+
+    for (uint32_t s = skv->num_slabs; s < need_slabs; ++s) {
+        struct amdgpu_bo_alloc_request req;
+        memset(&req, 0, sizeof(req));
+        req.alloc_size     = skv->slab_bo_bytes;
+        req.phys_alignment = 4096u;
+        req.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+        req.flags          = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+
+        amdgpu_bo_handle bo = NULL;
+        int r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+        if (r != 0) {
+            fprintf(stderr, "[pm4] sparse_kv slab %u amdgpu_bo_alloc(%zu) failed: %d\n",
+                    s, skv->slab_bo_bytes, r);
+            return r;
+        }
+        void *cpu = NULL;
+        r = amdgpu_bo_cpu_map(bo, &cpu);
+        if (r != 0) {
+            amdgpu_bo_free(bo);
+            return r;
+        }
+        memset(cpu, 0, skv->slab_bo_bytes);
+
+        uint32_t mapped = 0u;
+        for (uint32_t f = 0u; f < skv->num_full_layers && r == 0; ++f) {
+            const uint64_t lbase = skv->base_va + (uint64_t)f * (uint64_t)skv->layer_va_stride;
+            for (uint32_t h = 0u; h < skv->num_kv_heads && r == 0; ++h) {
+                const size_t idx = (size_t)f * (size_t)skv->num_kv_heads + (size_t)h;
+                uint64_t va_k = lbase + (uint64_t)h * (uint64_t)k_head_stride + (uint64_t)s * (uint64_t)k_slice;
+                r = amdgpu_bo_va_op(bo, idx * k_slice, k_slice, va_k, vm_flags, AMDGPU_VA_OP_MAP);
+                if (r != 0) break;
+                mapped++;
+
+                uint64_t va_v = lbase + (uint64_t)skv->k_layer_bytes + (uint64_t)h * (uint64_t)k_head_stride +
+                                (uint64_t)s * (uint64_t)k_slice;
+                r = amdgpu_bo_va_op(bo, v_base_bo + idx * k_slice, k_slice, va_v, vm_flags, AMDGPU_VA_OP_MAP);
+                if (r != 0) break;
+                mapped++;
+
+                uint64_t va_s = lbase + 2ull * (uint64_t)skv->k_layer_bytes + (uint64_t)h * (uint64_t)s_head_stride +
+                                (uint64_t)s * (uint64_t)s_slice;
+                r = amdgpu_bo_va_op(bo, s_base_bo + idx * s_slice, s_slice, va_s, vm_flags, AMDGPU_VA_OP_MAP);
+                if (r != 0) break;
+                mapped++;
+            }
+        }
+        if (r != 0) {
+            sparse_kv_unmap_slab_ranges(skv, bo, s, mapped);
+            amdgpu_bo_cpu_unmap(bo);
+            amdgpu_bo_free(bo);
+            fprintf(stderr, "[pm4] sparse_kv slab %u amdgpu_bo_va_op(MAP) failed: %d (mapped=%u)\n",
+                    s, r, mapped);
+            return r;
+        }
+
+        uint32_t kms_h = 0u;
+        (void)amdgpu_bo_export(bo, amdgpu_bo_handle_type_kms, &kms_h);
+        skv->slabs[s].bo_handle  = bo;
+        skv->slabs[s].va_handle  = NULL;
+        skv->slabs[s].gpu_va     = 0ull;
+        skv->slabs[s].cpu_ptr    = cpu;
+        skv->slabs[s].size       = skv->slab_bo_bytes;
+        skv->slabs[s].kms_handle = kms_h;
+        skv->slabs[s].drm_fd     = dev->drm_fd;
+        skv->slabs[s].is_userptr = false;
+        skv->slab_cpus[s]        = cpu;
+        skv->num_slabs           = s + 1u;
+        __atomic_fetch_add(&g_bo_active_count, 1, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+
+int gfx_sparse_kv_init(gfx_device_t *dev, uint32_t num_full_layers,
+                       uint32_t num_kv_heads, uint32_t head_dim,
+                       uint32_t max_ctx, uint32_t initial_tokens,
+                       gfx_sparse_kv_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!dev || !dev->dev_handle || num_full_layers == 0u || num_kv_heads == 0u ||
+        head_dim == 0u || max_ctx == 0u) {
+        return -EINVAL;
+    }
+    const uint32_t slab_tokens = GFX_SPARSE_KV_SLAB_TOKENS;
+    uint32_t max_slabs = (max_ctx + slab_tokens - 1u) / slab_tokens;
+    if (max_slabs == 0u || max_slabs > GFX_SPARSE_KV_MAX_SLABS) {
+        return -EINVAL;
+    }
+    /* Every per-head slab slice must be 4 KiB page-aligned for amdgpu_bo_va_op sub-range maps */
+    size_t k_slice = (size_t)slab_tokens * (size_t)head_dim;
+    size_t s_slice = (size_t)slab_tokens * 2u * sizeof(float);
+    if ((k_slice & 4095u) != 0u || (s_slice & 4095u) != 0u) {
+        return -EINVAL;
+    }
+
+    uint32_t max_ctx_aligned = max_slabs * slab_tokens;
+    size_t k_layer_bytes   = (size_t)num_kv_heads * (size_t)max_ctx_aligned * (size_t)head_dim;
+    size_t s_layer_bytes   = (size_t)num_kv_heads * (size_t)max_ctx_aligned * 2u * sizeof(float);
+    size_t layer_va_stride = 2u * k_layer_bytes + s_layer_bytes;
+    size_t total_va_bytes  = (size_t)num_full_layers * layer_va_stride;
+    size_t slab_bo_bytes   = (size_t)num_full_layers * (size_t)num_kv_heads * (2u * k_slice + s_slice);
+
+    uint64_t va = 0ull;
+    amdgpu_va_handle va_h = NULL;
+    const size_t huge_align = (size_t)2u * 1024u * 1024u;
+    int r = amdgpu_va_range_alloc((amdgpu_device_handle)dev->dev_handle,
+                                  amdgpu_gpu_va_range_general,
+                                  total_va_bytes, huge_align, 0, &va, &va_h, 0);
+    if (r != 0) {
+        r = amdgpu_va_range_alloc((amdgpu_device_handle)dev->dev_handle,
+                                  amdgpu_gpu_va_range_general,
+                                  total_va_bytes, 4096u, 0, &va, &va_h, 0);
+    }
+    if (r != 0) {
+        fprintf(stderr, "[pm4] sparse_kv amdgpu_va_range_alloc(%zu) failed: %d\n", total_va_bytes, r);
+        return r;
+    }
+
+    out->dev_handle      = dev->dev_handle;
+    out->va_handle       = va_h;
+    out->base_va         = va;
+    out->total_va_bytes  = total_va_bytes;
+    out->num_full_layers = num_full_layers;
+    out->num_kv_heads    = num_kv_heads;
+    out->head_dim        = head_dim;
+    out->max_ctx_aligned = max_ctx_aligned;
+    out->slab_tokens     = slab_tokens;
+    out->max_slabs       = max_slabs;
+    out->num_slabs       = 0u;
+    out->k_layer_bytes   = k_layer_bytes;
+    out->s_layer_bytes   = s_layer_bytes;
+    out->layer_va_stride = layer_va_stride;
+    out->slab_bo_bytes   = slab_bo_bytes;
+
+    uint32_t init_tok = initial_tokens;
+    if (init_tok == 0u) init_tok = slab_tokens;
+    if (init_tok > max_ctx_aligned) init_tok = max_ctx_aligned;
+    r = gfx_sparse_kv_ensure(out, dev, init_tok);
+    if (r != 0) {
+        gfx_sparse_kv_free(out);
+        return r;
+    }
+    return 0;
+}
+
+void gfx_sparse_kv_free(gfx_sparse_kv_t *skv) {
+    if (!skv) return;
+    const uint32_t ranges_per_slab = skv->num_full_layers * skv->num_kv_heads * 3u;
+    if (skv->num_slabs > 0u) {
+        __atomic_fetch_add(&g_bo_free_gen, 1, __ATOMIC_RELAXED);
+    }
+    for (uint32_t s = 0u; s < skv->num_slabs; ++s) {
+        amdgpu_bo_handle bo = (amdgpu_bo_handle)skv->slabs[s].bo_handle;
+        if (!bo) continue;
+        sparse_kv_unmap_slab_ranges(skv, bo, s, ranges_per_slab);
+        amdgpu_bo_cpu_unmap(bo);
+        amdgpu_bo_free(bo);
+        __atomic_fetch_sub(&g_bo_active_count, 1, __ATOMIC_RELAXED);
+    }
+    if (skv->va_handle) {
+        amdgpu_va_range_free((amdgpu_va_handle)skv->va_handle);
+    }
+    memset(skv, 0, sizeof(*skv));
 }
 
 int gfx_kernel_load_bin(gfx_device_t *dev, const char *bin_path,
@@ -1194,6 +1496,30 @@ void pm4_dispatch_kernel_vmem(pm4_ib_t *ib, const gfx_kernel_t *k,
     pm4_cs_partial_flush_vmem(ib);
 }
 
+/* P2: O(1) open-addressed power-of-2 hash dedup for PM4 BO lists (replaces O(N^2) loops) */
+static inline size_t pm4_ht_cap_for(size_t n) {
+    size_t cap = 64u;
+    while (cap < n * 2u) cap <<= 1u;
+    return cap;
+}
+
+static inline bool pm4_u64_set_insert(uint64_t *ht, size_t mask, uint64_t key) {
+    if (key == 0ull) return false;
+    uint64_t h = key ^ (key >> 30);
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= (h >> 27);
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        uint64_t cur = ht[idx];
+        if (cur == key) return false;
+        if (cur == 0ull) {
+            ht[idx] = key;
+            return true;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
 int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
                         gfx_bo_t **resources, size_t num_resources,
                         double *elapsed_ms_out) {
@@ -1249,7 +1575,10 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
     const gfx_bo_t *prof_bo = (ib->prof && ib->prof->enabled && ib->prof->ts_bo.bo_handle)
                                   ? &ib->prof->ts_bo : NULL;
     size_t extra_prof_bo = prof_bo ? 1u : 0u;
-    size_t total_bos = num_resources + 1u + extra_prof_bo;
+    const gfx_sparse_kv_t *skv = (dev->attached_sparse_kv && dev->attached_sparse_kv->va_handle)
+                                     ? dev->attached_sparse_kv : NULL;
+    size_t n_skv_bos = skv ? (size_t)skv->num_slabs : 0u;
+    size_t total_bos = num_resources + 1u + extra_prof_bo + n_skv_bos;
     bool has_userptr = ib_bo->is_userptr;
     for (size_t i = 0; i < num_resources && !has_userptr; ++i) {
         if (resources[i]->is_userptr) has_userptr = true;
@@ -1259,35 +1588,44 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         struct drm_amdgpu_bo_list_entry *entries =
             (struct drm_amdgpu_bo_list_entry *)calloc(total_bos, sizeof(*entries));
         if (!entries) return -ENOMEM;
+        uint64_t stack_ht[1024];
+        size_t ht_cap = pm4_ht_cap_for(total_bos);
+        uint64_t *ht = (ht_cap <= 1024u) ? stack_ht : (uint64_t *)calloc(ht_cap, sizeof(uint64_t));
+        if (!ht) {
+            free(entries);
+            return -ENOMEM;
+        }
+        if (ht == stack_ht) memset(stack_ht, 0, ht_cap * sizeof(uint64_t));
+        size_t ht_mask = ht_cap - 1u;
         size_t n_uniq = 0;
-        entries[n_uniq].bo_handle = ib_bo->kms_handle;
-        entries[n_uniq].bo_priority = 0;
-        n_uniq++;
+        if (pm4_u64_set_insert(ht, ht_mask, (uint64_t)ib_bo->kms_handle)) {
+            entries[n_uniq].bo_handle = ib_bo->kms_handle;
+            entries[n_uniq].bo_priority = 0;
+            n_uniq++;
+        }
         for (size_t i = 0; i < num_resources; ++i) {
             uint32_t kh = resources[i]->kms_handle;
-            if (!kh) continue;
-            bool dup = false;
-            for (size_t j = 0; j < n_uniq; ++j) {
-                if (entries[j].bo_handle == kh) { dup = true; break; }
-            }
-            if (!dup) {
+            if (kh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)kh)) {
                 entries[n_uniq].bo_handle = kh;
                 entries[n_uniq].bo_priority = 0;
                 n_uniq++;
             }
         }
-        if (prof_bo && prof_bo->kms_handle) {
-            uint32_t kh = prof_bo->kms_handle;
-            bool dup = false;
-            for (size_t j = 0; j < n_uniq; ++j) {
-                if (entries[j].bo_handle == kh) { dup = true; break; }
-            }
-            if (!dup) {
+        if (prof_bo && prof_bo->kms_handle &&
+            pm4_u64_set_insert(ht, ht_mask, (uint64_t)prof_bo->kms_handle)) {
+            entries[n_uniq].bo_handle = prof_bo->kms_handle;
+            entries[n_uniq].bo_priority = 0;
+            n_uniq++;
+        }
+        for (size_t i = 0; i < n_skv_bos; ++i) {
+            uint32_t kh = skv->slabs[i].kms_handle;
+            if (kh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)kh)) {
                 entries[n_uniq].bo_handle = kh;
                 entries[n_uniq].bo_priority = 0;
                 n_uniq++;
             }
         }
+        if (ht != stack_ht) free(ht);
 
         struct drm_amdgpu_cs_chunk_ib ib_chunk_data;
         memset(&ib_chunk_data, 0, sizeof(ib_chunk_data));
@@ -1328,7 +1666,14 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         double t0 = now_ms();
         int r = drmCommandWriteRead(dev->drm_fd, DRM_AMDGPU_CS, &cs, sizeof(cs));
         free(entries);
-        if (r) return r;
+        if (r) {
+            uint64_t rf = 0ull;
+            if (gfx_query_reset_state(dev, &rf) == -ECANCELED) {
+                fprintf(stderr, "[pm4] TDR / GPU RESET detected after USERPTR CS error (rc=%d, flags=0x%llx)\n",
+                        r, (unsigned long long)rf);
+            }
+            return r;
+        }
 
         union drm_amdgpu_wait_cs wcs;
         memset(&wcs, 0, sizeof(wcs));
@@ -1341,6 +1686,13 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         r = drmCommandWriteRead(dev->drm_fd, DRM_AMDGPU_WAIT_CS, &wcs, sizeof(wcs));
         double t1 = now_ms();
         if (elapsed_ms_out) *elapsed_ms_out = t1 - t0;
+        if (r) {
+            uint64_t rf = 0ull;
+            if (gfx_query_reset_state(dev, &rf) == -ECANCELED) {
+                fprintf(stderr, "[pm4] TDR / GPU RESET detected after USERPTR wait error (rc=%d, flags=0x%llx)\n",
+                        r, (unsigned long long)rf);
+            }
+        }
         return r;
     }
 
@@ -1361,6 +1713,15 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         if (cache_hit && prof_bo && dev->cached_bo_handles[num_resources + 1u] != prof_bo->bo_handle) {
             cache_hit = false;
         }
+        if (cache_hit && n_skv_bos > 0u) {
+            size_t skv_base = num_resources + 1u + extra_prof_bo;
+            for (size_t i = 0; i < n_skv_bos; ++i) {
+                if (dev->cached_bo_handles[skv_base + i] != skv->slabs[i].bo_handle) {
+                    cache_hit = false;
+                    break;
+                }
+            }
+        }
     }
 
     if (cache_hit) {
@@ -1373,30 +1734,43 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
             free(uniq_handles);
             return -ENOMEM;
         }
+        uint64_t stack_ht[1024];
+        size_t ht_cap = pm4_ht_cap_for(total_bos);
+        uint64_t *ht = (ht_cap <= 1024u) ? stack_ht : (uint64_t *)calloc(ht_cap, sizeof(uint64_t));
+        if (!ht) {
+            free(raw_handles);
+            free(uniq_handles);
+            return -ENOMEM;
+        }
+        if (ht == stack_ht) memset(stack_ht, 0, ht_cap * sizeof(uint64_t));
+        size_t ht_mask = ht_cap - 1u;
         size_t n_uniq = 0;
         raw_handles[0] = (amdgpu_bo_handle)ib_bo->bo_handle;
-        if (raw_handles[0]) uniq_handles[n_uniq++] = raw_handles[0];
+        if (raw_handles[0] && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)raw_handles[0])) {
+            uniq_handles[n_uniq++] = raw_handles[0];
+        }
         for (size_t i = 0; i < num_resources; ++i) {
             amdgpu_bo_handle bh = (amdgpu_bo_handle)resources[i]->bo_handle;
             raw_handles[i + 1] = bh;
-            if (!bh) continue;
-            bool dup = false;
-            for (size_t j = 0; j < n_uniq; ++j) {
-                if (uniq_handles[j] == bh) { dup = true; break; }
+            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
+                uniq_handles[n_uniq++] = bh;
             }
-            if (!dup) uniq_handles[n_uniq++] = bh;
         }
         if (prof_bo) {
             amdgpu_bo_handle bh = (amdgpu_bo_handle)prof_bo->bo_handle;
             raw_handles[num_resources + 1u] = bh;
-            if (bh) {
-                bool dup = false;
-                for (size_t j = 0; j < n_uniq; ++j) {
-                    if (uniq_handles[j] == bh) { dup = true; break; }
-                }
-                if (!dup) uniq_handles[n_uniq++] = bh;
+            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
+                uniq_handles[n_uniq++] = bh;
             }
         }
+        for (size_t i = 0; i < n_skv_bos; ++i) {
+            amdgpu_bo_handle bh = (amdgpu_bo_handle)skv->slabs[i].bo_handle;
+            raw_handles[num_resources + 1u + extra_prof_bo + i] = bh;
+            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
+                uniq_handles[n_uniq++] = bh;
+            }
+        }
+        if (ht != stack_ht) free(ht);
         int r = amdgpu_bo_list_create((amdgpu_device_handle)dev->dev_handle,
                                       (uint32_t)n_uniq, uniq_handles, NULL, &bo_list);
         free(uniq_handles);
@@ -1431,6 +1805,11 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
     double t0 = now_ms();
     int r = amdgpu_cs_submit((amdgpu_context_handle)dev->ctx_handle, 0, &req, 1);
     if (r) {
+        uint64_t rf = 0ull;
+        if (gfx_query_reset_state(dev, &rf) == -ECANCELED) {
+            fprintf(stderr, "[pm4] TDR / GPU RESET detected after CS submit error (rc=%d, flags=0x%llx)\n",
+                    r, (unsigned long long)rf);
+        }
         return r;
     }
 
@@ -1445,6 +1824,13 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
     r = amdgpu_cs_query_fence_status(&fence, AMDGPU_TIMEOUT_INFINITE, 0, &expired);
     double t1 = now_ms();
 
+    if (r) {
+        uint64_t rf = 0ull;
+        if (gfx_query_reset_state(dev, &rf) == -ECANCELED) {
+            fprintf(stderr, "[pm4] TDR / GPU RESET detected after fence wait error (rc=%d, flags=0x%llx)\n",
+                    r, (unsigned long long)rf);
+        }
+    }
     if (elapsed_ms_out) *elapsed_ms_out = t1 - t0;
     return r;
 }
@@ -1484,7 +1870,10 @@ int gfx_submit_slice_async(gfx_device_t *dev, gfx_bo_t *ib_bo,
         base[submit_dw++] = 0xFFFF1000u; /* PKT3_NOP */
     }
 
-    size_t total_bos = num_resources + 1u;
+    const gfx_sparse_kv_t *skv = (dev->attached_sparse_kv && dev->attached_sparse_kv->va_handle)
+                                     ? dev->attached_sparse_kv : NULL;
+    size_t n_skv_bos = skv ? (size_t)skv->num_slabs : 0u;
+    size_t total_bos = num_resources + 1u + n_skv_bos;
     uint64_t cur_gen = __atomic_load_n(&g_bo_free_gen, __ATOMIC_RELAXED);
     amdgpu_bo_list_handle bo_list = NULL;
     bool cache_hit = (dev->cached_bo_list != NULL &&
@@ -1499,6 +1888,14 @@ int gfx_submit_slice_async(gfx_device_t *dev, gfx_bo_t *ib_bo,
                 break;
             }
         }
+        if (cache_hit && n_skv_bos > 0u) {
+            for (size_t i = 0; i < n_skv_bos; ++i) {
+                if (dev->cached_bo_handles[num_resources + 1u + i] != skv->slabs[i].bo_handle) {
+                    cache_hit = false;
+                    break;
+                }
+            }
+        }
     }
     if (cache_hit) {
         bo_list = (amdgpu_bo_list_handle)dev->cached_bo_list;
@@ -1510,19 +1907,36 @@ int gfx_submit_slice_async(gfx_device_t *dev, gfx_bo_t *ib_bo,
             free(uniq_handles);
             return -ENOMEM;
         }
+        uint64_t stack_ht[1024];
+        size_t ht_cap = pm4_ht_cap_for(total_bos);
+        uint64_t *ht = (ht_cap <= 1024u) ? stack_ht : (uint64_t *)calloc(ht_cap, sizeof(uint64_t));
+        if (!ht) {
+            free(raw_handles);
+            free(uniq_handles);
+            return -ENOMEM;
+        }
+        if (ht == stack_ht) memset(stack_ht, 0, ht_cap * sizeof(uint64_t));
+        size_t ht_mask = ht_cap - 1u;
         size_t n_uniq = 0;
         raw_handles[0] = (amdgpu_bo_handle)ib_bo->bo_handle;
-        if (raw_handles[0]) uniq_handles[n_uniq++] = raw_handles[0];
+        if (raw_handles[0] && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)raw_handles[0])) {
+            uniq_handles[n_uniq++] = raw_handles[0];
+        }
         for (size_t i = 0; i < num_resources; ++i) {
             amdgpu_bo_handle bh = (amdgpu_bo_handle)resources[i]->bo_handle;
             raw_handles[i + 1u] = bh;
-            if (!bh) continue;
-            bool dup = false;
-            for (size_t j = 0; j < n_uniq; ++j) {
-                if (uniq_handles[j] == bh) { dup = true; break; }
+            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
+                uniq_handles[n_uniq++] = bh;
             }
-            if (!dup) uniq_handles[n_uniq++] = bh;
         }
+        for (size_t i = 0; i < n_skv_bos; ++i) {
+            amdgpu_bo_handle bh = (amdgpu_bo_handle)skv->slabs[i].bo_handle;
+            raw_handles[num_resources + 1u + i] = bh;
+            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
+                uniq_handles[n_uniq++] = bh;
+            }
+        }
+        if (ht != stack_ht) free(ht);
         int r = amdgpu_bo_list_create((amdgpu_device_handle)dev->dev_handle,
                                       (uint32_t)n_uniq, uniq_handles, NULL, &bo_list);
         free(uniq_handles);
@@ -1554,7 +1968,14 @@ int gfx_submit_slice_async(gfx_device_t *dev, gfx_bo_t *ib_bo,
     req.resources = bo_list;
 
     int r = amdgpu_cs_submit((amdgpu_context_handle)dev->ctx_handle, 0, &req, 1);
-    if (r) return r;
+    if (r) {
+        uint64_t rf = 0ull;
+        if (gfx_query_reset_state(dev, &rf) == -ECANCELED) {
+            fprintf(stderr, "[pm4] TDR / GPU RESET detected after async slice submit error (rc=%d, flags=0x%llx)\n",
+                    r, (unsigned long long)rf);
+        }
+        return r;
+    }
     *fence_seq_out = req.seq_no;
     return 0;
 }
@@ -1573,6 +1994,13 @@ int gfx_wait_fence(gfx_device_t *dev, uint64_t fence_seq, double *elapsed_ms_out
     int r = amdgpu_cs_query_fence_status(&fence, AMDGPU_TIMEOUT_INFINITE, 0, &expired);
     double t1 = now_ms();
     if (elapsed_ms_out) *elapsed_ms_out += (t1 - t0);
-    if (r) return r;
+    if (r) {
+        uint64_t rf = 0ull;
+        if (gfx_query_reset_state(dev, &rf) == -ECANCELED) {
+            fprintf(stderr, "[pm4] TDR / GPU RESET detected after async fence wait error (rc=%d, flags=0x%llx)\n",
+                    r, (unsigned long long)rf);
+        }
+        return r;
+    }
     return expired ? 0 : -ETIMEDOUT;
 }

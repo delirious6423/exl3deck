@@ -94,6 +94,8 @@ typedef struct {
     bool      is_userptr;
 } gfx_bo_t;
 
+struct gfx_sparse_kv_s;
+
 typedef struct {
     int       drm_fd;
     void     *dev_handle;
@@ -109,6 +111,10 @@ typedef struct {
     void    **cached_bo_handles;
     size_t    cached_bo_count;
     uint64_t  cached_bo_gen;
+    uint64_t  vram_total_bytes;
+    uint64_t  vram_free_bytes;
+    uint64_t  vram_budget_bytes;
+    struct gfx_sparse_kv_s *attached_sparse_kv;
 } gfx_device_t;
 
 /* Hardware PM4 timestamp profiler (--profile-pm4) */
@@ -180,11 +186,49 @@ int  gfx_device_open_ex(gfx_device_t *dev, const char *render_node, int priority
 int  gfx_device_open(gfx_device_t *dev, const char *render_node);
 void gfx_device_close(gfx_device_t *dev);
 bool gfx_probe_kfd(void);
+int  gfx_query_reset_state(gfx_device_t *dev, uint64_t *flags_out);
 
+/* P2 S7: Hot-first UMA VRAM tiering flags (always preserves >= 128 MiB Gamescope VRAM headroom) */
+#define GFX_BO_TIER_GTT       0u
+#define GFX_BO_TIER_EXEC      (1u << 0)
+#define GFX_BO_TIER_HOT_VRAM  (1u << 1)
+
+/* P2 S7: Sparse GPUVM SlabTokens=1024 Full-Attn KV (16.5 MiB/slab across 8 full-attn layers) */
+#define GFX_SPARSE_KV_SLAB_TOKENS 1024u
+#define GFX_SPARSE_KV_MAX_SLABS   256u
+
+typedef struct gfx_sparse_kv_s {
+    void     *dev_handle;
+    void     *va_handle;
+    uint64_t  base_va;
+    size_t    total_va_bytes;
+    uint32_t  num_full_layers;
+    uint32_t  num_kv_heads;
+    uint32_t  head_dim;
+    uint32_t  max_ctx_aligned;
+    uint32_t  slab_tokens;
+    uint32_t  max_slabs;
+    uint32_t  num_slabs;
+    size_t    k_layer_bytes;
+    size_t    s_layer_bytes;
+    size_t    layer_va_stride;
+    size_t    slab_bo_bytes;
+    gfx_bo_t  slabs[GFX_SPARSE_KV_MAX_SLABS];
+    void     *slab_cpus[GFX_SPARSE_KV_MAX_SLABS];
+} gfx_sparse_kv_t;
+
+int  gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx_bo_t *out);
 int  gfx_bo_alloc(gfx_device_t *dev, size_t size, bool executable, gfx_bo_t *out);
 int  gfx_bo_import_userptr(gfx_device_t *dev, void *cpu_ptr, size_t size, gfx_bo_t *out);
 void gfx_bo_free(gfx_bo_t *bo);
 int64_t gfx_bo_active_count(void);
+
+int  gfx_sparse_kv_init(gfx_device_t *dev, uint32_t num_full_layers,
+                        uint32_t num_kv_heads, uint32_t head_dim,
+                        uint32_t max_ctx, uint32_t initial_tokens,
+                        gfx_sparse_kv_t *out);
+int  gfx_sparse_kv_ensure(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_tokens);
+void gfx_sparse_kv_free(gfx_sparse_kv_t *skv);
 
 int  pm4_profiler_init(gfx_device_t *dev, pm4_profiler_t *prof, uint32_t max_events);
 void pm4_profiler_free(pm4_profiler_t *prof);

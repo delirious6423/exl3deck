@@ -93,6 +93,12 @@ typedef struct {
     void    *v_sconv;
     uint32_t kv_cap;
     bool     is_full_attn;
+    /* Optional P2 S7 sparse slab backing for full-attn layers (NULL = flat k_cache/v_cache/kv_scale) */
+    void   **slab_cpus;
+    uint32_t slab_tokens;
+    uint32_t slab_count;
+    uint32_t full_layer_idx;
+    uint32_t num_full_layers;
 } ik2_pfx_vlayer_bind_t;
 
 typedef ik2_pfx_vlayer_bind_t ik2_prefix_vlayer_bind_t;

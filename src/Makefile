@@ -16,7 +16,8 @@ KERNELS := bw_slc_bench.bin exl3_mcg_gemv.bin block_fp8_gemv.bin nvfp4_gemv.bin 
            inkling2_loop_ops.bin flash_attn_swa_gqa.bin inkling2_decode_ops.bin \
            inkling2_spec_ops.bin inkling2_tiled_ops.bin inkling2_roof_ops.bin \
            peak_tflops_bench.bin inkling2_ultra_ops.bin inkling2_pk16_ops.bin \
-           inkling2_pk16_max.bin inkling2_aux_ops.bin inkling2_fused_ops.bin
+           inkling2_pk16_max.bin inkling2_aux_ops.bin inkling2_fused_ops.bin \
+           inkling2_dp4a_ops.bin
 ELFS    := $(KERNELS:.bin=.elf)
 
 .PRECIOUS: %.elf

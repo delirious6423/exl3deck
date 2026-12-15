@@ -1457,4 +1457,218 @@ block_fp8_qkvg_fused_4row_m:
 
 .Lqkvg4_exit:
     s_endpgm
+
+
+; ============================================================================
+; 5. rmsnorm_bf16w_dual_i8_m (P2 S1: Dual-Plane Residual INT8 Producer)
+;    Computes y = RMSNorm(x) * bf16(w) and emits 14-bit dual-plane residual INT8
+;    per 128-element block: y ~= q1 * a1 + q2 * a2 (< 5e-5 relative error!)
+;    using pure-VALU DPP16 max reductions & 100% coalesced dwordx4/dword I/O.
+;
+;    User SGPRs (12):
+;      s[0:1] = x_ptr       (FP32[M, D])
+;      s[2:3] = w_bf16_ptr  (BF16[D])
+;      s[4:5] = q1_ptr      (int8_t[M, D])
+;      s[6:7] = q2_ptr      (int8_t[M, D])
+;      s[8:9] = scales_ptr  (float[M, D/128, 2]: (a1, a2) per 128-elem block)
+;      s10    = D           (multiple of 128)
+;      s11    = M
+;    System SGPR: s12 = tgid_x (token m, 0..M-1)
+;    Launch: vgprs=32, sgprs=32, user_sgprs=12, lds_bytes=128,
+;            grid=(M, 1, 1), block=(256, 1, 1)
+; ============================================================================
+.macro FUSED_WAVE32_MAX v_val, v_tmp
+    .irp xm, 1, 2, 4, 8
+        v_max_f32_dpp \v_val, \v_val, \v_val row_xmask:\xm row_mask:0xf bank_mask:0xf
+    .endr
+    v_permlanex16_b32 \v_tmp, \v_val, 0, 0
+    v_max_f32         \v_val, \v_val, \v_tmp
+.endm
+
+.globl rmsnorm_bf16w_dual_i8_m
+.p2align 8
+.type rmsnorm_bf16w_dual_i8_m,@function
+
+rmsnorm_bf16w_dual_i8_m:
+    s_cmp_lt_u32    s12, s11
+    s_cbranch_scc0  .Ldi8_exit
+    s_cmp_eq_u32    s10, 0
+    s_cbranch_scc1  .Ldi8_exit
+
+    v_lshrrev_b32   v1, 5, v0
+    v_readfirstlane_b32 s26, v1                 ; wave_id (0..7)
+    v_and_b32       v0, 31, v0                  ; lane_id (0..31)
+
+    ; Advance per-token bases
+    s_mul_i32       s13, s12, s10               ; m * D
+    s_lshl_b32      s14, s13, 2                 ; m * D * 4 B (FP32)
+    s_add_u32       s0, s0, s14
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, s13                 ; m * D B (int8 q1)
+    s_addc_u32      s5, s5, 0
+    s_add_u32       s6, s6, s13                 ; m * D B (int8 q2)
+    s_addc_u32      s7, s7, 0
+    s_lshr_b32      s14, s13, 4                 ; (m * D / 128) * 8 B
+    s_add_u32       s8, s8, s14
+    s_addc_u32      s9, s9, 0
+
+    ; Pass 1: 8-wave sum(x^2)
+    v_lshlrev_b32   v1, 4, v0                   ; lane * 16 B (4 FP32)
+    v_mov_b32       v3, 0
+    s_lshl_b32      s20, s26, 9                 ; wave_id * 512 B
+    s_lshl_b32      s21, s10, 2                 ; D * 4 B
+.Ldi8_p1:
+    s_cmp_lt_u32    s20, s21
+    s_cbranch_scc0  .Ldi8_p1_done
+    v_add_nc_u32    v10, s20, v1
+    global_load_dwordx4 v[4:7], v10, s[0:1]
+    s_waitcnt       vmcnt(0)
+    v_fma_f32       v3, v4, v4, v3
+    v_fma_f32       v3, v5, v5, v3
+    v_fma_f32       v3, v6, v6, v3
+    v_fma_f32       v3, v7, v7, v3
+    s_add_u32       s20, s20, 4096
+    s_branch        .Ldi8_p1
+.Ldi8_p1_done:
+    FUSED_WAVE32_SUM v3, v4
+
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s19, vcc_lo
+    s_lshl_b32      s15, s26, 2
+    v_mov_b32       v4, s15
+    ds_write_b32    v4, v3
+    s_or_b32        exec_lo, exec_lo, s19
+    s_waitcnt       lgkmcnt(0)
+    s_barrier
+
+    v_mov_b32       v12, 0
+    ds_read_b128    v[4:7],  v12 offset:0
+    ds_read_b128    v[8:11], v12 offset:16
+    s_waitcnt       lgkmcnt(0)
+    v_add_f32       v3, v4, v5
+    v_add_f32       v3, v3, v6
+    v_add_f32       v3, v3, v7
+    v_add_f32       v3, v3, v8
+    v_add_f32       v3, v3, v9
+    v_add_f32       v3, v3, v10
+    v_add_f32       v3, v3, v11
+
+    v_cvt_f32_u32   v4, s10
+    v_rcp_f32       v4, v4
+    v_mul_f32       v3, v3, v4
+    v_add_f32       v3, 0x358637BD, v3          ; + 1e-6
+    v_rsq_f32       v3, v3
+    v_readfirstlane_b32 s22, v3                 ; inv_rms
+
+    ; Pass 2: 8-wave parallel over 128-elem blocks (each lane owns 4 contiguous floats = 1 int8x4 dword!)
+    v_lshlrev_b32   v2, 3, v0                   ; lane * 8 B (4 BF16s)
+    v_lshlrev_b32   v3, 2, v0                   ; lane * 4 B (4 INT8s)
+    s_mov_b32       s23, 0x3C008081             ; 1.0f / 127.0f
+    s_mov_b32       s24, 0x42FE0000             ; 127.0f
+    s_mov_b32       s25, 0x0C0C0400             ; v_perm_b32 pack 2 low bytes
+    s_mov_b32       s16, s26                    ; blk_idx = wave_id (0..7, steps by 8)
+    s_lshr_b32      s17, s10, 7                 ; num_blks = D / 128
+
+.Ldi8_p2:
+    s_cmp_lt_u32    s16, s17
+    s_cbranch_scc0  .Ldi8_exit
+
+    s_lshl_b32      s20, s16, 9                 ; blk * 512 B (FP32)
+    s_lshl_b32      s27, s16, 8                 ; blk * 256 B (BF16)
+    s_lshl_b32      s28, s16, 7                 ; blk * 128 B (INT8)
+    v_add_nc_u32    v10, s20, v1
+    v_add_nc_u32    v11, s27, v2
+    global_load_dwordx4 v[4:7], v10, s[0:1]
+    global_load_dwordx2 v[8:9], v11, s[2:3]
+    s_waitcnt       vmcnt(0)
+
+    ; Unpack 4 BF16 weights -> v12, v13, v14, v15 and compute y[0..3] in v[4:7]
+    v_lshlrev_b32   v12, 16, v8
+    v_and_b32       v13, 0xFFFF0000, v8
+    v_lshlrev_b32   v14, 16, v9
+    v_and_b32       v15, 0xFFFF0000, v9
+    v_mul_f32       v4, s22, v4
+    v_mul_f32       v5, s22, v5
+    v_mul_f32       v6, s22, v6
+    v_mul_f32       v7, s22, v7
+    v_mul_f32       v4, v4, v12
+    v_mul_f32       v5, v5, v13
+    v_mul_f32       v6, v6, v14
+    v_mul_f32       v7, v7, v15
+
+    ; Plane 1: a1 = max(|y|) / 127.0, q1 = round_clamp_i8(y / a1)
+    v_and_b32       v12, 0x7FFFFFFF, v4
+    v_and_b32       v13, 0x7FFFFFFF, v5
+    v_max_f32       v12, v12, v13
+    v_and_b32       v13, 0x7FFFFFFF, v6
+    v_max_f32       v12, v12, v13
+    v_and_b32       v13, 0x7FFFFFFF, v7
+    v_max_f32       v12, v12, v13
+    FUSED_WAVE32_MAX v12, v13
+
+    v_mul_f32       v14, s23, v12               ; a1 = max1 / 127.0
+    v_rcp_f32       v15, v12
+    v_mul_f32       v15, s24, v15               ; inv_a1 = 127.0 / max1
+    v_cmp_lt_f32    vcc_lo, 0x2B8CBCCC, v12     ; > 1e-12f
+    v_cndmask_b32   v14, 0, v14, vcc_lo
+    v_cndmask_b32   v15, 0, v15, vcc_lo
+
+    .irp k, 0,1,2,3
+        v_mul_f32       v[16+\k], v[4+\k], v15
+        v_rndne_f32     v[16+\k], v[16+\k]
+        v_min_f32       v[16+\k], 0x42FE0000, v[16+\k]
+        v_max_f32       v[16+\k], 0xC2FE0000, v[16+\k]
+        v_cvt_i32_f32   v[20+\k], v[16+\k]
+        ; Residual: r[k] = y[k] - q1[k] * a1 (exact in FP32!)
+        v_mul_f32       v[16+\k], v[16+\k], v14
+        v_sub_f32       v[4+\k],  v[4+\k],  v[16+\k]
+    .endr
+    v_perm_b32      v24, v21, v20, s25
+    v_perm_b32      v25, v23, v22, s25
+    v_lshl_or_b32   v24, v25, 16, v24
+    v_add_nc_u32    v10, s28, v3
+    global_store_dword v10, v24, s[4:5]         ; store q1[blk*128 + lane*4 .. +3]
+
+    ; Plane 2: a2 = max(|r|) / 127.0, q2 = round_clamp_i8(r / a2)
+    v_and_b32       v12, 0x7FFFFFFF, v4
+    v_and_b32       v13, 0x7FFFFFFF, v5
+    v_max_f32       v12, v12, v13
+    v_and_b32       v13, 0x7FFFFFFF, v6
+    v_max_f32       v12, v12, v13
+    v_and_b32       v13, 0x7FFFFFFF, v7
+    v_max_f32       v12, v12, v13
+    FUSED_WAVE32_MAX v12, v13
+
+    v_mul_f32       v15, s23, v12               ; a2 = max2 / 127.0
+    v_rcp_f32       v26, v12
+    v_mul_f32       v26, s24, v26               ; inv_a2 = 127.0 / max2
+    v_cmp_lt_f32    vcc_lo, 0x2B8CBCCC, v12
+    v_cndmask_b32   v15, 0, v15, vcc_lo
+    v_cndmask_b32   v26, 0, v26, vcc_lo
+
+    .irp k, 0,1,2,3
+        v_mul_f32       v[16+\k], v[4+\k], v26
+        v_rndne_f32     v[16+\k], v[16+\k]
+        v_min_f32       v[16+\k], 0x42FE0000, v[16+\k]
+        v_max_f32       v[16+\k], 0xC2FE0000, v[16+\k]
+        v_cvt_i32_f32   v[20+\k], v[16+\k]
+    .endr
+    v_perm_b32      v24, v21, v20, s25
+    v_perm_b32      v25, v23, v22, s25
+    v_lshl_or_b32   v24, v25, 16, v24
+    global_store_dword v10, v24, s[6:7]         ; store q2[blk*128 + lane*4 .. +3]
+
+    ; Lane 0 writes (a1, a2) -> scales[blk * 8 B]
+    v_cmp_eq_u32    vcc_lo, 0, v0
+    s_and_saveexec_b32 s19, vcc_lo
+    s_lshl_b32      s29, s16, 3
+    v_mov_b32       v10, s29
+    global_store_dwordx2 v10, v[14:15], s[8:9]
+    s_or_b32        exec_lo, exec_lo, s19
+
+    s_add_u32       s16, s16, 8
+    s_branch        .Ldi8_p2
+
+.Ldi8_exit:
+    s_endpgm
     .space 512, 0

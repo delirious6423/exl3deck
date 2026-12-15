@@ -747,50 +747,58 @@ block_fp8_shortlist_pk16max:
     ds_write_b32    v66, v14 offset:5248
     ds_write_b32    v66, v15 offset:5504
 
+    ; P2: Batch ALL 4 shortlist row index ds_reads + ALL 8 (W, scale) VMEM loads before 1 vmcnt(0)!
+    v_lshlrev_b32   v24, 2, v19
+    ds_read_b32     v68, v24 offset:(17408 + 0)
+    ds_read_b32     v69, v24 offset:(17408 + 64)
+    ds_read_b32     v70, v24 offset:(17408 + 128)
+    ds_read_b32     v71, v24 offset:(17408 + 192)
+    s_waitcnt       lgkmcnt(0)
+
     .irp p, 0,1,2,3
-        v_lshlrev_b32   v24, 2, v19
-        ds_read_b32     v26, v24 offset:(17408 + 64 * \p)
-        s_waitcnt       lgkmcnt(0)
-        v_mul_lo_u32    v24, v26, s16
-        v_mul_hi_u32    v25, v26, s16
+        v_mul_lo_u32    v24, v[68+\p], s16
+        v_mul_hi_u32    v25, v[68+\p], s16
         v_add_co_u32    v24, vcc_lo, v30, v24
         v_add_co_ci_u32 v25, vcc_lo, 0,   v25, vcc_lo
         v_add_co_u32    v24, vcc_lo, s0,  v24
         v_add_co_ci_u32 v25, vcc_lo, s1,  v25, vcc_lo
 
-        v_lshrrev_b32   v26, 7, v26
+        v_lshrrev_b32   v26, 7, v[68+\p]
         v_mul_lo_u32    v26, v26, s10
         v_add_nc_u32    v26, s25, v26
         v_lshlrev_b32   v26, 2, v26
 
-        v_mov_b32       v4,  0
-        v_mov_b32       v27, 0
+        v_mov_b32       v[72+\p], 0
+        v_mov_b32       v[76+\p], 0
         v_add_nc_u32    v5, s23, v19
         v_add_nc_u32    v5, (16 * \p), v5
         v_cmp_lt_u32    vcc_lo, v5, s11
         s_and_saveexec_b32 s29, vcc_lo
-        global_load_dword v4,  v[24:25], off slc
-        global_load_dword v27, v26, s[2:3]
+        global_load_dword v[72+\p], v[24:25], off slc
+        global_load_dword v[76+\p], v26, s[2:3]
         s_or_b32        exec_lo, exec_lo, s29
-        s_waitcnt       vmcnt(0)
-        ; Keep weight_scale_inv (v27) in full FP32! Decode FP8 via 1024 B FP32 LUT -> FP32 mul -> RNE FP16!
-        v_and_b32       v24, 0xFF, v4
+    .endr
+    s_waitcnt       vmcnt(0)
+
+    .irp p, 0,1,2,3
+        ; Keep weight_scale_inv (v[76+p]) in full FP32! Decode FP8 via 1024 B FP32 LUT -> FP32 mul -> RNE FP16!
+        v_and_b32       v24, 0xFF, v[72+\p]
         v_lshlrev_b32   v24, 2, v24
         ds_read_b32     v20, v24
-        v_bfe_u32       v25, v4, 8, 8
+        v_bfe_u32       v25, v[72+\p], 8, 8
         v_lshlrev_b32   v25, 2, v25
         ds_read_b32     v21, v25
-        v_bfe_u32       v26, v4, 16, 8
+        v_bfe_u32       v26, v[72+\p], 16, 8
         v_lshlrev_b32   v26, 2, v26
         ds_read_b32     v22, v26
-        v_bfe_u32       v24, v4, 24, 8
+        v_bfe_u32       v24, v[72+\p], 24, 8
         v_lshlrev_b32   v24, 2, v24
         ds_read_b32     v23, v24
         s_waitcnt       lgkmcnt(0)
-        v_mul_f32       v20, v20, v27
-        v_mul_f32       v21, v21, v27
-        v_mul_f32       v22, v22, v27
-        v_mul_f32       v23, v23, v27
+        v_mul_f32       v20, v20, v[76+\p]
+        v_mul_f32       v21, v21, v[76+\p]
+        v_mul_f32       v22, v22, v[76+\p]
+        v_mul_f32       v23, v23, v[76+\p]
         v_cvt_f16_f32   v20, v20
         v_cvt_f16_f32   v21, v21
         v_cvt_f16_f32   v22, v22
@@ -1518,20 +1526,28 @@ exl3_trellis_gemm_top8_pk16max:
     v_lshlrev_b32   v4, 2, v4                   ; row0 * 4 B
     v_lshrrev_b32   v5, 4, v0
     v_lshlrev_b32   v5, 2, v5                   ; m0 = (v0>>4) * 4
+    ; Batch all 4 tok_slot loads before 1 single vmcnt(0)!
+    .irp m, 0,1,2,3
+        v_add_nc_u32    v7, \m, v5
+        v_cmp_lt_u32    vcc_lo, v7, s28
+        v_mov_b32       v[16+\m], 0
+        s_and_saveexec_b32 s24, vcc_lo
+        v_lshlrev_b32   v8, 2, v7
+        global_load_dword v[16+\m], v8, s[26:27] offset:16
+        s_or_b32        exec_lo, exec_lo, s24
+    .endr
+    s_waitcnt       vmcnt(0)
     .irp m, 0,1,2,3
         v_add_nc_u32    v7, \m, v5
         v_cmp_lt_u32    vcc_lo, v7, s28
         s_and_saveexec_b32 s24, vcc_lo
         s_cbranch_execz .Lexp_gs4_\m
-        v_lshlrev_b32   v8, 2, v7
-        global_load_dword v9, v8, s[26:27] offset:16
+        v_mul_lo_u32    v9, v[16+\m], s21
+        v_add_nc_u32    v9, v4, v9
         v_mov_b32       v12, v[32+8*0+\m]
         v_mov_b32       v13, v[32+8*1+\m]
         v_mov_b32       v14, v[32+8*2+\m]
         v_mov_b32       v15, v[32+8*3+\m]
-        s_waitcnt       vmcnt(0)
-        v_mul_lo_u32    v9, v9, s21
-        v_add_nc_u32    v9, v4, v9
         global_store_dwordx4 v9, v[12:15], s[6:7]
 .Lexp_gs4_\m:
         s_or_b32        exec_lo, exec_lo, s24
@@ -1550,20 +1566,28 @@ exl3_trellis_gemm_top8_pk16max:
     v_lshlrev_b32   v4, 2, v4                   ; row0 * 4 B
     v_lshrrev_b32   v5, 4, v0
     v_lshlrev_b32   v5, 3, v5                   ; m0 = (v0>>4) * 8
+    ; Batch all 8 tok_slot loads before 1 single vmcnt(0)!
+    .irp m, 0,1,2,3,4,5,6,7
+        v_add_nc_u32    v7, \m, v5
+        v_cmp_lt_u32    vcc_lo, v7, s28
+        v_mov_b32       v[16+\m], 0
+        s_and_saveexec_b32 s24, vcc_lo
+        v_lshlrev_b32   v8, 2, v7
+        global_load_dword v[16+\m], v8, s[26:27] offset:16
+        s_or_b32        exec_lo, exec_lo, s24
+    .endr
+    s_waitcnt       vmcnt(0)
     .irp m, 0,1,2,3,4,5,6,7
         v_add_nc_u32    v7, \m, v5
         v_cmp_lt_u32    vcc_lo, v7, s28
         s_and_saveexec_b32 s24, vcc_lo
         s_cbranch_execz .Lexp_gs8_\m
-        v_lshlrev_b32   v8, 2, v7
-        global_load_dword v9, v8, s[26:27] offset:16
+        v_mul_lo_u32    v9, v[16+\m], s21
+        v_add_nc_u32    v9, v4, v9
         v_mov_b32       v12, v[32+8*0+\m]
         v_mov_b32       v13, v[32+8*1+\m]
         v_mov_b32       v14, v[32+8*2+\m]
         v_mov_b32       v15, v[32+8*3+\m]
-        s_waitcnt       vmcnt(0)
-        v_mul_lo_u32    v9, v9, s21
-        v_add_nc_u32    v9, v4, v9
         global_store_dwordx4 v9, v[12:15], s[6:7]
 .Lexp_gs8_\m:
         s_or_b32        exec_lo, exec_lo, s24
