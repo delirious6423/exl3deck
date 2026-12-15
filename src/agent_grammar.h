@@ -245,6 +245,9 @@ typedef struct {
     uint32_t               num_empty_cols;
     uint64_t              *safe_str_bits;   /* [eff_vocab / 64 + 1] 1 iff pure safe UTF-8 JSON string bytes */
     uint8_t               *safe_str_cp_len; /* [eff_vocab] exact Unicode codepoint count for safe_str_bits cols */
+    const uint32_t        *aux_shortlist_ids; /* Optional static 32K shortlist even when !use_shortlist */
+    uint32_t               aux_shortlist_sz;
+    uint64_t              *in_shortlist_bits; /* [vocab_size / 64 + 1] 1 iff tok_id in aux_shortlist_ids */
 } ik2_grammar_t;
 
 /* Initialization & Compilation */
@@ -304,6 +307,35 @@ uint32_t ik2_grammar_mask_logits(const ik2_grammar_t *g,
                                  const ik2_grammar_state_t *st,
                                  float *logits_rw,
                                  uint32_t eff_vocab);
+
+/* Pillar 2A Lossless Dynamic Grammar-Shortlist Fast Path:
+ *   - `ik2_grammar_is_closed_state`: O(1) gate identifying structural/key/enum/tool/number/bool/control states.
+ *   - `ik2_grammar_extract_legal_ids`: extracts exact sorted ascending list of ALL legal token IDs when <= max_ids.
+ *   - `ik2_grammar_all_legal_in_shortlist`: verifies 100% of legal tokens lie inside static 32K aux_shortlist_ids.
+ *   - `ik2_grammar_argmax_subset` / `ik2_grammar_mask_subset`: exact argmax/masking over a dynamic shortlist row. */
+bool     ik2_grammar_is_closed_state(const ik2_grammar_t *g,
+                                     const ik2_grammar_state_t *st);
+bool     ik2_grammar_all_legal_in_shortlist(const ik2_grammar_t *g,
+                                            const ik2_grammar_state_t *st);
+bool     ik2_grammar_extract_legal_ids(const ik2_grammar_t *g,
+                                       const ik2_grammar_state_t *st,
+                                       uint32_t *out_ids,
+                                       uint32_t max_ids,
+                                       uint32_t *out_count);
+uint32_t ik2_grammar_argmax_subset(const ik2_grammar_t *g,
+                                   const ik2_grammar_state_t *st,
+                                   const float *logits_row,
+                                   const uint32_t *subset_ids,
+                                   uint32_t subset_valid,
+                                   uint32_t subset_stride,
+                                   const ik2_logits_stats_t *gpu_st,
+                                   bool has_penalties);
+uint32_t ik2_grammar_mask_subset(const ik2_grammar_t *g,
+                                 const ik2_grammar_state_t *st,
+                                 float *logits_rw,
+                                 const uint32_t *subset_ids,
+                                 uint32_t subset_valid,
+                                 uint32_t subset_stride);
 
 /* ============================================================================
  * 3. Schema-Forced Speculative Co-Drafter & DFlash2 Candidate Filter

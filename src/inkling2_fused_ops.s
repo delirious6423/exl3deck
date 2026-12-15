@@ -51,14 +51,21 @@
 .endm
 
 ; Exact ExLlamaV3 sign-bit XOR 128-point orthonormal WHT on (v_a, v_b, v_c, v_d)
-; (lane+{0,32,64,96}), using s_p0=0x76543210, s_p1=0xFEDCBA98, s_inv=0x3DB504F3
+; (lane+{0,32,64,96}), using s_p0=0x76543210, s_p1=0xFEDCBA98, s_inv=0x3DB504F3.
+; Pure-VALU RDNA 2 DPP16 row_xmask butterfly (0 LDS, 0 ds_swizzle, 0 lgkmcnt stalls, 0-ULP exact!).
 .macro FUSED_WHT_SWZ val, tmp, bit_idx, swz_imm, t_a
-    ds_swizzle_b32  \tmp, \val offset:\swz_imm
-    s_waitcnt       lgkmcnt(0)
     v_lshlrev_b32   \t_a, (31 - \bit_idx), v0
     v_and_b32       \t_a, 0x80000000, \t_a
-    v_xor_b32       \val, \val, \t_a
-    v_add_f32       \val, \val, \tmp
+    v_xor_b32       \tmp, \val, \t_a
+    .if \bit_idx == 0
+        v_add_f32_dpp \val, \val, \tmp row_xmask:1 row_mask:0xf bank_mask:0xf
+    .elseif \bit_idx == 1
+        v_add_f32_dpp \val, \val, \tmp row_xmask:2 row_mask:0xf bank_mask:0xf
+    .elseif \bit_idx == 2
+        v_add_f32_dpp \val, \val, \tmp row_xmask:4 row_mask:0xf bank_mask:0xf
+    .else
+        v_add_f32_dpp \val, \val, \tmp row_xmask:8 row_mask:0xf bank_mask:0xf
+    .endif
 .endm
 
 .macro FUSED_WHT_HALF val, tmp, s_p0, s_p1, t_a
@@ -102,41 +109,36 @@
 .endm
 
 
-; Batched 4-way 128-point orthonormal WHT on (va, vb, vc, vd): 4 lgkmcnt(0) stalls instead of 16!
+; Zero-DS Pure-VALU DPP16 4-way 128-point orthonormal WHT on (va, vb, vc, vd): 0 lgkmcnt stalls!
 .macro FUSED_WHT128_B4 va, vb, vc, vd, t0, t1, t2, t3, t_a, s_p0, s_p1, s_inv
     .irp stg, 0,1,2,3
-        .if \stg == 0
-            ds_swizzle_b32  \t0, \va offset:0x041F
-            ds_swizzle_b32  \t1, \vb offset:0x041F
-            ds_swizzle_b32  \t2, \vc offset:0x041F
-            ds_swizzle_b32  \t3, \vd offset:0x041F
-        .elseif \stg == 1
-            ds_swizzle_b32  \t0, \va offset:0x081F
-            ds_swizzle_b32  \t1, \vb offset:0x081F
-            ds_swizzle_b32  \t2, \vc offset:0x081F
-            ds_swizzle_b32  \t3, \vd offset:0x081F
-        .elseif \stg == 2
-            ds_swizzle_b32  \t0, \va offset:0x101F
-            ds_swizzle_b32  \t1, \vb offset:0x101F
-            ds_swizzle_b32  \t2, \vc offset:0x101F
-            ds_swizzle_b32  \t3, \vd offset:0x101F
-        .else
-            ds_swizzle_b32  \t0, \va offset:0x201F
-            ds_swizzle_b32  \t1, \vb offset:0x201F
-            ds_swizzle_b32  \t2, \vc offset:0x201F
-            ds_swizzle_b32  \t3, \vd offset:0x201F
-        .endif
         v_lshlrev_b32   \t_a, (31 - \stg), v0
         v_and_b32       \t_a, 0x80000000, \t_a
-        s_waitcnt       lgkmcnt(0)
-        v_xor_b32       \va, \va, \t_a
-        v_xor_b32       \vb, \vb, \t_a
-        v_xor_b32       \vc, \vc, \t_a
-        v_xor_b32       \vd, \vd, \t_a
-        v_add_f32       \va, \va, \t0
-        v_add_f32       \vb, \vb, \t1
-        v_add_f32       \vc, \vc, \t2
-        v_add_f32       \vd, \vd, \t3
+        v_xor_b32       \t0, \va, \t_a
+        v_xor_b32       \t1, \vb, \t_a
+        v_xor_b32       \t2, \vc, \t_a
+        v_xor_b32       \t3, \vd, \t_a
+        .if \stg == 0
+            v_add_f32_dpp \va, \va, \t0 row_xmask:1 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vb, \vb, \t1 row_xmask:1 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vc, \vc, \t2 row_xmask:1 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vd, \vd, \t3 row_xmask:1 row_mask:0xf bank_mask:0xf
+        .elseif \stg == 1
+            v_add_f32_dpp \va, \va, \t0 row_xmask:2 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vb, \vb, \t1 row_xmask:2 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vc, \vc, \t2 row_xmask:2 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vd, \vd, \t3 row_xmask:2 row_mask:0xf bank_mask:0xf
+        .elseif \stg == 2
+            v_add_f32_dpp \va, \va, \t0 row_xmask:4 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vb, \vb, \t1 row_xmask:4 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vc, \vc, \t2 row_xmask:4 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vd, \vd, \t3 row_xmask:4 row_mask:0xf bank_mask:0xf
+        .else
+            v_add_f32_dpp \va, \va, \t0 row_xmask:8 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vb, \vb, \t1 row_xmask:8 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vc, \vc, \t2 row_xmask:8 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp \vd, \vd, \t3 row_xmask:8 row_mask:0xf bank_mask:0xf
+        .endif
     .endr
 
     v_lshlrev_b32   \t_a, 27, v0

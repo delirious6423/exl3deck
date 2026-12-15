@@ -118,14 +118,14 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "block_fp8_shortlist_4row_m", 64, 64, 13, 1024, &k->k_block_fp8_shortlist_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_4desc_4row_m", 64, 48, 7, 1024, &k->k_block_fp8_qkvg_4desc_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "fp8_to_d2_requant",           20, 32, 12,    0, &k->k_fp8_to_d2_requant) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "d2_gemm_m",                   64, 48, 11, 2048, &k->k_d2_gemm_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "d2_gemm_m",                   64, 48, 11,    0, &k->k_d2_gemm_m) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/nvfp4_gemv.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemv", 32, 32, 11, 0, &k->k_nvfp4_gemv) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemv_4row", 40, 40, 11, 1024, &k->k_nvfp4_gemv_4row) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "nvfp4_gemm_m", 64, 48, 12, 2048, &k->k_nvfp4_gemm_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "nvfp4_gate_up_swiglu_f16_m", 64, 56, 16, 2048, &k->k_nvfp4_gate_up_swiglu_f16_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "nvfp4_qkvg_4desc_4row_m",    64, 48,  8, 2048, &k->k_nvfp4_qkvg_4desc_4row_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "nvfp4_gemm_m", 64, 56, 12, 0, &k->k_nvfp4_gemm_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "nvfp4_gate_up_swiglu_f16_m", 64, 64, 16, 0, &k->k_nvfp4_gate_up_swiglu_f16_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "nvfp4_qkvg_4desc_4row_m",    64, 56,  8, 0, &k->k_nvfp4_qkvg_4desc_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "fp8_to_nvfp4_repack",        28, 32, 10,    0, &k->k_fp8_to_nvfp4_repack) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_loop_ops.elf", kdir);
@@ -265,6 +265,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_prefill",     64, 48, 16, 7680, &k->k_flash_attn_swa_gqa_rel_3q_prefill) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_router_fused_bf16_top8",            32, 40, 16, 1024, &k->k_moe_router_fused_bf16_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "logits_topk_stats_m",                   32, 32,  7, 3072, &k->k_logits_topk_stats_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "apply_sparse_penalties_m",              16, 24,  6,    0, &k->k_apply_sparse_penalties_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_bulk_copy_vec4",                 16, 24,  4,    0, &k->k_sconv4_bulk_copy_vec4) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_fused_ops.elf", kdir);
@@ -353,6 +354,7 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_exl3_lut3_gemv_top8);
     gfx_kernel_free(&k->k_exl3_k3_repack_lut3_inplace);
     gfx_kernel_free(&k->k_sconv4_bulk_copy_vec4);
+    gfx_kernel_free(&k->k_apply_sparse_penalties_m);
     gfx_kernel_free(&k->k_logits_topk_stats_m);
     gfx_kernel_free(&k->k_d2_gemm_m);
     gfx_kernel_free(&k->k_fp8_to_d2_requant);
@@ -588,17 +590,17 @@ static int run_token_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                 }
                 int r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms);
                 if (r != 0) return r;
-            } else if (g_retained_ib_bo.cpu_ptr != NULL && rt->attn_rel_extra_cpu != NULL) {
-                bool want_splitk = ((seq_pos + 1u) >= 1536u);
+            } else if (g_retained_ib_bo.cpu_ptr != NULL && rt->attn_rel_extra_cpu != NULL &&
+                       !(rt->dyn_shortlist_ids_va != 0ull && rt->dyn_shortlist_size > 0u)) {
                 bool can_replay = (g_retained_m1.valid &&
                                    g_retained_m1.max_vlayers == max_vlayers &&
                                    g_retained_m1.compute_logits == compute_logits &&
                                    g_retained_m1.use_shortlist == use_shortlist &&
-                                   g_retained_m1.use_splitk_hi == want_splitk &&
                                    g_retained_m1.turbo_topk == rt->turbo_topk &&
                                    g_retained_m1.expert_top_p_u8 == rt->expert_top_p_u8 &&
                                    g_retained_m1.loop_passes == rt->loop_passes &&
-                                   g_retained_m1.greedy_argmax_only == rt->greedy_argmax_only);
+                                   g_retained_m1.greedy_argmax_only == rt->greedy_argmax_only &&
+                                   g_retained_m1.sparse_pen_active == rt->sparse_pen_active);
                 if (!can_replay) {
                     if (ik2_build_retained_m1_ib(&g_retained_m1, (uint32_t *)g_retained_ib_bo.cpu_ptr,
                                                  g_retained_ib_bo.size / 4u, kernels, rt,
@@ -1156,6 +1158,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
             double ms = 0.0;
             bool use_async_slices = (!g_pm4_prof_active && rt->layers_per_submit > 0u && M >= 16u);
             bool try_retained = (!g_pm4_prof_active && !use_async_slices && M >= 2u && M <= 64u &&
+                                 !(rt->dyn_shortlist_ids_va != 0ull && rt->dyn_shortlist_size > 0u) &&
                                  g_retained_tree_bo[0].cpu_ptr != NULL &&
                                  rt->attn_rel_extra_cpu != NULL &&
                                  kernels->k_l2clip_kv_append_fp8_m.code_bo.bo_handle != NULL);
@@ -1178,6 +1181,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                         rtib->is_tree == is_tree &&
                         rtib->tree_splitk_mode == want_splitk &&
                         rtib->greedy_argmax_only == rt->greedy_argmax_only &&
+                        rtib->sparse_pen_active == rt->sparse_pen_active &&
                         rtib->unembed_row == unembed_row &&
                         rtib->turbo_topk == rt->turbo_topk &&
                         rtib->expert_top_p_u8 == rt->expert_top_p_u8 &&
@@ -1782,6 +1786,7 @@ static inline uint64_t philox4x32_10_u64(uint64_t seed, uint64_t step_pos) {
  * by (seed, step_pos) so M=1 and M>1 decode paths sample identically at every sequence position.
  */
 static uint32_t sample_verified_tree_swor(const float *logits, uint32_t eff_vocab,
+                                          const ik2_logits_stats_t *gpu_st,
                                           const uint32_t *shortlist_ids, uint32_t shortlist_sz,
                                           bool use_shortlist, float temperature, float top_p,
                                           uint64_t seed, uint64_t step_pos,
@@ -1789,7 +1794,10 @@ static uint32_t sample_verified_tree_swor(const float *logits, uint32_t eff_voca
                                           uint32_t M_t, int *match_child_out) {
     *match_child_out = -1;
     uint64_t step_rng = philox4x32_10_u64(seed, step_pos);
-    uint32_t picked_slot = ik2_sample_token(logits, eff_vocab, temperature, top_p, &step_rng);
+    bool sane_dummy = true;
+    uint32_t picked_slot = gpu_st
+                               ? sample_token_gpu_fast(logits, eff_vocab, gpu_st, temperature, top_p, &step_rng, &sane_dummy)
+                               : ik2_sample_token(logits, eff_vocab, temperature, top_p, &step_rng);
     uint32_t x_tok = (use_shortlist && shortlist_ids && picked_slot < shortlist_sz)
                          ? shortlist_ids[picked_slot] : picked_slot;
     for (uint32_t c = cur_node + 1u; c < M_t; ++c) {
@@ -2035,6 +2043,31 @@ static void build_spec_tree(const float *logits_blk, uint32_t eff_vocab,
         tree->node_score[idx] = best_sc;
         next_child[best_p]++;
     }
+}
+
+/*
+ * P1 Step 3: Exact prefix slice of a greedy best-first `ik2_spec_tree_t`.
+ * Because `build_spec_tree` expands nodes 0..7 in identical order independent
+ * of `target_m` (4, 8, or 16), building ONCE at max_m and slicing 4/8 is
+ * 100% bit-exact while eliminating 2x redundant selector/grammar scans!
+ */
+static void slice_spec_tree_prefix(const ik2_spec_tree_t *src, uint32_t max_nodes,
+                                   ik2_spec_tree_t *dst, float *e_hat_out) {
+    memset(dst, 0, sizeof(*dst));
+    uint32_t n = (src->n_nodes < max_nodes) ? src->n_nodes : max_nodes;
+    dst->n_nodes   = n;
+    dst->is_linear = src->is_linear;
+    float e_hat = 0.0f;
+    for (uint32_t i = 0u; i < n; ++i) {
+        dst->node_tok[i]   = src->node_tok[i];
+        dst->parent[i]     = src->parent[i];
+        dst->depth[i]      = src->depth[i];
+        dst->mask[i]       = src->mask[i];
+        dst->child_q[i]    = src->child_q[i];
+        dst->node_score[i] = src->node_score[i];
+        if (i > 0u) e_hat += expf(src->node_score[i]);
+    }
+    if (e_hat_out) *e_hat_out = e_hat;
 }
 
 /*
@@ -2360,6 +2393,53 @@ static int run_test_spec_kernels(gfx_device_t *dev, const ik2_kernels_t *kernels
            st[0].argmax_id, st[0].max_val, st[0].sum_exp, !isfinite(st[1].sum_exp), !isfinite(st[2].sum_exp),
            ok_s ? "PASS" : "FAIL");
     if (!ok_s) { rc = 1; goto done; }
+
+    /* 2b. Test apply_sparse_penalties_m (per-row tree mode: positive/negative rep, freq, pres, NaN preserve) */
+    if (kernels->k_apply_sparse_penalties_m.code_bo.bo_handle) {
+        gfx_bo_t pen_bo = {0};
+        if (gfx_bo_alloc(dev, align256(sizeof(ik2_sparse_pen_buf_t)), false, &pen_bo) != 0) { rc = -ENOMEM; goto done; }
+        memset(pen_bo.cpu_ptr, 0, pen_bo.size);
+        for (uint32_t r = 0; r < 3u; ++r) {
+            for (uint32_t v = 0; v < 1024u; ++v) lcpu[(size_t)r * 1024u + v] = -3.0f + 0.01f * (float)v;
+        }
+        lcpu[0u * 1024u + 100u] =  12.0f; /* pos -> 12/1.2 - 0.35 = 9.65 */
+        lcpu[0u * 1024u + 200u] =  -4.0f; /* neg -> -4*1.2 - 0.25 = -5.05 */
+        lcpu[1u * 1024u + 100u] =  12.0f; /* row1 has higher count -> 12/1.2 - 0.60 = 9.40 */
+        lcpu[1u * 1024u + 500u] =  NAN;   /* NaN must stay NaN */
+        lcpu[2u * 1024u + 300u] =   6.0f; /* row2 count=0 -> untouched (6.0) */
+        ik2_sparse_pen_buf_t *pb = (ik2_sparse_pen_buf_t *)pen_bo.cpu_ptr;
+        pb->flags      = 1u | 2u | 4u; /* active | apply_rep | per_row */
+        pb->rep_p      = 1.2f;
+        pb->inv_rep_p  = (float)(1.0 / 1.2);
+        pb->row_cnt[0] = 2u;
+        pb->entries[0][0].col = 100u; pb->entries[0][0].add_pen = 0.35f;
+        pb->entries[0][1].col = 200u; pb->entries[0][1].add_pen = 0.25f;
+        pb->row_cnt[1] = 2u;
+        pb->entries[1][0].col = 100u; pb->entries[1][0].add_pen = 0.60f;
+        pb->entries[1][1].col = 500u; pb->entries[1][1].add_pen = 0.50f;
+        pb->row_cnt[2] = 0u;
+
+        gfx_bo_t *res_p[3] = { &log_bo, &pen_bo, (gfx_bo_t *)&kernels->k_apply_sparse_penalties_m.code_bo };
+        pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+        uint32_t ud_p[6] = {
+            (uint32_t)(log_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(log_bo.gpu_va >> 32),
+            (uint32_t)(pen_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(pen_bo.gpu_va >> 32),
+            1024u, 3u
+        };
+        pm4_dispatch_kernel(&ib, &kernels->k_apply_sparse_penalties_m, 3u, 1u, 1u, 64u, 1u, 1u, ud_p, 6);
+        int prc = gfx_submit_and_wait(dev, &ib_bo, &ib, res_p, 3, &ms);
+        float e0 = fabsf(lcpu[0u * 1024u + 100u] - (12.0f / 1.2f - 0.35f));
+        float e1 = fabsf(lcpu[0u * 1024u + 200u] - (-4.0f * 1.2f - 0.25f));
+        float e2 = fabsf(lcpu[1u * 1024u + 100u] - (12.0f / 1.2f - 0.60f));
+        float e3 = fabsf(lcpu[2u * 1024u + 300u] - 6.0f);
+        bool ok_p = (prc == 0 && e0 < 1e-6f && e1 < 1e-6f && e2 < 1e-6f && e3 < 1e-6f &&
+                     isnan(lcpu[1u * 1024u + 500u]));
+        printf("[test-spec-kernels] apply_sparse_penalties_m (per-row CSR+NaN): max_err=%.2e nan_ok=%d (%s)\n",
+               fmaxf(fmaxf(e0, e1), fmaxf(e2, e3)), isnan(lcpu[1u * 1024u + 500u]) ? 1 : 0,
+               ok_p ? "PASS" : "FAIL");
+        gfx_bo_free(&pen_bo);
+        if (!ok_p) { rc = 1; goto done; }
+    }
 
     /* 3. Test sconv4_bulk_copy_vec4 (block=64, ud[4]) broadcasting 7x2304 MASK embeddings */
     {
@@ -2806,6 +2886,9 @@ typedef struct {
     const float          *logits_cpu;
     const ik2_logits_stats_t *logits_stats_cpu;
     ik2_sconv_copy_desc_t *sconv_descs_cpu;
+    ik2_sparse_pen_buf_t  *sparse_pen_cpu;
+    uint32_t              *dyn_sl_cpu;
+    uint64_t               dyn_sl_va;
 
     const char           *prefix_cache_dir;
     int                   memo_cache_opt;
@@ -2847,6 +2930,214 @@ static inline uint32_t live_tok_to_col(const ik2_live_engine_t *eng, uint32_t to
         return UINT32_MAX;
     }
     return (tok_id < eng->eff_vocab) ? tok_id : UINT32_MAX;
+}
+
+static int32_t bsearch_u32_asc(const uint32_t *arr, uint32_t n, uint32_t key) {
+    uint32_t lo = 0u, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        uint32_t v = arr[mid];
+        if (v == key) return (int32_t)mid;
+        if (v < key) lo = mid + 1u;
+        else         hi = mid;
+    }
+    return -1;
+}
+
+static void upload_sparse_pen_m1(const ik2_live_engine_t *eng,
+                                 const ik2_penalty_ctx_t *pen,
+                                 const uint32_t *dyn_ids,
+                                 uint32_t dyn_n) {
+    if (!eng || !eng->sparse_pen_cpu) return;
+    ik2_sparse_pen_buf_t *pb = eng->sparse_pen_cpu;
+    if (!pen || !ik2_penalty_is_active(pen) || pen->num_uniq == 0u) {
+        pb->flags      = 0u;
+        pb->shared_cnt = 0u;
+        return;
+    }
+    bool apply_rep = (fabsf(pen->rep_penalty - 1.0f) > 1e-6f);
+    pb->rep_p     = pen->rep_penalty;
+    pb->inv_rep_p = (float)(1.0 / (double)pen->rep_penalty);
+    uint32_t out_cnt = 0u;
+    for (uint32_t i = 0u; i < pen->num_uniq && out_cnt < IK2_SPARSE_PEN_MAX_ENTRIES; ++i) {
+        uint32_t col = pen->uniq_cols[i];
+        if (dyn_ids && dyn_n > 0u) {
+            uint32_t ptid = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && col < eng->ckpt->shortlist_size)
+                                ? eng->ckpt->shortlist_ids_cpu[col] : col;
+            int32_t dc = bsearch_u32_asc(dyn_ids, dyn_n, ptid);
+            if (dc < 0) continue;
+            col = (uint32_t)dc;
+        }
+        pb->entries[0][out_cnt].col     = col;
+        pb->entries[0][out_cnt].add_pen = (float)pen->uniq_cnts[i] * pen->freq_penalty + pen->pres_penalty;
+        out_cnt++;
+    }
+    pb->shared_cnt = out_cnt;
+    pb->flags      = (out_cnt > 0u) ? (1u | (apply_rep ? 2u : 0u)) : 0u;
+}
+
+static void upload_sparse_pen_tree(const ik2_live_engine_t *eng,
+                                   const ik2_penalty_ctx_t *base_pen,
+                                   const ik2_spec_tree_t *tree,
+                                   const uint32_t *dyn_ids,
+                                   uint32_t dyn_n) {
+    if (!eng || !eng->sparse_pen_cpu || !tree) return;
+    ik2_sparse_pen_buf_t *pb = eng->sparse_pen_cpu;
+    if (!base_pen || !ik2_penalty_is_active(base_pen)) {
+        pb->flags      = 0u;
+        pb->shared_cnt = 0u;
+        return;
+    }
+    uint32_t M_t = tree->n_nodes;
+    if (M_t > IK2_SPARSE_PEN_MAX_ROWS) M_t = IK2_SPARSE_PEN_MAX_ROWS;
+    bool apply_rep = (fabsf(base_pen->rep_penalty - 1.0f) > 1e-6f);
+    pb->rep_p     = base_pen->rep_penalty;
+    pb->inv_rep_p = (float)(1.0 / (double)base_pen->rep_penalty);
+    uint32_t any_entries = 0u;
+    for (uint32_t m = 0u; m < M_t; ++m) {
+        ik2_penalty_ctx_t row_pen = *base_pen;
+        if (m > 0u) {
+            uint32_t path[64];
+            uint32_t plen = 0u;
+            int p = (int)m;
+            while (p > 0 && plen < 64u) {
+                path[plen++] = tree->node_tok[p];
+                p = (int)tree->parent[p];
+            }
+            for (int k = (int)plen - 1; k >= 0; --k) {
+                uint32_t pcol = live_tok_to_col(eng, path[k]);
+                if (pcol < eng->eff_vocab) ik2_penalty_record_col(&row_pen, pcol);
+            }
+        }
+        uint32_t out_cnt = 0u;
+        for (uint32_t i = 0u; i < row_pen.num_uniq && out_cnt < IK2_SPARSE_PEN_MAX_ENTRIES; ++i) {
+            uint32_t col = row_pen.uniq_cols[i];
+            if (dyn_ids && dyn_n > 0u) {
+                uint32_t ptid = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && col < eng->ckpt->shortlist_size)
+                                    ? eng->ckpt->shortlist_ids_cpu[col] : col;
+                int32_t dc = bsearch_u32_asc(dyn_ids, dyn_n, ptid);
+                if (dc < 0) continue;
+                col = (uint32_t)dc;
+            }
+            pb->entries[m][out_cnt].col     = col;
+            pb->entries[m][out_cnt].add_pen = (float)row_pen.uniq_cnts[i] * row_pen.freq_penalty + row_pen.pres_penalty;
+            out_cnt++;
+        }
+        pb->row_cnt[m] = out_cnt;
+        if (out_cnt > 0u) any_entries = 1u;
+    }
+    pb->shared_cnt = 0u;
+    pb->flags      = any_entries ? (1u | (apply_rep ? 2u : 0u) | 4u) : 0u;
+}
+
+static bool prepare_grammar_dyn_sl_m1(const ik2_live_engine_t *eng,
+                                      const ik2_grammar_t *gram,
+                                      const ik2_grammar_state_t *gst,
+                                      uint32_t *out_valid_n,
+                                      uint32_t *out_pad_n) {
+    if (out_valid_n) *out_valid_n = 0u;
+    if (out_pad_n)   *out_pad_n   = 0u;
+    if (!eng || !gram || !gst || !ik2_grammar_is_active(gram) || eng->rt->lm_head_nvfp4 ||
+        !eng->dyn_sl_cpu || !eng->dyn_sl_va) {
+        return false;
+    }
+    if (!eng->kernels->k_block_fp8_gemv_shortlist_lut.code_bo.bo_handle &&
+        !eng->kernels->k_block_fp8_gemv_shortlist.code_bo.bo_handle) {
+        return false;
+    }
+    uint32_t n_legal = 0u;
+    if (!ik2_grammar_extract_legal_ids(gram, gst, eng->dyn_sl_cpu, IK2_DYN_SL_MAX_TOKENS, &n_legal)) {
+        return false;
+    }
+    if (n_legal == 0u || n_legal * 2u >= eng->eff_vocab) return false;
+    uint32_t n_pad = (n_legal + 3u) & ~3u;
+    for (uint32_t i = n_legal; i < n_pad; ++i) eng->dyn_sl_cpu[i] = eng->dyn_sl_cpu[0];
+    if (out_valid_n) *out_valid_n = n_legal;
+    if (out_pad_n)   *out_pad_n   = n_pad;
+    return true;
+}
+
+static bool prepare_grammar_dyn_sl_tree(const ik2_live_engine_t *eng,
+                                        const ik2_grammar_t *gram,
+                                        const ik2_grammar_state_t *base_gst,
+                                        const ik2_spec_tree_t *tree,
+                                        uint32_t *out_valid_n,
+                                        uint32_t *out_pad_n) {
+    if (out_valid_n) *out_valid_n = 0u;
+    if (out_pad_n)   *out_pad_n   = 0u;
+    if (!eng || !gram || !base_gst || !tree || !ik2_grammar_is_active(gram) ||
+        eng->rt->lm_head_nvfp4 || !eng->dyn_sl_cpu || !eng->dyn_sl_va ||
+        tree->n_nodes < 2u || tree->n_nodes > 16u) {
+        return false;
+    }
+    if (!eng->kernels->k_block_fp8_shortlist_4row_m.code_bo.bo_handle &&
+        !eng->kernels->k_block_fp8_shortlist_lut_tiled.code_bo.bo_handle) {
+        return false;
+    }
+    const uint32_t M_t = tree->n_nodes;
+    ik2_grammar_state_t ngst[16];
+    ngst[0] = *base_gst;
+    for (uint32_t m = 1u; m < M_t; ++m) {
+        int p = (int)tree->parent[m];
+        if (p < 0 || (uint32_t)p >= m) return false;
+        if (!ik2_grammar_accepts_token(gram, &ngst[p], tree->node_tok[m], &ngst[m])) return false;
+    }
+    for (uint32_t m = 0u; m < M_t; ++m) {
+        if (!ik2_grammar_is_closed_state(gram, &ngst[m])) return false;
+    }
+
+    uint32_t union_a[IK2_DYN_SL_MAX_TOKENS];
+    uint32_t union_b[IK2_DYN_SL_MAX_TOKENS];
+    uint32_t node_ids[IK2_DYN_SL_MAX_TOKENS];
+    uint32_t n_union = 0u;
+
+    for (uint32_t m = 0u; m < M_t; ++m) {
+        uint32_t n_cur = 0u;
+        if (!ik2_grammar_extract_legal_ids(gram, &ngst[m], node_ids, IK2_DYN_SL_MAX_TOKENS, &n_cur)) {
+            return false;
+        }
+        if (n_union == 0u) {
+            memcpy(union_a, node_ids, (size_t)n_cur * sizeof(uint32_t));
+            n_union = n_cur;
+        } else {
+            /* Sorted merge-dedup into union_b */
+            uint32_t ia = 0u, ib = 0u, out = 0u;
+            while (ia < n_union && ib < n_cur) {
+                uint32_t va = union_a[ia], vb = node_ids[ib];
+                uint32_t pick = (va < vb) ? va : vb;
+                if (va <= vb) ia++;
+                if (vb <= va) ib++;
+                if (out >= IK2_DYN_SL_MAX_TOKENS) return false;
+                union_b[out++] = pick;
+            }
+            while (ia < n_union) {
+                if (out >= IK2_DYN_SL_MAX_TOKENS) return false;
+                union_b[out++] = union_a[ia++];
+            }
+            while (ib < n_cur) {
+                if (out >= IK2_DYN_SL_MAX_TOKENS) return false;
+                union_b[out++] = node_ids[ib++];
+            }
+            memcpy(union_a, union_b, (size_t)out * sizeof(uint32_t));
+            n_union = out;
+        }
+    }
+    if (n_union == 0u || n_union * 2u >= eng->eff_vocab) return false;
+
+    uint32_t n_pad = (n_union + 3u) & ~3u;
+    memcpy(eng->dyn_sl_cpu, union_a, (size_t)n_union * sizeof(uint32_t));
+    if (n_pad > n_union) {
+        /* Find any valid vocab token ID strictly outside union_a (rejected by all M_t grammar states!) */
+        uint32_t pad_tid = 0u;
+        while (pad_tid < eng->vocab_sz && bsearch_u32_asc(union_a, n_union, pad_tid) >= 0) {
+            pad_tid++;
+        }
+        if (pad_tid >= eng->vocab_sz) return false;
+        for (uint32_t i = n_union; i < n_pad; ++i) eng->dyn_sl_cpu[i] = pad_tid;
+    }
+    if (out_valid_n) *out_valid_n = n_union;
+    if (out_pad_n)   *out_pad_n   = n_pad;
+    return true;
 }
 
 static bool live_emit_token_out(const ik2_live_engine_t *eng,
@@ -2930,8 +3221,12 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     const uint32_t req_seed  = areq->seed ? areq->seed : eng->cfg->seed;
 
     /* Reset per-request runtime pass state before prefill */
-    eng->rt->loop_passes        = eng->prefill_passes;
-    eng->rt->greedy_argmax_only = false;
+    eng->rt->loop_passes          = eng->prefill_passes;
+    eng->rt->greedy_argmax_only   = false;
+    eng->rt->sparse_pen_active    = false;
+    eng->rt->dyn_shortlist_ids_va = 0ull;
+    eng->rt->dyn_shortlist_size   = 0u;
+    eng->rt->dyn_shortlist_pad    = 0u;
 
     /* 1. Compile Grammar / JSON-Schema / OpenAI Tools if requested */
     ik2_grammar_t gram;
@@ -3093,6 +3388,56 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
         } else {
             ik2_ngram_reset(eng->ngram);
         }
+
+        /* P1 Shadow-SAM: seed JSON-escaped (and reverse unescaped) shadow views of recent
+         * multi-line prompt/tool text BEFORE appending live prompt tokens so write_file /
+         * edit_file JSON string payloads achieve unbroken SAM lock-on across \n / \" / \\! */
+        size_t req_plen = (areq->prompt_len > 0u) ? areq->prompt_len : strlen(req_prompt);
+        if (eng->has_tok && (ik2_grammar_is_active(&gram) || gram.num_tools > 0u) &&
+            req_plen >= 32u &&
+            eng->ngram->len + (uint32_t)n_prompt * 2u + req_max_tokens + 512u < IK2_NGRAM_MAX_HIST) {
+            const size_t k_shadow_bytes = 12288u;
+            size_t tail_off = (req_plen > k_shadow_bytes) ? (req_plen - k_shadow_bytes) : 0u;
+            const char *s_src = req_prompt + tail_off;
+            size_t s_len = req_plen - tail_off;
+            bool has_esc_chars = false;
+            bool has_json_nl   = false;
+            for (size_t i = 0u; i < s_len; ++i) {
+                char c = s_src[i];
+                if (c == '\n' || c == '"' || c == '\\' || c == '\t') has_esc_chars = true;
+                if (c == '\\' && (i + 1u) < s_len && (s_src[i + 1u] == 'n' || s_src[i + 1u] == '"')) {
+                    has_json_nl = true;
+                }
+            }
+            if (has_esc_chars) {
+                size_t esc_need = ik2_ngram_json_escape_text(s_src, s_len, NULL, 0u);
+                if (esc_need > 0u && esc_need <= 32768u) {
+                    char *esc_buf = (char *)malloc(esc_need + 1u);
+                    uint32_t *sh_ids = (uint32_t *)malloc(6144u * sizeof(uint32_t));
+                    if (esc_buf && sh_ids) {
+                        (void)ik2_ngram_json_escape_text(s_src, s_len, esc_buf, esc_need + 1u);
+                        int n_sh = bpe_encode(eng->tok, esc_buf, sh_ids, 6144);
+                        if (n_sh > 4 &&
+                            eng->ngram->len + (uint32_t)n_sh + (uint32_t)n_prompt + req_max_tokens + 128u < IK2_NGRAM_MAX_HIST) {
+                            ik2_ngram_seed_span(eng->ngram, sh_ids, (size_t)n_sh);
+                        }
+                        if (has_json_nl) {
+                            size_t un_need = ik2_ngram_json_unescape_text(s_src, s_len, NULL, 0u);
+                            if (un_need > 0u && un_need <= esc_need) {
+                                (void)ik2_ngram_json_unescape_text(s_src, s_len, esc_buf, esc_need + 1u);
+                                int n_un = bpe_encode(eng->tok, esc_buf, sh_ids, 6144);
+                                if (n_un > 4 &&
+                                    eng->ngram->len + (uint32_t)n_un + (uint32_t)n_prompt + req_max_tokens + 128u < IK2_NGRAM_MAX_HIST) {
+                                    ik2_ngram_seed_span(eng->ngram, sh_ids, (size_t)n_un);
+                                }
+                            }
+                        }
+                    }
+                    free(sh_ids);
+                    free(esc_buf);
+                }
+            }
+        }
     }
 
     /* 5. Two-Tier Prefix Restoration:
@@ -3164,7 +3509,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             if (eng->turn_ring && eng->turn_ring->initialized) {
                 ik2_turn_ring_invalidate_live(eng->turn_ring);
                 ik2_turn_ring_record_live_append(eng->turn_ring, prompt_ids, pfx_restored, pfx_bind.dflash_ctx_len);
-                (void)ik2_turn_ring_save_checkpoint(eng->turn_ring, &live_bind);
+                (void)ik2_turn_ring_save_checkpoint_ex(eng->turn_ring, &live_bind, pfx_restored >= 128u);
             }
             seq_pos = pfx_restored;
             pi      = (int)pfx_restored;
@@ -3292,7 +3637,8 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             eng->turn_ring && eng->turn_ring->initialized) {
             live_bind.dflash_ctx_len = (eng->rt->dflash_kv_cap > 0u)
                                            ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
-            (void)ik2_turn_ring_save_checkpoint(eng->turn_ring, &live_bind);
+            bool pin_base = (pfx_restored == 0u && (gram.num_tools > 0u || seq_pos >= 256u));
+            (void)ik2_turn_ring_save_checkpoint_ex(eng->turn_ring, &live_bind, pin_base);
         }
         if (eng->prefix_cache_dir && pfx_max_target > pfx_restored &&
             (seq_pos == pfx_blk_target || seq_pos == pfx_max_target) && seq_pos > pfx_restored) {
@@ -3356,11 +3702,17 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     uint32_t cur_tok = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && sampled < eng->ckpt->shortlist_size)
                            ? eng->ckpt->shortlist_ids_cpu[sampled] : sampled;
 
-    /* Switch loop_passes to decode setting; keep full GPU Top-16 enabled when grammar/penalties are active! */
-    eng->rt->loop_passes = eng->loop_passes;
+    /* Switch loop_passes to decode setting; keep GPU Top-16 / 1-pass argmax enabled even with penalties via GPU CSR kernel! */
+    const bool gpu_pen_ready = (ik2_penalty_is_active(&pen) &&
+                                eng->kernels->k_apply_sparse_penalties_m.code_bo.bo_handle != NULL &&
+                                eng->rt->sparse_pen_va != 0ull &&
+                                eng->sparse_pen_cpu != NULL);
+    const ik2_penalty_ctx_t *cpu_pen = gpu_pen_ready ? NULL : &pen;
+    eng->rt->loop_passes       = eng->loop_passes;
+    eng->rt->sparse_pen_active = gpu_pen_ready;
     eng->rt->greedy_argmax_only = (!(req_temp > 1e-5f) &&
                                    !ik2_grammar_is_active(&gram) &&
-                                   !ik2_penalty_is_active(&pen) &&
+                                   (!ik2_penalty_is_active(&pen) || gpu_pen_ready) &&
                                    eng->kernels->k_logits_topk_stats_m.code_bo.bo_handle != NULL &&
                                    eng->rt->logits_stats_va != 0ull);
 
@@ -3378,14 +3730,17 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     uint32_t pol_v_n[6]    = { 0u, 0u, 0u, 0u, 0u, 0u };
     bool     pol_v_scaled  = false;
     bool     pol_m1_synced = false;
-    float    pol_df2_ms    = 8.6f;
+    float    pol_df2_ms     = 8.6f;
+    float    pol_commit_ms  = 1.2f;
     const float pol_m1_init = (eng->loop_passes == 2u) ? 33.5f : (67.4f * preset_v_scale);
-    float    pol_m1_ms     = pol_m1_init;
-    uint32_t pol_m1_n      = 0u;
-    float    pol_cal_ratio = 0.85f;
-    float    pol_df_rate   = (eng->loop_passes <= 2u) ? 0.0260f
-                           : ((eng->fast_moe_lut >= 1) ? 0.0255f : 0.0185f);
-    uint32_t df_skip_rem   = 0u;
+    float    pol_m1_ms      = pol_m1_init;
+    uint32_t pol_m1_n       = 0u;
+    float    pol_cal_ratio  = 0.85f;
+    float    pol_df_rate    = (eng->loop_passes <= 2u) ? 0.0260f
+                            : ((eng->fast_moe_lut >= 1) ? 0.0255f : 0.0185f);
+    float    pol_df_sum_tok = 0.0f;
+    float    pol_df_sum_ms  = 0.0f;
+    uint32_t df_skip_rem    = 0u;
     uint32_t df_consec_loss = 0u;
     float    last_target_p1 = prefill_st ? prefill_st->p1 : 0.0f;
 
@@ -3440,6 +3795,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             ik2_sam_tree_t cf_probe_tree;
             memset(&cf_probe_tree, 0, sizeof(cf_probe_tree));
             double cyc_draft_ms = 0.0, cyc_draft1_ms = 0.0, cyc_commit_ms = 0.0;
+            bool   cyc_merged_commit = false;
             uint32_t chosen_arm = 1u;
             float    chosen_e_hat = 1.0f;
 
@@ -3716,14 +4072,22 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                     spec_commit_ms += cms;
                     decode_ms += cms;
                     cyc_commit_ms = cms;
+                    if (cms > 0.05) pol_commit_ms = 0.75f * pol_commit_ms + 0.25f * (float)cms;
                 }
                 pend_commit.valid = false;
+            }
+            /* Instant zero-cost probe wakeup after grammar-forced or high-match SAM spans */
+            if (used_grammar_forced || (used_ngram && cf_probe_tree.root_match_len >= 3u)) {
+                df_skip_rem    = 0u;
+                df_consec_loss = 0u;
             }
 
             bool bypass_df2_to_m1 = false;
             if (!used_grammar_forced && !used_ngram && eng->spec_adaptive && df_skip_rem > 0u) {
-                float wake_p1 = (df_consec_loss >= 3u) ? 1.01f : ((df_consec_loss == 2u) ? 0.82f : 0.58f);
-                if (last_target_p1 >= wake_p1) {
+                /* Reachable high-confidence wakeup threshold (fixes prior unreachable 1.01f!)
+                 * plus instant wakeup on SAM match_len >= 3 hits. */
+                float wake_p1 = (df_consec_loss >= 3u) ? 0.92f : ((df_consec_loss == 2u) ? 0.82f : 0.62f);
+                if (last_target_p1 >= wake_p1 || (ng_had && cf_probe_tree.root_match_len >= 3u)) {
                     df_skip_rem = 0u;
                 } else {
                     df_skip_rem--;
@@ -3741,6 +4105,11 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             if (!used_grammar_forced && !used_ngram && !bypass_df2_to_m1 &&
                 eng->spec_decode && eng->df_ckpt->w.loaded) {
                 uint32_t blk = (eng->spec_m >= 2u && eng->spec_m <= 8u) ? eng->spec_m : 8u;
+                /* P1 Step 3 (Learning S9): Clamp cold short-prompt initial draft block to M=4 (spec_k=3) */
+                if (eng->spec_adaptive && !ik2_grammar_is_active(&gram) &&
+                    n_prompt < 100 && seq_pos < 64u && df2_calls < 2u && blk > 4u) {
+                    blk = 4u;
+                }
                 if (blk > eng->M_alloc) blk = eng->M_alloc;
                 max_k = blk - 1u;
                 if (gen_count + max_k > req_max_tokens) max_k = req_max_tokens - gen_count;
@@ -3760,6 +4129,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                     pm4_ib_init(&dib, (uint32_t *)eng->ib_bo->cpu_ptr, eng->ib_bo->size / 4);
                     r = 0;
                     if (pend_commit.valid) {
+                        cyc_merged_commit = true;
                         if (!pend_commit.is_linear) {
                             for (uint32_t i = 0; i < pend_commit.n_acc; ++i) bslots_gpu_cb[i] = pend_commit.branch_slots[i];
                             r = ik2_emit_kv_compact_branch(&dib, eng->kernels, eng->rt, tm_va_base + 416ull,
@@ -3975,41 +4345,29 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                     }
 
                     float p_leaf7 = (max_d >= 5u) ? p_cum : 0.0f;
-                    float e_hat_t4 = e_hat_m4;
-                    if (eng->M_alloc >= 4u && max_d >= 1u) {
+                    /* P1 Step 3: Build ONE greedy best-first tree at max_tm (up to 16) and slice exact 4/8 prefixes! */
+                    float e_hat_t4 = e_hat_m4, e_hat_t8 = e_hat_m8, e_hat_t16 = e_hat_m8;
+                    uint32_t max_tm = (eng->M_alloc >= 16u) ? 16u
+                                    : ((eng->M_alloc >= 8u) ? 8u
+                                    : ((eng->M_alloc >= 4u) ? 4u : 0u));
+                    if (max_tm >= 4u && max_d >= 1u) {
                         build_spec_tree(eng->logits_cpu, df_vocab, eng->ckpt->shortlist_ids_cpu,
                                         eng->ckpt->shortlist_size, df_sl,
-                                        eng->df_ckpt, sel_h_cpu, df_stats, cur_tok, max_d, 4u,
-                                        &gram, &gst, &cand_tree4);
-                        e_hat_t4 = 0.0f;
-                        for (uint32_t i = 1u; i < cand_tree4.n_nodes; ++i) {
-                            e_hat_t4 += expf(cand_tree4.node_score[i]);
-                        }
-                        have_prebuilt_tree4 = (cand_tree4.n_nodes >= 2u);
-                    }
-                    float e_hat_t8 = e_hat_m8;
-                    if (eng->M_alloc >= 8u && max_d >= 1u) {
-                        build_spec_tree(eng->logits_cpu, df_vocab, eng->ckpt->shortlist_ids_cpu,
-                                        eng->ckpt->shortlist_size, df_sl,
-                                        eng->df_ckpt, sel_h_cpu, df_stats, cur_tok, max_d, 8u,
-                                        &gram, &gst, &cand_tree8);
-                        e_hat_t8 = 0.0f;
-                        for (uint32_t i = 1u; i < cand_tree8.n_nodes; ++i) {
-                            e_hat_t8 += expf(cand_tree8.node_score[i]);
-                        }
-                        have_prebuilt_tree8 = (cand_tree8.n_nodes >= 4u);
-                    }
-                    float e_hat_t16 = e_hat_m8;
-                    if (eng->M_alloc >= 16u && max_d >= 1u) {
-                        build_spec_tree(eng->logits_cpu, df_vocab, eng->ckpt->shortlist_ids_cpu,
-                                        eng->ckpt->shortlist_size, df_sl,
-                                        eng->df_ckpt, sel_h_cpu, df_stats, cur_tok, max_d, 16u,
+                                        eng->df_ckpt, sel_h_cpu, df_stats, cur_tok, max_d, max_tm,
                                         &gram, &gst, &cand_tree16);
-                        e_hat_t16 = 0.0f;
-                        for (uint32_t i = 1u; i < cand_tree16.n_nodes; ++i) {
-                            e_hat_t16 += expf(cand_tree16.node_score[i]);
+                        slice_spec_tree_prefix(&cand_tree16, 4u, &cand_tree4, &e_hat_t4);
+                        have_prebuilt_tree4 = (cand_tree4.n_nodes >= 2u);
+                        if (max_tm >= 8u) {
+                            slice_spec_tree_prefix(&cand_tree16, 8u, &cand_tree8, &e_hat_t8);
+                            have_prebuilt_tree8 = (cand_tree8.n_nodes >= 4u);
                         }
-                        have_prebuilt_tree16 = true;
+                        if (max_tm >= 16u) {
+                            e_hat_t16 = 0.0f;
+                            for (uint32_t i = 1u; i < cand_tree16.n_nodes; ++i) {
+                                e_hat_t16 += expf(cand_tree16.node_score[i]);
+                            }
+                            have_prebuilt_tree16 = true;
+                        }
                     }
 
                     float e_ext = 0.0f;
@@ -4085,7 +4443,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                         chosen_e_hat = 0.0f;
                         chain_k      = 0u;
                         df_consec_loss++;
-                        df_skip_rem  = (df_consec_loss >= 3u) ? 3u : ((df_consec_loss == 2u) ? 2u : 1u);
+                        df_skip_rem  = (df_consec_loss >= 6u) ? 32u : (1u << (df_consec_loss - 1u));
                     } else {
                         chosen_arm   = best_arm;
                         chosen_e_hat = cand_e[best_arm];
@@ -4364,6 +4722,18 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                 if (eng->turn_ring && eng->turn_ring->initialized) {
                     ik2_turn_ring_note_touch(eng->turn_ring, seq_pos + M_t);
                 }
+                uint32_t dyn_valid = 0u, dyn_pad = 0u;
+                bool used_dyn_sl = ((!ik2_penalty_is_active(&pen) || gpu_pen_ready) &&
+                                    prepare_grammar_dyn_sl_tree(eng, &gram, &gst, &tree, &dyn_valid, &dyn_pad));
+                if (used_dyn_sl) {
+                    eng->rt->dyn_shortlist_ids_va = eng->dyn_sl_va;
+                    eng->rt->dyn_shortlist_size   = dyn_valid;
+                    eng->rt->dyn_shortlist_pad    = dyn_pad;
+                }
+                if (gpu_pen_ready) {
+                    upload_sparse_pen_tree(eng, &pen, &tree, used_dyn_sl ? eng->dyn_sl_cpu : NULL,
+                                           used_dyn_sl ? dyn_valid : 0u);
+                }
                 double vms = 0.0;
                 r = run_tree_verify_step(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ckpt, eng->ecache,
                                          eng->resources, eng->n_res, eng->router_idx_cpu,
@@ -4371,14 +4741,19 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                                          -1,
                                          arg_mask_va, arg_depth_va, arg_parent_va, arg_depth_cpu,
                                          eng->sb + eng->off_sconv_save, eng->sconv_save_vl_bytes, &vms);
+                eng->rt->dyn_shortlist_ids_va = 0ull;
+                eng->rt->dyn_shortlist_size   = 0u;
+                eng->rt->dyn_shortlist_pad    = 0u;
                 if (r != 0) { fprintf(stderr, "\n[spec] Tree verify failed: %d\n", r); break; }
                 spec_verify_ms += vms;
                 decode_ms += vms;
 
+                const uint32_t step_stride = used_dyn_sl ? dyn_pad : eng->eff_vocab;
+                const uint32_t step_valid  = used_dyn_sl ? dyn_valid : eng->eff_vocab;
                 bool use_gpu_vstats = (eng->kernels->k_logits_topk_stats_m.code_bo.bo_handle != NULL &&
                                        eng->rt->logits_stats_va != 0ull &&
                                        !(req_temp > 1e-5f) &&
-                                       !ik2_penalty_is_active(&pen));
+                                       (!ik2_penalty_is_active(&pen) || gpu_pen_ready));
                 uint32_t branch_slots[64];
                 uint32_t n_acc = 0u;
                 uint32_t cur_node = 0u;
@@ -4387,7 +4762,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                 while (n_acc < M_t) {
                     branch_slots[n_acc++] = cur_node;
                     int match_child = -1;
-                    const float *nlog = eng->logits_cpu + (size_t)cur_node * (size_t)eng->eff_vocab;
+                    const float *nlog = eng->logits_cpu + (size_t)cur_node * (size_t)step_stride;
                     if (use_gpu_vstats) {
                         const ik2_logits_stats_t *st = &eng->logits_stats_cpu[cur_node];
                         if (!isfinite(st->max_val) || !isfinite(st->sum_exp) || st->sum_exp <= 0.0f) {
@@ -4396,11 +4771,17 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             break;
                         }
                         last_target_p1 = st->p1;
-                        uint32_t s = ik2_grammar_is_active(&gram)
-                                         ? ik2_grammar_argmax_fast(&gram, &gst, nlog, eng->eff_vocab, st, false)
-                                         : st->argmax_id;
-                        next_tok = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && s < eng->ckpt->shortlist_size)
-                                       ? eng->ckpt->shortlist_ids_cpu[s] : s;
+                        if (used_dyn_sl) {
+                            uint32_t s = ik2_grammar_argmax_subset(&gram, &gst, nlog, eng->dyn_sl_cpu,
+                                                                   step_valid, step_stride, st, false);
+                            next_tok = (s < step_valid) ? eng->dyn_sl_cpu[s] : eng->dyn_sl_cpu[0];
+                        } else {
+                            uint32_t s = ik2_grammar_is_active(&gram)
+                                             ? ik2_grammar_argmax_fast(&gram, &gst, nlog, eng->eff_vocab, st, false)
+                                             : st->argmax_id;
+                            next_tok = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && s < eng->ckpt->shortlist_size)
+                                           ? eng->ckpt->shortlist_ids_cpu[s] : s;
+                        }
                         for (uint32_t c = cur_node + 1u; c < M_t; ++c) {
                             if (tree.parent[c] == (int8_t)cur_node && tree.node_tok[c] == next_tok) {
                                 match_child = (int)c;
@@ -4408,11 +4789,13 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             }
                         }
                         if (match_child < 0 && eng->spec_eps > 0.0f) {
-                            /* When greedy_argmax_only is false (e.g. grammar active), GPU unembed already
+                            /* When greedy_argmax_only is false OR sparse_pen_active is true, GPU unembed already
                              * applied 30*tanh(x/30) in-place; avoid double softcap compression! */
-                            const bool logits_capped = !eng->rt->greedy_argmax_only;
-                            uint32_t ref_col = live_tok_to_col(eng, next_tok);
-                            float ref_val = (ref_col < eng->eff_vocab) ? nlog[ref_col] : st->max_val;
+                            const bool logits_capped = !eng->rt->greedy_argmax_only || eng->rt->sparse_pen_active;
+                            uint32_t ref_col = used_dyn_sl
+                                                   ? (uint32_t)bsearch_u32_asc(eng->dyn_sl_cpu, step_valid, next_tok)
+                                                   : live_tok_to_col(eng, next_tok);
+                            float ref_val = (ref_col < step_valid) ? nlog[ref_col] : st->max_val;
                             float cap_max = logits_capped ? ref_val : (30.0f * tanhf(ref_val * (1.0f / 30.0f)));
                             float best_c_cap = cap_max - eng->spec_eps;
                             for (uint32_t c = cur_node + 1u; c < M_t; ++c) {
@@ -4421,8 +4804,10 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                                 if (ik2_grammar_is_active(&gram) && !ik2_grammar_accepts_token(&gram, &gst, ctok, NULL)) {
                                     continue;
                                 }
-                                uint32_t col = live_tok_to_col(eng, ctok);
-                                if (col < eng->eff_vocab) {
+                                uint32_t col = used_dyn_sl
+                                                   ? (uint32_t)bsearch_u32_asc(eng->dyn_sl_cpu, step_valid, ctok)
+                                                   : live_tok_to_col(eng, ctok);
+                                if (col < step_valid) {
                                     float c_cap = logits_capped ? nlog[col] : (30.0f * tanhf(nlog[col] * (1.0f / 30.0f)));
                                     if (c_cap >= best_c_cap) {
                                         best_c_cap = c_cap;
@@ -4433,32 +4818,44 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             }
                         }
                     } else {
+                        const ik2_logits_stats_t *st_gpu = NULL;
                         if (has_gpu_target_stats) {
                             const ik2_logits_stats_t *st = &eng->logits_stats_cpu[cur_node];
                             if (!isfinite(st->max_val) || !isfinite(st->sum_exp) || st->sum_exp <= 0.0f) {
                                 logits_sane = false;
                             } else {
                                 last_target_p1 = st->p1;
+                                st_gpu = st;
                             }
                         } else {
-                            for (uint32_t v = 0; v < eng->eff_vocab; ++v) {
+                            for (uint32_t v = 0; v < step_stride; ++v) {
                                 if (!isfinite(nlog[v])) { logits_sane = false; break; }
                             }
                         }
                         if (!logits_sane) { r = 2; break; }
                         const float *slog = nlog;
-                        if ((ik2_penalty_is_active(&pen) || ik2_grammar_is_active(&gram)) && eng->work_logits) {
+                        const bool need_cpu_pen = (!gpu_pen_ready && ik2_penalty_is_active(&pen));
+                        if (used_dyn_sl && eng->work_logits) {
+                            memcpy(eng->work_logits, nlog, (size_t)step_stride * sizeof(float));
+                            (void)ik2_grammar_mask_subset(&gram, &gst, eng->work_logits,
+                                                          eng->dyn_sl_cpu, step_valid, step_stride);
+                            slog   = eng->work_logits;
+                            st_gpu = NULL;
+                        } else if ((need_cpu_pen || ik2_grammar_is_active(&gram)) && eng->work_logits) {
                             memcpy(eng->work_logits, nlog, (size_t)eng->eff_vocab * sizeof(float));
-                            if (ik2_penalty_is_active(&pen)) {
+                            if (need_cpu_pen) {
                                 ik2_penalty_apply_inplace(&pen, eng->work_logits, eng->eff_vocab);
                             }
                             if (ik2_grammar_is_active(&gram)) {
                                 (void)ik2_grammar_mask_logits(&gram, &gst, eng->work_logits, eng->eff_vocab);
                             }
-                            slog = eng->work_logits;
+                            slog   = eng->work_logits;
+                            st_gpu = NULL;
                         }
-                        next_tok = sample_verified_tree_swor(slog, eng->eff_vocab, eng->ckpt->shortlist_ids_cpu,
-                                                             eng->ckpt->shortlist_size, eng->use_shortlist,
+                        next_tok = sample_verified_tree_swor(slog, step_stride, st_gpu,
+                                                             used_dyn_sl ? eng->dyn_sl_cpu : eng->ckpt->shortlist_ids_cpu,
+                                                             used_dyn_sl ? step_stride : eng->ckpt->shortlist_size,
+                                                             used_dyn_sl ? true : eng->use_shortlist,
                                                              req_temp, req_top_p,
                                                              req_seed, (uint64_t)(seq_pos + n_acc - 1u),
                                                              &tree, cur_node, M_t, &match_child);
@@ -4576,6 +4973,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                         if (sc < 0.50f) sc = 0.50f;
                         if (sc > 1.45f) sc = 1.45f;
                         for (uint32_t b = 0u; b < 6u; ++b) pol_v_ms[b] *= sc;
+                        if (pol_m1_n == 0u) pol_m1_ms *= sc;
                         pol_v_scaled = true;
                     }
                     pol_v_n[vb]++;
@@ -4584,8 +4982,11 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
 
                     if (!used_ngram && chosen_arm < 5u) {
                         if (cyc_draft1_ms > 0.5) {
-                            pol_df2_ms = (df2_calls <= 1u) ? (float)cyc_draft1_ms
-                                                           : (0.75f * pol_df2_ms + 0.25f * (float)cyc_draft1_ms);
+                            float pure_df2_ms = cyc_merged_commit
+                                                    ? fmaxf(1.0f, (float)cyc_draft1_ms - pol_commit_ms)
+                                                    : (float)cyc_draft1_ms;
+                            pol_df2_ms = (df2_calls <= 1u) ? pure_df2_ms
+                                                           : (0.75f * pol_df2_ms + 0.25f * pure_df2_ms);
                         }
                         float obs_ratio = ((float)cyc_acc + 0.25f) / (chosen_e_hat + 0.25f);
                         if (obs_ratio < 0.40f) obs_ratio = 0.40f;
@@ -4594,13 +4995,17 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
 
                         float cyc_tot_ms = (float)(cyc_draft_ms + vms + cyc_commit_ms);
                         if (cyc_tot_ms > 1.0f) {
-                            float cyc_rate = (1.0f + (float)cyc_acc) / cyc_tot_ms;
-                            pol_df_rate = (df2_calls <= 1u) ? cyc_rate
-                                                            : (0.75f * pol_df_rate + 0.25f * cyc_rate);
+                            const float df_decay = 0.9375f;
+                            float cyc_toks = 1.0f + (float)cyc_acc;
+                            pol_df_sum_tok = pol_df_sum_tok * df_decay + cyc_toks;
+                            pol_df_sum_ms  = pol_df_sum_ms  * df_decay + cyc_tot_ms;
+                            pol_df_rate    = pol_df_sum_tok / pol_df_sum_ms;
+
+                            float cyc_rate    = cyc_toks / cyc_tot_ms;
                             float m1_rate_ref = (pol_m1_ms > 1.0f) ? (1.0f / pol_m1_ms) : 0.015f;
                             if (cyc_rate < 0.94f * m1_rate_ref) {
                                 df_consec_loss++;
-                                df_skip_rem = (df_consec_loss >= 3u) ? 3u : ((df_consec_loss == 2u) ? 2u : 1u);
+                                df_skip_rem = (df_consec_loss >= 6u) ? 32u : (1u << (df_consec_loss - 1u));
                             } else {
                                 df_consec_loss = 0u;
                                 df_skip_rem    = 0u;
@@ -4655,6 +5060,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                         r = gfx_submit_and_wait(eng->dev, eng->ib_bo, &cib, eng->resources, eng->n_res, &cms);
                         spec_commit_ms += cms;
                         decode_ms += cms;
+                        if (cms > 0.05) pol_commit_ms = 0.75f * pol_commit_ms + 0.25f * (float)cms;
                     }
                     pend_commit.valid = false;
                     if (r != 0) break;
@@ -4664,11 +5070,31 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                 uint32_t next_tok = 0u;
                 bool hit_eos = false;
                 for (uint32_t m = 0; m <= max_k && seq_pos < eng->cfg->max_ctx; ++m) {
+                    uint32_t dyn_valid = 0u, dyn_pad = 0u;
+                    bool used_dyn_sl = ((!ik2_penalty_is_active(&pen) || gpu_pen_ready) &&
+                                        prepare_grammar_dyn_sl_m1(eng, &gram, &gst, &dyn_valid, &dyn_pad));
+                    bool saved_greedy = eng->rt->greedy_argmax_only;
+                    if (used_dyn_sl) {
+                        eng->rt->dyn_shortlist_ids_va = eng->dyn_sl_va;
+                        eng->rt->dyn_shortlist_size   = dyn_valid;
+                        eng->rt->dyn_shortlist_pad    = dyn_pad;
+                        eng->rt->greedy_argmax_only   = (!(req_temp > 1e-5f) &&
+                                                         (!ik2_penalty_is_active(&pen) || gpu_pen_ready) &&
+                                                         has_gpu_target_stats);
+                    }
+                    if (gpu_pen_ready) {
+                        upload_sparse_pen_m1(eng, &pen, used_dyn_sl ? eng->dyn_sl_cpu : NULL,
+                                             used_dyn_sl ? dyn_valid : 0u);
+                    }
                     double step_ms = 0.0;
                     r = run_token_step(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ckpt, eng->ecache,
                                        eng->resources, eng->n_res, eng->router_idx_cpu,
                                        tok_in, seq_pos, eng->max_layers,
                                        true, eng->use_shortlist, &step_ms, NULL, NULL);
+                    eng->rt->dyn_shortlist_ids_va = 0ull;
+                    eng->rt->dyn_shortlist_size   = 0u;
+                    eng->rt->dyn_shortlist_pad    = 0u;
+                    eng->rt->greedy_argmax_only   = saved_greedy;
                     if (r != 0) { fprintf(stderr, "\n[spec] Verify step failed: %d\n", r); break; }
                     decode_ms += step_ms;
                     if (eng->use_ngram_index && eng->ngram->tokens) ik2_ngram_append(eng->ngram, tok_in);
@@ -4708,13 +5134,20 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                     const ik2_logits_stats_t *m1_st = has_gpu_target_stats ? &eng->logits_stats_cpu[0] : NULL;
                     if (m1_st) last_target_p1 = m1_st->p1;
                     rng = philox4x32_10_u64(req_seed, (uint64_t)(seq_pos > 0u ? (seq_pos - 1u) : 0u));
-                    uint32_t s = sample_token_agent_fast(eng->logits_cpu, eng->work_logits,
-                                                         eng->eff_vocab, m1_st,
-                                                         &gram, &gst, &pen,
-                                                         req_temp, req_top_p, &rng, &logits_sane);
-                    if (!logits_sane) { r = 2; break; }
-                    next_tok = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && s < eng->ckpt->shortlist_size)
-                                   ? eng->ckpt->shortlist_ids_cpu[s] : s;
+                    if (used_dyn_sl) {
+                        uint32_t s = sample_token_gpu_fast(eng->logits_cpu, dyn_valid, m1_st,
+                                                           req_temp, req_top_p, &rng, &logits_sane);
+                        if (!logits_sane) { r = 2; break; }
+                        next_tok = (s < dyn_valid) ? eng->dyn_sl_cpu[s] : eng->dyn_sl_cpu[0];
+                    } else {
+                        uint32_t s = sample_token_agent_fast(eng->logits_cpu, eng->work_logits,
+                                                             eng->eff_vocab, m1_st,
+                                                             &gram, &gst, cpu_pen,
+                                                             req_temp, req_top_p, &rng, &logits_sane);
+                        if (!logits_sane) { r = 2; break; }
+                        next_tok = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && s < eng->ckpt->shortlist_size)
+                                       ? eng->ckpt->shortlist_ids_cpu[s] : s;
+                    }
 
                     int match_child = -1;
                     for (uint32_t c = cur_node + 1u; c < tree.n_nodes; ++c) {
@@ -4771,11 +5204,31 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                 if (r != 0 || hit_eos) break;
             }
         } else {
+            uint32_t dyn_valid = 0u, dyn_pad = 0u;
+            bool used_dyn_sl = ((!ik2_penalty_is_active(&pen) || gpu_pen_ready) &&
+                                prepare_grammar_dyn_sl_m1(eng, &gram, &gst, &dyn_valid, &dyn_pad));
+            bool saved_greedy = eng->rt->greedy_argmax_only;
+            if (used_dyn_sl) {
+                eng->rt->dyn_shortlist_ids_va = eng->dyn_sl_va;
+                eng->rt->dyn_shortlist_size   = dyn_valid;
+                eng->rt->dyn_shortlist_pad    = dyn_pad;
+                eng->rt->greedy_argmax_only   = (!(req_temp > 1e-5f) &&
+                                                 (!ik2_penalty_is_active(&pen) || gpu_pen_ready) &&
+                                                 has_gpu_target_stats);
+            }
+            if (gpu_pen_ready) {
+                upload_sparse_pen_m1(eng, &pen, used_dyn_sl ? eng->dyn_sl_cpu : NULL,
+                                     used_dyn_sl ? dyn_valid : 0u);
+            }
             double step_ms = 0.0;
             r = run_token_step(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ckpt, eng->ecache,
                                eng->resources, eng->n_res, eng->router_idx_cpu,
                                cur_tok, seq_pos, eng->max_layers,
                                true, eng->use_shortlist, &step_ms, NULL, NULL);
+            eng->rt->dyn_shortlist_ids_va = 0ull;
+            eng->rt->dyn_shortlist_size   = 0u;
+            eng->rt->dyn_shortlist_pad    = 0u;
+            eng->rt->greedy_argmax_only   = saved_greedy;
             if (r != 0) {
                 fprintf(stderr, "\n[inkling2] Decode step %u failed: %d\n", gen_count, r);
                 break;
@@ -4794,17 +5247,28 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             }
             const ik2_logits_stats_t *st = has_gpu_target_stats ? &eng->logits_stats_cpu[0] : NULL;
             rng = philox4x32_10_u64(req_seed, (uint64_t)(seq_pos > 0u ? (seq_pos - 1u) : 0u));
-            sampled = sample_token_agent_fast(eng->logits_cpu, eng->work_logits,
-                                              eng->eff_vocab, st,
-                                              &gram, &gst, &pen,
-                                              req_temp, req_top_p, &rng, &logits_sane);
-            if (!logits_sane) {
-                fprintf(stderr, "\n[inkling2] ERROR: non-finite logit detected at step %u\n", gen_count);
-                r = 2;
-                break;
+            if (used_dyn_sl) {
+                sampled = sample_token_gpu_fast(eng->logits_cpu, dyn_valid, st,
+                                                req_temp, req_top_p, &rng, &logits_sane);
+                if (!logits_sane) {
+                    fprintf(stderr, "\n[inkling2] ERROR: non-finite logit detected at step %u\n", gen_count);
+                    r = 2;
+                    break;
+                }
+                cur_tok = (sampled < dyn_valid) ? eng->dyn_sl_cpu[sampled] : eng->dyn_sl_cpu[0];
+            } else {
+                sampled = sample_token_agent_fast(eng->logits_cpu, eng->work_logits,
+                                                  eng->eff_vocab, st,
+                                                  &gram, &gst, cpu_pen,
+                                                  req_temp, req_top_p, &rng, &logits_sane);
+                if (!logits_sane) {
+                    fprintf(stderr, "\n[inkling2] ERROR: non-finite logit detected at step %u\n", gen_count);
+                    r = 2;
+                    break;
+                }
+                cur_tok = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && sampled < eng->ckpt->shortlist_size)
+                              ? eng->ckpt->shortlist_ids_cpu[sampled] : sampled;
             }
-            cur_tok = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && sampled < eng->ckpt->shortlist_size)
-                          ? eng->ckpt->shortlist_ids_cpu[sampled] : sampled;
         }
     }
 
@@ -5561,10 +6025,11 @@ int main(int argc, char **argv) {
                              : ((n_prompt >= 32) ? 32u
                              : ((n_prompt >= 16) ? 16u : (uint32_t)n_prompt)))));
     }
-    uint32_t swa_pad = (spec_decode || spec_tree || spec_adaptive || bench_spec_32k || is_daemon_mode || has_grammar_cli) ? 64u : 0u;
-    if (bench_prefill && swa_pad < 512u) swa_pad = 512u;
-    if (want_batched_prefill && prefill_chunk_target > swa_pad) swa_pad = prefill_chunk_target;
-    uint32_t swa_cap = (cfg.max_ctx <= IK2_SWA_WINDOW) ? cfg.max_ctx : (IK2_SWA_WINDOW + swa_pad);
+    /* P1: Fixed power-of-2 W_ring = 2048 SWA ring (when max_ctx >= 2048):
+     *   - Stabilizes IK2PFX03 layout_fingerprint across prompt lengths & modes
+     *   - Enables 1-cycle `& 2047` wrap in sconv4_kv_dual_fp8_append_m & flash_attn
+     *   - Grants 1,024-token zero-copy Turn-Ring rewind guard band at any context depth */
+    uint32_t swa_cap = (cfg.max_ctx < 2048u) ? cfg.max_ctx : 2048u;
     size_t kv_swa_layer  = align256((size_t)IK2_KV_HEADS * (size_t)swa_cap * 128u) * 2u +
                            align256((size_t)IK2_KV_HEADS * (size_t)swa_cap * 2u * sizeof(float));
     size_t kv_full_layer = align256((size_t)IK2_KV_HEADS * (size_t)cfg.max_ctx * 128u) * 2u +
@@ -5840,9 +6305,11 @@ int main(int argc, char **argv) {
     }
     uint32_t M_logits      = bench_prefill ? M_alloc : ((M_spec > 1u) ? M_spec : 1u);
     if (M_logits < tree_max_m) M_logits = tree_max_m;
-    size_t off_logits_out  = scratch_off; scratch_off += align256((size_t)M_logits * (size_t)logits_cols * sizeof(float));
+    size_t off_logits_out   = scratch_off; scratch_off += align256((size_t)M_logits * (size_t)logits_cols * sizeof(float));
     size_t off_logits_stats = scratch_off; scratch_off += align256((size_t)M_logits * sizeof(ik2_logits_stats_t));
     size_t off_sconv_descs  = scratch_off; scratch_off += align256(576u * sizeof(ik2_sconv_copy_desc_t));
+    size_t off_sparse_pen   = scratch_off; scratch_off += align256(sizeof(ik2_sparse_pen_buf_t));
+    size_t off_dyn_sl       = scratch_off; scratch_off += align256((size_t)(IK2_DYN_SL_MAX_TOKENS + 4u) * sizeof(uint32_t));
 
     gfx_bo_t kv_bo = {0}, scratch_bo = {0};
     ik2_expert_cache_t ecache;
@@ -6109,6 +6576,11 @@ int main(int argc, char **argv) {
     rt.router_counter_va   = sb + off_rtr_cnt;
     rt.logits_out_va       = sb + off_logits_out;
     rt.logits_stats_va     = sb + off_logits_stats;
+    rt.sparse_pen_va       = sb + off_sparse_pen;
+    rt.sparse_pen_active   = false;
+    rt.dyn_shortlist_ids_va = 0ull;
+    rt.dyn_shortlist_size   = 0u;
+    rt.dyn_shortlist_pad    = 0u;
     for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
         uint64_t vl_sb = sb + off_sconv_all + (uint64_t)vl * sconv_vl_bytes;
         size_t h3 = align256(3u * IK2_HIDDEN_DIM * sizeof(float));
@@ -6126,6 +6598,10 @@ int main(int argc, char **argv) {
         (const ik2_logits_stats_t *)((const uint8_t *)scratch_bo.cpu_ptr + off_logits_stats);
     ik2_sconv_copy_desc_t *sconv_descs_cpu =
         (ik2_sconv_copy_desc_t *)((uint8_t *)scratch_bo.cpu_ptr + off_sconv_descs);
+    ik2_sparse_pen_buf_t *sparse_pen_cpu =
+        (ik2_sparse_pen_buf_t *)((uint8_t *)scratch_bo.cpu_ptr + off_sparse_pen);
+    uint32_t *dyn_sl_cpu =
+        (uint32_t *)((uint8_t *)scratch_bo.cpu_ptr + off_dyn_sl);
 
     size_t ecache_total_bytes = ecache.bo.size + ecache.phase_bo[0].size +
                                 ecache.phase_bo[1].size + ecache.phase_bo[2].size;
@@ -6294,6 +6770,7 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_fp8_to_d2_requant.code_bo;
     resources[n_res++] = &kernels.k_d2_gemm_m.code_bo;
     resources[n_res++] = &kernels.k_logits_topk_stats_m.code_bo;
+    resources[n_res++] = &kernels.k_apply_sparse_penalties_m.code_bo;
     resources[n_res++] = &kernels.k_sconv4_bulk_copy_vec4.code_bo;
     resources[n_res++] = &kernels.k_exl3_k3_repack_lut3_inplace.code_bo;
     resources[n_res++] = &kernels.k_exl3_lut3_gemv_top8.code_bo;
@@ -7093,6 +7570,9 @@ int main(int argc, char **argv) {
         .logits_cpu            = logits_cpu,
         .logits_stats_cpu      = logits_stats_cpu,
         .sconv_descs_cpu       = sconv_descs_cpu,
+        .sparse_pen_cpu        = sparse_pen_cpu,
+        .dyn_sl_cpu            = dyn_sl_cpu,
+        .dyn_sl_va             = sb + off_dyn_sl,
         .prefix_cache_dir      = prefix_cache_dir,
         .memo_cache_opt        = memo_cache_opt,
         .debug_df2             = debug_df2,

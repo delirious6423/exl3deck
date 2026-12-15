@@ -631,19 +631,62 @@ nvfp4_gemv_4row:
     v_add_f32       \r3, \r3, \t3
 .endm
 
-.macro NVFP4M_DECODE_ROW w_raw, d0, d1, d2, d3
-    v_and_b32       v0, 0xFF, \w_raw
-    v_lshlrev_b32   v0, 2, v0
-    ds_read_b32     \d0, v0
-    v_bfe_u32       v0, \w_raw, 8, 8
-    v_lshlrev_b32   v0, 2, v0
-    ds_read_b32     \d1, v0
-    v_bfe_u32       v0, \w_raw, 16, 8
-    v_lshlrev_b32   v0, 2, v0
-    ds_read_b32     \d2, v0
-    v_bfe_u32       v0, \w_raw, 24, 8
-    v_lshlrev_b32   v0, 2, v0
-    ds_read_b32     \d3, v0
+; Zero-LDS v_perm_b32 8x FP4 E2M1 -> 4x f16vec2 (0 LDS, 0 s_barrier, 0 lgkmcnt, 0-ULP exact!)
+; s_hi=0x46444240, s_lo=0x3E3C3800, s_c0c=0x000C000C
+.macro NVFP4M_DECODE_ROW_VPERM w_raw, d0, d1, d2, d3, tmp, s_hi, s_lo, s_c0c
+    v_and_b32       v0, 7, \w_raw
+    v_lshl_or_b32   v0, v0, 8, \s_c0c
+    v_bfe_u32       \tmp, \w_raw, 4, 3
+    v_lshl_or_b32   v0, \tmp, 24, v0
+    v_perm_b32      \d0, \s_hi, \s_lo, v0
+    v_and_b32       v0, 8, \w_raw
+    v_lshl_or_b32   \d0, v0, 12, \d0
+    v_bfe_u32       \tmp, \w_raw, 7, 1
+    v_lshl_or_b32   \d0, \tmp, 31, \d0
+
+    v_bfe_u32       v0, \w_raw, 8, 3
+    v_lshl_or_b32   v0, v0, 8, \s_c0c
+    v_bfe_u32       \tmp, \w_raw, 12, 3
+    v_lshl_or_b32   v0, \tmp, 24, v0
+    v_perm_b32      \d1, \s_hi, \s_lo, v0
+    v_bfe_u32       v0, \w_raw, 11, 1
+    v_lshl_or_b32   \d1, v0, 15, \d1
+    v_bfe_u32       \tmp, \w_raw, 15, 1
+    v_lshl_or_b32   \d1, \tmp, 31, \d1
+
+    v_bfe_u32       v0, \w_raw, 16, 3
+    v_lshl_or_b32   v0, v0, 8, \s_c0c
+    v_bfe_u32       \tmp, \w_raw, 20, 3
+    v_lshl_or_b32   v0, \tmp, 24, v0
+    v_perm_b32      \d2, \s_hi, \s_lo, v0
+    v_bfe_u32       v0, \w_raw, 19, 1
+    v_lshl_or_b32   \d2, v0, 15, \d2
+    v_bfe_u32       \tmp, \w_raw, 23, 1
+    v_lshl_or_b32   \d2, \tmp, 31, \d2
+
+    v_bfe_u32       v0, \w_raw, 24, 3
+    v_lshl_or_b32   v0, v0, 8, \s_c0c
+    v_bfe_u32       \tmp, \w_raw, 28, 3
+    v_lshl_or_b32   v0, \tmp, 24, v0
+    v_perm_b32      \d3, \s_hi, \s_lo, v0
+    v_bfe_u32       v0, \w_raw, 27, 1
+    v_lshl_or_b32   \d3, v0, 15, \d3
+    v_bfe_u32       \tmp, \w_raw, 31, 1
+    v_lshl_or_b32   \d3, \tmp, 31, \d3
+.endm
+
+; Zero-LDS v_perm_b32 OCP FP8 E4M3FN byte -> f16vec2(sc, sc) in-place on \sc (0-ULP exact!)
+; s_sub_hi=0x23222120, s_sub_lo=0x1E1C1800, s_sub_sel=0x0C0C000C, s_bias=0x00002000
+.macro NVFP4M_DECODE_SCALE_F16X2 sc, t0, t1, s_sub_hi, s_sub_lo, s_sub_sel, s_bias
+    v_bfe_u32       \t0, \sc, 0, 7
+    v_lshl_add_u32  \t1, \t0, 7, \s_bias
+    v_lshl_or_b32   v0, \t0, 8, \s_sub_sel
+    v_perm_b32      v0, \s_sub_hi, \s_sub_lo, v0
+    v_cmp_gt_u32    vcc_lo, 8, \t0
+    v_cndmask_b32   \t1, \t1, v0, vcc_lo
+    v_bfe_u32       \t0, \sc, 7, 1
+    v_lshl_or_b32   \sc, \t0, 15, \t1
+    v_pack_b32_f16  \sc, \sc, \sc
 .endm
 
 .macro NVFP4M_DOT4_TOK a0, a1, a2, a3, x0, x1, x2, x3
@@ -680,27 +723,7 @@ nvfp4_gemm_m:
     s_cmp_eq_u32    s11, 0
     s_cbranch_scc1  .Lnvm_exit
 
-    ; Build 256-entry pair-of-FP4 -> f16vec2 LUT in LDS[0..1023] AND
-    ; 256-entry FP8-scale -> f16vec2(sc, sc) LUT in LDS[1024..2047] (128 threads x 2 iters!)
-    s_mov_b32       s14, 0
-.Lnvm_lut_init:
-    v_add_nc_u32    v24, s14, v0
-    v_and_b32       v25, 0x0F, v24
-    DECODE_FP4_E2M1 v26, v25, v28, v29, v30
-    v_lshrrev_b32   v25, 4, v24
-    DECODE_FP4_E2M1 v27, v25, v28, v29, v30
-    v_cvt_pkrtz_f16_f32 v26, v26, v27
-    v_lshlrev_b32   v25, 2, v24
-    ds_write_b32    v25, v26
-    NVFP4_DECODE_FP8_FAST v26, v24, v28, v29
-    v_cvt_pkrtz_f16_f32 v26, v26, v26
-    ds_write_b32    v25, v26 offset:1024
-    s_add_u32       s14, s14, 128
-    s_cmp_lt_u32    s14, 256
-    s_cbranch_scc1  .Lnvm_lut_init
-    s_waitcnt       lgkmcnt(0)
-    s_barrier
-
+    ; Zero-LDS v_perm_b32 decode: no 2 KB LDS LUT build, no s_barrier!
     ; Extract wave_id (s13 = v0 >> 5) and lane_id (v0 = v0 & 31)
     v_lshrrev_b32   v24, 5, v0
     v_readfirstlane_b32 s13, v24            ; wave_id (0..3)
@@ -714,6 +737,15 @@ nvfp4_gemm_m:
     s_cbranch_scc0  .Lnvm_exit
 
 .Lnvm_body:
+    ; Load zero-LDS v_perm_b32 LUT constants into s44..s50 (shared by nvfp4_gemm_m & nvfp4_qkvg_4desc_4row_m!)
+    s_mov_b32       s44, 0x46444240         ; FP4 E2M1 hi mag bytes {2.0, 3.0, 4.0, 6.0}
+    s_mov_b32       s45, 0x3E3C3800         ; FP4 E2M1 lo mag bytes {0.0, 0.5, 1.0, 1.5}
+    s_mov_b32       s46, 0x23222120         ; FP8 E4M3FN subnormal hi bytes {4..7 * 2^-9}
+    s_mov_b32       s47, 0x1E1C1800         ; FP8 E4M3FN subnormal lo bytes {0..3 * 2^-9}
+    s_mov_b32       s48, 0x000C000C         ; FP4 pair zero-byte selector
+    s_mov_b32       s49, 0x0C0C000C         ; FP8 subnormal zero-byte selector
+    s_mov_b32       s50, 0x00002000         ; FP8 normal FP16 exponent bias (+8 << 10)
+
     ; Build 4-SGPR GFX10 raw buffer SRDs (OOB_SELECT=3, RESOURCE_LEVEL=1, FMT=0x14):
     ;   W SRD in s[16:19] (num_records = N_dim * K_groups * 8)
     ;   S SRD in s[20:23] (num_records = N_dim * K_groups)
@@ -819,26 +851,22 @@ nvfp4_gemm_m:
     v_cndmask_b32   v26, 0, v26, vcc_lo
     v_cndmask_b32   v27, 0, v27, vcc_lo
 
-    ; Decode all 4 rows' weights via 1 KB LDS LUT -> v[4:19]
-    NVFP4M_DECODE_ROW v24, v4,  v5,  v6,  v7
-    NVFP4M_DECODE_ROW v25, v8,  v9,  v10, v11
-    NVFP4M_DECODE_ROW v26, v12, v13, v14, v15
-    NVFP4M_DECODE_ROW v27, v16, v17, v18, v19
+    ; Decode all 4 rows' weights via zero-LDS v_perm_b32 -> v[4:19] (0 ds_read, 0 bank conflicts!)
+    NVFP4M_DECODE_ROW_VPERM v24, v4,  v5,  v6,  v7,  v8,  s44, s45, s48
+    NVFP4M_DECODE_ROW_VPERM v25, v8,  v9,  v10, v11, v12, s44, s45, s48
+    NVFP4M_DECODE_ROW_VPERM v26, v12, v13, v14, v15, v16, s44, s45, s48
+    NVFP4M_DECODE_ROW_VPERM v27, v16, v17, v18, v19, v24, s44, s45, s48
 
-    ; Now wait for sc0..sc3 (masking tail lanes >= K_groups against adjacent FP8 0x7F NaN) and look up f16vec2(sc, sc)!
+    ; Now wait for sc0..sc3 (masking tail lanes >= K_groups against adjacent FP8 0x7F NaN) and decode f16vec2(sc, sc) via v_perm_b32!
     s_waitcnt       vmcnt(0)
     v_cndmask_b32   v20, 0, v20, vcc_lo
     v_cndmask_b32   v21, 0, v21, vcc_lo
     v_cndmask_b32   v22, 0, v22, vcc_lo
     v_cndmask_b32   v23, 0, v23, vcc_lo
-    v_lshlrev_b32   v20, 2, v20
-    ds_read_b32     v20, v20 offset:1024
-    v_lshlrev_b32   v21, 2, v21
-    ds_read_b32     v21, v21 offset:1024
-    v_lshlrev_b32   v22, 2, v22
-    ds_read_b32     v22, v22 offset:1024
-    v_lshlrev_b32   v23, 2, v23
-    ds_read_b32     v23, v23 offset:1024
+    NVFP4M_DECODE_SCALE_F16X2 v20, v24, v25, s46, s47, s49, s50
+    NVFP4M_DECODE_SCALE_F16X2 v21, v24, v25, s46, s47, s49, s50
+    NVFP4M_DECODE_SCALE_F16X2 v22, v24, v25, s46, s47, s49, s50
+    NVFP4M_DECODE_SCALE_F16X2 v23, v24, v25, s46, s47, s49, s50
 
     ; Single-add pointer stepping if another chunk follows
     s_add_u32       s34, s34, 16
@@ -869,8 +897,6 @@ nvfp4_gemm_m:
     buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
 
 .Lnvm_prescale:
-    s_waitcnt       lgkmcnt(0)
-
     v_pk_mul_f16    v4,  v4,  v20
     v_pk_mul_f16    v8,  v8,  v21
     v_pk_mul_f16    v12, v12, v22
@@ -1246,25 +1272,14 @@ nvfp4_gate_up_swiglu_f16_m:
     s_cmp_eq_u32    s40, 0
     s_cbranch_scc1  .Lnvs_exit
 
-    ; Build 256-entry pair-of-FP4 LUT in LDS[0..1023] + FP8-scale LUT in LDS[1024..2047] (128 threads x 2 iters!)
-    s_mov_b32       s42, 0
-.Lnvs_lut_init:
-    v_add_nc_u32    v24, s42, v0
-    v_and_b32       v25, 0x0F, v24
-    DECODE_FP4_E2M1 v26, v25, v28, v29, v30
-    v_lshrrev_b32   v25, 4, v24
-    DECODE_FP4_E2M1 v27, v25, v28, v29, v30
-    v_cvt_pkrtz_f16_f32 v26, v26, v27
-    v_lshlrev_b32   v25, 2, v24
-    ds_write_b32    v25, v26
-    NVFP4_DECODE_FP8_FAST v26, v24, v28, v29
-    v_cvt_pkrtz_f16_f32 v26, v26, v26
-    ds_write_b32    v25, v26 offset:1024
-    s_add_u32       s42, s42, 128
-    s_cmp_lt_u32    s42, 256
-    s_cbranch_scc1  .Lnvs_lut_init
-    s_waitcnt       lgkmcnt(0)
-    s_barrier
+    ; Zero-LDS v_perm_b32 LUT constants in s48..s54 (0 LDS, 0 s_barrier!)
+    s_mov_b32       s48, 0x46444240         ; FP4 E2M1 hi mag bytes
+    s_mov_b32       s49, 0x3E3C3800         ; FP4 E2M1 lo mag bytes
+    s_mov_b32       s50, 0x23222120         ; FP8 subnormal hi bytes
+    s_mov_b32       s51, 0x1E1C1800         ; FP8 subnormal lo bytes
+    s_mov_b32       s52, 0x000C000C         ; FP4 pair zero-byte selector
+    s_mov_b32       s53, 0x0C0C000C         ; FP8 subnormal zero-byte selector
+    s_mov_b32       s54, 0x00002000         ; FP8 normal FP16 bias (+8 << 10)
 
     ; Extract wave_id (s42 = v0 >> 5) and lane_id (v0 = v0 & 31)
     v_lshrrev_b32   v24, 5, v0
@@ -1393,24 +1408,20 @@ nvfp4_gate_up_swiglu_f16_m:
     v_cndmask_b32   v25, 0, v25, vcc_lo
     v_cndmask_b32   v26, 0, v26, vcc_lo
     v_cndmask_b32   v27, 0, v27, vcc_lo
-    NVFP4M_DECODE_ROW v24, v4,  v5,  v6,  v7
-    NVFP4M_DECODE_ROW v25, v8,  v9,  v10, v11
-    NVFP4M_DECODE_ROW v26, v12, v13, v14, v15
-    NVFP4M_DECODE_ROW v27, v16, v17, v18, v19
+    NVFP4M_DECODE_ROW_VPERM v24, v4,  v5,  v6,  v7,  v8,  s48, s49, s52
+    NVFP4M_DECODE_ROW_VPERM v25, v8,  v9,  v10, v11, v12, s48, s49, s52
+    NVFP4M_DECODE_ROW_VPERM v26, v12, v13, v14, v15, v16, s48, s49, s52
+    NVFP4M_DECODE_ROW_VPERM v27, v16, v17, v18, v19, v24, s48, s49, s52
 
     s_waitcnt       vmcnt(0)
     v_cndmask_b32   v20, 0, v20, vcc_lo
     v_cndmask_b32   v21, 0, v21, vcc_lo
     v_cndmask_b32   v22, 0, v22, vcc_lo
     v_cndmask_b32   v23, 0, v23, vcc_lo
-    v_lshlrev_b32   v20, 2, v20
-    ds_read_b32     v20, v20 offset:1024
-    v_lshlrev_b32   v21, 2, v21
-    ds_read_b32     v21, v21 offset:1024
-    v_lshlrev_b32   v22, 2, v22
-    ds_read_b32     v22, v22 offset:1024
-    v_lshlrev_b32   v23, 2, v23
-    ds_read_b32     v23, v23 offset:1024
+    NVFP4M_DECODE_SCALE_F16X2 v20, v24, v25, s50, s51, s53, s54
+    NVFP4M_DECODE_SCALE_F16X2 v21, v24, v25, s50, s51, s53, s54
+    NVFP4M_DECODE_SCALE_F16X2 v22, v24, v25, s50, s51, s53, s54
+    NVFP4M_DECODE_SCALE_F16X2 v23, v24, v25, s50, s51, s53, s54
 
     ; Advance shared weight/scale offsets if another chunk follows
     s_add_u32       s45, s45, 16
@@ -1436,7 +1447,6 @@ nvfp4_gate_up_swiglu_f16_m:
     buffer_load_dwordx4 v[28:31], v3, s[32:35], s44 offen
 
 .Lnvs_prescale:
-    s_waitcnt       lgkmcnt(0)
     v_pk_mul_f16    v4,  v4,  v20
     v_pk_mul_f16    v8,  v8,  v21
     v_pk_mul_f16    v12, v12, v22
@@ -1764,26 +1774,7 @@ nvfp4_qkvg_4desc_4row_m:
     s_cmp_eq_u32    s6, 0
     s_cbranch_scc1  .Lnvm_exit
 
-    ; Build 2 KB LDS LUTs: [0..1023] FP4 pair->fp16x2, [1024..2047] FP8 scale->fp16x2
-    s_mov_b32       s14, 0
-.Lnvq_lut_init:
-    v_add_nc_u32    v24, s14, v0
-    v_and_b32       v25, 0x0F, v24
-    DECODE_FP4_E2M1 v26, v25, v28, v29, v30
-    v_lshrrev_b32   v25, 4, v24
-    DECODE_FP4_E2M1 v27, v25, v28, v29, v30
-    v_cvt_pkrtz_f16_f32 v26, v26, v27
-    v_lshlrev_b32   v25, 2, v24
-    ds_write_b32    v25, v26
-    NVFP4_DECODE_FP8_FAST v26, v24, v28, v29
-    v_cvt_pkrtz_f16_f32 v26, v26, v26
-    ds_write_b32    v25, v26 offset:1024
-    s_add_u32       s14, s14, 128
-    s_cmp_lt_u32    s14, 256
-    s_cbranch_scc1  .Lnvq_lut_init
-    s_waitcnt       lgkmcnt(0)
-    s_barrier
-
+    ; Zero-LDS v_perm_b32 decode: no 2 KB LDS LUT build, no s_barrier!
     ; wave_id (s13) & lane_id (v0)
     v_lshrrev_b32   v24, 5, v0
     v_readfirstlane_b32 s13, v24

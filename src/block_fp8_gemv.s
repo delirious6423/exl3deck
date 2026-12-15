@@ -122,20 +122,12 @@
     v_fma_f32       v19, v30, \s_scale, v19
 .endm
 
-; Wave32 sum reduction in-place on \val (clobbers \tmp)
+; Wave32 sum reduction in-place on \val (zero-DS pure-VALU DPP16; clobbers \tmp)
 .macro FP8_WAVE32_REDUCE val, tmp
-    ds_swizzle_b32  \tmp, \val offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x101F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x201F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
+    v_add_f32_dpp   \val, \val, \val row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \val, \val, \val row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \val, \val, \val row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \val, \val, \val row_xmask:8 row_mask:0xf bank_mask:0xf
     v_permlanex16_b32 \tmp, \val, 0, 0
     v_add_f32       \val, \val, \tmp
 .endm
@@ -521,47 +513,14 @@ block_fp8_gemv_shortlist:
 ; System SGPR: s10 = tgid_x (4-row tile index, 0..N_dim/4-1)
 ; Grid: (N_dim / 4, 1, 1), Block: (32, 1, 1), VGPRs: 32, SGPRs: 32, LDS: 1024 B
 ; ============================================================================
-; Interleaved 4-row Wave32 sum reduction (4 lgkmcnt stalls instead of 16!)
+; Pure-VALU DPP16 4-row Wave32 sum reduction (0 ds_swizzle, 0 lgkmcnt waits!)
 .macro FP8_WAVE32_REDUCE4 r0, r1, r2, r3, t0, t1, t2, t3
-    ds_swizzle_b32  \t0, \r0 offset:0x041F
-    ds_swizzle_b32  \t1, \r1 offset:0x041F
-    ds_swizzle_b32  \t2, \r2 offset:0x041F
-    ds_swizzle_b32  \t3, \r3 offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \r0, \r0, \t0
-    v_add_f32       \r1, \r1, \t1
-    v_add_f32       \r2, \r2, \t2
-    v_add_f32       \r3, \r3, \t3
-
-    ds_swizzle_b32  \t0, \r0 offset:0x081F
-    ds_swizzle_b32  \t1, \r1 offset:0x081F
-    ds_swizzle_b32  \t2, \r2 offset:0x081F
-    ds_swizzle_b32  \t3, \r3 offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \r0, \r0, \t0
-    v_add_f32       \r1, \r1, \t1
-    v_add_f32       \r2, \r2, \t2
-    v_add_f32       \r3, \r3, \t3
-
-    ds_swizzle_b32  \t0, \r0 offset:0x101F
-    ds_swizzle_b32  \t1, \r1 offset:0x101F
-    ds_swizzle_b32  \t2, \r2 offset:0x101F
-    ds_swizzle_b32  \t3, \r3 offset:0x101F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \r0, \r0, \t0
-    v_add_f32       \r1, \r1, \t1
-    v_add_f32       \r2, \r2, \t2
-    v_add_f32       \r3, \r3, \t3
-
-    ds_swizzle_b32  \t0, \r0 offset:0x201F
-    ds_swizzle_b32  \t1, \r1 offset:0x201F
-    ds_swizzle_b32  \t2, \r2 offset:0x201F
-    ds_swizzle_b32  \t3, \r3 offset:0x201F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \r0, \r0, \t0
-    v_add_f32       \r1, \r1, \t1
-    v_add_f32       \r2, \r2, \t2
-    v_add_f32       \r3, \r3, \t3
+    .irp xm, 1,2,4,8
+        v_add_f32_dpp   \r0, \r0, \r0 row_xmask:\xm row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp   \r1, \r1, \r1 row_xmask:\xm row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp   \r2, \r2, \r2 row_xmask:\xm row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp   \r3, \r3, \r3 row_xmask:\xm row_mask:0xf bank_mask:0xf
+    .endr
 
     v_permlanex16_b32 \t0, \r0, 0, 0
     v_permlanex16_b32 \t1, \r1, 0, 0
@@ -1656,13 +1615,32 @@ fp8_to_d2_requant:
 ; System SGPR: s11 = tgid_x (16-row tile 0..(N_dim+15)/16-1)
 ; Grid: ((N_dim + 15) / 16, 1, 1), Block: (128, 1, 1), VGPRs: 64, SGPRs: 48, LDS: 2048 B
 ; ============================================================================
-.macro D2M_DECODE_ROW w_raw, d01, d23
-    v_and_b32       v0, 0xFF, \w_raw
-    v_lshlrev_b32   v0, 3, v0
-    ds_read_b64     \d01, v0
-    v_bfe_u32       v0, \w_raw, 8, 8
-    v_lshlrev_b32   v0, 3, v0
-    ds_read_b64     \d23, v0
+; Zero-LDS v_perm_b32 8x 2-bit D2 ({-3,-1,+1,+3}) -> 4x f16vec2 (0 LDS, 0 s_barrier, 0 lgkmcnt!)
+; s_lut = 0x423CBCC2 (FP16 hi bytes: 0xC2=-3, 0xBC=-1, 0x3C=+1, 0x42=+3), s_c0c = 0x000C000C
+.macro D2M_DECODE_ROW_VPERM w_raw, d0, d1, d2, d3, tmp, s_lut, s_c0c
+    v_and_b32       v0, 3, \w_raw
+    v_lshl_or_b32   v0, v0, 8, \s_c0c
+    v_bfe_u32       \tmp, \w_raw, 2, 2
+    v_lshl_or_b32   v0, \tmp, 24, v0
+    v_perm_b32      \d0, 0, \s_lut, v0
+
+    v_bfe_u32       v0, \w_raw, 4, 2
+    v_lshl_or_b32   v0, v0, 8, \s_c0c
+    v_bfe_u32       \tmp, \w_raw, 6, 2
+    v_lshl_or_b32   v0, \tmp, 24, v0
+    v_perm_b32      \d1, 0, \s_lut, v0
+
+    v_bfe_u32       v0, \w_raw, 8, 2
+    v_lshl_or_b32   v0, v0, 8, \s_c0c
+    v_bfe_u32       \tmp, \w_raw, 10, 2
+    v_lshl_or_b32   v0, \tmp, 24, v0
+    v_perm_b32      \d2, 0, \s_lut, v0
+
+    v_bfe_u32       v0, \w_raw, 12, 2
+    v_lshl_or_b32   v0, v0, 8, \s_c0c
+    v_bfe_u32       \tmp, \w_raw, 14, 2
+    v_lshl_or_b32   v0, \tmp, 24, v0
+    v_perm_b32      \d3, 0, \s_lut, v0
 .endm
 
 .macro D2M_DOT4_TOK a0, a1, a2, a3, x0, x1, x2, x3
@@ -1697,37 +1675,9 @@ d2_gemm_m:
     s_cmp_eq_u32    s10, 0
     s_cbranch_scc1  .Ld2m_exit
 
-    ; Build 256-entry 4x2-bit -> 2x f16vec2 LUT in 2 KB LDS (128 threads x 2 iters!)
-    s_mov_b32       s14, 0
-.Ld2m_lut_init:
-    v_add_nc_u32    v24, s14, v0
-    ; c0, c1 -> v26
-    v_and_b32       v25, 3, v24
-    v_lshlrev_b32   v25, 1, v25
-    v_sub_nc_i32    v25, v25, 3
-    v_cvt_f32_i32   v28, v25
-    v_bfe_u32       v25, v24, 2, 2
-    v_lshlrev_b32   v25, 1, v25
-    v_sub_nc_i32    v25, v25, 3
-    v_cvt_f32_i32   v29, v25
-    v_cvt_pkrtz_f16_f32 v26, v28, v29
-    ; c2, c3 -> v27
-    v_bfe_u32       v25, v24, 4, 2
-    v_lshlrev_b32   v25, 1, v25
-    v_sub_nc_i32    v25, v25, 3
-    v_cvt_f32_i32   v28, v25
-    v_bfe_u32       v25, v24, 6, 2
-    v_lshlrev_b32   v25, 1, v25
-    v_sub_nc_i32    v25, v25, 3
-    v_cvt_f32_i32   v29, v25
-    v_cvt_pkrtz_f16_f32 v27, v28, v29
-    v_lshlrev_b32   v25, 3, v24             ; idx * 8 bytes
-    ds_write_b64    v25, v[26:27]
-    s_add_u32       s14, s14, 128
-    s_cmp_lt_u32    s14, 256
-    s_cbranch_scc1  .Ld2m_lut_init
-    s_waitcnt       lgkmcnt(0)
-    s_barrier
+    ; Zero-LDS register LUT constants (0 LDS, 0 s_barrier, 0 bank conflicts!)
+    s_mov_b32       s42, 0x423CBCC2         ; FP16 hi bytes for {-3.0, -1.0, +1.0, +3.0}
+    s_mov_b32       s43, 0x000C000C         ; v_perm_b32 zero-lo-byte selector mask
 
     ; Extract wave_id (s13 = v0 >> 5) and lane_id (v0 = v0 & 31)
     v_lshrrev_b32   v24, 5, v0
@@ -1838,10 +1788,10 @@ d2_gemm_m:
 
 .Ld2m_k_loop:
     s_waitcnt       vmcnt(4)
-    D2M_DECODE_ROW  v24, v[4:5],   v[6:7]
-    D2M_DECODE_ROW  v25, v[8:9],   v[10:11]
-    D2M_DECODE_ROW  v26, v[12:13], v[14:15]
-    D2M_DECODE_ROW  v27, v[16:17], v[18:19]
+    D2M_DECODE_ROW_VPERM v24, v4,  v5,  v6,  v7,  v8,  s42, s43
+    D2M_DECODE_ROW_VPERM v25, v8,  v9,  v10, v11, v12, s42, s43
+    D2M_DECODE_ROW_VPERM v26, v12, v13, v14, v15, v16, s42, s43
+    D2M_DECODE_ROW_VPERM v27, v16, v17, v18, v19, v24, s42, s43
 
     ; Wait for FP16 scales and pack each into f16vec2(sc, sc) in 4 instructions!
     s_waitcnt       vmcnt(0)
@@ -1878,7 +1828,6 @@ d2_gemm_m:
     buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
 
 .Ld2m_prescale:
-    s_waitcnt       lgkmcnt(0)
     v_pk_mul_f16    v4,  v4,  v20
     v_pk_mul_f16    v8,  v8,  v21
     v_pk_mul_f16    v12, v12, v22

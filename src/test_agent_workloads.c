@@ -2136,6 +2136,207 @@ static void test_p0_hardening_regressions(void) {
     printf("[test-agent] 8. P0 Hardening (o200k BPE, /shutdown CSRF, Disconnect, Turn-Ring & Quota): PASS\n");
 }
 
+static void test_p1_grammar_shortlist_fastpath(void) {
+    bpe_tokenizer_t tok;
+    build_agent_bpe_tokenizer(&tok, 1024u);
+
+    const char *schema =
+        "{\"type\":\"object\","
+        "\"properties\":{"
+          "\"status\":{\"type\":\"string\",\"enum\":[\"ok\",\"fail\"]},"
+          "\"count\":{\"type\":\"integer\"},"
+          "\"flag\":{\"type\":\"boolean\"},"
+          "\"note\":{\"type\":\"string\"}"
+        "},"
+        "\"required\":[\"status\",\"count\",\"flag\",\"note\"],"
+        "\"additionalProperties\":false}";
+
+    /* Build a partial shortlist containing all structural/enum/bool/digit tokens but excluding some string words */
+    uint32_t sl_ids[512];
+    uint32_t sl_n = 0u;
+    for (uint32_t tid = 0u; tid < tok.vocab_size && sl_n < 512u; ++tid) {
+        if (tid == tok.eos_id || tid < 256u) {
+            sl_ids[sl_n++] = tid;
+        }
+    }
+
+    ik2_grammar_t g;
+    char err[128] = {0};
+    assert(ik2_grammar_init_json_schema(&g, schema, strlen(schema), err, sizeof(err)) == 0);
+    assert(ik2_grammar_bind_vocab(&g, &tok, sl_ids, sl_n, false) == 0);
+
+    ik2_grammar_state_t st;
+    ik2_grammar_reset_state(&g, &st);
+
+    /* 1. Start of object: closed state, exact extracted legal IDs must match brute-force 100% */
+    assert(ik2_grammar_is_closed_state(&g, &st));
+    uint32_t extracted[4096];
+    uint32_t n_ext = 0u;
+    assert(ik2_grammar_extract_legal_ids(&g, &st, extracted, 4096u, &n_ext));
+    assert(n_ext > 0u && n_ext < tok.vocab_size);
+    uint32_t brute_cnt = 0u;
+    for (uint32_t tid = 0u; tid < tok.vocab_size; ++tid) {
+        bool acc = ik2_grammar_accepts_token(&g, &st, tid, NULL);
+        bool in_ext = false;
+        for (uint32_t j = 0u; j < n_ext; ++j) {
+            if (extracted[j] == tid) { in_ext = true; break; }
+        }
+        assert(acc == in_ext);
+        if (acc) brute_cnt++;
+    }
+    assert(brute_cnt == n_ext);
+
+    /* 2. Advance to enum value `"status": "` -> closed state, exact match, subset argmax/mask parity */
+    assert(ik2_grammar_advance_bytes(&g, &st, "{\"status\":\"", 11u));
+    assert(ik2_grammar_is_closed_state(&g, &st));
+    assert(ik2_grammar_extract_legal_ids(&g, &st, extracted, 4096u, &n_ext));
+    assert(n_ext > 0u && n_ext <= 64u);
+    /* Verify strict ascending order */
+    for (uint32_t j = 1u; j < n_ext; ++j) assert(extracted[j] > extracted[j - 1u]);
+
+    /* Compare subset argmax vs full-vocab argmax on synthetic logits */
+    float *full_l = (float *)malloc((size_t)tok.vocab_size * sizeof(float));
+    float *sub_l  = (float *)malloc((size_t)(n_ext + 4u) * sizeof(float));
+    assert(full_l && sub_l);
+    for (uint32_t tid = 0u; tid < tok.vocab_size; ++tid) {
+        full_l[tid] = -5.0f + 0.013f * (float)((tid * 37u) % 503u);
+    }
+    for (uint32_t j = 0u; j < n_ext; ++j) sub_l[j] = full_l[extracted[j]];
+    uint32_t full_best = ik2_grammar_argmax_fast(&g, &st, full_l, tok.vocab_size, NULL, false);
+    uint32_t sub_idx   = ik2_grammar_argmax_subset(&g, &st, sub_l, extracted, n_ext, n_ext, NULL, false);
+    assert(sub_idx < n_ext && extracted[sub_idx] == full_best);
+
+    /* Verify mask_subset preserves exact valid count & masks padding columns */
+    uint32_t stride = (n_ext + 3u) & ~3u;
+    for (uint32_t j = n_ext; j < stride; ++j) {
+        extracted[j] = 0u;
+        sub_l[j] = 999.0f;
+    }
+    uint32_t mcnt = ik2_grammar_mask_subset(&g, &st, sub_l, extracted, n_ext, stride);
+    assert(mcnt == n_ext);
+    for (uint32_t j = n_ext; j < stride; ++j) assert(sub_l[j] <= -1e29f);
+
+    /* 3. Advance into free-form string `"note": "` -> MUST NOT be closed state! */
+    assert(ik2_grammar_advance_bytes(&g, &st, "ok\",\"count\":42,\"flag\":true,\"note\":\"", 35u));
+    assert(!ik2_grammar_is_closed_state(&g, &st));
+    assert(!ik2_grammar_extract_legal_ids(&g, &st, extracted, 4096u, &n_ext));
+    assert(!ik2_grammar_all_legal_in_shortlist(&g, &st));
+
+    /* 4. Close string & object -> root_done is closed; verify exact shortlist soundness & completeness! */
+    assert(ik2_grammar_advance_bytes(&g, &st, "hello\"}", 7u));
+    assert(ik2_grammar_is_closed_state(&g, &st));
+    uint32_t root_legal[4096];
+    uint32_t n_root_legal = 0u;
+    assert(ik2_grammar_extract_legal_ids(&g, &st, root_legal, 4096u, &n_root_legal));
+    assert(n_root_legal >= 1u);
+    /* Binding a shortlist containing ALL root_legal tokens -> MUST return true */
+    assert(ik2_grammar_bind_vocab(&g, &tok, root_legal, n_root_legal, false) == 0);
+    assert(ik2_grammar_all_legal_in_shortlist(&g, &st));
+    /* Dropping a single legal token from shortlist -> MUST return false (0% quality loss!) */
+    if (n_root_legal >= 2u) {
+        assert(ik2_grammar_bind_vocab(&g, &tok, root_legal, n_root_legal - 1u, false) == 0);
+        assert(!ik2_grammar_all_legal_in_shortlist(&g, &st));
+    }
+
+    free(sub_l);
+    free(full_l);
+    ik2_grammar_free(&g);
+    bpe_free(&tok);
+    printf("[test-agent] 9. P1 Pillar 2A Dynamic Grammar-Shortlist Fast Path (Exact Subset & Parity): PASS\n");
+}
+
+static void test_p1_turn_ring_pin_and_wring2048(void) {
+    /* 1. PIN_SLOTS = 2 protects two base System+Tools checkpoints across 10+ unpinned checkpoints */
+    const uint32_t swa_cap = 2048u;
+    const size_t sconv_vl_b = 2u * (((3u * 2304u * 4u) + 255u) & ~255u) +
+                              2u * (((3u * 1024u * 4u) + 255u) & ~255u);
+    uint8_t *scb  = (uint8_t *)calloc(48u, sconv_vl_b);
+    uint8_t *kvb  = (uint8_t *)calloc(1u, 1024u); /* dummy ptrs when save_ring_backups=false */
+    assert(scb && kvb);
+
+    ik2_prefix_binding_t bind;
+    memset(&bind, 0, sizeof(bind));
+    bind.model_fingerprint = 0x51A2B3C4D5E6F701ULL;
+    for (uint32_t vl = 0u; vl < 48u; ++vl) {
+        bind.vl[vl].is_full_attn = ((vl % 6u) == 5u);
+        bind.vl[vl].kv_cap       = bind.vl[vl].is_full_attn ? 4096u : swa_cap;
+        bind.vl[vl].k_cache      = kvb;
+        bind.vl[vl].v_cache      = kvb;
+        bind.vl[vl].kv_scale     = kvb;
+        uint8_t *p = scb + (size_t)vl * sconv_vl_b;
+        bind.vl[vl].attn_sconv = p;
+        bind.vl[vl].mlp_sconv  = p + (((3u * 2304u * 4u) + 255u) & ~255u);
+        bind.vl[vl].k_sconv    = p + 2u * (((3u * 2304u * 4u) + 255u) & ~255u);
+        bind.vl[vl].v_sconv    = bind.vl[vl].k_sconv + (((3u * 1024u * 4u) + 255u) & ~255u);
+    }
+
+    ik2_turn_ring_t ring;
+    assert(ik2_turn_ring_init(&ring, 4096u, &bind, false) == 0);
+
+    uint32_t seq[3200];
+    for (uint32_t i = 0u; i < 3200u; ++i) seq[i] = 100u + i;
+
+    /* Save 2 pinned base slots (1500 tokens and 2048 tokens) */
+    ik2_turn_ring_record_live_append(&ring, seq, 1500u, 0u);
+    assert(ik2_turn_ring_save_checkpoint_ex(&ring, &bind, true) == 0);
+    ik2_turn_ring_record_live_append(&ring, seq + 1500u, 548u, 0u); /* live = 2048 */
+    assert(ik2_turn_ring_save_checkpoint_ex(&ring, &bind, true) == 0);
+
+    /* Flood 10 unpinned checkpoints (including shorter-prefix eviction pressure): BOTH pinned slots MUST survive! */
+    for (uint32_t k = 0u; k < 10u; ++k) {
+        ik2_turn_ring_record_live_append(&ring, seq + 2048u + k * 64u, 64u, 0u);
+        assert(ik2_turn_ring_save_checkpoint_ex(&ring, &bind, false) == 0);
+    }
+    uint32_t found_1500 = 0u, found_2048 = 0u, n_pinned = 0u;
+    for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
+        if (!ring.slots[i].in_use) continue;
+        if (ring.slots[i].pinned) n_pinned++;
+        if (ring.slots[i].n_tokens == 1500u && ring.slots[i].pinned) found_1500 = 1u;
+        if (ring.slots[i].n_tokens == 2048u && ring.slots[i].pinned) found_2048 = 1u;
+    }
+    assert(n_pinned == IK2_TURN_RING_PIN_SLOTS && found_1500 == 1u && found_2048 == 1u);
+
+    /* Pinning a 3rd checkpoint MUST cap total pinned slots at IK2_TURN_RING_PIN_SLOTS (unpinning oldest) */
+    ik2_turn_ring_record_live_append(&ring, seq + 2688u, 32u, 0u); /* live = 2720 */
+    assert(ik2_turn_ring_save_checkpoint_ex(&ring, &bind, true) == 0);
+    n_pinned = 0u;
+    for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
+        if (ring.slots[i].in_use && ring.slots[i].pinned) n_pinned++;
+    }
+    assert(n_pinned == IK2_TURN_RING_PIN_SLOTS);
+
+    /* 2. W_ring = 2048 zero-copy SWA guard-band rewind at depth > 1024 (save_ring_backups = false):
+     *    At T = 2048, p_min = 1024, so H = 2900 <= 1024 + 2048 = 3072 MUST succeed zero-copy!
+     *    Meanwhile T0 = 1500 has p_min = 476, 476 + 2048 = 2524 < 2900 -> MUST stay soundly rejected! */
+    ik2_turn_ring_note_touch(&ring, 2900u);
+    uint32_t branch_2048[2100];
+    memcpy(branch_2048, seq, 2048u * sizeof(uint32_t));
+    for (uint32_t i = 2048u; i < 2100u; ++i) branch_2048[i] = 90000u + i;
+    ik2_ring_hit_mode_t hm = IK2_RING_MISS;
+    assert(ik2_turn_ring_match_and_restore(&ring, branch_2048, 2100u, &bind, &hm, NULL) == 2048u);
+    assert(hm == IK2_RING_HIT_CHECKPOINT);
+    assert(ring.high_water_tokens == 2900u); /* Preserved on guard-band zero-copy rewind! */
+
+    /* Attempt rewind to earlier slot T0 = 1500 whose SWA window [476..1500) was overwritten by H=2900 -> MUST reject! */
+    uint32_t branch_1500[1600];
+    memcpy(branch_1500, seq, 1500u * sizeof(uint32_t));
+    for (uint32_t i = 1500u; i < 1600u; ++i) branch_1500[i] = 80000u + i;
+    hm = IK2_RING_MISS;
+    assert(ik2_turn_ring_match_and_restore(&ring, branch_1500, 1600u, &bind, &hm, NULL) == 0u);
+
+    /* Re-verify boundary: H = 3073 > (2048 - 1024) + 2048 = 3072 MUST reject T = 2048 */
+    ik2_turn_ring_invalidate_live(&ring);
+    ik2_turn_ring_record_live_append(&ring, seq, 2048u, 0u);
+    assert(ik2_turn_ring_save_checkpoint_ex(&ring, &bind, true) == 0);
+    ik2_turn_ring_note_touch(&ring, 3073u);
+    assert(ik2_turn_ring_match_and_restore(&ring, branch_2048, 2100u, &bind, &hm, NULL) == 0u);
+
+    ik2_turn_ring_free(&ring);
+    free(kvb);
+    free(scb);
+    printf("[test-agent] 10. P1 Turn-Ring PIN_SLOTS=2 & W_ring=2048 Zero-Copy Guard Band: PASS\n");
+}
+
 int main(void) {
     printf("=== Wave-4.1 AgentCore C11 Verification & Silicon-Calibrated Agent Benchmarks ===\n");
     test_grammar_pda_and_tools();
@@ -2146,6 +2347,8 @@ int main(void) {
     test_adversarial_audit_regressions();
     test_wave4_1_inkling2_native_and_schema();
     test_p0_hardening_regressions();
+    test_p1_grammar_shortlist_fastpath();
+    test_p1_turn_ring_pin_and_wring2048();
     test_steamdeck_agent_ab_benchmarks();
     printf("=== ALL WAVE-4 AGENTCORE C11 TESTS & BENCHMARKS PASSED ===\n");
     return 0;
