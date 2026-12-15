@@ -10,6 +10,7 @@
 
 #include "prefix_cache.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -302,13 +303,34 @@ static ik2_worker_pool_t g_pool = {
 static bool g_pool_atexit_registered = false;
 static bool g_pool_atfork_registered = false;
 
+static void pool_atfork_prepare(void) {
+    pthread_mutex_lock(&g_pool.dispatch_mu);
+    if (g_pool.initialized && g_pool.owner_pid == getpid()) {
+        pthread_mutex_lock(&g_pool.mu);
+    }
+}
+
+static void pool_atfork_parent(void) {
+    if (g_pool.initialized && g_pool.owner_pid == getpid()) {
+        pthread_mutex_unlock(&g_pool.mu);
+    }
+    pthread_mutex_unlock(&g_pool.dispatch_mu);
+}
+
 static void pool_atfork_child_reset(void) {
     g_pool.dispatch_mu    = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    g_pool.mu             = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    g_pool.work_cv        = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
+    g_pool.done_cv        = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
     g_pool.initialized    = false;
     g_pool.stop           = false;
     g_pool.num_spawned    = 0u;
     g_pool.owner_pid      = (pid_t)0;
     g_pool.active_workers = 0u;
+    g_pool.generation     = 0ULL;
+    g_pool.num_tasks      = 0u;
+    g_pool.fn             = NULL;
+    g_pool.ctx            = NULL;
 }
 
 static void *pool_worker_main(void *arg) {
@@ -396,7 +418,7 @@ static void pool_ensure_locked(void) {
     g_pool.owner_pid   = self_pid;
     g_pool.initialized = true;
     if (!g_pool_atfork_registered) {
-        (void)pthread_atfork(NULL, NULL, pool_atfork_child_reset);
+        (void)pthread_atfork(pool_atfork_prepare, pool_atfork_parent, pool_atfork_child_reset);
         g_pool_atfork_registered = true;
     }
     if (!g_pool_atexit_registered) {
@@ -1287,6 +1309,100 @@ static bool existing_v2_snapshot_valid_header(const char *path,
     return true;
 }
 
+typedef struct {
+    char     path[PATH_MAX];
+    uint64_t size;
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+} ik2_pfx_quota_ent_t;
+
+static int pfx_quota_ent_cmp(const void *a, const void *b) {
+    const ik2_pfx_quota_ent_t *ea = (const ik2_pfx_quota_ent_t *)a;
+    const ik2_pfx_quota_ent_t *eb = (const ik2_pfx_quota_ent_t *)b;
+    if (ea->mtime_sec != eb->mtime_sec) return (ea->mtime_sec < eb->mtime_sec) ? -1 : 1;
+    if (ea->mtime_nsec != eb->mtime_nsec) return (ea->mtime_nsec < eb->mtime_nsec) ? -1 : 1;
+    return strcmp(ea->path, eb->path);
+}
+
+static uint64_t pfx_quota_limit_bytes(void) {
+    const char *env_b = getenv("IK2_PREFIX_CACHE_MAX_BYTES");
+    if (env_b && env_b[0]) {
+        char *ep = NULL;
+        unsigned long long v = strtoull(env_b, &ep, 10);
+        if (ep && ep != env_b) return (uint64_t)v;
+    }
+    const char *env_mb = getenv("IK2_PREFIX_CACHE_MAX_MB");
+    if (env_mb && env_mb[0]) {
+        char *ep = NULL;
+        unsigned long long v = strtoull(env_mb, &ep, 10);
+        if (ep && ep != env_mb) {
+            if (v == 0ULL) return 0ULL;
+            if (v > (UINT64_MAX / (1024ULL * 1024ULL))) return UINT64_MAX;
+            return (uint64_t)v * 1024ULL * 1024ULL;
+        }
+    }
+    /* Default Steam Deck NVMe/SD safety cap: 4096 MiB (4 GiB) */
+    return 4096ULL * 1024ULL * 1024ULL;
+}
+
+static void pfx_enforce_disk_quota(const char *cache_dir, const char *keep_path) {
+    uint64_t max_bytes = pfx_quota_limit_bytes();
+    if (max_bytes == 0ULL || !cache_dir || !cache_dir[0]) return;
+
+    DIR *dir = opendir(cache_dir);
+    if (!dir) return;
+
+    size_t cap = 64u, cnt = 0u;
+    uint64_t total_bytes = 0ULL;
+    ik2_pfx_quota_ent_t *ents = (ik2_pfx_quota_ent_t *)malloc(cap * sizeof(*ents));
+    if (!ents) {
+        closedir(dir);
+        return;
+    }
+
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        const char *name = de->d_name;
+        if (strncmp(name, "ik2pfx_", 7u) != 0 && strncmp(name, "ik2memo_", 8u) != 0) continue;
+        size_t nlen = strlen(name);
+        if (nlen < 12u || strcmp(name + nlen - 4u, ".bin") != 0) continue;
+
+        char full[PATH_MAX];
+        int nw = snprintf(full, sizeof(full), "%s/%s", cache_dir, name);
+        if (nw <= 0 || (size_t)nw >= sizeof(full)) continue;
+
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) continue;
+
+        if (cnt == cap) {
+            if (cap >= 4096u) break;
+            size_t ncap = cap * 2u;
+            ik2_pfx_quota_ent_t *ne = (ik2_pfx_quota_ent_t *)realloc(ents, ncap * sizeof(*ents));
+            if (!ne) break;
+            ents = ne;
+            cap = ncap;
+        }
+        memcpy(ents[cnt].path, full, (size_t)nw + 1u);
+        ents[cnt].size       = (uint64_t)st.st_size;
+        ents[cnt].mtime_sec  = (int64_t)st.st_mtim.tv_sec;
+        ents[cnt].mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+        total_bytes += ents[cnt].size;
+        cnt++;
+    }
+    closedir(dir);
+
+    if (total_bytes > max_bytes && cnt > 1u) {
+        qsort(ents, cnt, sizeof(*ents), pfx_quota_ent_cmp);
+        for (size_t i = 0u; i < cnt && total_bytes > max_bytes; ++i) {
+            if (keep_path && strcmp(ents[i].path, keep_path) == 0) continue;
+            if (unlink(ents[i].path) == 0) {
+                total_bytes = (total_bytes > ents[i].size) ? (total_bytes - ents[i].size) : 0ULL;
+            }
+        }
+    }
+    free(ents);
+}
+
 int ik2_pfx_cache_save_v2(const char *cache_dir,
                           const uint32_t *tokens,
                           uint32_t n_tokens,
@@ -1385,6 +1501,7 @@ int ik2_pfx_cache_save_v2(const char *cache_dir,
 
     int rc = writev_all(fd, iov, total_iov);
     free(iov);
+    if (rc == 0 && fsync(fd) != 0) rc = -errno;
     if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     if (close(fd) != 0 && rc == 0) rc = -errno;
 
@@ -1401,6 +1518,7 @@ int ik2_pfx_cache_save_v2(const char *cache_dir,
         return rc;
     }
 
+    pfx_enforce_disk_quota(cache_dir, final_path);
     free(plan);
     return 0;
 }
@@ -2276,6 +2394,7 @@ static int ik2_pfx_cache_save_delta_v3(const char *cache_dir,
 
     int rc = writev_all(fd, iov, total_iov);
     free(iov);
+    if (rc == 0 && fsync(fd) != 0) rc = -errno;
     if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     if (close(fd) != 0 && rc == 0) rc = -errno;
     free(plan);
@@ -2289,6 +2408,7 @@ static int ik2_pfx_cache_save_delta_v3(const char *cache_dir,
         (void)unlink(tmp_path);
         return rc;
     }
+    pfx_enforce_disk_quota(cache_dir, final_path);
     return 0;
 }
 
@@ -2360,13 +2480,19 @@ static int restore_from_v3_delta_fd(ik2_prefix_session_t *sess,
     ik2_pfx_plan_t *dplan = (ik2_pfx_plan_t *)malloc(sizeof(ik2_pfx_plan_t));
     if (!dplan) return -ENOMEM;
 
-    uint32_t swa_nr = 0u, swa_lo[2], swa_hi[2], df_nr = 0u, df_lo[2], df_hi[2], has_df_pad = 0u;
+    uint32_t swa_nr = 0u, swa_lo[2] = {0u, 0u}, swa_hi[2] = {0u, 0u};
+    uint32_t df_nr  = 0u, df_lo[2]  = {0u, 0u}, df_hi[2]  = {0u, 0u}, has_df_pad = 0u;
     build_delta_plan_v3(dplan, bind, hdr3.base_tokens, hdr3.n_tokens,
                         &swa_nr, swa_lo, swa_hi, &df_nr, df_lo, df_hi, &has_df_pad);
     if ((uint64_t)dplan->payload_bytes != hdr3.payload_bytes ||
         (uint64_t)dplan->hot_sconv_bytes != hdr3.hot_sconv_bytes ||
-        swa_nr != hdr3.swa_nr || swa_lo[0] != hdr3.swa_lo[0] || swa_hi[0] != hdr3.swa_hi[0] ||
-        df_nr != hdr3.df_nr || df_lo[0] != hdr3.df_lo[0] || df_hi[0] != hdr3.df_hi[0] ||
+        swa_nr > 2u || df_nr > 2u ||
+        swa_nr != hdr3.swa_nr ||
+        swa_lo[0] != hdr3.swa_lo[0] || swa_hi[0] != hdr3.swa_hi[0] ||
+        (swa_nr == 2u && (swa_lo[1] != hdr3.swa_lo[1] || swa_hi[1] != hdr3.swa_hi[1])) ||
+        df_nr != hdr3.df_nr ||
+        df_lo[0] != hdr3.df_lo[0] || df_hi[0] != hdr3.df_hi[0] ||
+        (df_nr == 2u && (df_lo[1] != hdr3.df_lo[1] || df_hi[1] != hdr3.df_hi[1])) ||
         has_df_pad != hdr3.has_df_pad) {
         free(dplan);
         (void)unlink(path);
@@ -3525,6 +3651,7 @@ int ik2_prefix_memo_save(const char *cache_dir,
         { .iov_base = (void *)gen_tokens, .iov_len = (size_t)n_gen * sizeof(uint32_t) }
     };
     int rc = writev_all(fd, iov, 2u);
+    if (rc == 0 && fsync(fd) != 0) rc = -errno;
     if (close(fd) != 0 && rc == 0) rc = -errno;
     if (rc != 0) {
         (void)unlink(tmp_path);
@@ -3535,6 +3662,7 @@ int ik2_prefix_memo_save(const char *cache_dir,
         (void)unlink(tmp_path);
         return rc;
     }
+    pfx_enforce_disk_quota(cache_dir, final_path);
     return 0;
 }
 

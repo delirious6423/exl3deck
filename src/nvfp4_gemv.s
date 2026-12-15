@@ -856,12 +856,16 @@ nvfp4_gemm_m:
     s_add_u32       s41, s41, 16
 .Lnvm_no_pref:
 
-    ; Prefetch x[0] -> v[24:27] and x[1] -> v[28:31] (if M > 1) BEFORE v_pk_mul_f16!
+    ; Prefetch x[0] (-> v[28:31] for M==1 so v[24:27]+v[20:23] are free for 8-load overlap;
+    ; else x[0] -> v[24:27] and x[1] -> v[28:31]) BEFORE v_pk_mul_f16!
     s_mov_b32       s37, s36
-    buffer_load_dwordx4 v[24:27], v3, s[24:27], s37 offen
     s_cmp_gt_u32    s11, 1
-    s_cbranch_scc0  .Lnvm_prescale
+    s_cbranch_scc0  .Lnvm_ld_m1
+    buffer_load_dwordx4 v[24:27], v3, s[24:27], s37 offen
     s_add_u32       s37, s37, s32
+    buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
+    s_branch        .Lnvm_prescale
+.Lnvm_ld_m1:
     buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
 
 .Lnvm_prescale:
@@ -898,14 +902,14 @@ nvfp4_gemm_m:
     ; Token 1 (x[1] in v[28:31]; x[2] in flight in v[20:23])
     s_cmp_gt_u32    s11, 3
     s_cbranch_scc0  .Lnvm_m2_penult
+    s_cmp_gt_u32    s11, 4
+    s_cbranch_scc0  .Lnvm_m3_fast
     s_add_u32       s37, s37, s32
-    buffer_load_dwordx4 v[24:27], v3, s[24:27], s37 offen   ; x[3]
+    buffer_load_dwordx4 v[24:27], v3, s[24:27], s37 offen   ; x[3] (M >= 5)
     s_waitcnt       vmcnt(2)
     NVFP4M_DOT4_TOK v33, v41, v49, v57, v28, v29, v30, v31
 
     ; Token 2 (x[2] in v[20:23]; x[3] in flight in v[24:27])
-    s_cmp_gt_u32    s11, 4
-    s_cbranch_scc0  .Lnvm_m3_penult
     s_add_u32       s37, s37, s32
     buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen   ; x[4]
     s_waitcnt       vmcnt(2)
@@ -958,11 +962,26 @@ nvfp4_gemm_m:
     NVFP4M_DOT4_TOK v39, v47, v55, v63, v28, v29, v30, v31
     s_branch        .Lnvm_reduce
 
-; Tail handlers for M = 1..7
+; Tail handlers for M = 1..7 (ALL achieve full 8-load next-chunk DRAM overlap!)
 .Lnvm_m0_last:
+    ; M==1: x[0] loaded in v[28:31]; v[24:27] and v[20:23] are BOTH free!
+    s_cmp_eq_u32    s35, 0
+    s_cbranch_scc1  .Lnvm_m0_np
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
+    s_waitcnt       vmcnt(8)
+    NVFP4M_DOT4_TOK v32, v40, v48, v56, v28, v29, v30, v31
+    s_branch        .Lnvm_k_next
+.Lnvm_m0_np:
     s_waitcnt       vmcnt(0)
-    NVFP4M_DOT4_TOK v32, v40, v48, v56, v24, v25, v26, v27
-    s_branch        .Lnvm_pref_after
+    NVFP4M_DOT4_TOK v32, v40, v48, v56, v28, v29, v30, v31
+    s_branch        .Lnvm_reduce
 
 .Lnvm_m1_penult:
     s_waitcnt       vmcnt(1)
@@ -986,18 +1005,56 @@ nvfp4_gemm_m:
     s_branch        .Lnvm_reduce
 
 .Lnvm_m2_penult:
+    ; M==3: x[1] in v[28:31], x[2] in flight in v[20:23], v[24:27] FREE!
     s_waitcnt       vmcnt(1)
     NVFP4M_DOT4_TOK v33, v41, v49, v57, v28, v29, v30, v31
+    s_cmp_eq_u32    s35, 0
+    s_cbranch_scc1  .Lnvm_m2_np
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    s_waitcnt       vmcnt(4)
+    v_mov_b32       v28, v20
+    v_mov_b32       v29, v21
+    v_mov_b32       v30, v22
+    v_mov_b32       v31, v23
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
+    NVFP4M_DOT4_TOK v34, v42, v50, v58, v28, v29, v30, v31
+    s_branch        .Lnvm_k_next
+.Lnvm_m2_np:
     s_waitcnt       vmcnt(0)
     NVFP4M_DOT4_TOK v34, v42, v50, v58, v20, v21, v22, v23
-    s_branch        .Lnvm_pref_after
+    s_branch        .Lnvm_reduce
 
-.Lnvm_m3_penult:
+.Lnvm_m3_fast:
+    ; M==4 (primary DFlash2 block): redirect x[3] -> v[28:31] for full 8-load overlap!
+    s_waitcnt       vmcnt(1)
+    NVFP4M_DOT4_TOK v33, v41, v49, v57, v28, v29, v30, v31
+    s_add_u32       s37, s37, s32
+    buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
     s_waitcnt       vmcnt(1)
     NVFP4M_DOT4_TOK v34, v42, v50, v58, v20, v21, v22, v23
+    s_cmp_eq_u32    s35, 0
+    s_cbranch_scc1  .Lnvm_m3_np
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
+    s_waitcnt       vmcnt(8)
+    NVFP4M_DOT4_TOK v35, v43, v51, v59, v28, v29, v30, v31
+    s_branch        .Lnvm_k_next
+.Lnvm_m3_np:
     s_waitcnt       vmcnt(0)
-    NVFP4M_DOT4_TOK v35, v43, v51, v59, v24, v25, v26, v27
-    s_branch        .Lnvm_pref_after
+    NVFP4M_DOT4_TOK v35, v43, v51, v59, v28, v29, v30, v31
+    s_branch        .Lnvm_reduce
 
 .Lnvm_m4_penult:
     s_waitcnt       vmcnt(1)
@@ -1021,11 +1078,30 @@ nvfp4_gemm_m:
     s_branch        .Lnvm_reduce
 
 .Lnvm_m5_penult:
+    ; M==6: x[4] in v[28:31], x[5] in flight in v[20:23], v[24:27] FREE!
     s_waitcnt       vmcnt(1)
     NVFP4M_DOT4_TOK v36, v44, v52, v60, v28, v29, v30, v31
+    s_cmp_eq_u32    s35, 0
+    s_cbranch_scc1  .Lnvm_m5_np
+    buffer_load_dword v24, v1, s[16:19], s14 offen slc
+    buffer_load_dword v25, v1, s[16:19], s15 offen slc
+    buffer_load_dword v26, v1, s[16:19], s28 offen slc
+    buffer_load_dword v27, v1, s[16:19], s29 offen slc
+    s_waitcnt       vmcnt(4)
+    v_mov_b32       v28, v20
+    v_mov_b32       v29, v21
+    v_mov_b32       v30, v22
+    v_mov_b32       v31, v23
+    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
+    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
+    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
+    NVFP4M_DOT4_TOK v37, v45, v53, v61, v28, v29, v30, v31
+    s_branch        .Lnvm_k_next
+.Lnvm_m5_np:
     s_waitcnt       vmcnt(0)
     NVFP4M_DOT4_TOK v37, v45, v53, v61, v20, v21, v22, v23
-    s_branch        .Lnvm_pref_after
+    s_branch        .Lnvm_reduce
 
 .Lnvm_m6_fast:
     s_waitcnt       vmcnt(1)
@@ -1051,18 +1127,6 @@ nvfp4_gemm_m:
     s_waitcnt       vmcnt(0)
     NVFP4M_DOT4_TOK v38, v46, v54, v62, v28, v29, v30, v31
     s_branch        .Lnvm_reduce
-
-.Lnvm_pref_after:
-    s_cmp_eq_u32    s35, 0
-    s_cbranch_scc1  .Lnvm_reduce
-    buffer_load_dword v24, v1, s[16:19], s14 offen slc
-    buffer_load_dword v25, v1, s[16:19], s15 offen slc
-    buffer_load_dword v26, v1, s[16:19], s28 offen slc
-    buffer_load_dword v27, v1, s[16:19], s29 offen slc
-    buffer_load_ubyte v20, v2, s[20:23], s30 offen slc
-    buffer_load_ubyte v21, v2, s[20:23], s31 offen slc
-    buffer_load_ubyte v22, v2, s[20:23], s40 offen slc
-    buffer_load_ubyte v23, v2, s[20:23], s41 offen slc
 
 .Lnvm_k_next:
     s_add_u32       s36, s36, 512
@@ -1360,12 +1424,15 @@ nvfp4_gate_up_swiglu_f16_m:
     s_add_u32       s39, s39, 16
 .Lnvs_no_pref:
 
-    ; Prefetch x[0] -> v[24:27] and x[1] -> v[28:31] (if M > 1) BEFORE v_pk_mul_f16
+    ; Prefetch x[0] (-> v[28:31] for M==1; else x[0] -> v[24:27], x[1] -> v[28:31]) BEFORE v_pk_mul_f16
     s_mov_b32       s44, s43
-    buffer_load_dwordx4 v[24:27], v3, s[32:35], s44 offen
     s_cmp_gt_u32    s40, 1
-    s_cbranch_scc0  .Lnvs_prescale
+    s_cbranch_scc0  .Lnvs_ld_m1
+    buffer_load_dwordx4 v[24:27], v3, s[32:35], s44 offen
     s_add_u32       s44, s44, s42
+    buffer_load_dwordx4 v[28:31], v3, s[32:35], s44 offen
+    s_branch        .Lnvs_prescale
+.Lnvs_ld_m1:
     buffer_load_dwordx4 v[28:31], v3, s[32:35], s44 offen
 
 .Lnvs_prescale:
@@ -1399,13 +1466,13 @@ nvfp4_gate_up_swiglu_f16_m:
 
     s_cmp_gt_u32    s40, 3
     s_cbranch_scc0  .Lnvs_m2_penult
+    s_cmp_gt_u32    s40, 4
+    s_cbranch_scc0  .Lnvs_m3_fast
     s_add_u32       s44, s44, s42
     buffer_load_dwordx4 v[24:27], v3, s[32:35], s44 offen
     s_waitcnt       vmcnt(2)
     NVFP4M_DOT4_TOK v33, v41, v49, v57, v28, v29, v30, v31
 
-    s_cmp_gt_u32    s40, 4
-    s_cbranch_scc0  .Lnvs_m3_penult
     s_add_u32       s44, s44, s42
     buffer_load_dwordx4 v[28:31], v3, s[32:35], s44 offen
     s_waitcnt       vmcnt(2)
@@ -1420,13 +1487,13 @@ nvfp4_gate_up_swiglu_f16_m:
 
     s_cmp_gt_u32    s40, 6
     s_cbranch_scc0  .Lnvs_m5_penult
+    s_cmp_gt_u32    s40, 7
+    s_cbranch_scc0  .Lnvs_m6_fast
     s_add_u32       s44, s44, s42
     buffer_load_dwordx4 v[24:27], v3, s[32:35], s44 offen
     s_waitcnt       vmcnt(2)
     NVFP4M_DOT4_TOK v36, v44, v52, v60, v28, v29, v30, v31
 
-    s_cmp_gt_u32    s40, 7
-    s_cbranch_scc0  .Lnvs_m6_penult
     s_add_u32       s44, s44, s42
     buffer_load_dwordx4 v[28:31], v3, s[32:35], s44 offen
     s_waitcnt       vmcnt(2)
@@ -1456,9 +1523,23 @@ nvfp4_gate_up_swiglu_f16_m:
     s_branch        .Lnvs_reduce
 
 .Lnvs_m0_last:
+    s_cmp_eq_u32    s46, 0
+    s_cbranch_scc1  .Lnvs_m0_np
+    buffer_load_dword v24, v1, s[16:19], s36 offen slc
+    buffer_load_dword v25, v1, s[16:19], s37 offen slc
+    buffer_load_dword v26, v1, s[24:27], s36 offen slc
+    buffer_load_dword v27, v1, s[24:27], s37 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s38 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
+    buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
+    buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
+    s_waitcnt       vmcnt(8)
+    NVFP4M_DOT4_TOK v32, v40, v48, v56, v28, v29, v30, v31
+    s_branch        .Lnvs_k_next
+.Lnvs_m0_np:
     s_waitcnt       vmcnt(0)
-    NVFP4M_DOT4_TOK v32, v40, v48, v56, v24, v25, v26, v27
-    s_branch        .Lnvs_pref_after
+    NVFP4M_DOT4_TOK v32, v40, v48, v56, v28, v29, v30, v31
+    s_branch        .Lnvs_reduce
 
 .Lnvs_m1_penult:
     s_waitcnt       vmcnt(1)
@@ -1484,16 +1565,52 @@ nvfp4_gate_up_swiglu_f16_m:
 .Lnvs_m2_penult:
     s_waitcnt       vmcnt(1)
     NVFP4M_DOT4_TOK v33, v41, v49, v57, v28, v29, v30, v31
+    s_cmp_eq_u32    s46, 0
+    s_cbranch_scc1  .Lnvs_m2_np
+    buffer_load_dword v24, v1, s[16:19], s36 offen slc
+    buffer_load_dword v25, v1, s[16:19], s37 offen slc
+    buffer_load_dword v26, v1, s[24:27], s36 offen slc
+    buffer_load_dword v27, v1, s[24:27], s37 offen slc
+    s_waitcnt       vmcnt(4)
+    v_mov_b32       v28, v20
+    v_mov_b32       v29, v21
+    v_mov_b32       v30, v22
+    v_mov_b32       v31, v23
+    buffer_load_ubyte v20, v2, s[20:23], s38 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
+    buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
+    buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
+    NVFP4M_DOT4_TOK v34, v42, v50, v58, v28, v29, v30, v31
+    s_branch        .Lnvs_k_next
+.Lnvs_m2_np:
     s_waitcnt       vmcnt(0)
     NVFP4M_DOT4_TOK v34, v42, v50, v58, v20, v21, v22, v23
-    s_branch        .Lnvs_pref_after
+    s_branch        .Lnvs_reduce
 
-.Lnvs_m3_penult:
+.Lnvs_m3_fast:
+    s_waitcnt       vmcnt(1)
+    NVFP4M_DOT4_TOK v33, v41, v49, v57, v28, v29, v30, v31
+    s_add_u32       s44, s44, s42
+    buffer_load_dwordx4 v[28:31], v3, s[32:35], s44 offen
     s_waitcnt       vmcnt(1)
     NVFP4M_DOT4_TOK v34, v42, v50, v58, v20, v21, v22, v23
+    s_cmp_eq_u32    s46, 0
+    s_cbranch_scc1  .Lnvs_m3_np
+    buffer_load_dword v24, v1, s[16:19], s36 offen slc
+    buffer_load_dword v25, v1, s[16:19], s37 offen slc
+    buffer_load_dword v26, v1, s[24:27], s36 offen slc
+    buffer_load_dword v27, v1, s[24:27], s37 offen slc
+    buffer_load_ubyte v20, v2, s[20:23], s38 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
+    buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
+    buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
+    s_waitcnt       vmcnt(8)
+    NVFP4M_DOT4_TOK v35, v43, v51, v59, v28, v29, v30, v31
+    s_branch        .Lnvs_k_next
+.Lnvs_m3_np:
     s_waitcnt       vmcnt(0)
-    NVFP4M_DOT4_TOK v35, v43, v51, v59, v24, v25, v26, v27
-    s_branch        .Lnvs_pref_after
+    NVFP4M_DOT4_TOK v35, v43, v51, v59, v28, v29, v30, v31
+    s_branch        .Lnvs_reduce
 
 .Lnvs_m4_penult:
     s_waitcnt       vmcnt(1)
@@ -1519,19 +1636,37 @@ nvfp4_gate_up_swiglu_f16_m:
 .Lnvs_m5_penult:
     s_waitcnt       vmcnt(1)
     NVFP4M_DOT4_TOK v36, v44, v52, v60, v28, v29, v30, v31
+    s_cmp_eq_u32    s46, 0
+    s_cbranch_scc1  .Lnvs_m5_np
+    buffer_load_dword v24, v1, s[16:19], s36 offen slc
+    buffer_load_dword v25, v1, s[16:19], s37 offen slc
+    buffer_load_dword v26, v1, s[24:27], s36 offen slc
+    buffer_load_dword v27, v1, s[24:27], s37 offen slc
+    s_waitcnt       vmcnt(4)
+    v_mov_b32       v28, v20
+    v_mov_b32       v29, v21
+    v_mov_b32       v30, v22
+    v_mov_b32       v31, v23
+    buffer_load_ubyte v20, v2, s[20:23], s38 offen slc
+    buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
+    buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
+    buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
+    NVFP4M_DOT4_TOK v37, v45, v53, v61, v28, v29, v30, v31
+    s_branch        .Lnvs_k_next
+.Lnvs_m5_np:
     s_waitcnt       vmcnt(0)
     NVFP4M_DOT4_TOK v37, v45, v53, v61, v20, v21, v22, v23
-    s_branch        .Lnvs_pref_after
+    s_branch        .Lnvs_reduce
 
-.Lnvs_m6_penult:
+.Lnvs_m6_fast:
+    s_waitcnt       vmcnt(1)
+    NVFP4M_DOT4_TOK v36, v44, v52, v60, v28, v29, v30, v31
+    s_add_u32       s44, s44, s42
+    buffer_load_dwordx4 v[28:31], v3, s[32:35], s44 offen
     s_waitcnt       vmcnt(1)
     NVFP4M_DOT4_TOK v37, v45, v53, v61, v20, v21, v22, v23
-    s_waitcnt       vmcnt(0)
-    NVFP4M_DOT4_TOK v38, v46, v54, v62, v24, v25, v26, v27
-
-.Lnvs_pref_after:
     s_cmp_eq_u32    s46, 0
-    s_cbranch_scc1  .Lnvs_reduce
+    s_cbranch_scc1  .Lnvs_m6_np
     buffer_load_dword v24, v1, s[16:19], s36 offen slc
     buffer_load_dword v25, v1, s[16:19], s37 offen slc
     buffer_load_dword v26, v1, s[24:27], s36 offen slc
@@ -1540,6 +1675,13 @@ nvfp4_gate_up_swiglu_f16_m:
     buffer_load_ubyte v21, v2, s[20:23], s39 offen slc
     buffer_load_ubyte v22, v2, s[28:31], s38 offen slc
     buffer_load_ubyte v23, v2, s[28:31], s39 offen slc
+    s_waitcnt       vmcnt(8)
+    NVFP4M_DOT4_TOK v38, v46, v54, v62, v28, v29, v30, v31
+    s_branch        .Lnvs_k_next
+.Lnvs_m6_np:
+    s_waitcnt       vmcnt(0)
+    NVFP4M_DOT4_TOK v38, v46, v54, v62, v28, v29, v30, v31
+    s_branch        .Lnvs_reduce
 
 .Lnvs_k_next:
     s_add_u32       s43, s43, 512

@@ -95,6 +95,10 @@ class Gfx1033Memory:
         ba, off = self._find(addr, 2)
         return struct.unpack_from("<H", ba, off)[0]
 
+    def read_u8(self, addr):
+        ba, off = self._find(addr, 1)
+        return ba[off]
+
     def write_u32(self, addr, val):
         ba, off = self._find(addr, 4)
         struct.pack_into("<I", ba, off, int(val) & 0xFFFFFFFF)
@@ -121,7 +125,9 @@ class WaveState:
         self.pc = 0
         self.halted = False
         self.at_barrier = False
-        self.vmem_fifo = []  # list of (ready_clk, commit_fn)
+        self.vmem_fifo = []  # list of (ready_clk, commit_fn) for VMEM loads (vmcnt)
+        self.lgkm_fifo = []  # list of (ready_clk, commit_fn) for SMEM + LDS ops (lgkmcnt)
+        self.vscnt_fifo = [] # list of (ready_clk, commit_fn) for VMEM stores (vscnt)
         self.clk = 0
 
 
@@ -230,6 +236,58 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 ws.clk = rclk
             fn()
 
+    def drain_lgkm(ws, keep):
+        while len(ws.lgkm_fifo) > keep:
+            rclk, fn = ws.lgkm_fifo.pop(0)
+            if rclk > ws.clk:
+                ws.clk = rclk
+            fn()
+
+    def drain_vscnt(ws, keep):
+        while len(ws.vscnt_fifo) > keep:
+            rclk, fn = ws.vscnt_fifo.pop(0)
+            if rclk > ws.clk:
+                ws.clk = rclk
+            fn()
+
+    def parse_swizzle_spec(rest_str):
+        """Parse llvm-objdump offset:swizzle(...) or numeric offset for ds_swizzle_b32."""
+        m_qp = re.search(r"\boffset:swizzle\(QUAD_PERM,(\d+),(\d+),(\d+),(\d+)\)", rest_str)
+        if m_qp:
+            p = [int(m_qp.group(i)) & 3 for i in range(1, 5)]
+            return ("qd", p)
+        m_sw = re.search(r"\boffset:swizzle\(SWAP,(\d+)\)", rest_str)
+        if m_sw:
+            return ("bit", (0x1F, 0, int(m_sw.group(1)) & 0x1F))
+        m_rv = re.search(r"\boffset:swizzle\(REVERSE,(\d+)\)", rest_str)
+        if m_rv:
+            return ("rev", int(m_rv.group(1)))
+        m_bc = re.search(r"\boffset:swizzle\(BROADCAST,(\d+),(\d+)\)", rest_str)
+        if m_bc:
+            g = int(m_bc.group(1))
+            l = int(m_bc.group(2))
+            return ("bit", ((32 - g) & 0x1F, l & 0x1F, 0))
+        m_bm = re.search(r'\boffset:swizzle\(BITMASK_PERM,"([01pi]{5})"\)', rest_str)
+        if m_bm:
+            pat = m_bm.group(1)
+            and_m = or_m = xor_m = 0
+            for i, ch in enumerate(pat):
+                bit = 1 << (4 - i)
+                if ch == "1":
+                    or_m |= bit
+                elif ch == "p":
+                    and_m |= bit
+                elif ch == "i":
+                    and_m |= bit
+                    xor_m |= bit
+            return ("bit", (and_m, or_m, xor_m))
+        m_off = re.search(r"\boffset:(0x[0-9a-fA-F]+|\d+)", rest_str)
+        off = int(m_off.group(1), 0) if m_off else 0
+        if off & 0x8000:
+            p = [(off >> (2 * i)) & 3 for i in range(4)]
+            return ("qd", p)
+        return ("bit", (off & 0x1F, (off >> 5) & 0x1F, (off >> 10) & 0x1F))
+
     steps = 0
     while any(not w.halted for w in waves):
         # If all active waves are at s_barrier, release them!
@@ -258,6 +316,8 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
 
             if op == "s_endpgm":
                 drain_vmem(ws, 0)
+                drain_lgkm(ws, 0)
+                drain_vscnt(ws, 0)
                 ws.halted = True
                 continue
             if op in ("s_nop", "s_setprio"):
@@ -269,6 +329,14 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 m_vm = re.search(r"vmcnt\((\d+)\)", rest)
                 if m_vm:
                     drain_vmem(ws, int(m_vm.group(1)))
+                m_lgkm = re.search(r"lgkmcnt\((\d+)\)", rest)
+                if m_lgkm:
+                    drain_lgkm(ws, int(m_lgkm.group(1)))
+                continue
+            if op == "s_waitcnt_vscnt":
+                m_vs = re.search(r",\s*(\d+)", rest)
+                if m_vs:
+                    drain_vscnt(ws, int(m_vs.group(1)))
                 continue
 
             # Branches (llvm-objdump prints numeric target byte address or relative)
@@ -298,17 +366,15 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                     ws.pc = addr_to_pc[tgt_addr]
                 continue
 
-            # Extract trailing modifiers (offset:N, quad_perm:..., row_shr:..., row_xmask:..., op_sel:...)
+            # Extract trailing modifiers (offset:N, quad_perm:..., row_shr:..., row_shl:..., row_xmask:..., op_sel:...)
             offset_val = 0
             m_off = re.search(r"\boffset:(0x[0-9a-fA-F]+|\d+)", rest)
             if m_off:
                 offset_val = int(m_off.group(1), 0)
-            else:
-                m_sw = re.search(r"\boffset:swizzle\(SWAP,(\d+)\)", rest)
-                if m_sw:
-                    offset_val = (int(m_sw.group(1)) << 10) | 0x1F
             rest_clean = re.sub(
-                r"\s+(?:\b(?:offset|row_mask|bank_mask|bound_ctrl|row_shr|row_xmask|quad_perm|op_sel):[^\s]+|\b(?:glc|slc|dlc)\b)",
+                r"\s+(?:\b(?:offset|offset0|offset1|row_mask|bank_mask|bound_ctrl|fi|"
+                r"row_shr|row_shl|row_ror|row_xmask|row_bcast|quad_perm|op_sel|op_sel_hi|neg_lo|neg_hi):[^\s]+|"
+                r"\b(?:glc|slc|dlc|offen|idxen|row_mirror|row_half_mirror|clamp)\b)",
                 "",
                 rest,
             ).strip()
@@ -398,13 +464,22 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 ws.scc = int(((read_s(ws, ops[0]) >> (read_s(ws, ops[1]) & 31)) & 1) == 1)
             elif op == "s_bitcmp0_b32":
                 ws.scc = int(((read_s(ws, ops[0]) >> (read_s(ws, ops[1]) & 31)) & 1) == 0)
-            elif op in ("s_load_dword", "s_load_dwordx2", "s_load_dwordx4"):
+            elif op in ("s_load_dword", "s_load_dwordx2", "s_load_dwordx4", "s_load_dwordx8", "s_load_dwordx16"):
                 dst_regs = parse_reg_range(ops[0], "s")
                 sr = parse_reg_range(ops[1], "s")
                 base = read_s(ws, f"s{sr[0]}") | (read_s(ws, f"s{sr[1]}") << 32)
                 off = (read_s(ws, ops[2]) if len(ops) >= 3 else 0) + offset_val
-                for d_i, r_i in enumerate(dst_regs):
-                    ws.s[r_i] = mem.read_u32(base + off + 4 * d_i)
+                loaded = [mem.read_u32(base + off + 4 * d_i) for d_i in range(len(dst_regs))]
+                # Poison destination SGPRs immediately until s_waitcnt lgkmcnt(k) drains them!
+                for r_i in dst_regs:
+                    ws.s[r_i] = np.uint32(0xDEAD1D50)
+                def make_sload_commit(ws_ref, regs, vals):
+                    def _commit():
+                        for r_i, val in zip(regs, vals):
+                            ws_ref.s[r_i] = np.uint32(val & 0xFFFFFFFF)
+                    return _commit
+                ws.clk += 2
+                ws.lgkm_fifo.append((ws.clk + 24, make_sload_commit(ws, dst_regs, loaded)))
 
             # Cross-lane / scalar-from-vector
             elif op == "v_readfirstlane_b32":
@@ -419,13 +494,35 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 vec = read_v(ws, ops[1])
                 ln = read_s(ws, ops[2]) & 31
                 write_s(ws, ops[0], int(vec[ln]))
-            elif op == "v_permlanex16_b32":
+            elif op in ("v_permlanex16_b32", "v_permlane16_b32"):
                 dst = parse_reg_range(ops[0], "v")[0]
                 src = read_v(ws, ops[1])
-                res = np.empty(32, dtype=np.uint32)
-                res[0:16] = src[16:32]
-                res[16:32] = src[0:16]
-                write_v_masked(ws, dst, res)
+                sel1 = read_s(ws, ops[2]) if len(ops) >= 3 else 0
+                sel2 = read_s(ws, ops[3]) if len(ops) >= 4 else 0
+                fi = 0
+                bc = 0
+                m_os = re.search(r"\bop_sel:\[(\d+),(\d+)\]", rest)
+                if m_os:
+                    fi = int(m_os.group(1))
+                    bc = int(m_os.group(2))
+                res = ws.v[dst].copy()
+                wmask = 0
+                cross = (op == "v_permlanex16_b32")
+                for ln in range(32):
+                    if not ((ws.exec_lo >> ln) & 1):
+                        continue
+                    in_row = ln & 15
+                    sel_w = sel1 if in_row < 8 else sel2
+                    src_in_row = (sel_w >> (4 * (in_row & 7))) & 0xF
+                    half = ((ln & 16) ^ 16) if cross else (ln & 16)
+                    sl = half | src_in_row
+                    if fi or ((ws.exec_lo >> sl) & 1):
+                        res[ln] = src[sl]
+                        wmask |= (1 << ln)
+                    elif bc:
+                        res[ln] = 0
+                        wmask |= (1 << ln)
+                write_v_masked(ws, dst, res, mask=wmask)
             elif op == "v_perm_b32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 a = read_v(ws, ops[1])   # src0 (bytes 4..7)
@@ -449,44 +546,115 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                     res[ln] = struct.unpack("<I", out_b)[0]
                 write_v_masked(ws, dst, res)
 
-            # DPP ops
-            elif op in ("v_mov_b32_dpp", "v_add_nc_u32_dpp", "v_add_f32_dpp", "v_max_f32_dpp"):
+            # DPP16 ops (hardware ALWAYS applies DPP permutation to src0 = ops[1]!)
+            elif op.endswith("_dpp"):
                 dst = parse_reg_range(ops[0], "v")[0]
-                src_idx = 1 if op == "v_mov_b32_dpp" else 2
-                src_vec = read_v(ws, ops[src_idx])
+                src0_vec = read_v(ws, ops[1])
+                m_rm = re.search(r"\brow_mask:(0x[0-9a-fA-F]+|\d+)", rest)
+                m_bm = re.search(r"\bbank_mask:(0x[0-9a-fA-F]+|\d+)", rest)
+                m_bc = re.search(r"\bbound_ctrl:(\d+)", rest)
+                m_fi = re.search(r"\bfi:(\d+)", rest)
+                row_mask = int(m_rm.group(1), 0) if m_rm else 0xF
+                bank_mask = int(m_bm.group(1), 0) if m_bm else 0xF
+                bound_ctrl = int(m_bc.group(1)) if m_bc else 0
+                fi_flag = int(m_fi.group(1)) if m_fi else 0
+
+                m_rx = re.search(r"\brow_xmask:(\d+)", rest)
+                m_rs = re.search(r"\brow_shr:(\d+)", rest)
+                m_rl = re.search(r"\brow_shl:(\d+)", rest)
+                m_rr = re.search(r"\brow_ror:(\d+)", rest)
+                m_rb = re.search(r"\brow_bcast:(\d+)", rest)
+                m_qp = re.search(r"\bquad_perm:\[(\d+),(\d+),(\d+),(\d+)\]", rest)
+                has_rmir = bool(re.search(r"\brow_mirror\b", rest))
+                has_hmir = bool(re.search(r"\brow_half_mirror\b", rest))
+
                 shifted = np.zeros(32, dtype=np.uint32)
-                m_rx = re.search(r"row_xmask:(\d+)", rest)
-                m_rs = re.search(r"row_shr:(\d+)", rest)
-                m_qp = re.search(r"quad_perm:\[(\d+),(\d+),(\d+),(\d+)\]", rest)
+                wmask = 0
                 for ln in range(32):
+                    if not ((ws.exec_lo >> ln) & 1):
+                        continue
+                    row_idx = ln >> 4
+                    bank_idx = (ln >> 2) & 3
+                    if not ((row_mask >> row_idx) & 1):
+                        continue
+                    if not ((bank_mask >> bank_idx) & 1):
+                        continue
                     row_base = ln & ~15
                     in_row = ln & 15
+                    sl = None
                     if m_rx:
                         sl = row_base | (in_row ^ int(m_rx.group(1)))
-                        shifted[ln] = src_vec[sl]
                     elif m_rs:
                         sh = int(m_rs.group(1))
                         if in_row >= sh:
-                            shifted[ln] = src_vec[ln - sh]
-                        else:
-                            shifted[ln] = 0
+                            sl = ln - sh
+                    elif m_rl:
+                        sh = int(m_rl.group(1))
+                        if in_row + sh < 16:
+                            sl = ln + sh
+                    elif m_rr:
+                        sh = int(m_rr.group(1))
+                        sl = row_base | ((in_row + sh) & 15)
                     elif m_qp:
                         qp = [int(m_qp.group(k)) for k in range(1, 5)]
                         qbase = ln & ~3
-                        shifted[ln] = src_vec[qbase + qp[ln & 3]]
+                        sl = qbase + qp[ln & 3]
+                    elif has_rmir:
+                        sl = row_base | (15 - in_row)
+                    elif has_hmir:
+                        sl = row_base | (in_row & 8) | (7 - (in_row & 7))
+                    elif m_rb:
+                        bc_lane = int(m_rb.group(1))
+                        if bc_lane == 15 and row_idx == 1:
+                            sl = 15
                     else:
                         raise RuntimeError(f"Unhandled DPP modifier in {text}")
+
+                    # Out-of-bounds or inactive source lane (when fi==0)
+                    if sl is None or (not fi_flag and not ((ws.exec_lo >> sl) & 1)):
+                        if bound_ctrl:
+                            shifted[ln] = 0
+                            wmask |= (1 << ln)
+                        # else: lane write disabled (preserves old dst[ln])
+                    else:
+                        shifted[ln] = src0_vec[sl]
+                        wmask |= (1 << ln)
+
                 if op == "v_mov_b32_dpp":
-                    write_v_masked(ws, dst, shifted)
+                    write_v_masked(ws, dst, shifted, mask=wmask)
                 elif op == "v_add_nc_u32_dpp":
-                    a = read_v(ws, ops[1])
-                    write_v_masked(ws, dst, (a.astype(np.uint64) + shifted.astype(np.uint64)).astype(np.uint32))
+                    b = read_v(ws, ops[2])
+                    write_v_masked(ws, dst, (shifted.astype(np.uint64) + b.astype(np.uint64)).astype(np.uint32), mask=wmask)
+                elif op == "v_sub_nc_u32_dpp":
+                    b = read_v(ws, ops[2])
+                    write_v_masked(ws, dst, ((shifted.astype(np.uint64) - b.astype(np.uint64)) & 0xFFFFFFFF).astype(np.uint32), mask=wmask)
+                elif op == "v_and_b32_dpp":
+                    write_v_masked(ws, dst, shifted & read_v(ws, ops[2]), mask=wmask)
+                elif op == "v_or_b32_dpp":
+                    write_v_masked(ws, dst, shifted | read_v(ws, ops[2]), mask=wmask)
+                elif op == "v_xor_b32_dpp":
+                    write_v_masked(ws, dst, shifted ^ read_v(ws, ops[2]), mask=wmask)
                 elif op == "v_add_f32_dpp":
-                    a = f32_from_u32(read_v(ws, ops[1]))
-                    write_v_masked(ws, dst, u32_from_f32(a + f32_from_u32(shifted)))
+                    b = f32_from_u32(read_v(ws, ops[2]))
+                    write_v_masked(ws, dst, u32_from_f32(np.float32(f32_from_u32(shifted) + b)), mask=wmask)
+                elif op == "v_sub_f32_dpp":
+                    b = f32_from_u32(read_v(ws, ops[2]))
+                    write_v_masked(ws, dst, u32_from_f32(np.float32(f32_from_u32(shifted) - b)), mask=wmask)
+                elif op == "v_subrev_f32_dpp":
+                    b = f32_from_u32(read_v(ws, ops[2]))
+                    write_v_masked(ws, dst, u32_from_f32(np.float32(b - f32_from_u32(shifted))), mask=wmask)
+                elif op == "v_mul_f32_dpp":
+                    b = f32_from_u32(read_v(ws, ops[2]))
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        write_v_masked(ws, dst, u32_from_f32(np.float32(f32_from_u32(shifted) * b)), mask=wmask)
                 elif op == "v_max_f32_dpp":
-                    a = f32_from_u32(read_v(ws, ops[1]))
-                    write_v_masked(ws, dst, u32_from_f32(np.fmax(a, f32_from_u32(shifted))))
+                    b = f32_from_u32(read_v(ws, ops[2]))
+                    write_v_masked(ws, dst, u32_from_f32(np.fmax(f32_from_u32(shifted), b)), mask=wmask)
+                elif op == "v_min_f32_dpp":
+                    b = f32_from_u32(read_v(ws, ops[2]))
+                    write_v_masked(ws, dst, u32_from_f32(np.fmin(f32_from_u32(shifted), b)), mask=wmask)
+                else:
+                    raise RuntimeError(f"Unhandled DPP instruction: {op} | {text}")
 
             # Vector ALU
             elif op == "v_mov_b32":
@@ -513,13 +681,74 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 dst = parse_reg_range(ops[0], "v")[0]
                 a, b = read_v(ws, ops[1]).astype(np.uint64), read_v(ws, ops[2]).astype(np.uint64)
                 write_v_masked(ws, dst, (a + b).astype(np.uint32))
-            elif op in ("v_sub_nc_u32", "v_sub_u32"):
+            elif op in ("v_sub_nc_u32", "v_sub_u32", "v_sub_nc_i32"):
                 dst = parse_reg_range(ops[0], "v")[0]
                 a, b = read_v(ws, ops[1]).astype(np.uint64), read_v(ws, ops[2]).astype(np.uint64)
                 write_v_masked(ws, dst, ((a - b) & 0xFFFFFFFF).astype(np.uint32))
             elif op == "v_min_u32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 write_v_masked(ws, dst, np.minimum(read_v(ws, ops[1]), read_v(ws, ops[2])))
+            elif op == "v_max_u32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                write_v_masked(ws, dst, np.maximum(read_v(ws, ops[1]), read_v(ws, ops[2])))
+            elif op == "v_mul_lo_u32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a, b = read_v(ws, ops[1]).astype(np.uint64), read_v(ws, ops[2]).astype(np.uint64)
+                write_v_masked(ws, dst, ((a * b) & 0xFFFFFFFF).astype(np.uint32))
+            elif op == "v_mul_hi_u32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a, b = read_v(ws, ops[1]).astype(np.uint64), read_v(ws, ops[2]).astype(np.uint64)
+                write_v_masked(ws, dst, (((a * b) >> 32) & 0xFFFFFFFF).astype(np.uint32))
+            elif op == "v_mul_u32_u24":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = (read_v(ws, ops[1]) & np.uint32(0xFFFFFF)).astype(np.uint64)
+                b = (read_v(ws, ops[2]) & np.uint32(0xFFFFFF)).astype(np.uint64)
+                write_v_masked(ws, dst, ((a * b) & 0xFFFFFFFF).astype(np.uint32))
+            elif op == "v_mad_u32_u24":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = (read_v(ws, ops[1]) & np.uint32(0xFFFFFF)).astype(np.uint64)
+                b = (read_v(ws, ops[2]) & np.uint32(0xFFFFFF)).astype(np.uint64)
+                c = read_v(ws, ops[3]).astype(np.uint64)
+                write_v_masked(ws, dst, ((a * b + c) & 0xFFFFFFFF).astype(np.uint32))
+            elif op == "v_lshl_add_u32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = read_v(ws, ops[1]).astype(np.uint64)
+                sh = (read_v(ws, ops[2]) & np.uint32(31)).astype(np.uint64)
+                c = read_v(ws, ops[3]).astype(np.uint64)
+                write_v_masked(ws, dst, (((a << sh) + c) & 0xFFFFFFFF).astype(np.uint32))
+            elif op == "v_lshl_or_b32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = read_v(ws, ops[1])
+                sh = read_v(ws, ops[2]) & np.uint32(31)
+                c = read_v(ws, ops[3])
+                write_v_masked(ws, dst, ((a << sh).astype(np.uint32)) | c)
+            elif op == "v_and_or_b32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                write_v_masked(ws, dst, (read_v(ws, ops[1]) & read_v(ws, ops[2])) | read_v(ws, ops[3]))
+            elif op == "v_add3_u32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = read_v(ws, ops[1]).astype(np.uint64)
+                b = read_v(ws, ops[2]).astype(np.uint64)
+                c = read_v(ws, ops[3]).astype(np.uint64)
+                write_v_masked(ws, dst, ((a + b + c) & 0xFFFFFFFF).astype(np.uint32))
+            elif op == "v_bfe_u32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                src = read_v(ws, ops[1])
+                off = read_v(ws, ops[2]) & np.uint32(31)
+                wd = read_v(ws, ops[3]) & np.uint32(31)
+                res = np.zeros(32, dtype=np.uint32)
+                for ln in range(32):
+                    w_i = int(wd[ln])
+                    o_i = int(off[ln])
+                    res[ln] = 0 if w_i == 0 else ((int(src[ln]) >> o_i) & ((1 << w_i) - 1))
+                write_v_masked(ws, dst, res)
+            elif op == "v_alignbit_b32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                hi = read_v(ws, ops[1]).astype(np.uint64)
+                lo = read_v(ws, ops[2]).astype(np.uint64)
+                sh = (read_v(ws, ops[3]) & np.uint32(31)).astype(np.uint64)
+                comb = (hi << np.uint64(32)) | lo
+                write_v_masked(ws, dst, ((comb >> sh) & np.uint64(0xFFFFFFFF)).astype(np.uint32))
             elif op == "v_cndmask_b32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 f_v, t_v = read_v(ws, ops[1]), read_v(ws, ops[2])
@@ -543,7 +772,9 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                     else: raise RuntimeError(op)
                 elif op.endswith("_f32"):
                     a, b = f32_from_u32(read_v(ws, a_tok)), f32_from_u32(read_v(ws, b_tok))
-                    if "_lt_" in op: c = (a < b)
+                    if "_eq_" in op: c = (a == b)
+                    elif "_ne_" in op: c = (a != b)
+                    elif "_lt_" in op: c = (a < b)
                     elif "_gt_" in op: c = (a > b)
                     elif "_ge_" in op: c = (a >= b)
                     elif "_le_" in op: c = (a <= b)
@@ -568,7 +799,8 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
             elif op == "v_mul_f32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 a, b = f32_from_u32(read_v(ws, ops[1])), f32_from_u32(read_v(ws, ops[2]))
-                write_v_masked(ws, dst, u32_from_f32(np.float32(a * b)))
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    write_v_masked(ws, dst, u32_from_f32(np.float32(a * b)))
             elif op == "v_fma_f32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 a = f32_from_u32(read_v(ws, ops[1])).astype(np.float64)
@@ -578,11 +810,117 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
             elif op == "v_max_f32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 a, b = f32_from_u32(read_v(ws, ops[1])), f32_from_u32(read_v(ws, ops[2]))
-                write_v_masked(ws, dst, u32_from_f32(np.maximum(a, b)))
+                write_v_masked(ws, dst, u32_from_f32(np.fmax(a, b)))
             elif op == "v_min_f32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 a, b = f32_from_u32(read_v(ws, ops[1])), f32_from_u32(read_v(ws, ops[2]))
-                write_v_masked(ws, dst, u32_from_f32(np.minimum(a, b)))
+                write_v_masked(ws, dst, u32_from_f32(np.fmin(a, b)))
+            elif op == "v_dot2_f32_f16":
+                dst = parse_reg_range(ops[0], "v")[0]
+                ua, ub = read_v(ws, ops[1]), read_v(ws, ops[2])
+                c = f32_from_u32(read_v(ws, ops[3])).astype(np.float64)
+                os_lo = [0, 0, 0]
+                os_hi = [1, 1, 1]
+                m_os = re.search(r"\bop_sel:\[(\d+),(\d+),(\d+)\]", rest)
+                if m_os:
+                    os_lo = [int(m_os.group(i)) for i in range(1, 4)]
+                m_osh = re.search(r"\bop_sel_hi:\[(\d+),(\d+),(\d+)\]", rest)
+                if m_osh:
+                    os_hi = [int(m_osh.group(i)) for i in range(1, 4)]
+                a0 = ((ua >> np.uint32(16 * os_lo[0])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                a1 = ((ua >> np.uint32(16 * os_hi[0])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                b0 = ((ub >> np.uint32(16 * os_lo[1])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                b1 = ((ub >> np.uint32(16 * os_hi[1])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                write_v_masked(ws, dst, u32_from_f32(np.float32(a0 * b0 + a1 * b1 + c)))
+            elif op == "v_dot4_i32_i8":
+                dst = parse_reg_range(ops[0], "v")[0]
+                ua, ub = read_v(ws, ops[1]), read_v(ws, ops[2])
+                c = read_v(ws, ops[3]).view(np.int32).astype(np.int64)
+                a4 = ua.view(np.int8).reshape(32, 4).astype(np.int64)
+                b4 = ub.view(np.int8).reshape(32, 4).astype(np.int64)
+                res = ((np.sum(a4 * b4, axis=1) + c) & 0xFFFFFFFF).astype(np.uint32)
+                write_v_masked(ws, dst, res)
+            elif op == "v_dot4_u32_u8":
+                dst = parse_reg_range(ops[0], "v")[0]
+                ua, ub = read_v(ws, ops[1]), read_v(ws, ops[2])
+                c = read_v(ws, ops[3]).astype(np.uint64)
+                a4 = ua.view(np.uint8).reshape(32, 4).astype(np.uint64)
+                b4 = ub.view(np.uint8).reshape(32, 4).astype(np.uint64)
+                res = ((np.sum(a4 * b4, axis=1) + c) & 0xFFFFFFFF).astype(np.uint32)
+                write_v_masked(ws, dst, res)
+            elif op == "v_pk_mul_f16":
+                dst = parse_reg_range(ops[0], "v")[0]
+                ua, ub = read_v(ws, ops[1]), read_v(ws, ops[2])
+                os_lo = [0, 0]
+                os_hi = [1, 1]
+                m_os = re.search(r"\bop_sel:\[(\d+),(\d+)\]", rest)
+                if m_os:
+                    os_lo = [int(m_os.group(1)), int(m_os.group(2))]
+                m_osh = re.search(r"\bop_sel_hi:\[(\d+),(\d+)\]", rest)
+                if m_osh:
+                    os_hi = [int(m_osh.group(1)), int(m_osh.group(2))]
+                a0 = ((ua >> np.uint32(16 * os_lo[0])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                b0 = ((ub >> np.uint32(16 * os_lo[1])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                a1 = ((ua >> np.uint32(16 * os_hi[0])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                b1 = ((ub >> np.uint32(16 * os_hi[1])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    r0 = np.float16(a0 * b0).view(np.uint16).astype(np.uint32)
+                    r1 = np.float16(a1 * b1).view(np.uint16).astype(np.uint32)
+                write_v_masked(ws, dst, r0 | (r1 << np.uint32(16)))
+            elif op == "v_pack_b32_f16":
+                dst = parse_reg_range(ops[0], "v")[0]
+                ua, ub = read_v(ws, ops[1]), read_v(ws, ops[2])
+                lo = ua & np.uint32(0xFFFF)
+                hi = ub & np.uint32(0xFFFF)
+                write_v_masked(ws, dst, lo | (hi << np.uint32(16)))
+            elif op == "v_cvt_f32_i32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                write_v_masked(ws, dst, u32_from_f32(read_v(ws, ops[1]).view(np.int32).astype(np.float32)))
+            elif op == "v_pk_fma_f16":
+                dst = parse_reg_range(ops[0], "v")[0]
+                ua, ub, uc = read_v(ws, ops[1]), read_v(ws, ops[2]), read_v(ws, ops[3])
+                os_lo = [0, 0, 0]
+                os_hi = [1, 1, 1]
+                m_os = re.search(r"\bop_sel:\[(\d+),(\d+),(\d+)\]", rest)
+                if m_os:
+                    os_lo = [int(m_os.group(i)) for i in range(1, 4)]
+                m_osh = re.search(r"\bop_sel_hi:\[(\d+),(\d+),(\d+)\]", rest)
+                if m_osh:
+                    os_hi = [int(m_osh.group(i)) for i in range(1, 4)]
+                a0 = ((ua >> np.uint32(16 * os_lo[0])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                b0 = ((ub >> np.uint32(16 * os_lo[1])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                c0 = ((uc >> np.uint32(16 * os_lo[2])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                a1 = ((ua >> np.uint32(16 * os_hi[0])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                b1 = ((ub >> np.uint32(16 * os_hi[1])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                c1 = ((uc >> np.uint32(16 * os_hi[2])) & np.uint32(0xFFFF)).astype(np.uint16).view(np.float16).astype(np.float64)
+                r0 = np.float16(a0 * b0 + c0).view(np.uint16).astype(np.uint32)
+                r1 = np.float16(a1 * b1 + c1).view(np.uint16).astype(np.uint32)
+                write_v_masked(ws, dst, r0 | (r1 << np.uint32(16)))
+            elif op == "v_cvt_pkrtz_f16_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = f32_from_u32(read_v(ws, ops[1]))
+                b = f32_from_u32(read_v(ws, ops[2]))
+                def f32_to_f16_rtz(arr):
+                    u = u32_from_f32(arr)
+                    out_h = np.zeros(32, dtype=np.uint16)
+                    for ln in range(32):
+                        bits = int(u[ln])
+                        sign = (bits >> 16) & 0x8000
+                        exp = (bits >> 23) & 0xFF
+                        mant = bits & 0x7FFFFF
+                        if exp == 255:
+                            out_h[ln] = sign | 0x7C00 | (0x0200 if mant else 0)
+                        elif exp > 142:
+                            out_h[ln] = sign | 0x7BFF  # RTZ clamps finite overflow to max f16
+                        elif exp >= 113:
+                            out_h[ln] = sign | ((exp - 112) << 10) | (mant >> 13)
+                        elif exp >= 103:
+                            shift = 126 - exp
+                            out_h[ln] = sign | ((0x800000 | mant) >> shift)
+                        else:
+                            out_h[ln] = sign
+                    return out_h.astype(np.uint32)
+                write_v_masked(ws, dst, f32_to_f16_rtz(a) | (f32_to_f16_rtz(b) << np.uint32(16)))
             elif op == "v_rcp_f32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 a = f32_from_u32(read_v(ws, ops[1]))
@@ -624,63 +962,192 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 f16 = f32_from_u32(read_v(ws, ops[1])).astype(np.float16).view(np.uint16)
                 write_v_masked(ws, dst, f16.astype(np.uint32))
 
-            # LDS ops
+            # Delayed-writeback LDS / DS ops (FIFO lgkmcnt verification with 0xDEAD1D50 poison!)
             elif op == "ds_swizzle_b32":
                 dst = parse_reg_range(ops[0], "v")[0]
-                src = read_v(ws, ops[1])
-                xor_m = (offset_val >> 10) & 0x1F
-                and_m = offset_val & 0x1F
-                or_m = (offset_val >> 5) & 0x1F
-                res = np.array([src[((k & and_m) | or_m) ^ xor_m] for k in range(32)], dtype=np.uint32)
-                write_v_masked(ws, dst, res)
+                src = read_v(ws, ops[1]).copy()
+                exec_snap = ws.exec_lo
+                kind, spec = parse_swizzle_spec(rest)
+                if kind == "qd":
+                    res = np.array([src[(k & ~3) | spec[k & 3]] for k in range(32)], dtype=np.uint32)
+                elif kind == "rev":
+                    nb = int(spec).bit_length() - 1
+                    mask_lo = spec - 1
+                    def bitrev(x, nbits):
+                        r = 0
+                        for _ in range(nbits):
+                            r = (r << 1) | (x & 1)
+                            x >>= 1
+                        return r
+                    res = np.array([src[(k & ~mask_lo) | bitrev(k & mask_lo, nb)] for k in range(32)], dtype=np.uint32)
+                else:
+                    and_m, or_m, xor_m = spec
+                    res = np.array([src[((k & and_m) | or_m) ^ xor_m] for k in range(32)], dtype=np.uint32)
+                write_v_masked(ws, dst, np.full(32, 0xDEAD1D50, dtype=np.uint32), mask=exec_snap)
+                def make_ds_commit(ws_ref, d_reg, vals, ex_m):
+                    def _commit():
+                        write_v_masked(ws_ref, d_reg, vals, mask=ex_m)
+                    return _commit
+                ws.clk += 1
+                ws.lgkm_fifo.append((ws.clk + 16, make_ds_commit(ws, dst, res, exec_snap)))
             elif op == "ds_bpermute_b32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 idx = ((read_v(ws, ops[1]) + np.uint32(offset_val)) >> np.uint32(2)) & np.uint32(31)
-                src = read_v(ws, ops[2])
+                src = read_v(ws, ops[2]).copy()
+                exec_snap = ws.exec_lo
                 res = np.array([src[int(idx[k])] for k in range(32)], dtype=np.uint32)
-                write_v_masked(ws, dst, res)
+                write_v_masked(ws, dst, np.full(32, 0xDEAD1D50, dtype=np.uint32), mask=exec_snap)
+                def make_bp_commit(ws_ref, d_reg, vals, ex_m):
+                    def _commit():
+                        write_v_masked(ws_ref, d_reg, vals, mask=ex_m)
+                    return _commit
+                ws.clk += 1
+                ws.lgkm_fifo.append((ws.clk + 16, make_bp_commit(ws, dst, res, exec_snap)))
             elif op.startswith("ds_write_b"):
                 nbits = int(op[len("ds_write_b"):])
-                ndw = nbits // 32
-                addrs = read_v(ws, ops[0])
+                addrs = read_v(ws, ops[0]).copy()
                 vregs = parse_reg_range(ops[1], "v")
-                for ln in range(32):
-                    if (ws.exec_lo >> ln) & 1:
-                        a = (int(addrs[ln]) + offset_val) & 0xFFFF
-                        for d in range(ndw):
-                            struct.pack_into("<I", lds, a + 4 * d, int(ws.v[vregs[d], ln]))
-            elif op.startswith("ds_read_b"):
-                nbits = int(op[len("ds_read_b"):])
-                ndw = nbits // 32
+                data_snap = [ws.v[vr].copy() for vr in vregs]
+                exec_snap = ws.exec_lo
+                off_snap = offset_val
+                def make_dsw_commit(nb, a_vec, d_vecs, ex_m, off_v):
+                    def _commit():
+                        for ln in range(32):
+                            if (ex_m >> ln) & 1:
+                                a = (int(a_vec[ln]) + off_v) & 0xFFFF
+                                if nb == 16:
+                                    struct.pack_into("<H", lds, a, int(d_vecs[0][ln]) & 0xFFFF)
+                                elif nb == 8:
+                                    lds[a] = int(d_vecs[0][ln]) & 0xFF
+                                else:
+                                    ndw = nb // 32
+                                    for d in range(ndw):
+                                        struct.pack_into("<I", lds, a + 4 * d, int(d_vecs[d][ln]))
+                    return _commit
+                ws.clk += 1
+                ws.lgkm_fifo.append((ws.clk + 12, make_dsw_commit(nbits, addrs, data_snap, exec_snap, off_snap)))
+            elif op.startswith("ds_read_"):
+                kind = op[len("ds_read_"):]
                 vregs = parse_reg_range(ops[0], "v")
-                addrs = read_v(ws, ops[1])
-                for d in range(ndw):
-                    res = np.zeros(32, dtype=np.uint32)
-                    for ln in range(32):
-                        if (ws.exec_lo >> ln) & 1:
-                            a = (int(addrs[ln]) + offset_val + 4 * d) & 0xFFFF
-                            res[ln] = struct.unpack_from("<I", lds, a)[0]
-                    write_v_masked(ws, vregs[d], res)
+                addrs = read_v(ws, ops[1]).copy()
+                exec_snap = ws.exec_lo
+                off_snap = offset_val
+                poison = np.full(32, 0xDEAD1D50, dtype=np.uint32)
+                for vr in vregs:
+                    write_v_masked(ws, vr, poison, mask=exec_snap)
+                def make_dsr_commit(ws_ref, k_str, vrs, a_vec, ex_m, off_v):
+                    def _commit():
+                        if k_str == "u16":
+                            res = np.zeros(32, dtype=np.uint32)
+                            for ln in range(32):
+                                if (ex_m >> ln) & 1:
+                                    res[ln] = struct.unpack_from("<H", lds, (int(a_vec[ln]) + off_v) & 0xFFFF)[0]
+                            write_v_masked(ws_ref, vrs[0], res, mask=ex_m)
+                        elif k_str == "u8":
+                            res = np.zeros(32, dtype=np.uint32)
+                            for ln in range(32):
+                                if (ex_m >> ln) & 1:
+                                    res[ln] = lds[(int(a_vec[ln]) + off_v) & 0xFFFF]
+                            write_v_masked(ws_ref, vrs[0], res, mask=ex_m)
+                        else:
+                            nb = int(k_str[1:])
+                            ndw = nb // 32
+                            for d in range(ndw):
+                                res = np.zeros(32, dtype=np.uint32)
+                                for ln in range(32):
+                                    if (ex_m >> ln) & 1:
+                                        a = (int(a_vec[ln]) + off_v + 4 * d) & 0xFFFF
+                                        res[ln] = struct.unpack_from("<I", lds, a)[0]
+                                write_v_masked(ws_ref, vrs[d], res, mask=ex_m)
+                    return _commit
+                ws.clk += 1
+                ws.lgkm_fifo.append((ws.clk + 16, make_dsr_commit(ws, kind, vregs, addrs, exec_snap, off_snap)))
             elif op == "ds_add_u32":
-                addrs = read_v(ws, ops[0])
-                vals = read_v(ws, ops[1])
-                for ln in range(32):
-                    if (ws.exec_lo >> ln) & 1:
-                        a = (int(addrs[ln]) + offset_val) & 0xFFFF
-                        cur = struct.unpack_from("<I", lds, a)[0]
-                        struct.pack_into("<I", lds, a, (cur + int(vals[ln])) & 0xFFFFFFFF)
+                addrs = read_v(ws, ops[0]).copy()
+                vals = read_v(ws, ops[1]).copy()
+                exec_snap = ws.exec_lo
+                off_snap = offset_val
+                def make_dsa_commit(a_vec, v_vec, ex_m, off_v):
+                    def _commit():
+                        for ln in range(32):
+                            if (ex_m >> ln) & 1:
+                                a = (int(a_vec[ln]) + off_v) & 0xFFFF
+                                cur = struct.unpack_from("<I", lds, a)[0]
+                                struct.pack_into("<I", lds, a, (cur + int(v_vec[ln])) & 0xFFFFFFFF)
+                    return _commit
+                ws.clk += 1
+                ws.lgkm_fifo.append((ws.clk + 16, make_dsa_commit(addrs, vals, exec_snap, off_snap)))
             elif op == "ds_add_rtn_u32":
                 dst = parse_reg_range(ops[0], "v")[0]
-                addrs = read_v(ws, ops[1])
-                vals = read_v(ws, ops[2])
-                res = np.zeros(32, dtype=np.uint32)
-                for ln in range(32):
-                    if (ws.exec_lo >> ln) & 1:
-                        a = (int(addrs[ln]) + offset_val) & 0xFFFF
-                        cur = struct.unpack_from("<I", lds, a)[0]
-                        res[ln] = cur
-                        struct.pack_into("<I", lds, a, (cur + int(vals[ln])) & 0xFFFFFFFF)
-                write_v_masked(ws, dst, res)
+                addrs = read_v(ws, ops[1]).copy()
+                vals = read_v(ws, ops[2]).copy()
+                exec_snap = ws.exec_lo
+                off_snap = offset_val
+                write_v_masked(ws, dst, np.full(32, 0xDEAD1D50, dtype=np.uint32), mask=exec_snap)
+                def make_dsar_commit(ws_ref, d_reg, a_vec, v_vec, ex_m, off_v):
+                    def _commit():
+                        res = np.zeros(32, dtype=np.uint32)
+                        for ln in range(32):
+                            if (ex_m >> ln) & 1:
+                                a = (int(a_vec[ln]) + off_v) & 0xFFFF
+                                cur = struct.unpack_from("<I", lds, a)[0]
+                                res[ln] = cur
+                                struct.pack_into("<I", lds, a, (cur + int(v_vec[ln])) & 0xFFFFFFFF)
+                        write_v_masked(ws_ref, d_reg, res, mask=ex_m)
+                    return _commit
+                ws.clk += 1
+                ws.lgkm_fifo.append((ws.clk + 16, make_dsar_commit(ws, dst, addrs, vals, exec_snap, off_snap)))
+
+            # Delayed-writeback VMEM Buffer Loads (SRD bounds check -> OOB returns 0, FIFO vmcnt verification!)
+            elif op.startswith("buffer_load_"):
+                kind = op[len("buffer_load_"):]
+                vregs = parse_reg_range(ops[0], "v")
+                voff = read_v(ws, ops[1]).copy()
+                sregs = parse_reg_range(ops[2], "s")
+                srd0 = read_s(ws, f"s{sregs[0]}")
+                srd1 = read_s(ws, f"s{sregs[1]}")
+                num_rec = read_s(ws, f"s{sregs[2]}")
+                sbase = srd0 | ((srd1 & 0xFFFF) << 32)
+                soff = read_s(ws, ops[3]) if len(ops) >= 4 else 0
+                exec_snap = ws.exec_lo
+                off_snap = offset_val
+
+                poison = np.full(32, 0xBAD0BEEF, dtype=np.uint32)
+                for vr in vregs:
+                    write_v_masked(ws, vr, poison, mask=exec_snap)
+
+                if kind == "ubyte":
+                    loaded = [np.zeros(32, dtype=np.uint32)]
+                    for ln in range(32):
+                        if (exec_snap >> ln) & 1:
+                            ea_off = (int(voff[ln]) + int(soff) + off_snap) & 0xFFFFFFFF
+                            if ea_off < num_rec:
+                                loaded[0][ln] = mem.read_u8(sbase + ea_off)
+                elif kind == "ushort":
+                    loaded = [np.zeros(32, dtype=np.uint32)]
+                    for ln in range(32):
+                        if (exec_snap >> ln) & 1:
+                            ea_off = (int(voff[ln]) + int(soff) + off_snap) & 0xFFFFFFFF
+                            if ea_off + 2 <= num_rec:
+                                loaded[0][ln] = mem.read_u16(sbase + ea_off)
+                else:
+                    ndw = {"dword": 1, "dwordx2": 2, "dwordx4": 4}[kind]
+                    loaded = [np.zeros(32, dtype=np.uint32) for _ in range(ndw)]
+                    for ln in range(32):
+                        if (exec_snap >> ln) & 1:
+                            ea_off = (int(voff[ln]) + int(soff) + off_snap) & 0xFFFFFFFF
+                            if ea_off + 4 * ndw <= num_rec:
+                                for d in range(ndw):
+                                    loaded[d][ln] = mem.read_u32(sbase + ea_off + 4 * d)
+
+                def make_bcommit(ws_ref, vrs, lds_data, ex_m):
+                    def _commit():
+                        for d_i, vr in enumerate(vrs):
+                            write_v_masked(ws_ref, vr, lds_data[d_i], mask=ex_m)
+                    return _commit
+
+                ws.clk += 3
+                ws.vmem_fifo.append((ws.clk + 180, make_bcommit(ws, vregs, loaded, exec_snap)))
 
             # Delayed-writeback VMEM Global Loads (FIFO vmcnt verification!)
             elif op.startswith("global_load_"):
@@ -721,24 +1188,32 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 ws.clk += 3
                 ws.vmem_fifo.append((ws.clk + 180, make_commit(ws, vregs, loaded, exec_snap)))
 
-            # VMEM Global Stores
+            # VMEM Global Stores (delayed via vscnt_fifo, flushed on s_waitcnt_vscnt or s_endpgm)
             elif op.startswith("global_store_"):
                 kind = op[len("global_store_"):]
-                voff = read_v(ws, ops[0])
+                voff = read_v(ws, ops[0]).copy()
                 vregs = parse_reg_range(ops[1], "v")
+                data_snap = [ws.v[vr].copy() for vr in vregs]
                 sregs = parse_reg_range(ops[2], "s")
                 sbase = read_s(ws, f"s{sregs[0]}") | (read_s(ws, f"s{sregs[1]}") << 32)
-                if kind == "short":
-                    for ln in range(32):
-                        if (ws.exec_lo >> ln) & 1:
-                            mem.write_u16(sbase + int(voff[ln]) + offset_val, int(ws.v[vregs[0], ln]))
-                else:
-                    ndw = {"dword": 1, "dwordx2": 2, "dwordx4": 4}[kind]
-                    for ln in range(32):
-                        if (ws.exec_lo >> ln) & 1:
-                            ea = sbase + int(voff[ln]) + offset_val
-                            for d in range(ndw):
-                                mem.write_u32(ea + 4 * d, int(ws.v[vregs[d], ln]))
+                exec_snap = ws.exec_lo
+                off_snap = offset_val
+                def make_gstore_commit(k_str, vo, d_vecs, sb, ex_m, off_v):
+                    def _commit():
+                        if k_str == "short":
+                            for ln in range(32):
+                                if (ex_m >> ln) & 1:
+                                    mem.write_u16(sb + int(vo[ln]) + off_v, int(d_vecs[0][ln]))
+                        else:
+                            ndw = {"dword": 1, "dwordx2": 2, "dwordx4": 4}[k_str]
+                            for ln in range(32):
+                                if (ex_m >> ln) & 1:
+                                    ea = sb + int(vo[ln]) + off_v
+                                    for d in range(ndw):
+                                        mem.write_u32(ea + 4 * d, int(d_vecs[d][ln]))
+                    return _commit
+                ws.clk += 2
+                ws.vscnt_fifo.append((ws.clk + 40, make_gstore_commit(kind, voff, data_snap, sbase, exec_snap, off_snap)))
             else:
                 raise RuntimeError(f"Unhandled gfx1033 instruction: {op} | {text}")
 
@@ -796,8 +1271,87 @@ def u64_lo_hi(v):
     return [v & 0xFFFFFFFF, (v >> 32) & 0xFFFFFFFF]
 
 
+def _sim_selftests():
+    """Verify simulator fidelity: lgkm_fifo poison, DPP src0+masks, v_permlanex16 selectors, ds_swizzle modes, dp4a/dot2."""
+    def run_prog(asm_lines, mem=None, sgprs=None):
+        mem = mem or Gfx1033Memory()
+        insns = [(4 * i, line) for i, line in enumerate(asm_lines)]
+        a2p = {4 * i: i for i in range(len(asm_lines))}
+        run_workgroup(insns, a2p, mem, sgprs or [0, 0], block_x=32, lds_bytes=256)
+        return mem
+
+    # 1. lgkm_fifo poison: reading ds_swizzle_b32 before s_waitcnt lgkmcnt(0) MUST produce 0xDEAD1D50!
+    m1 = Gfx1033Memory()
+    m1.alloc(0x1000, bytes(128))
+    run_prog([
+        "ds_swizzle_b32 v1, v0 offset:swizzle(SWAP,1)",
+        "v_lshlrev_b32 v2, 2, v0",
+        "global_store_dword v2, v1, s[0:1]",
+        "s_endpgm",
+    ], m1, [*u64_lo_hi(0x1000)])
+    out1 = np.frombuffer(m1.dump_region(0x1000), dtype=np.uint32)
+    assert np.all(out1 == 0xDEAD1D50), f"Un-awaited ds_swizzle did not poison: {out1[:4]}"
+
+    # 2. DPP src0 semantics (v_sub_nc_u32_dpp v2, v1, v0 row_xmask:1 => (v1[lane^1] - v0[lane])) + row_mask/bank_mask/bound_ctrl
+    m2 = Gfx1033Memory()
+    m2.alloc(0x1000, bytes(128))
+    run_prog([
+        "v_lshlrev_b32 v1, 4, v0",
+        "v_mov_b32 v2, 777",
+        "v_sub_nc_u32_dpp v2, v1, v0 row_xmask:1 row_mask:0x1 bank_mask:0xf",
+        "v_lshlrev_b32 v3, 2, v0",
+        "global_store_dword v3, v2, s[0:1]",
+        "s_endpgm",
+    ], m2, [*u64_lo_hi(0x1000)])
+    out2 = np.frombuffer(m2.dump_region(0x1000), dtype=np.uint32)
+    for ln in range(16):
+        exp = (((ln ^ 1) << 4) - ln) & 0xFFFFFFFF
+        assert out2[ln] == exp, f"DPP src0 mismatch lane {ln}: got {out2[ln]} exp {exp}"
+    for ln in range(16, 32):
+        assert out2[ln] == 777, f"DPP row_mask failed lane {ln}: got {out2[ln]}"
+
+    # 3. v_permlanex16_b32: (0,0) broadcasts lane16/lane0 vs (0x76543210, 0xFEDCBA98) cross-half swaps!
+    m3 = Gfx1033Memory()
+    m3.alloc(0x1000, bytes(256))
+    run_prog([
+        "v_permlanex16_b32 v1, v0, 0, 0",
+        "s_mov_b32 s2, 0x76543210",
+        "s_mov_b32 s3, 0xFEDCBA98",
+        "v_permlanex16_b32 v2, v0, s2, s3",
+        "v_lshlrev_b32 v3, 2, v0",
+        "global_store_dword v3, v1, s[0:1]",
+        "global_store_dword v3, v2, s[0:1] offset:128",
+        "s_endpgm",
+    ], m3, [*u64_lo_hi(0x1000)])
+    out3 = np.frombuffer(m3.dump_region(0x1000), dtype=np.uint32)
+    assert np.all(out3[:16] == 16) and np.all(out3[16:32] == 0), f"permlanex16 (0,0) failed: {out3[:32]}"
+    assert np.array_equal(out3[32:64], np.array([k ^ 16 for k in range(32)], dtype=np.uint32))
+
+    # 4. ds_swizzle_b32 QUAD_PERM + BITMASK_PERM + v_dot4_i32_i8
+    m4 = Gfx1033Memory()
+    m4.alloc(0x1000, bytes(256))
+    run_prog([
+        "ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,3,2,1,0)",
+        "ds_swizzle_b32 v2, v0 offset:swizzle(BROADCAST,16,3)",
+        "s_waitcnt lgkmcnt(0)",
+        "v_mov_b32 v4, 0x01020304",
+        "v_mov_b32 v5, 0xFF0201FE",
+        "v_mov_b32 v6, 10",
+        "v_dot4_i32_i8 v6, v4, v5, v6",
+        "v_lshlrev_b32 v3, 2, v0",
+        "global_store_dword v3, v1, s[0:1]",
+        "global_store_dword v3, v2, s[0:1] offset:128",
+        "s_endpgm",
+    ], m4, [*u64_lo_hi(0x1000)])
+    out4 = np.frombuffer(m4.dump_region(0x1000), dtype=np.uint32)
+    assert np.array_equal(out4[:32], np.array([(k & ~3) | (3 - (k & 3)) for k in range(32)], dtype=np.uint32))
+    assert np.array_equal(out4[32:64], np.array([(k & 16) | 3 for k in range(32)], dtype=np.uint32))
+    print("  [PASS] Simulator ISA selftests (lgkm_fifo 0xDEAD1D50, DPP src0/masks, permlanex16, ds_swizzle, dp4a)!")
+
+
 def main():
-    print("=== Wave32 gfx1033 Delayed-VMEM Machine-Code Simulator (0-ULP Verification) ===")
+    print("=== Wave32 gfx1033 Delayed-VMEM + Delayed-LGKM Machine-Code Simulator (0-ULP Verification) ===")
+    _sim_selftests()
 
     # 1. sconv4_static_res_m across M = 1, 2, 5 (edge & steady-state pipeline depths)
     for M in (1, 2, 5):

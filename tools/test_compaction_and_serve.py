@@ -459,6 +459,99 @@ def test_wave55_lsm_hysteresis_forest_and_chatml_safety():
     print(f"[PASS] Wave-5.5 LSM compactor (avg_reuse={avg_lsm*100:.1f}%, l0_appends={lsm.telemetry['total_epoch_appends']}), hysteresis, session forest & ChatML sanitizer.")
 
 
+def test_p0_serving_and_compaction_regressions() -> None:
+    from exl3deck_compaction import (
+        LSMSawtoothCompactor,
+        SawtoothSessionForest,
+        estimate_tokens,
+    )
+    from exl3deck_serve import PersistentAgentJSONLBackend
+
+    # 1. CLIInferenceBackend passes --raw-output
+    cli_b = CLIInferenceBackend("./src/inkling2_cli", "/models/ik2")
+    cmd = cli_b.build_command("/tmp/p.txt", 64, 0.0, 3, ephemeral=False)
+    assert "--raw-output" in cmd, f"Expected --raw-output in {cmd}"
+
+    # 2. CJK-aware token estimation (ASCII unchanged, CJK ~1.5 tok/char)
+    assert estimate_tokens("hello world!") == (12 * 10 + 35) // 36
+    cjk_toks = estimate_tokens("你好世界，這是繁體中文測試")
+    assert cjk_toks >= 18, f"Expected CJK-aware estimate >= 18, got {cjk_toks}"
+
+    # 3. SawtoothSessionForest keeps Turn 1 [user1] and Turn 2 [user1, asst1, user2] on SAME session,
+    #    while keeping parallel tabs [sys, userA] vs [sys, userB] distinct!
+    cfg = CompactionConfig(compact_start=600, compact_target=350, protect_tail=150, low_mem_mib=0)
+    forest = SawtoothSessionForest(cfg, max_sessions=4)
+    m_t1 = [{"role": "user", "content": "Investigate kernel A"}]
+    m_t2 = m_t1 + [{"role": "assistant", "content": "Done"}, {"role": "user", "content": "Next"}]
+    assert forest.get_or_create({}, m_t1) is forest.get_or_create({}, m_t2)
+    tab_a = [{"role": "system", "content": "Shared sys"}, {"role": "user", "content": "Tab A"}]
+    tab_b = [{"role": "system", "content": "Shared sys"}, {"role": "user", "content": "Tab B"}]
+    assert forest.get_or_create({}, tab_a) is not forest.get_or_create({}, tab_b)
+
+    # 4. LSMSawtoothCompactor at max_l0_epochs with huge tail MUST NOT drop existing checkpoints!
+    lsm = LSMSawtoothCompactor(CompactionConfig(compact_start=400, compact_target=220, protect_tail=120, low_mem_mib=0), max_l0_epochs=2)
+    hist: List[Dict] = [{"role": "system", "content": "Sys"}]
+    for i in range(10):
+        hist.append({"role": "user", "content": f"U{i}: " + ("word " * 18)})
+        hist.append({"role": "assistant", "content": f"A{i}: " + ("resp " * 18)})
+        lsm.compact(hist)
+    assert len(lsm._epochs) >= 1
+    # Force max_l0_epochs saturated + one huge tail message so keep_from == folded_so_far
+    while len(lsm._epochs) < 2:
+        lsm._epochs.append(lsm._epochs[-1])
+    hist.append({"role": "user", "content": "GIANT " + ("payload " * 200)})
+    out_huge, _ = lsm.compact(hist)
+    assert any("<compacted_history" in m.get("content", "") for m in out_huge), "Existing LSM checkpoints were dropped!"
+
+    # 5. PersistentAgentJSONLBackend sends raw `"prompt"` (no double-wrap) and resyncs on cancel!
+    helper_py = (
+        "import json, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    obj = json.loads(line)\n"
+        "    if obj.get('cmd') == 'shutdown': break\n"
+        "    assert 'prompt' in obj and 'messages' not in obj, f'Bad wire obj: {obj}'\n"
+        "    if 'SLOW' in obj['prompt']:\n"
+        "        time.sleep(0.5)\n"
+        "    resp = {'choices': [{'message': {'content': 'ECHO:' + obj['prompt']}, 'finish_reason': 'stop'}]}\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+        tf.write(helper_py)
+        helper_path = tf.name
+    try:
+        # Use a tiny wrapper script that invokes python3 helper_path ignoring CLI flags
+        wrapper = helper_path + ".sh"
+        with open(wrapper, "w", encoding="utf-8") as wf:
+            wf.write(f"#!/bin/sh\nexec {sys.executable} {helper_path}\n")
+        os.chmod(wrapper, 0o755)
+        pback = PersistentAgentJSONLBackend(cli_path=wrapper, model_dir="/dummy")
+        try:
+            # First request cancelled mid-flight -> daemon terminated/reaped so pipe never desyncs
+            cev = threading.Event()
+            def _trigger_cancel() -> None:
+                time.sleep(0.08)
+                cev.set()
+            ct = threading.Thread(target=_trigger_cancel, daemon=True)
+            ct.start()
+            evs1 = list(pback.stream_completion("<|im_start|>user\nSLOW<|im_end|>", 16, 0.0, 3, False, cev))
+            ct.join(timeout=2)
+            assert ("done", "cancelled") in evs1
+
+            # Second request MUST receive its OWN response (not the cancelled SLOW reply!)
+            evs2 = list(pback.stream_completion("<|im_start|>user\nFAST_OK<|im_end|>", 16, 0.0, 3, False, None))
+            toks2 = "".join(p for k, p in evs2 if k == "token")
+            assert toks2 == "ECHO:<|im_start|>user\nFAST_OK<|im_end|>", f"Framing desync: got {toks2!r}"
+        finally:
+            pback.close()
+        os.unlink(wrapper)
+    finally:
+        if os.path.exists(helper_path):
+            os.unlink(helper_path)
+
+    print("[PASS] P0 Serving & Compaction regressions (--raw-output, CJK tokens, SessionForest, LSM preservation, JSONL raw prompt + cancel resync).")
+
+
 if __name__ == "__main__":
     test_atomic_tool_cycles_and_evidence()
     test_sticky_sawtooth_vs_naive_sliding_ab()
@@ -467,4 +560,5 @@ if __name__ == "__main__":
     test_http_sse_server_and_isolation()
     test_adversarial_hardening_regressions()
     test_wave55_lsm_hysteresis_forest_and_chatml_safety()
+    test_p0_serving_and_compaction_regressions()
     print("[PASS] ALL WAVE-5 / 5.5 PYTHON COMPACTION & SERVING TESTS PASSED!")

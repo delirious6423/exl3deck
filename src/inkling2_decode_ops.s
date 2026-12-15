@@ -4486,12 +4486,47 @@ exl3_lut3_gemv_top8:
     s_cmp_lt_u32    \m1, s15
     s_cbranch_scc0  .Llg16_s1_\m0
     LUT3_G16_XLOAD  v[16:19], \s1
+    ; Check if this is the final active pair (m1 + 1 >= count or m1 == 15):
+    ; issue kt+1 weight prefetch AFTER X1 so vmcnt(2)/vmcnt(1) keeps v5 strictly in flight!
+    .if \m1 < 15
+    s_cmp_lt_u32    (\m1 + 1), s15
+    s_cbranch_scc1  .Llg16_mid_\m0
+    .endif
+    s_cmp_gt_u32    s26, 1
+    s_cbranch_scc0  .Llg16_end2_np_\m0
+    global_load_dword v5, v1, s[16:17] slc
+    s_add_u32       s16, s16, s24
+    s_addc_u32      s17, s17, 0
+    s_waitcnt       vmcnt(2) lgkmcnt(0)
+    LUT3_G16_DOT    \a0, v12, v13, v14, v15
+    s_waitcnt       vmcnt(1)
+    LUT3_G16_DOT    \a1, v16, v17, v18, v19
+    s_branch        .Llg16_knext
+.Llg16_end2_np_\m0:
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    LUT3_G16_DOT    \a0, v12, v13, v14, v15
+    s_waitcnt       vmcnt(0)
+    LUT3_G16_DOT    \a1, v16, v17, v18, v19
+    s_branch        .Llg16_knext
+    .if \m1 < 15
+.Llg16_mid_\m0:
     s_waitcnt       vmcnt(1) lgkmcnt(0)
     LUT3_G16_DOT    \a0, v12, v13, v14, v15
     s_waitcnt       vmcnt(0)
     LUT3_G16_DOT    \a1, v16, v17, v18, v19
     s_branch        .Llg16_p_\m0
+    .endif
 .Llg16_s1_\m0:
+    ; Final odd token (m0 == count - 1): prefetch kt+1 weight AFTER X0 -> vmcnt(1) keeps v5 in flight!
+    s_cmp_gt_u32    s26, 1
+    s_cbranch_scc0  .Llg16_s1_np_\m0
+    global_load_dword v5, v1, s[16:17] slc
+    s_add_u32       s16, s16, s24
+    s_addc_u32      s17, s17, 0
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    LUT3_G16_DOT    \a0, v12, v13, v14, v15
+    s_branch        .Llg16_knext
+.Llg16_s1_np_\m0:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
     LUT3_G16_DOT    \a0, v12, v13, v14, v15
     s_branch        .Llg16_knext
@@ -4645,13 +4680,6 @@ exl3_lut3_gemm_grouped16_m:
 
 .Llg16_kloop:
     LUT3_G16_DECODE v4
-    ; Overlap kt+1 weight prefetch (v5) behind current kt's token X loads & dot2s!
-    s_cmp_gt_u32    s26, 1
-    s_cbranch_scc0  .Llg16_no_pf
-    global_load_dword v5, v1, s[16:17] slc
-    s_add_u32       s16, s16, s24
-    s_addc_u32      s17, s17, 0
-.Llg16_no_pf:
 
     LUT3_G16_PAIR  0, s32, v32,  1, s33, v33
     LUT3_G16_PAIR  2, s34, v34,  3, s35, v35
@@ -4663,11 +4691,14 @@ exl3_lut3_gemm_grouped16_m:
     LUT3_G16_PAIR 14, s46, v46, 15, s47, v47
 
 .Llg16_knext:
-    v_mov_b32       v4, v5
     s_add_u32       s25, s25, 32
     s_sub_u32       s26, s26, 1
     s_cmp_gt_u32    s26, 0
-    s_cbranch_scc1  .Llg16_kloop
+    s_cbranch_scc0  .Llg16_kdone
+    s_waitcnt       vmcnt(0)
+    v_mov_b32       v4, v5
+    s_branch        .Llg16_kloop
+.Llg16_kdone:
 
     ; Reload original tok_slot[0..15] from K-cache for stores!
     s_add_u32       s24, s13, 16
@@ -5253,12 +5284,44 @@ exl3_lut2_gemv_top8:
     s_cmp_lt_u32    \m1, s15
     s_cbranch_scc0  .Llg2_s1_\m0
     LUT3_G16_XLOAD  v[16:19], \s1
+    .if \m1 < 15
+    s_cmp_lt_u32    (\m1 + 1), s15
+    s_cbranch_scc1  .Llg2_mid_\m0
+    .endif
+    s_cmp_gt_u32    s26, 1
+    s_cbranch_scc0  .Llg2_end2_np_\m0
+    global_load_ushort v5, v1, s[16:17] slc
+    s_add_u32       s16, s16, s24
+    s_addc_u32      s17, s17, 0
+    s_waitcnt       vmcnt(2) lgkmcnt(0)
+    LUT3_G16_DOT    \a0, v12, v13, v14, v15
+    s_waitcnt       vmcnt(1)
+    LUT3_G16_DOT    \a1, v16, v17, v18, v19
+    s_branch        .Llg2_knext
+.Llg2_end2_np_\m0:
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    LUT3_G16_DOT    \a0, v12, v13, v14, v15
+    s_waitcnt       vmcnt(0)
+    LUT3_G16_DOT    \a1, v16, v17, v18, v19
+    s_branch        .Llg2_knext
+    .if \m1 < 15
+.Llg2_mid_\m0:
     s_waitcnt       vmcnt(1) lgkmcnt(0)
     LUT3_G16_DOT    \a0, v12, v13, v14, v15
     s_waitcnt       vmcnt(0)
     LUT3_G16_DOT    \a1, v16, v17, v18, v19
     s_branch        .Llg2_p_\m0
+    .endif
 .Llg2_s1_\m0:
+    s_cmp_gt_u32    s26, 1
+    s_cbranch_scc0  .Llg2_s1_np_\m0
+    global_load_ushort v5, v1, s[16:17] slc
+    s_add_u32       s16, s16, s24
+    s_addc_u32      s17, s17, 0
+    s_waitcnt       vmcnt(1) lgkmcnt(0)
+    LUT3_G16_DOT    \a0, v12, v13, v14, v15
+    s_branch        .Llg2_knext
+.Llg2_s1_np_\m0:
     s_waitcnt       vmcnt(0) lgkmcnt(0)
     LUT3_G16_DOT    \a0, v12, v13, v14, v15
     s_branch        .Llg2_knext
@@ -5395,12 +5458,6 @@ exl3_lut2_gemm_grouped16_m:
 
 .Llg2_kloop:
     LUT2_G16_DECODE v4
-    s_cmp_gt_u32    s26, 1
-    s_cbranch_scc0  .Llg2_no_pf
-    global_load_ushort v5, v1, s[16:17] slc
-    s_add_u32       s16, s16, s24
-    s_addc_u32      s17, s17, 0
-.Llg2_no_pf:
 
     LUT2_G16_PAIR  0, s32, v32,  1, s33, v33
     LUT2_G16_PAIR  2, s34, v34,  3, s35, v35
@@ -5412,11 +5469,14 @@ exl3_lut2_gemm_grouped16_m:
     LUT2_G16_PAIR 14, s46, v46, 15, s47, v47
 
 .Llg2_knext:
-    v_mov_b32       v4, v5
     s_add_u32       s25, s25, 32
     s_sub_u32       s26, s26, 1
     s_cmp_gt_u32    s26, 0
-    s_cbranch_scc1  .Llg2_kloop
+    s_cbranch_scc0  .Llg2_kdone
+    s_waitcnt       vmcnt(0)
+    v_mov_b32       v4, v5
+    s_branch        .Llg2_kloop
+.Llg2_kdone:
 
     s_add_u32       s24, s13, 16
     s_load_dwordx4  s[32:35], s[2:3], s24

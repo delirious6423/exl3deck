@@ -1256,23 +1256,54 @@ moe_router_top8_sigmoid_bias:
     v_add_f32       v6, v6, v7
     v_add_f32       v4, v4, v6
 
-    ; Optional --expert-top-p dynamic confidence pruning (min 2..max K_eff experts; OFF when s18==0!)
+    ; Optional --expert-top-p dynamic confidence pruning in RAW probability order (min 2..max K_eff; OFF when s18==0!)
     s_cmp_eq_u32    s18, 0
     s_cbranch_scc1  .Lrtb_norm
     v_cvt_f32_u32   v5, s18
     v_mul_f32       v5, 0x3B800000, v5          ; top_p_u8 / 256.0f
     v_mul_f32       v5, v5, v4                  ; target = p * total_sum
-    v_add_f32       v6, v16, v17                ; cum = w0 + w1 (always keep min 2 experts)
+    v_mov_b32       v6, 0                       ; cum = 0.0f
+    v_mov_b32       v9, 0                       ; keep_mask = 0 (bits 0..7)
+    v_mov_b32       v11, 1
+    s_mov_b32       s16, 0                      ; kept_count = 0
+.Lrtb_tp_loop:
+    v_mov_b32       v7, 0xBF800000              ; best_val = -1.0f
+    v_mov_b32       v8, 8                       ; best_slot = 8
+    .irp k, 0,1,2,3,4,5,6,7
+        v_cmp_gt_f32    vcc_lo, v[16+\k], v7
+        v_cndmask_b32   v7, v7, v[16+\k], vcc_lo
+        v_mov_b32       v10, \k
+        v_cndmask_b32   v8, v8, v10, vcc_lo
+    .endr
+    v_cmp_lt_f32    vcc_lo, 0, v7               ; best_val > 0.0f?
+    s_cbranch_vccz  .Lrtb_tp_done
+    v_add_f32       v6, v6, v7                  ; cum += best_val
+    v_lshlrev_b32   v10, v8, v11                ; 1 << best_slot
+    v_or_b32        v9, v9, v10
+    .irp k, 0,1,2,3,4,5,6,7
+        v_cmp_eq_u32    vcc_lo, \k, v8
+        v_or_b32        v10, 0x80000000, v[16+\k]
+        v_cndmask_b32   v[16+\k], v[16+\k], v10, vcc_lo
+    .endr
+    s_add_u32       s16, s16, 1
+    s_cmp_lt_u32    s16, 2
+    s_cbranch_scc1  .Lrtb_tp_loop               ; always keep min 2 active experts
+    s_cmp_ge_u32    s16, 8
+    s_cbranch_scc1  .Lrtb_tp_done
+    v_cmp_ge_f32    vcc_lo, v6, v5
+    s_cbranch_vccz  .Lrtb_tp_loop
+.Lrtb_tp_done:
     v_mov_b32       v8, 0xFFFFFFFF
-    .irp k, 2,3,4,5,6,7
-        v_cmp_ge_f32    vcc_lo, v6, v5
-        s_cbranch_vccz  .Lrtb_tp_keep_\k
+    .irp k, 0,1,2,3,4,5,6,7
+        v_and_b32       v10, (1 << \k), v9
+        v_cmp_ne_u32    vcc_lo, 0, v10
+        s_cbranch_vccz  .Lrtb_tp_drop_\k
+        v_and_b32       v[16+\k], 0x7FFFFFFF, v[16+\k]
+        s_branch        .Lrtb_tp_dn_\k
+.Lrtb_tp_drop_\k:
         v_mov_b32       v[16+\k], 0
         v_mov_b32       v7, (\k * 4)
         global_store_dword v7, v8, s[4:5]
-        s_branch        .Lrtb_tp_dn_\k
-.Lrtb_tp_keep_\k:
-        v_add_f32       v6, v6, v[16+\k]
 .Lrtb_tp_dn_\k:
     .endr
     v_mov_b32       v4, v6                      ; surviving sum!
@@ -8295,23 +8326,54 @@ moe_router_fused_bf16_top8:
     v_add_f32       v6, v6, v7
     v_add_f32       v4, v4, v6
 
-    ; Optional --expert-top-p dynamic confidence pruning (min 2..max K_eff experts; OFF when s37==0!)
+    ; Optional --expert-top-p dynamic confidence pruning in RAW probability order (min 2..max K_eff; OFF when s37==0!)
     s_cmp_eq_u32    s37, 0
     s_cbranch_scc1  .Lrfb_norm
     v_cvt_f32_u32   v5, s37
     v_mul_f32       v5, 0x3B800000, v5          ; top_p_u8 / 256.0f
     v_mul_f32       v5, v5, v4                  ; target = p * total_sum
-    v_add_f32       v6, v16, v17                ; cum = w0 + w1 (always keep min 2 experts)
+    v_mov_b32       v6, 0                       ; cum = 0.0f
+    v_mov_b32       v9, 0                       ; keep_mask = 0 (bits 0..7)
+    v_mov_b32       v11, 1
+    s_mov_b32       s35, 0                      ; kept_count = 0
+.Lrfb_tp_loop:
+    v_mov_b32       v7, 0xBF800000              ; best_val = -1.0f
+    v_mov_b32       v8, 8                       ; best_slot = 8
+    .irp k, 0,1,2,3,4,5,6,7
+        v_cmp_gt_f32    vcc_lo, v[16+\k], v7
+        v_cndmask_b32   v7, v7, v[16+\k], vcc_lo
+        v_mov_b32       v10, \k
+        v_cndmask_b32   v8, v8, v10, vcc_lo
+    .endr
+    v_cmp_lt_f32    vcc_lo, 0, v7               ; best_val > 0.0f?
+    s_cbranch_vccz  .Lrfb_tp_done
+    v_add_f32       v6, v6, v7                  ; cum += best_val
+    v_lshlrev_b32   v10, v8, v11                ; 1 << best_slot
+    v_or_b32        v9, v9, v10
+    .irp k, 0,1,2,3,4,5,6,7
+        v_cmp_eq_u32    vcc_lo, \k, v8
+        v_or_b32        v10, 0x80000000, v[16+\k]
+        v_cndmask_b32   v[16+\k], v[16+\k], v10, vcc_lo
+    .endr
+    s_add_u32       s35, s35, 1
+    s_cmp_lt_u32    s35, 2
+    s_cbranch_scc1  .Lrfb_tp_loop               ; always keep min 2 active experts
+    s_cmp_ge_u32    s35, 8
+    s_cbranch_scc1  .Lrfb_tp_done
+    v_cmp_ge_f32    vcc_lo, v6, v5
+    s_cbranch_vccz  .Lrfb_tp_loop
+.Lrfb_tp_done:
     v_mov_b32       v8, 0xFFFFFFFF
-    .irp k, 2,3,4,5,6,7
-        v_cmp_ge_f32    vcc_lo, v6, v5
-        s_cbranch_vccz  .Lrfb_tp_keep_\k
+    .irp k, 0,1,2,3,4,5,6,7
+        v_and_b32       v10, (1 << \k), v9
+        v_cmp_ne_u32    vcc_lo, 0, v10
+        s_cbranch_vccz  .Lrfb_tp_drop_\k
+        v_and_b32       v[16+\k], 0x7FFFFFFF, v[16+\k]
+        s_branch        .Lrfb_tp_dn_\k
+.Lrfb_tp_drop_\k:
         v_mov_b32       v[16+\k], 0
         v_mov_b32       v7, (\k * 4)
         global_store_dword v7, v8, s[8:9]
-        s_branch        .Lrfb_tp_dn_\k
-.Lrfb_tp_keep_\k:
-        v_add_f32       v6, v6, v[16+\k]
 .Lrfb_tp_dn_\k:
     .endr
     v_mov_b32       v4, v6                      ; surviving sum!
