@@ -30,10 +30,13 @@ DEFAULT_LOW_MEM_MIB = 1536
 
 
 def estimate_tokens(text: str) -> int:
-    """Fast, deterministic token estimate (~3.6 chars/tok for code+English, min 1 if non-empty)."""
+    """Fast, deterministic CJK-aware token estimate (~3.6 ASCII chars/tok, ~1.5 tok/non-ASCII char)."""
     if not text:
         return 0
-    return max(1, (len(text) * 10 + 35) // 36)
+    ascii_n = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_n = len(text) - ascii_n
+    toks = ((ascii_n * 10 + 35) // 36 if ascii_n else 0) + ((non_ascii_n * 3 + 1) // 2 if non_ascii_n else 0)
+    return max(1, toks)
 
 
 def message_text(msg: Dict[str, Any]) -> str:
@@ -718,12 +721,19 @@ class LSMSawtoothCompactor:
         if aligned_end < len(units) and units[aligned_end].kind == "user":
             new_fold_end = aligned_end
 
+        if not can_append_l0 and self._epochs and new_fold_end == 0 and folded_so_far > 0 and keep_from >= folded_so_far:
+            # At max_l0_epochs with valid folded epochs, merge existing L0 epochs into a single compact L1 epoch.
+            new_fold_end = folded_so_far
+
         if new_fold_end <= base_fold:
-            out = list(sys_msgs) + (ckpt_msgs if can_append_l0 else [])
-            for u in units[base_fold:]:
+            # Preserve existing valid checkpoints instead of dropping them & un-compacting history!
+            keep_idx = folded_so_far if self._epochs else base_fold
+            out = list(sys_msgs) + (list(ckpt_msgs) if self._epochs else [])
+            for u in units[keep_idx:]:
                 out.extend(u.messages)
+            stats.sticky_reused = bool(self._epochs)
             stats.output_tokens = sum(estimate_message_tokens(m) for m in out)
-            stats.preserved_tail_units = len(units) - base_fold
+            stats.preserved_tail_units = len(units) - keep_idx
             return out, stats
 
         self._sys_fps = sys_fps
@@ -780,7 +790,14 @@ class SawtoothSessionForest:
         explicit = body.get("session_id") or (meta.get("session_id") if isinstance(meta, dict) else None)
         if explicit:
             return f"sid:{explicit}"
-        fps = [message_fingerprint(m) for m in messages[:2]]
+        anchor_msgs: List[Dict[str, Any]] = []
+        for m in messages:
+            if m.get("role") == "system":
+                anchor_msgs.append(m)
+            else:
+                anchor_msgs.append(m)
+                break
+        fps = [message_fingerprint(m) for m in anchor_msgs]
         return "auto:" + ":".join(fps)
 
     def get_or_create(self, body: Dict[str, Any], messages: Sequence[Dict[str, Any]]) -> LSMSawtoothCompactor:

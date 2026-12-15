@@ -30,6 +30,7 @@ extern "C" {
 #define IK2_SAM_MAX_EDGES        (3u * IK2_NGRAM_MAX_HIST + 8u)
 #define IK2_SAM_HT_SIZE          524288u
 #define IK2_SAM_HT_MASK          (IK2_SAM_HT_SIZE - 1u)
+#define IK2_SAM_HT_MAX_LOAD      ((IK2_SAM_HT_SIZE * 3u) / 4u)
 
 /* GPU 64-bit tree_mask (s[76:77]) speculative prefix-trie limits */
 #define IK2_SAM_TREE_MAX_NODES   64u
@@ -61,6 +62,7 @@ typedef struct {
     /* Generation-tagged open-addressed transition hash table: (state, tok) -> dst */
     ik2_sam_ht_slot_t *ht;      /* [IK2_SAM_HT_SIZE] */
     uint32_t  ht_gen;           /* current generation tag (>= 1; O(1) reset) */
+    uint32_t  ht_count;         /* active entries in ht[] (capped at IK2_SAM_HT_MAX_LOAD) */
 
     uint32_t  sam_sz;           /* allocated SAM states (1 .. IK2_SAM_MAX_STATES) */
     uint32_t  edge_sz;          /* allocated SAM edges  (0 .. IK2_SAM_MAX_EDGES) */

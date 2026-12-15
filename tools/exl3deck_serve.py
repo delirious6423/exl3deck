@@ -253,7 +253,7 @@ class PersistentAgentJSONLBackend(InferenceBackend):
             proc = self._ensure_started()
             assert proc.stdin is not None and proc.stdout is not None
             req_obj = {
-                "messages": [{"role": "user", "content": prompt}],
+                "prompt": prompt,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "loop_passes": loop_passes,
@@ -266,6 +266,10 @@ class PersistentAgentJSONLBackend(InferenceBackend):
             buf = bytearray()
             while True:
                 if cancel_event is not None and cancel_event.is_set():
+                    # Terminate & reap the resident daemon so an in-flight JSONL reply
+                    # can never bleed into the next request on stdout (framing desync).
+                    _terminate_and_reap(proc)
+                    self._proc = None
                     yield ("done", "cancelled")
                     return
                 ready, _, _ = select.select([fd], [], [], 0.2)
@@ -330,6 +334,7 @@ class CLIInferenceBackend(InferenceBackend):
             "--temp", f"{temperature:.4f}",
             "--loop-passes", str(loop_passes),
             "--gpu-priority", self.gpu_priority,
+            "--raw-output",
         ]
         if self.layers_per_submit > 0:
             cmd.extend(["--layers-per-submit", str(self.layers_per_submit)])
@@ -770,6 +775,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         compaction_config=cfg,
         heartbeat_interval_s=args.heartbeat_s,
         gpu_priority=args.gpu_priority,
+        max_inflight=args.max_inflight,
     )
     srv = create_server(args.host, args.port, state)
     print(
@@ -784,6 +790,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         pass
     finally:
         srv.server_close()
+        if hasattr(backend, "close"):
+            backend.close()
     return 0
 
 

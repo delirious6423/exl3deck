@@ -102,14 +102,14 @@
     global_load_dwordx2 v[44:45], v5, s[26:27]
     global_load_dwordx2 v[46:47], v6, s[26:27]
     s_waitcnt       vmcnt(0)
-    v_cvt_pkrtz_f16_f32 v32, v50, v51
-    v_cvt_pkrtz_f16_f32 v40, v48, v49
-    v_cvt_pkrtz_f16_f32 v33, v54, v55
-    v_cvt_pkrtz_f16_f32 v41, v52, v53
-    v_cvt_pkrtz_f16_f32 v34, v38, v39
-    v_cvt_pkrtz_f16_f32 v42, v36, v37
-    v_cvt_pkrtz_f16_f32 v35, v46, v47
-    v_cvt_pkrtz_f16_f32 v43, v44, v45
+    v_cvt_pkrtz_f16_f32 v32, v51, v50
+    v_cvt_pkrtz_f16_f32 v40, v49, v48
+    v_cvt_pkrtz_f16_f32 v33, v55, v54
+    v_cvt_pkrtz_f16_f32 v41, v53, v52
+    v_cvt_pkrtz_f16_f32 v34, v39, v38
+    v_cvt_pkrtz_f16_f32 v42, v37, v36
+    v_cvt_pkrtz_f16_f32 v35, v47, v46
+    v_cvt_pkrtz_f16_f32 v43, v45, v44
 
     ; Batch 1 (tokens 4,5 -> v[48:55]; tokens 6,7 -> v[36:39,44:47])
     s_add_u32       s26, s26, s23
@@ -152,10 +152,10 @@
     global_load_dwordx2 v[52:53], v5, s[26:27]
     global_load_dwordx2 v[54:55], v6, s[26:27]
     s_waitcnt       vmcnt(0)
-    v_cvt_pkrtz_f16_f32 v32, v50, v51
-    v_cvt_pkrtz_f16_f32 v40, v48, v49
-    v_cvt_pkrtz_f16_f32 v33, v54, v55
-    v_cvt_pkrtz_f16_f32 v41, v52, v53
+    v_cvt_pkrtz_f16_f32 v32, v51, v50
+    v_cvt_pkrtz_f16_f32 v40, v49, v48
+    v_cvt_pkrtz_f16_f32 v33, v55, v54
+    v_cvt_pkrtz_f16_f32 v41, v53, v52
     s_branch        92f
 91: s_waitcnt       vmcnt(0)
     v_cvt_pkrtz_f16_f32 v32, v51, v50

@@ -41,7 +41,7 @@ int32_t sam_get_trans(const ik2_ngram_index_t *idx, int32_t state, uint32_t tok)
     const uint64_t key = sam_pack_key(state, tok);
     const uint32_t gen = idx->ht_gen;
     uint32_t slot = sam_hash_key(key);
-    for (;;) {
+    for (uint32_t probe = 0u; probe < IK2_SAM_HT_SIZE; ++probe) {
         const ik2_sam_ht_slot_t *s = &idx->ht[slot];
         if (s->gen != gen) {
             return -1;
@@ -51,6 +51,7 @@ int32_t sam_get_trans(const ik2_ngram_index_t *idx, int32_t state, uint32_t tok)
         }
         slot = (slot + 1u) & IK2_SAM_HT_MASK;
     }
+    return -1;
 }
 
 /* Insert or update transition (state, tok) -> dst; returns true if brand-new key */
@@ -58,12 +59,16 @@ static bool sam_put_trans_ht(ik2_ngram_index_t *idx, int32_t state, uint32_t tok
     const uint64_t key = sam_pack_key(state, tok);
     const uint32_t gen = idx->ht_gen;
     uint32_t slot = sam_hash_key(key);
-    for (;;) {
+    for (uint32_t probe = 0u; probe < IK2_SAM_HT_SIZE; ++probe) {
         ik2_sam_ht_slot_t *s = &idx->ht[slot];
         if (s->gen != gen) {
+            if (idx->ht_count >= IK2_SAM_HT_MAX_LOAD) {
+                return false;
+            }
             s->key = key;
             s->gen = gen;
             s->dst = dst;
+            idx->ht_count++;
             return true;
         }
         if (s->key == key) {
@@ -72,6 +77,7 @@ static bool sam_put_trans_ht(ik2_ngram_index_t *idx, int32_t state, uint32_t tok
         }
         slot = (slot + 1u) & IK2_SAM_HT_MASK;
     }
+    return false;
 }
 
 static void sam_set_trans(ik2_ngram_index_t *idx, int32_t state, uint32_t tok, int32_t dst) {
@@ -194,6 +200,7 @@ void ik2_ngram_reset(ik2_ngram_index_t *idx) {
         idx->ht_gen = 1u;
     }
 
+    idx->ht_count     = 0u;
     idx->len          = 0u;
     idx->sam_sz       = 1u;
     idx->edge_sz      = 0u;
@@ -447,10 +454,23 @@ typedef struct {
     float    ev_score;      /* path expected-acceptance weight for best-first expansion */
 } ik2_sam_frontier_cand_t;
 
-static void frontier_push(ik2_sam_frontier_cand_t *q, uint32_t *q_len,
+static bool frontier_push(ik2_sam_frontier_cand_t *q, uint32_t *q_len,
                           uint32_t q_cap, ik2_sam_frontier_cand_t item) {
-    if (*q_len >= q_cap) return;
-    q[(*q_len)++] = item;
+    if (q_cap == 0u) return false;
+    if (*q_len < q_cap) {
+        q[(*q_len)++] = item;
+        return true;
+    }
+    /* Defensive fallback if queue is full: replace worst candidate only if strictly better */
+    uint32_t worst_i = 0u;
+    for (uint32_t i = 1u; i < q_cap; ++i) {
+        if (q[i].ev_score < q[worst_i].ev_score) worst_i = i;
+    }
+    if (item.ev_score > q[worst_i].ev_score) {
+        q[worst_i] = item;
+        return true;
+    }
+    return false;
 }
 
 static ik2_sam_frontier_cand_t frontier_pop_best(ik2_sam_frontier_cand_t *q, uint32_t *q_len) {
@@ -540,11 +560,10 @@ static void sam_expand_frontier_node(const ik2_ngram_index_t *idx,
     const uint32_t min_fork_slack = (max_nodes >= 12u) ? 4u : 2u;
     const bool can_fork = has_clean_alt &&
                           (*active_leaves_io < max_leaves) &&
+                          (*fq_len + 2u <= fq_cap) &&
                           (cur_num_nodes + *fq_len + min_fork_slack <= max_nodes);
 
     if (can_fork) {
-        (*active_leaves_io)++;
-
         int32_t  q1  = q_state;
         uint32_t ml1 = ml;
         sam_advance_with_fallback(idx, &q1, &ml1, tok1);
@@ -571,8 +590,11 @@ static void sam_expand_frontier_node(const ik2_ngram_index_t *idx,
             .stream_pos    = p2 + 1,
             .ev_score      = parent_ev * 0.42f
         };
-        frontier_push(fq, fq_len, fq_cap, c1);
-        frontier_push(fq, fq_len, fq_cap, c2);
+        bool pushed1 = frontier_push(fq, fq_len, fq_cap, c1);
+        bool pushed2 = frontier_push(fq, fq_len, fq_cap, c2);
+        if (pushed1 && pushed2) {
+            (*active_leaves_io)++;
+        }
     } else {
         int32_t  q1  = q_state;
         uint32_t ml1 = ml;
@@ -621,6 +643,7 @@ uint32_t ik2_ngram_draft_tree_ex(const ik2_ngram_index_t *idx, uint32_t cur_tok,
 
     /* 1. Find longest suffix match ending with cur_tok */
     int32_t  q_root  = idx->sam_last;
+    if (q_root < 0 || (uint32_t)q_root >= idx->sam_sz) q_root = 0;
     uint32_t ml_root = (q_root > 0) ? idx->sam_len[q_root] : 0u;
     sam_advance_with_fallback(idx, &q_root, &ml_root, cur_tok);
     sam_ensure_ready_state(idx, &q_root, &ml_root);
@@ -958,23 +981,27 @@ void ik2_ngram_commit_cf(ik2_ngram_index_t *idx, int used_ngram, uint32_t n_acc)
 uint32_t ik2_ngram_lookup_branches(const ik2_ngram_index_t *idx, uint32_t cur_tok,
                                    uint32_t max_draft, uint32_t max_branches,
                                    ik2_ngram_branch_t *out_branches) {
-    if (!idx || !out_branches || max_draft == 0u || max_branches == 0u) return 0u;
+    if (!idx || !idx->tokens || !idx->sam_len || idx->sam_sz <= 1u ||
+        !out_branches || max_draft == 0u || max_branches == 0u) return 0u;
     if (max_draft > 32u) max_draft = 32u;
 
     /* Query root state matching longest suffix ending in cur_tok */
     int32_t q = idx->sam_last;
+    if (q < 0 || (uint32_t)q >= idx->sam_sz) return 0u;
     uint32_t ml = idx->sam_len[q];
     while (q > 0 && sam_get_trans(idx, q, cur_tok) < 0) {
         q = idx->sam_link[q];
+        if (q < 0 || (uint32_t)q >= idx->sam_sz) return 0u;
         ml = idx->sam_len[q];
     }
     int32_t nxt = sam_get_trans(idx, q, cur_tok);
-    if (nxt <= 0) return 0u;
+    if (nxt <= 0 || (uint32_t)nxt >= idx->sam_sz) return 0u;
     q = nxt;
     ml = ml + 1u;
 
     while (q > 0 && idx->sam_ready_pos[q] < 0) {
         q = idx->sam_link[q];
+        if (q < 0 || (uint32_t)q >= idx->sam_sz) return 0u;
         ml = idx->sam_len[q];
     }
     if (q <= 0 || ml < 2u || idx->sam_ready_pos[q] < 0) return 0u;
@@ -1247,6 +1274,7 @@ int ik2_ngram_save_snapshot(const ik2_ngram_index_t *idx, const char *snap_path,
         if (nw == 0) { rc = -EIO; break; }
         done += (size_t)nw;
     }
+    if (rc == 0 && fsync(fd) != 0) rc = -errno;
     if (close(fd) != 0 && rc == 0) rc = -errno;
     free(buf);
 
@@ -1290,7 +1318,7 @@ int ik2_ngram_load_snapshot(ik2_ngram_index_t *idx, const char *snap_path,
         hdr.len > IK2_NGRAM_MAX_HIST ||
         hdr.sam_sz == 0u || hdr.sam_sz > IK2_SAM_MAX_STATES ||
         hdr.edge_sz > IK2_SAM_MAX_EDGES ||
-        hdr.ht_count > IK2_SAM_HT_SIZE ||
+        hdr.ht_count > IK2_SAM_HT_MAX_LOAD ||
         hdr.sam_last < 0 || (uint32_t)hdr.sam_last >= hdr.sam_sz ||
         hdr.pending_last < -1 || (hdr.pending_last >= 0 && (uint32_t)hdr.pending_last >= hdr.sam_sz)) {
         close(fd);
@@ -1395,6 +1423,7 @@ int ik2_ngram_load_snapshot(ik2_ngram_index_t *idx, const char *snap_path,
     idx->len           = hdr.len;
     idx->sam_sz        = hdr.sam_sz;
     idx->edge_sz       = hdr.edge_sz;
+    idx->ht_count      = hdr.ht_count;
     idx->sam_last      = hdr.sam_last;
     idx->pending_last  = hdr.pending_last;
     idx->unary_run_len = hdr.unary_run_len;

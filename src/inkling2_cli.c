@@ -275,6 +275,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
 
     /* Mark every kernel that reads hardware tgid_y so RSRC2.TGID_Y_EN is ALWAYS active even when grid_y == 1 */
     k->k_flash_attn_swa_gqa_rel_splitk.needs_tgid_y = true;
+    k->k_flash_attn_rel_merge_splitk.needs_tgid_y   = true;
     k->k_flash_attn_swa_gqa_rel_3q.needs_tgid_y     = true;
     k->k_flash_attn_swa_gqa_rel_3q_splitk.needs_tgid_y = true;
     k->k_flash_attn_swa_gqa_rel_3q_tree.needs_tgid_y = true;
@@ -552,10 +553,6 @@ static gfx_bo_t               g_retained_tree_bo[IK2_NUM_RETAINED_TREE];
 static ik2_retained_tree_ib_t g_retained_tree[IK2_NUM_RETAINED_TREE];
 static uint32_t               g_retained_tree_rr = 0u;
 static float                  g_loop_exit_eps = 0.0f;
-static uint64_t               g_loop_early_exits = 0ull;
-static uint64_t               g_loop_total_checks = 0ull;
-static const float           *g_x_act_cpu = NULL;
-static const float           *g_prev_pass_partial_cpu = NULL;
 
 static int run_token_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                           const ik2_kernels_t *kernels, ik2_runtime_t *rt,
@@ -581,47 +578,6 @@ static int run_token_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
         double ms = 0.0;
         if (ckpt->hybrid_uptr_experts == 0u) {
             size_t n_sub = append_all_hybrid_gtt_bos(ecache, base_resources, n_base_res);
-            if (g_loop_exit_eps > 0.0f && max_vlayers == IK2_NUM_VIRT_LAYERS &&
-                (rt->loop_passes == 0u || rt->loop_passes == 3u) &&
-                g_x_act_cpu != NULL && g_prev_pass_partial_cpu != NULL && !g_pm4_prof_active) {
-                /* Opt-in --loop-exit-eps: run vl 0..29 (pass 1+2), check relative residual delta, skip pass 3 if converged */
-                pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
-                if (ik2_emit_embed(&ib, kernels, rt, token_id) != 0) return -ENOSPC;
-                for (uint32_t vl = 0u; vl < 30u; ++vl) {
-                    if (ik2_emit_layer_pre_moe(&ib, kernels, rt, vl, seq_pos) != 0 ||
-                        ik2_emit_layer_moe_indirect(&ib, kernels, rt, vl) != 0) return -ENOSPC;
-                }
-                double ms1 = 0.0;
-                int r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms1);
-                if (r != 0) return r;
-                total_gpu_ms += ms1;
-                double diff_sq = 0.0, norm_sq = 0.0;
-                for (uint32_t d = 0u; d < IK2_HIDDEN_DIM; ++d) {
-                    double cur = (double)g_x_act_cpu[d];
-                    double prv = (double)g_prev_pass_partial_cpu[d];
-                    double df = cur - prv;
-                    diff_sq += df * df;
-                    norm_sq += cur * cur;
-                }
-                double rel_delta = sqrt(diff_sq) / (sqrt(norm_sq) + 1e-6);
-                g_loop_total_checks++;
-                bool early_exit = (rel_delta < (double)g_loop_exit_eps);
-                if (early_exit) g_loop_early_exits++;
-                pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
-                uint32_t vl_start = early_exit ? 42u : 30u;
-                for (uint32_t vl = vl_start; vl < max_vlayers; ++vl) {
-                    if (ik2_emit_layer_pre_moe(&ib, kernels, rt, vl, seq_pos) != 0 ||
-                        ik2_emit_layer_moe_indirect(&ib, kernels, rt, vl) != 0) return -ENOSPC;
-                }
-                if (compute_logits && ik2_emit_unembed(&ib, kernels, rt, use_shortlist) != 0) return -ENOSPC;
-                double ms2 = 0.0;
-                r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms2);
-                if (r != 0) return r;
-                total_gpu_ms += ms2;
-                if (wall_ms_out) *wall_ms_out = wall_ms() - t_wall0;
-                if (gpu_ms_out)  *gpu_ms_out  = total_gpu_ms;
-                return 0;
-            }
             if (g_pm4_prof_active) {
                 pm4_profiler_reset(&g_pm4_prof);
                 pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
@@ -1327,6 +1283,17 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                             return rc;
                         }
                         have_fence = true;
+                    } else if (have_fence) {
+                        /* Ensure final GL2_WB|GL2_INV coherency flush even if tail IB had 0 dispatches */
+                        uint32_t off_dw = cur_slice * slice_stride_dw;
+                        uint32_t *noop_p = (uint32_t *)ib_bo->cpu_ptr + off_dw;
+                        noop_p[0] = 0xC0001000u; /* PKT3_NOP (0-dw body) + final GL2_WB|GL2_INV in gfx_submit_slice_async */
+                        int rc = gfx_submit_slice_async(dev, ib_bo, off_dw, 1u,
+                                                        true, base_resources, n_sub, &last_fence);
+                        if (rc != 0) {
+                            (void)gfx_wait_fence(dev, last_fence, &ms);
+                            return rc;
+                        }
                     }
                     if (have_fence) {
                         int rc = gfx_wait_fence(dev, last_fence, &ms);
@@ -1392,7 +1359,15 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
     }
 
     double ms = 0.0;
-    uint32_t top8_all[64 * IK2_TOP_K];
+    uint32_t top8_stack[64 * IK2_TOP_K];
+    uint32_t *top8_heap = NULL;
+    if (M == 0u || M > 512u) return -EINVAL;
+    uint32_t *top8_all = top8_stack;
+    if (M > 64u) {
+        top8_heap = (uint32_t *)malloc((size_t)M * IK2_TOP_K * sizeof(uint32_t));
+        if (!top8_heap) return -ENOMEM;
+        top8_all = top8_heap;
+    }
     size_t n_sub = ckpt->using_userptr ? append_all_userptr_bos(ckpt, base_resources, n_base_res) : n_base_res;
 
     /* 1. Embed all M tree nodes + Layer 0 pre-MoE */
@@ -1401,10 +1376,11 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
         ik2_emit_tree_pre_moe_m(&ib, kernels, rt, 0u, seq_pos, M,
                                 tree_mask_va, tree_depth_va, tree_parent_va,
                                 tree_depth_cpu, sconv_save_base_va) != 0) {
+        free(top8_heap);
         return -ENOSPC;
     }
     int r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms);
-    if (r != 0) return r;
+    if (r != 0) { free(top8_heap); return r; }
     memcpy(top8_all, router_idx_cpu, (size_t)M * IK2_TOP_K * sizeof(uint32_t));
 
     /* 2. All 48 virtual layers: stage unique experts per layer + MoE(vl-1) + pre-MoE(vl) */
@@ -1415,6 +1391,7 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
             for (uint32_t m = 0; m < M; ++m) {
                 if ((r = ik2_checkpoint_stage_top8_cached(ckpt, rt, prev_pl,
                                                           top8_all + (size_t)m * IK2_TOP_K, ecache)) != 0) {
+                    free(top8_heap);
                     return r;
                 }
             }
@@ -1426,10 +1403,11 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
                                     tree_mask_va, tree_depth_va, tree_parent_va,
                                     tree_depth_cpu,
                                     sconv_save_base_va + (uint64_t)vl * sconv_save_vl_bytes) != 0) {
+            free(top8_heap);
             return -ENOSPC;
         }
         r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms);
-        if (r != 0) return r;
+        if (r != 0) { free(top8_heap); return r; }
         memcpy(top8_all, router_idx_cpu, (size_t)M * IK2_TOP_K * sizeof(uint32_t));
     }
 
@@ -1440,10 +1418,12 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
         for (uint32_t m = 0; m < M; ++m) {
             if ((r = ik2_checkpoint_stage_top8_cached(ckpt, rt, last_pl,
                                                       top8_all + (size_t)m * IK2_TOP_K, ecache)) != 0) {
+                free(top8_heap);
                 return r;
             }
         }
     }
+    free(top8_heap);
     pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
     if (ik2_emit_tree_moe_m(&ib, kernels, rt, max_vlayers - 1u, M, tree_parent_va,
                             sconv_save_base_va + (uint64_t)(max_vlayers - 1u) * sconv_save_vl_bytes) != 0 ||
@@ -1773,9 +1753,33 @@ static inline float splitmix64_u01(uint64_t seed, uint64_t key) {
     return (float)((r >> 40) * (1.0 / 16777216.0));
 }
 
+static inline uint64_t philox4x32_10_u64(uint64_t seed, uint64_t step_pos) {
+    uint32_t c0 = (uint32_t)(step_pos & 0xFFFFFFFFu);
+    uint32_t c1 = (uint32_t)(step_pos >> 32);
+    uint32_t c2 = 0x517CC1B7u;
+    uint32_t c3 = 0x27220A95u;
+    uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFu);
+    uint32_t k1 = (uint32_t)(seed >> 32);
+    for (int r = 0; r < 10; ++r) {
+        uint64_t p0 = (uint64_t)0xD2511F53u * (uint64_t)c0;
+        uint64_t p1 = (uint64_t)0xCD9E8D57u * (uint64_t)c2;
+        uint32_t nc0 = (uint32_t)(p1 >> 32) ^ c1 ^ k0;
+        uint32_t nc1 = (uint32_t)p1;
+        uint32_t nc2 = (uint32_t)(p0 >> 32) ^ c3 ^ k1;
+        uint32_t nc3 = (uint32_t)p0;
+        c0 = nc0; c1 = nc1; c2 = nc2; c3 = nc3;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    uint64_t out = ((uint64_t)c0 << 32) | (uint64_t)c1;
+    return out ? out : 0x9E3779B97F4A7C15ull;
+}
+
 /*
- * Task 7: Exact distribution-preserving speculative verification for T > 0
- * (recursive without-replacement SWOR for both chains & trees; collapses bit-identically to greedy at T <= 0).
+ * Exact distribution-preserving speculative verification for T >= 0:
+ * Uses full-vocabulary ik2_sample_token() (AVX2 Karamata interval-certified Top-P + exact fallback,
+ * zero 804 KiB heap churn, zero top64 truncation) with counter-based Philox4x32-10 keyed strictly
+ * by (seed, step_pos) so M=1 and M>1 decode paths sample identically at every sequence position.
  */
 static uint32_t sample_verified_tree_swor(const float *logits, uint32_t eff_vocab,
                                           const uint32_t *shortlist_ids, uint32_t shortlist_sz,
@@ -1784,98 +1788,10 @@ static uint32_t sample_verified_tree_swor(const float *logits, uint32_t eff_voca
                                           const ik2_spec_tree_t *tree, uint32_t cur_node,
                                           uint32_t M_t, int *match_child_out) {
     *match_child_out = -1;
-    if (!(temperature > 1e-5f)) {
-        uint64_t dummy = seed;
-        uint32_t s = ik2_sample_token(logits, eff_vocab, 0.0f, 1.0f, &dummy);
-        uint32_t next_tok = (use_shortlist && shortlist_ids && s < shortlist_sz) ? shortlist_ids[s] : s;
-        for (uint32_t c = cur_node + 1u; c < M_t; ++c) {
-            if (tree->parent[c] == (int8_t)cur_node && tree->node_tok[c] == next_tok) {
-                *match_child_out = (int)c;
-                break;
-            }
-        }
-        return next_tok;
-    }
-
-    /* Compute temperature-scaled softmax target distribution */
-    float inv_t = 1.0f / temperature;
-    float max_l = logits[0];
-    for (uint32_t v = 1u; v < eff_vocab; ++v) if (logits[v] > max_l) max_l = logits[v];
-
-    float *probs = (float *)malloc((size_t)eff_vocab * sizeof(float));
-    if (!probs) {
-        uint64_t rng = splitmix64_keyed(seed, step_pos);
-        uint32_t s = ik2_sample_token(logits, eff_vocab, temperature, top_p, &rng);
-        return (use_shortlist && shortlist_ids && s < shortlist_sz) ? shortlist_ids[s] : s;
-    }
-    double sum = 0.0;
-    for (uint32_t v = 0u; v < eff_vocab; ++v) {
-        float p = expf((logits[v] - max_l) * inv_t);
-        probs[v] = p;
-        sum += (double)p;
-    }
-    float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 0.0f;
-    for (uint32_t v = 0u; v < eff_vocab; ++v) probs[v] *= inv_sum;
-
-    /* Apply top_p nucleus truncation if top_p < 1.0 */
-    if (top_p > 0.0f && top_p < 0.9999f) {
-        /* Keep top-64 probabilities to find nucleus threshold cleanly in O(V) */
-        float top64[64];
-        uint32_t k64 = 0u;
-        for (uint32_t v = 0u; v < eff_vocab; ++v) {
-            float p = probs[v];
-            if (k64 < 64u || p > top64[k64 - 1u]) {
-                uint32_t pos = (k64 < 64u) ? k64++ : 63u;
-                while (pos > 0u && p > top64[pos - 1u]) {
-                    top64[pos] = top64[pos - 1u];
-                    pos--;
-                }
-                top64[pos] = p;
-            }
-        }
-        float cum = 0.0f, thresh = 0.0f;
-        for (uint32_t i = 0u; i < k64; ++i) {
-            cum += top64[i];
-            thresh = top64[i];
-            if (cum >= top_p) break;
-        }
-        double nsum = 0.0;
-        for (uint32_t v = 0u; v < eff_vocab; ++v) {
-            if (probs[v] < thresh) probs[v] = 0.0f;
-            else nsum += (double)probs[v];
-        }
-        if (nsum > 0.0) {
-            float inv_n = (float)(1.0 / nsum);
-            for (uint32_t v = 0u; v < eff_vocab; ++v) probs[v] *= inv_n;
-        }
-    }
-
-    /* Exact distribution-preserving verification: draw x ~ p_T (already
-     * temperature-scaled and top-p truncated above). If x is a drafted child
-     * of cur_node, accept it and continue down that branch; otherwise emit x
-     * and stop. The emitted prefix is then exactly autoregressive-p_T, for any
-     * chain or tree, with no proposal-q bias (a deterministic chain child is
-     * a point mass q(c)=1, so alpha = p_T(c) and the residual zeroes c). */
-    uint64_t rk = (uint64_t)step_pos * 31ull + (uint64_t)cur_node * 7ull + 1ull;
-    double target = (double)splitmix64_u01(seed, rk);
-    uint32_t picked_slot = UINT32_MAX;
-    uint32_t last_valid  = 0u;
-    bool     have_valid  = false;
-    double acc = 0.0;
-    for (uint32_t v = 0u; v < eff_vocab; ++v) {
-        if (probs[v] > 0.0f) {
-            last_valid = v;
-            have_valid = true;
-            acc += (double)probs[v];
-            if (acc > target) { picked_slot = v; break; }
-        }
-    }
-    if (picked_slot == UINT32_MAX) {
-        picked_slot = have_valid ? last_valid : 0u;
-    }
+    uint64_t step_rng = philox4x32_10_u64(seed, step_pos);
+    uint32_t picked_slot = ik2_sample_token(logits, eff_vocab, temperature, top_p, &step_rng);
     uint32_t x_tok = (use_shortlist && shortlist_ids && picked_slot < shortlist_sz)
                          ? shortlist_ids[picked_slot] : picked_slot;
-    free(probs);
     for (uint32_t c = cur_node + 1u; c < M_t; ++c) {
         if (tree->parent[c] == (int8_t)cur_node && tree->node_tok[c] == x_tok) {
             *match_child_out = (int)c;
@@ -2940,8 +2856,10 @@ static bool live_emit_token_out(const ik2_live_engine_t *eng,
                                 uint32_t tok_id,
                                 bool print_stdout,
                                 bool *in_thinking_io,
-                                bool *stopped_out) {
+                                bool *stopped_out,
+                                bool *client_aborted_out) {
     if (stopped_out) *stopped_out = false;
+    if (client_aborted_out) *client_aborted_out = false;
     if (eng->has_tok) {
         char piece[256];
         size_t plen = bpe_decode_token(eng->tok, tok_id, piece, sizeof(piece));
@@ -2950,7 +2868,10 @@ static bool live_emit_token_out(const ik2_live_engine_t *eng,
             return false;
         }
         if (stream_only) {
-            if (areq->stream_cb) (void)areq->stream_cb(piece, plen, areq->stream_ctx);
+            if (areq->stream_cb && !areq->stream_cb(piece, plen, areq->stream_ctx)) {
+                if (client_aborted_out) *client_aborted_out = true;
+                return true;
+            }
             return false;
         }
         if (areq->stops.count > 0u) {
@@ -2960,7 +2881,10 @@ static bool live_emit_token_out(const ik2_live_engine_t *eng,
             if (elen > 0u) {
                 cli_rb_append(rb, emit, elen);
                 if (print_stdout) { fwrite(emit, 1, elen, stdout); fflush(stdout); }
-                if (areq->stream_cb) (void)areq->stream_cb(emit, elen, areq->stream_ctx);
+                if (areq->stream_cb && !areq->stream_cb(emit, elen, areq->stream_ctx)) {
+                    if (client_aborted_out) *client_aborted_out = true;
+                    return true;
+                }
             }
             if (hit) {
                 if (stopped_out) *stopped_out = true;
@@ -2969,7 +2893,10 @@ static bool live_emit_token_out(const ik2_live_engine_t *eng,
         } else if (plen > 0u) {
             cli_rb_append(rb, piece, plen);
             if (print_stdout) { fwrite(piece, 1, plen, stdout); fflush(stdout); }
-            if (areq->stream_cb) (void)areq->stream_cb(piece, plen, areq->stream_ctx);
+            if (areq->stream_cb && !areq->stream_cb(piece, plen, areq->stream_ctx)) {
+                if (client_aborted_out) *client_aborted_out = true;
+                return true;
+            }
         }
     } else {
         char num_s[32];
@@ -2977,7 +2904,10 @@ static bool live_emit_token_out(const ik2_live_engine_t *eng,
         if (nl > 0) {
             cli_rb_append(rb, num_s, (size_t)nl);
             if (print_stdout) { fwrite(num_s, 1, (size_t)nl, stdout); fflush(stdout); }
-            if (areq->stream_cb) (void)areq->stream_cb(num_s, (size_t)nl, areq->stream_ctx);
+            if (areq->stream_cb && !areq->stream_cb(num_s, (size_t)nl, areq->stream_ctx)) {
+                if (client_aborted_out) *client_aborted_out = true;
+                return true;
+            }
         }
     }
     return false;
@@ -3105,18 +3035,20 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                     else                                                   printf("[inkling2] Output: %s", req_prompt);
                 }
                 bool stopped = false;
+                bool memo_aborted = false;
                 bool memo_thinking = false;
                 uint32_t replayed = 0u;
                 for (uint32_t mi = 0u; mi < memo_got; ++mi) {
                     uint32_t mtok = memo_gen_buf[mi];
                     if (eng->has_tok && mtok == eng->tok->eos_id) { aresp->hit_eos = true; break; }
                     replayed++;
-                    if (live_emit_token_out(eng, areq, &sstream, &rb, mtok, print_tokens, &memo_thinking, &stopped)) {
-                        aresp->stopped_by_seq = true;
+                    if (live_emit_token_out(eng, areq, &sstream, &rb, mtok, print_tokens,
+                                            &memo_thinking, &stopped, &memo_aborted)) {
+                        if (stopped) aresp->stopped_by_seq = true;
                         break;
                     }
                 }
-                if (!sstream.triggered && areq->stops.count > 0u) {
+                if (!memo_aborted && !sstream.triggered && areq->stops.count > 0u) {
                     char tail[256];
                     size_t tlen = ik2_stop_stream_flush(&sstream, tail, sizeof(tail));
                     if (tlen > 0u) {
@@ -3390,6 +3322,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     bool logits_sane = true;
     bool ended_by_eos = false;
     bool stopped_by_seq = false;
+    bool client_aborted = false;
     bool live_thinking = false;
 
     ik2_grammar_state_t gst;
@@ -3409,6 +3342,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     const float *prefill_logits = eng->logits_cpu + last_prefill_logit_row * (size_t)eng->eff_vocab;
     const ik2_logits_stats_t *prefill_st = has_gpu_target_stats
                                                ? (eng->logits_stats_cpu + last_prefill_logit_row) : NULL;
+    rng = philox4x32_10_u64(req_seed, (uint64_t)(seq_pos > 0u ? (seq_pos - 1u) : 0u));
     uint32_t sampled = sample_token_agent_fast(prefill_logits, eng->work_logits,
                                                eng->eff_vocab, prefill_st,
                                                &gram, &gst, &pen,
@@ -3483,7 +3417,8 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             if (pcol < eng->eff_vocab) ik2_penalty_record_col(&pen, pcol);
         }
 
-        if (live_emit_token_out(eng, areq, &sstream, &rb, cur_tok, print_tokens, &live_thinking, &stopped_by_seq)) {
+        if (live_emit_token_out(eng, areq, &sstream, &rb, cur_tok, print_tokens,
+                                &live_thinking, &stopped_by_seq, &client_aborted)) {
             if (memo_gen_buf && gen_count < req_max_tokens) memo_gen_buf[gen_count] = cur_tok;
             gen_count++;
             break;
@@ -4473,9 +4408,12 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             }
                         }
                         if (match_child < 0 && eng->spec_eps > 0.0f) {
+                            /* When greedy_argmax_only is false (e.g. grammar active), GPU unembed already
+                             * applied 30*tanh(x/30) in-place; avoid double softcap compression! */
+                            const bool logits_capped = !eng->rt->greedy_argmax_only;
                             uint32_t ref_col = live_tok_to_col(eng, next_tok);
                             float ref_val = (ref_col < eng->eff_vocab) ? nlog[ref_col] : st->max_val;
-                            float cap_max = 30.0f * tanhf(ref_val * (1.0f / 30.0f));
+                            float cap_max = logits_capped ? ref_val : (30.0f * tanhf(ref_val * (1.0f / 30.0f)));
                             float best_c_cap = cap_max - eng->spec_eps;
                             for (uint32_t c = cur_node + 1u; c < M_t; ++c) {
                                 if (tree.parent[c] != (int8_t)cur_node) continue;
@@ -4485,7 +4423,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                                 }
                                 uint32_t col = live_tok_to_col(eng, ctok);
                                 if (col < eng->eff_vocab) {
-                                    float c_cap = 30.0f * tanhf(nlog[col] * (1.0f / 30.0f));
+                                    float c_cap = logits_capped ? nlog[col] : (30.0f * tanhf(nlog[col] * (1.0f / 30.0f)));
                                     if (c_cap >= best_c_cap) {
                                         best_c_cap = c_cap;
                                         match_child = (int)c;
@@ -4542,7 +4480,8 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             uint32_t pcol = live_tok_to_col(eng, next_tok);
                             if (pcol < eng->eff_vocab) ik2_penalty_record_col(&pen, pcol);
                         }
-                        if (live_emit_token_out(eng, areq, &sstream, &rb, next_tok, print_tokens, &live_thinking, &stopped_by_seq)) {
+                        if (live_emit_token_out(eng, areq, &sstream, &rb, next_tok, print_tokens,
+                                                &live_thinking, &stopped_by_seq, &client_aborted)) {
                             if (memo_gen_buf && gen_count < req_max_tokens) memo_gen_buf[gen_count] = next_tok;
                             gen_count++;
                             cur_tok = next_tok;
@@ -4768,6 +4707,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                     }
                     const ik2_logits_stats_t *m1_st = has_gpu_target_stats ? &eng->logits_stats_cpu[0] : NULL;
                     if (m1_st) last_target_p1 = m1_st->p1;
+                    rng = philox4x32_10_u64(req_seed, (uint64_t)(seq_pos > 0u ? (seq_pos - 1u) : 0u));
                     uint32_t s = sample_token_agent_fast(eng->logits_cpu, eng->work_logits,
                                                          eng->eff_vocab, m1_st,
                                                          &gram, &gst, &pen,
@@ -4800,7 +4740,8 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             uint32_t pcol = live_tok_to_col(eng, next_tok);
                             if (pcol < eng->eff_vocab) ik2_penalty_record_col(&pen, pcol);
                         }
-                        if (live_emit_token_out(eng, areq, &sstream, &rb, next_tok, print_tokens, &live_thinking, &stopped_by_seq)) {
+                        if (live_emit_token_out(eng, areq, &sstream, &rb, next_tok, print_tokens,
+                                                &live_thinking, &stopped_by_seq, &client_aborted)) {
                             if (memo_gen_buf && gen_count < req_max_tokens) memo_gen_buf[gen_count] = next_tok;
                             gen_count++;
                             cur_tok = next_tok;
@@ -4852,6 +4793,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                 }
             }
             const ik2_logits_stats_t *st = has_gpu_target_stats ? &eng->logits_stats_cpu[0] : NULL;
+            rng = philox4x32_10_u64(req_seed, (uint64_t)(seq_pos > 0u ? (seq_pos - 1u) : 0u));
             sampled = sample_token_agent_fast(eng->logits_cpu, eng->work_logits,
                                               eng->eff_vocab, st,
                                               &gram, &gst, &pen,
@@ -4899,7 +4841,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     }
 
     /* Flush any non-matching held-back stop-stream bytes */
-    if (!sstream.triggered && areq->stops.count > 0u) {
+    if (!client_aborted && !sstream.triggered && areq->stops.count > 0u) {
         char tail[256];
         size_t tlen = ik2_stop_stream_flush(&sstream, tail, sizeof(tail));
         if (tlen > 0u) {
@@ -4918,7 +4860,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
         (void)ik2_turn_ring_save_checkpoint(eng->turn_ring, &live_bind);
     }
 
-    if (use_memo_cache && memo_gen_buf && r == 0 && logits_sane && gen_count > 0u) {
+    if (use_memo_cache && memo_gen_buf && r == 0 && logits_sane && !client_aborted && gen_count > 0u) {
         bool ended_early = ended_by_eos || stopped_by_seq || (gen_count < req_max_tokens && seq_pos < eng->cfg->max_ctx);
         (void)ik2_prefix_memo_save(eng->prefix_cache_dir, active_memo_fp,
                                    prompt_ids, (uint32_t)n_prompt,
@@ -5619,7 +5561,8 @@ int main(int argc, char **argv) {
                              : ((n_prompt >= 32) ? 32u
                              : ((n_prompt >= 16) ? 16u : (uint32_t)n_prompt)))));
     }
-    uint32_t swa_pad = (spec_decode || spec_tree || spec_adaptive || is_daemon_mode || has_grammar_cli) ? 64u : 0u;
+    uint32_t swa_pad = (spec_decode || spec_tree || spec_adaptive || bench_spec_32k || is_daemon_mode || has_grammar_cli) ? 64u : 0u;
+    if (bench_prefill && swa_pad < 512u) swa_pad = 512u;
     if (want_batched_prefill && prefill_chunk_target > swa_pad) swa_pad = prefill_chunk_target;
     uint32_t swa_cap = (cfg.max_ctx <= IK2_SWA_WINDOW) ? cfg.max_ctx : (IK2_SWA_WINDOW + swa_pad);
     size_t kv_swa_layer  = align256((size_t)IK2_KV_HEADS * (size_t)swa_cap * 128u) * 2u +
@@ -5980,6 +5923,9 @@ int main(int argc, char **argv) {
             ik2_dflash2_free(&df_ckpt);
             gfx_bo_free(&scratch_bo);
             gfx_bo_free(&kv_bo);
+            for (int s = 0; s < IK2_NUM_RETAINED_TREE; ++s) gfx_bo_free(&g_retained_tree_bo[s]);
+            gfx_bo_free(&g_retained_ib_bo);
+            pm4_profiler_free(&g_pm4_prof);
             gfx_bo_free(&ib_bo);
             gfx_bo_free(&lut_bo);
             ik2_checkpoint_free(&ckpt);
@@ -6031,6 +5977,7 @@ int main(int argc, char **argv) {
                 if (has_tok) bpe_free(&tok);
                 free_all_kernels(&kernels);
                 pm4_profiler_free(&g_pm4_prof);
+                for (int s = 0; s < IK2_NUM_RETAINED_TREE; ++s) gfx_bo_free(&g_retained_tree_bo[s]);
                 gfx_bo_free(&g_retained_ib_bo);
                 gfx_device_close(&dev);
                 return 1;
@@ -6057,6 +6004,7 @@ int main(int argc, char **argv) {
             if (has_tok) bpe_free(&tok);
             free_all_kernels(&kernels);
             pm4_profiler_free(&g_pm4_prof);
+            for (int s = 0; s < IK2_NUM_RETAINED_TREE; ++s) gfx_bo_free(&g_retained_tree_bo[s]);
             gfx_bo_free(&g_retained_ib_bo);
             gfx_device_close(&dev);
             return 1;
@@ -6141,14 +6089,14 @@ int main(int argc, char **argv) {
         prefill_passes = loop_passes;
     }
     rt.loop_passes         = prefill_passes;
-    g_loop_exit_eps        = loop_exit_eps;
-    g_loop_early_exits     = 0ull;
-    g_loop_total_checks    = 0ull;
-    g_x_act_cpu            = (const float *)((const uint8_t *)scratch_bo.cpu_ptr + off_x_act);
-    g_prev_pass_partial_cpu = (const float *)((const uint8_t *)scratch_bo.cpu_ptr + off_prev_pass_b + 2u * IK2_HIDDEN_DIM * sizeof(float));
-    if (rt.expert_top_p_u8 > 0u || prefill_passes < 3u || loop_passes < 3u || loop_exit_eps > 0.0f || spec_eps > 0.0f) {
-        fprintf(log_fp, "[inkling2] Opt-In Fast Modes: expert_top_p=%.2f | prefill_passes=%u | loop_passes=%u | loop_exit_eps=%.3f | spec_eps=%.3f\n",
-               expert_top_p, prefill_passes, loop_passes, loop_exit_eps, spec_eps);
+    if (loop_exit_eps > 0.0f) {
+        fprintf(stderr, "[inkling2] WARNING: --loop-exit-eps is disabled (dynamic mid-sequence Pass-3 exit desynchronizes KV/sconv4); use fixed --loop-passes 2 (--turbo) instead.\n");
+        loop_exit_eps = 0.0f;
+    }
+    g_loop_exit_eps        = 0.0f;
+    if (rt.expert_top_p_u8 > 0u || prefill_passes < 3u || loop_passes < 3u || spec_eps > 0.0f) {
+        fprintf(log_fp, "[inkling2] Opt-In Fast Modes: expert_top_p=%.2f | prefill_passes=%u | loop_passes=%u | spec_eps=%.3f\n",
+               expert_top_p, prefill_passes, loop_passes, spec_eps);
     }
     rt.dflash_kv_is_f16    = df_kv_f16;
     rt.ctrl_tmp_va         = sb + off_ctrl_tmp;
@@ -6505,7 +6453,9 @@ int main(int argc, char **argv) {
                     }
                 }
             } else {
-                fprintf(stderr, "[inkling2] WARNING: --fast-moe-lut phase %d repack failed; keeping exact EXL3.\n", ph);
+                fprintf(stderr, "[inkling2] ERROR: --fast-moe-lut phase %d in-place repack failed (phase BO may be partially overwritten); aborting safely.\n", ph);
+                r = -EIO;
+                goto cleanup;
             }
         }
         fprintf(log_fp, "[inkling2] --fast-moe-lut %d: repacked %u K=3 (LUT3) + %u K=2 (LUT2) layer-matrices (%u experts each) in-place (+0 B RAM) in %.1f ms\n",
@@ -6519,16 +6469,18 @@ int main(int argc, char **argv) {
         kernels.k_nvfp4_gemm_m.code_bo.bo_handle &&
         kernels.k_sconv4_bulk_copy_vec4.code_bo.bo_handle) {
         const size_t stage_bytes = 4ull * 1024ull * 1024ull; /* holds largest 3.98 MiB NVFP4 matrix */
-        const size_t desc_bytes  = 16384ull;                 /* up to 512 x 32 B copy descriptors */
+        const size_t desc_bytes  = 65536ull;                 /* up to 2048 x 32 B copy descriptors (144 mats * 8 slices = 1152) */
         gfx_bo_t tmp_nv4_bo = {0};
         if (gfx_bo_alloc(&dev, stage_bytes + desc_bytes, false, &tmp_nv4_bo) == 0) {
             typedef struct { uint64_t dst_va, src_va; uint32_t num_vec4, pad0, pad1, pad2; } nv4_cp_desc_t;
             _Static_assert(sizeof(nv4_cp_desc_t) == 32u, "nv4_cp_desc_t must match 32-byte sconv4_bulk_copy_vec4 stride");
             nv4_cp_desc_t *cp_descs = (nv4_cp_desc_t *)((uint8_t *)tmp_nv4_bo.cpu_ptr + stage_bytes);
             uint64_t cp_descs_va    = tmp_nv4_bo.gpu_va + stage_bytes;
+            const uint32_t max_descs = (uint32_t)(desc_bytes / sizeof(nv4_cp_desc_t));
             pm4_ib_t nvib;
             pm4_ib_init(&nvib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
-            uint32_t n_mats = 0u, n_wr = 0u;
+            uint32_t n_mats = 0u, n_wr = 0u, cp_idx = 0u;
+            const uint32_t dense_cp_slices = 8u;
             for (uint32_t pl = 0; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
                 ik2_layer_weights_t *lw = &rt.phys_layers[pl];
                 if (!lw->wq_fp8_va || !lw->wk_fp8_va || !lw->wv_fp8_va ||
@@ -6555,23 +6507,35 @@ int main(int argc, char **argv) {
                     };
                     pm4_dispatch_kernel(&nvib, &kernels.k_fp8_to_nvfp4_repack,
                                         mats[mi].N, mats[mi].K / 128u, 1, 32, 1, 1, ud_rp, 10);
-                    cp_descs[n_mats].dst_va   = mats[mi].w_va;
-                    cp_descs[n_mats].src_va   = tmp_nv4_bo.gpu_va;
-                    cp_descs[n_mats].num_vec4 = (uint32_t)((fp4_b + sc_b) / 16u);
-                    cp_descs[n_mats].pad0     = 0u;
-                    cp_descs[n_mats].pad1     = 0u;
-                    cp_descs[n_mats].pad2     = 0u;
-                    uint64_t dva = cp_descs_va + (uint64_t)n_mats * sizeof(nv4_cp_desc_t);
+                    uint32_t total_v4 = (uint32_t)((fp4_b + sc_b) / 16u);
+                    uint32_t slices   = (cp_idx + dense_cp_slices <= max_descs) ? dense_cp_slices : 1u;
+                    uint32_t per_s    = (total_v4 + slices - 1u) / slices;
+                    uint32_t d_base   = cp_idx;
+                    uint32_t n_d      = 0u;
+                    for (uint32_t si = 0u; si < slices; ++si) {
+                        uint32_t v0 = si * per_s;
+                        if (v0 >= total_v4) break;
+                        uint32_t vc = total_v4 - v0;
+                        if (vc > per_s) vc = per_s;
+                        cp_descs[cp_idx].dst_va   = mats[mi].w_va + (uint64_t)v0 * 16ull;
+                        cp_descs[cp_idx].src_va   = tmp_nv4_bo.gpu_va + (uint64_t)v0 * 16ull;
+                        cp_descs[cp_idx].num_vec4 = vc;
+                        cp_descs[cp_idx].pad0     = 0u;
+                        cp_descs[cp_idx].pad1     = 0u;
+                        cp_descs[cp_idx].pad2     = 0u;
+                        cp_idx++;
+                        n_d++;
+                    }
+                    uint64_t dva = cp_descs_va + (uint64_t)d_base * sizeof(nv4_cp_desc_t);
                     uint32_t ud_cp[4] = {
-                        (uint32_t)(dva & 0xFFFFFFFFu), (uint32_t)(dva >> 32), 1u, 0u
+                        (uint32_t)(dva & 0xFFFFFFFFu), (uint32_t)(dva >> 32), n_d, 0u
                     };
-                    pm4_dispatch_kernel(&nvib, &kernels.k_sconv4_bulk_copy_vec4, 1, 1, 1, 64, 1, 1, ud_cp, 4);
+                    pm4_dispatch_kernel(&nvib, &kernels.k_sconv4_bulk_copy_vec4, n_d, 1, 1, 64, 1, 1, ud_cp, 4);
                     if (mi == 5) n_wr++;
                     n_mats++;
                 }
             }
             /* 1. Repack 120 QKVG+O + 24 Wr matrices (using 8-WG parallel copy per matrix!) */
-            const uint32_t max_descs = (uint32_t)(desc_bytes / sizeof(nv4_cp_desc_t));
             size_t nr = ckpt.dense_bo_count + 4u;
             gfx_bo_t **nv_res = (gfx_bo_t **)malloc(nr * sizeof(gfx_bo_t *));
             bool dense_ok = false, lm_ok = false;

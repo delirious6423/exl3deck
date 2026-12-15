@@ -652,6 +652,7 @@ typedef struct {
     uint8_t  has_rel[IK2_NUM_VIRT_LAYERS];
     uint8_t  is_full[IK2_NUM_VIRT_LAYERS];
     uint8_t  used_qkvg[IK2_NUM_VIRT_LAYERS];
+    uint8_t  used_sconv_dual[IK2_NUM_VIRT_LAYERS]; /* 0=none, 1=static, 2=dynamic */
     uint32_t kv_cap[IK2_NUM_VIRT_LAYERS];
     uint64_t qkvg_k_dst[IK2_NUM_VIRT_LAYERS];
     uint64_t qkvg_v_dst[IK2_NUM_VIRT_LAYERS];

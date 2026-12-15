@@ -246,7 +246,7 @@ void ik2_turn_ring_record_live_append(ik2_turn_ring_t *ring,
         if (!s->in_use || s->n_tokens <= old_live) continue;
         uint32_t cmp_n = (s->n_tokens - old_live < n_added) ? (s->n_tokens - old_live) : n_added;
         if (memcmp(s->tokens + old_live, added_tokens, (size_t)cmp_n * sizeof(uint32_t)) != 0) {
-            s->in_use = false;
+            as_free_slot(s);
         }
     }
     memcpy(ring->live_tokens + old_live, added_tokens, (size_t)n_added * sizeof(uint32_t));
@@ -416,6 +416,7 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
         s->last_used_tick     = ++ring->tick;
         ring->live_n_tokens   = s->n_tokens;
         ring->live_dflash_ctx = s->dflash_ctx_len;
+        ring->high_water_tokens = s->n_tokens;
         ring->live_dirty      = false;
         ring->hits_slot++;
         ring->saved_prefill_tokens += s->n_tokens;
@@ -425,9 +426,10 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
     }
 
     ring->misses++;
-    ring->live_n_tokens   = 0u;
-    ring->live_dflash_ctx = 0u;
-    ring->live_dirty      = false;
+    ring->live_n_tokens     = 0u;
+    ring->live_dflash_ctx   = 0u;
+    ring->high_water_tokens = 0u;
+    ring->live_dirty        = false;
     if (restore_ms_out) *restore_ms_out = as_wall_ms() - t0;
     return 0u;
 }
@@ -1717,9 +1719,9 @@ static int as_parse_openai_request_with_default(const char *body, size_t body_le
             as_append_canonical_json(&sys_buf, eff_schema, eff_schema_len, false);
             as_sb_append_cstr(&sys_buf,
                 "\nRules: Match every `enum` and `type` constraint in the schema (map symbols or spoken units to their corresponding schema enum code; choose a none/empty enum only when none is mentioned). "
-                "Preserve every verbatim identifier, phone number, version, and final ISO YYYY-MM-DD date in relevant fields. "
-                "When the input contains self-corrections or revised figures/dates, record ONLY the final agreed values—never include superseded pre-correction numbers or dates anywhere. "
-                "Set boolean pending/follow-up flags to `true` whenever any future action, callback, shipment, billing, or verification remains open, and `false` only when completely resolved.");
+                "Preserve every verbatim identifier, code, version, and final ISO YYYY-MM-DD date in relevant fields. "
+                "When the input contains self-corrections or revised values, record ONLY the final agreed values—never include superseded pre-correction values anywhere. "
+                "Set boolean flags strictly according to their schema description and the final state.");
         } else if (explicit_json_obj) {
             if (sys_buf.len > 0u) as_sb_append_cstr(&sys_buf, "\n\n");
             as_sb_append_cstr(&sys_buf, "Output a valid RFC-8259 JSON object.");
@@ -2285,22 +2287,73 @@ static void as_format_completion_json(as_sbuf_t *out,
     as_sb_append_cstr(out, usage);
 }
 
-static void as_send_http_json(int fd, int status_code, const char *status_text,
-                              const char *json_body, size_t body_len) {
+static void as_send_http_json_ex(int fd, int status_code, const char *status_text,
+                                 const char *json_body, size_t body_len, bool allow_cors) {
     char hdr[512];
-    int hlen = snprintf(hdr, sizeof(hdr),
-                        "HTTP/1.1 %d %s\r\n"
-                        "Content-Type: application/json\r\n"
-                        "Access-Control-Allow-Origin: *\r\n"
-                        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                        "Content-Length: %zu\r\n"
-                        "Connection: close\r\n\r\n",
-                        status_code, status_text, body_len);
+    int hlen = allow_cors
+        ? snprintf(hdr, sizeof(hdr),
+                   "HTTP/1.1 %d %s\r\n"
+                   "Content-Type: application/json\r\n"
+                   "Access-Control-Allow-Origin: *\r\n"
+                   "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                   "Content-Length: %zu\r\n"
+                   "Connection: close\r\n\r\n",
+                   status_code, status_text, body_len)
+        : snprintf(hdr, sizeof(hdr),
+                   "HTTP/1.1 %d %s\r\n"
+                   "Content-Type: application/json\r\n"
+                   "Content-Length: %zu\r\n"
+                   "Connection: close\r\n\r\n",
+                   status_code, status_text, body_len);
     if (hlen > 0) {
         size_t send_h = ((size_t)hlen < sizeof(hdr)) ? (size_t)hlen : (sizeof(hdr) - 1u);
         (void)as_send_all(fd, hdr, send_h);
     }
     if (body_len > 0u && json_body) (void)as_send_all(fd, json_body, body_len);
+}
+
+static void as_send_http_json(int fd, int status_code, const char *status_text,
+                              const char *json_body, size_t body_len) {
+    as_send_http_json_ex(fd, status_code, status_text, json_body, body_len, true);
+}
+
+static bool as_header_find_value(const char *raw_hdr, size_t hdr_len,
+                                 const char *name_lower, char *val_out, size_t val_cap) {
+    if (val_out && val_cap > 0u) val_out[0] = '\0';
+    if (!raw_hdr || hdr_len == 0u || !name_lower) return false;
+    const size_t nlen = strlen(name_lower);
+    const char *end = raw_hdr + hdr_len;
+    const char *line = strstr(raw_hdr, "\r\n");
+    if (!line || line >= end) return false;
+    line += 2;
+    while (line < end) {
+        const char *nl = strstr(line, "\r\n");
+        if (!nl || nl > end) nl = end;
+        if (nl == line) break;
+        if ((size_t)(nl - line) > nlen && line[nlen] == ':') {
+            bool match = true;
+            for (size_t i = 0u; i < nlen; ++i) {
+                char ch = line[i];
+                if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+                if (ch != name_lower[i]) { match = false; break; }
+            }
+            if (match) {
+                if (val_out && val_cap > 0u) {
+                    const char *vp = line + nlen + 1u;
+                    while (vp < nl && (*vp == ' ' || *vp == '\t')) vp++;
+                    const char *ve = nl;
+                    while (ve > vp && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                    size_t vlen = (size_t)(ve - vp);
+                    if (vlen >= val_cap) vlen = val_cap - 1u;
+                    memcpy(val_out, vp, vlen);
+                    val_out[vlen] = '\0';
+                }
+                return true;
+            }
+        }
+        line = nl + 2;
+    }
+    return false;
 }
 
 static int as_read_http_request(int fd, char **buf_out, size_t *hdr_len_out, size_t *body_len_out) {
@@ -2424,11 +2477,17 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
     bool keep_running = true;
 
     while (keep_running) {
-        int cfd = accept(sfd, NULL, NULL);
+        struct sockaddr_in peer;
+        socklen_t peer_len = sizeof(peer);
+        memset(&peer, 0, sizeof(peer));
+        int cfd = accept(sfd, (struct sockaddr *)&peer, &peer_len);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
         }
+        const bool peer_is_loopback = (peer_len >= sizeof(peer) &&
+                                       peer.sin_family == AF_INET &&
+                                       ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK);
         (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         struct timeval tv_io = { .tv_sec = 30, .tv_usec = 0 };
         (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv_io, sizeof(tv_io));
@@ -2443,13 +2502,18 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
             if (qmark) *qmark = '\0';
 
             if (strcmp(method, "OPTIONS") == 0) {
-                const char *opt_r =
-                    "HTTP/1.1 204 No Content\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
-                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                    "Content-Length: 0\r\nConnection: close\r\n\r\n";
-                (void)as_send_all(cfd, opt_r, strlen(opt_r));
+                if (strcmp(path, "/shutdown") == 0) {
+                    const char *forb = "{\"error\":{\"message\":\"CORS forbidden on /shutdown\",\"type\":\"forbidden\"}}";
+                    as_send_http_json_ex(cfd, 403, "Forbidden", forb, strlen(forb), false);
+                } else {
+                    const char *opt_r =
+                        "HTTP/1.1 204 No Content\r\n"
+                        "Access-Control-Allow-Origin: *\r\n"
+                        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                        "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                    (void)as_send_all(cfd, opt_r, strlen(opt_r));
+                }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
                 uint32_t active_slots = 0u;
                 if (cfg->turn_ring) {
@@ -2485,9 +2549,26 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
                 as_send_http_json(cfd, 200, "OK", mb.buf, mb.len);
                 free(mb.buf);
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/shutdown") == 0) {
-                const char *bye = "{\"status\":\"shutting_down\"}";
-                as_send_http_json(cfd, 200, "OK", bye, strlen(bye));
-                keep_running = false;
+                char sec_site[32] = {0};
+                bool has_origin = as_header_find_value(raw, hdr_len, "origin", NULL, 0u);
+                bool has_sec_site = as_header_find_value(raw, hdr_len, "sec-fetch-site", sec_site, sizeof(sec_site));
+                bool bad_sec_site = has_sec_site && (strcmp(sec_site, "none") != 0);
+                const char *want_tok = getenv("IK2_SHUTDOWN_TOKEN");
+                bool tok_ok = true;
+                if (want_tok && want_tok[0]) {
+                    char auth_hdr[256] = {0};
+                    tok_ok = as_header_find_value(raw, hdr_len, "authorization", auth_hdr, sizeof(auth_hdr)) &&
+                             strncmp(auth_hdr, "Bearer ", 7u) == 0 &&
+                             strcmp(auth_hdr + 7u, want_tok) == 0;
+                }
+                if (!peer_is_loopback || has_origin || bad_sec_site || !tok_ok) {
+                    const char *forb = "{\"error\":{\"message\":\"shutdown forbidden\",\"type\":\"forbidden\"}}";
+                    as_send_http_json_ex(cfd, 403, "Forbidden", forb, strlen(forb), false);
+                } else {
+                    const char *bye = "{\"status\":\"shutting_down\"}";
+                    as_send_http_json_ex(cfd, 200, "OK", bye, strlen(bye), false);
+                    keep_running = false;
+                }
             } else if (strcmp(method, "POST") == 0 &&
                        (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/v1/completions") == 0)) {
                 req_seq++;
@@ -3022,6 +3103,7 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
     uint32_t pos = 0u;
     uint32_t next_codraft_pos = 0u;
     bool in_thinking = false;
+    bool client_aborted = false;
     while (resp_out->generated_tokens < req->max_tokens) {
         /* Test Priority-0 Schema-Forced Speculative Co-Drafter (non-overlapping bursts)! */
         if (pos >= next_codraft_pos) {
@@ -3062,14 +3144,24 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
         bool stream_only = false;
         if (ik2_agent_filter_framing_piece(piece, plen, &req->stops, &in_thinking, &stream_only)) {
             if (stream_only) {
-                if (req->stream_cb) (void)req->stream_cb(piece, plen, req->stream_ctx);
+                if (req->stream_cb && !req->stream_cb(piece, plen, req->stream_ctx)) {
+                    client_aborted = true;
+                    resp_out->generated_tokens++;
+                    pos++;
+                    break;
+                }
             } else {
                 char emit[512];
                 size_t elen = 0u;
                 bool stopped = ik2_stop_stream_push(&sstream, piece, plen, emit, sizeof(emit), &elen);
                 if (elen > 0u) {
                     as_sb_append_n(&out_text, emit, elen);
-                    if (req->stream_cb) (void)req->stream_cb(emit, elen, req->stream_ctx);
+                    if (req->stream_cb && !req->stream_cb(emit, elen, req->stream_ctx)) {
+                        client_aborted = true;
+                        resp_out->generated_tokens++;
+                        pos++;
+                        break;
+                    }
                 }
                 if (stopped) {
                     resp_out->generated_tokens++;
@@ -3083,7 +3175,7 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
         pos++;
     }
 
-    if (!sstream.triggered) {
+    if (!client_aborted && !sstream.triggered) {
         char tail[256];
         size_t tlen = ik2_stop_stream_flush(&sstream, tail, sizeof(tail));
         if (tlen > 0u) {

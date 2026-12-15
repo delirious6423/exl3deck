@@ -754,6 +754,31 @@ int main(void) { setvbuf(stdout, NULL, _IONBF, 0);
         assert(rag_w3_tot.tok_per_s > rag_w21.tok_per_s * 1.25);
     }
 
+    /* 6. P0 SAM Safety Regressions: HT load cap, bounded probes, & lookup_branches bounds */
+    {
+        ik2_ngram_index_t idx;
+        assert(ik2_ngram_init(&idx) == 0);
+        uint32_t toks[12] = { 10, 20, 30, 40, 50, 10, 20, 30, 40, 99, 10, 20 };
+        ik2_ngram_seed_span(&idx, toks, 12u);
+        assert(idx.ht_count > 0u && idx.ht_count <= IK2_SAM_HT_MAX_LOAD);
+
+        /* Out-of-bounds sam_last MUST NOT read OOB in ik2_ngram_lookup_branches */
+        int32_t saved_last = idx.sam_last;
+        ik2_ngram_branch_t br[2];
+        idx.sam_last = -5;
+        assert(ik2_ngram_lookup_branches(&idx, 30u, 8u, 2u, br) == 0u);
+        idx.sam_last = (int32_t)idx.sam_sz + 100;
+        assert(ik2_ngram_lookup_branches(&idx, 30u, 8u, 2u, br) == 0u);
+        idx.sam_last = saved_last;
+
+        /* Even if ht_count reaches IK2_SAM_HT_MAX_LOAD, lookups & appends must terminate cleanly */
+        idx.ht_count = IK2_SAM_HT_MAX_LOAD;
+        ik2_ngram_append(&idx, 777u);
+        assert(sam_get_trans(&idx, 0, 999999u) == -1);
+        ik2_ngram_free(&idx);
+        printf("[PASS] P0 SAM HT load cap, bounded probe, and lookup_branches bounds checks.\n");
+    }
+
     printf("[PASS] ALL 4 STEAM DECK OLED HARDWARE REGRESSION & NON-REGRESSION GATES VERIFIED!\n");
     return 0;
 }

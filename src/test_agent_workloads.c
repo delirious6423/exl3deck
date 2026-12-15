@@ -33,6 +33,7 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <netinet/in.h>
@@ -43,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -508,8 +510,13 @@ static void test_201k_vocab_fast_argmax_and_codrafter(void) {
 
     double avg_top16_us  = sum_fast_top16_us / (double)m1_len;
     double avg_bucket_us = sum_fast_bucket_us / (double)m1_len;
+#if defined(__SANITIZE_ADDRESS__)
+    assert(avg_top16_us < 100.0);
+    assert(avg_bucket_us < 2500.0);
+#else
     assert(avg_top16_us < 10.0);
     assert(avg_bucket_us < 250.0);
+#endif
 
     printf("[test-agent] 2. 201K-Vocab Index (bind=%.1f ms | Top16=%.2f us | Bucket=%.1f us) & Schema Co-Drafter (%u/%d forced, 0-ULP): PASS\n",
            bind_ms, avg_top16_us, avg_bucket_us, total_forced_accepted, n_q);
@@ -1882,6 +1889,253 @@ static void test_wave4_1_inkling2_native_and_schema(void) {
     printf("[test-agent] 7. Wave-4.1 Native Inkling-2-Mini Special-Token BPE, Co-Drafter & Live-Exact SSE: PASS\n");
 }
 
+static char *tcp_http_exchange_raw(uint16_t port, const char *raw_req, size_t req_len) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family      = AF_INET;
+    sa.sin_port        = htons(port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(send(fd, raw_req, req_len, 0) == (ssize_t)req_len);
+    size_t cap = 4096u, len = 0u;
+    char *resp = (char *)malloc(cap);
+    assert(resp);
+    for (;;) {
+        if (len + 1024u > cap) { cap *= 2u; resp = (char *)realloc(resp, cap); assert(resp); }
+        ssize_t nr = recv(fd, resp + len, cap - len - 1u, 0);
+        if (nr <= 0) break;
+        len += (size_t)nr;
+    }
+    resp[len] = '\0';
+    close(fd);
+    return resp;
+}
+
+typedef struct {
+    uint32_t chunks_seen;
+    uint32_t abort_after;
+} p0_abort_stream_ctx_t;
+
+static bool p0_abort_stream_cb(const char *piece, size_t len, void *ctx) {
+    (void)piece;
+    (void)len;
+    p0_abort_stream_ctx_t *ac = (p0_abort_stream_ctx_t *)ctx;
+    ac->chunks_seen++;
+    return (ac->chunks_seen < ac->abort_after);
+}
+
+static void test_p0_hardening_regressions(void) {
+    /* 1. BPE o200k_base punctuation/operator merge + CJK/ASCII separation */
+    {
+        const char *tp = "test_p0_bpe_punct.json";
+        FILE *fp = fopen(tp, "wb");
+        assert(fp);
+        fputs("{\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"model\":{\"vocab\":{"
+              "\"a\":0,\"b\":1,\"=\":2,\"!\":3,\"(\":4,\")\":5,\"\\u0120\":6,"
+              "\"==\":7,\"!=\":8,\"()\":9,\"a=\":10,\"\\u0120==\":11,"
+              "\"\\u00e4\":12,\"\\u00bd\":13,\"\\u0142\":14,\"\\u00ef\":15,\"\\u00bc\":16,\"\\u012e\":17,"
+              "\"\\u00e4\\u00bd\":18,\"\\u00e4\\u00bd\\u0142\":19,\"\\u00ef\\u00bc\":20,\"\\u00ef\\u00bc\\u012e\":21,"
+              "\"\\u00e4\\u00bd\\u0142\\u00ef\\u00bc\\u012e\":22"
+              "},\"merges\":["
+              "\"= =\",\"! =\",\"( )\",\"a =\",\"\\u0120 ==\","
+              "\"\\u00e4 \\u00bd\",\"\\u00e4\\u00bd \\u0142\",\"\\u00ef \\u00bc\",\"\\u00ef\\u00bc \\u012e\","
+              "\"\\u00e4\\u00bd\\u0142 \\u00ef\\u00bc\\u012e\""
+              "]}}", fp);
+        fclose(fp);
+        bpe_tokenizer_t ptok;
+        assert(bpe_load_json(&ptok, tp) == 0);
+        uint32_t ids[32];
+        int n1 = bpe_encode(&ptok, "a==b!=()", ids, 32u);
+        /* Must merge `==`, `!=`, `()` as single tokens and NOT merge `a` with `=`! */
+        assert(n1 == 5);
+        assert(ids[0] == 0u && ids[1] == 7u && ids[2] == 1u && ids[3] == 8u && ids[4] == 9u);
+        /* CJK letter "你" (U+4F60) and fullwidth comma "，" (U+FF0C) must NOT glue across categories */
+        int n2 = bpe_encode(&ptok, "\xE4\xBD\xA0\xEF\xBC\x8C", ids, 32u);
+        assert(n2 == 2 && ids[0] == 19u && ids[1] == 21u);
+        bpe_free(&ptok);
+        unlink(tp);
+        unlink("test_p0_bpe_punct.json.ik2bpe");
+    }
+
+    /* 2. Generic json_schema prompt MUST NOT leak hardcoded call-summary domain phrases */
+    {
+        const char *req_j =
+            "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":"
+            "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}}},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Check status.\"}]}";
+        ik2_agent_request_t req;
+        char *pbuf = NULL, *sbuf = NULL, *tbuf = NULL;
+        bool want_s = false;
+        char err[128] = {0};
+        assert(ik2_agent_parse_openai_request(req_j, strlen(req_j), IK2_CHAT_FMT_INKLING2,
+                                              &req, &pbuf, &sbuf, &tbuf, &want_s, err, sizeof(err)) == 0);
+        assert(pbuf != NULL);
+        assert(strstr(pbuf, "phone number") == NULL);
+        assert(strstr(pbuf, "callback, shipment, billing") == NULL);
+        free(pbuf); free(sbuf); free(tbuf);
+    }
+
+    /* 3. Turn-Ring diverge frees slot backups immediately + checkpoint restore resets high_water_tokens */
+    {
+        const uint32_t swa_cap = 32u;
+        const size_t sconv_vl_b = 2u * (((3u * 2304u * 4u) + 255u) & ~255u) +
+                                  2u * (((3u * 1024u * 4u) + 255u) & ~255u);
+        uint8_t *scb = (uint8_t *)calloc(48u, sconv_vl_b);
+        uint8_t *kvb = (uint8_t *)calloc(48u, (size_t)8u * swa_cap * 128u);
+        uint8_t *sc_s = (uint8_t *)calloc(48u, (size_t)8u * swa_cap * 8u);
+        ik2_prefix_binding_t bind;
+        memset(&bind, 0, sizeof(bind));
+        bind.model_fingerprint = 0x90123456ULL;
+        for (uint32_t vl = 0u; vl < 48u; ++vl) {
+            bind.vl[vl].is_full_attn = ((vl % 6u) == 5u);
+            bind.vl[vl].kv_cap       = bind.vl[vl].is_full_attn ? 256u : swa_cap;
+            bind.vl[vl].k_cache      = kvb + (size_t)vl * (8u * swa_cap * 128u);
+            bind.vl[vl].v_cache      = kvb + (size_t)vl * (8u * swa_cap * 128u);
+            bind.vl[vl].kv_scale     = sc_s + (size_t)vl * (8u * swa_cap * 8u);
+            uint8_t *p = scb + (size_t)vl * sconv_vl_b;
+            bind.vl[vl].attn_sconv = p;
+            bind.vl[vl].mlp_sconv  = p + (((3u * 2304u * 4u) + 255u) & ~255u);
+            bind.vl[vl].k_sconv    = p + 2u * (((3u * 2304u * 4u) + 255u) & ~255u);
+            bind.vl[vl].v_sconv    = bind.vl[vl].k_sconv + (((3u * 1024u * 4u) + 255u) & ~255u);
+        }
+        ik2_turn_ring_t ring;
+        assert(ik2_turn_ring_init(&ring, 256u, &bind, true) == 0);
+        uint32_t base_t[64], branch_t[64];
+        for (uint32_t i = 0u; i < 64u; ++i) { base_t[i] = 10u + i; branch_t[i] = (i < 16u) ? (10u + i) : (500u + i); }
+        ik2_turn_ring_record_live_append(&ring, base_t, 16u, 16u);
+        assert(ik2_turn_ring_save_checkpoint(&ring, &bind) == 0);
+        ik2_turn_ring_record_live_append(&ring, base_t + 16u, 32u, 48u);
+        assert(ik2_turn_ring_save_checkpoint(&ring, &bind) == 0);
+        assert(ring.high_water_tokens == 48u && ring.slots[1].swa_ring_bak != NULL);
+
+        /* Rewind to slot 0 (16 tokens <= swa_cap=32): high_water_tokens MUST reset to 16! */
+        ik2_ring_hit_mode_t hm = IK2_RING_MISS;
+        assert(ik2_turn_ring_match_and_restore(&ring, branch_t, 32u, &bind, &hm, NULL) == 16u);
+        assert(hm == IK2_RING_HIT_CHECKPOINT && ring.high_water_tokens == 16u);
+
+        /* Divergent append past 16 MUST free slot 1's heap buffers (not just flip in_use=false)! */
+        ik2_turn_ring_record_live_append(&ring, branch_t + 16u, 8u, 24u);
+        assert(!ring.slots[1].in_use && ring.slots[1].swa_ring_bak == NULL && ring.slots[1].sconv_slab == NULL);
+        ik2_turn_ring_free(&ring);
+        free(scb); free(kvb); free(sc_s);
+    }
+
+    /* 4. Client disconnect cancellation (`stream_cb == false`) aborts decode immediately */
+    {
+        bpe_tokenizer_t tok;
+        build_agent_bpe_tokenizer(&tok, 256u);
+        ik2_mock_engine_t meng = { .tok = &tok, .turn_ring = NULL, .dummy_bind = NULL };
+        p0_abort_stream_ctx_t actx = { .chunks_seen = 0u, .abort_after = 2u };
+        ik2_agent_request_t req;
+        memset(&req, 0, sizeof(req));
+        req.prompt      = "[MOCK_REPLY]: one two three four five six seven eight nine ten[END_MOCK]";
+        req.prompt_len  = strlen(req.prompt);
+        req.max_tokens  = 64u;
+        req.stream_cb   = p0_abort_stream_cb;
+        req.stream_ctx  = &actx;
+        ik2_agent_response_t resp;
+        assert(ik2_agent_mock_infer(&req, &resp, &meng) == 0);
+        assert(actx.chunks_seen == 2u);
+        assert(resp.generated_tokens < 10u);
+        ik2_agent_response_free(&resp);
+        bpe_free(&tok);
+    }
+
+    /* 5. HTTP `/shutdown` CSRF Origin & OPTIONS rejection + no wildcard CORS on /shutdown */
+    {
+        bpe_tokenizer_t tok;
+        build_agent_bpe_tokenizer(&tok, 256u);
+        volatile uint16_t bound_port = 0u;
+        http_thread_arg_t sarg;
+        memset(&sarg, 0, sizeof(sarg));
+        sarg.cfg.bind_host      = "127.0.0.1";
+        sarg.cfg.port           = 0u;
+        sarg.cfg.model_name     = "grant-ai/Inkling-2-Mini-EXL3";
+        sarg.cfg.chat_fmt       = IK2_CHAT_FMT_INKLING2;
+        sarg.cfg.bound_port_out = (uint16_t *)&bound_port;
+        sarg.meng.tok           = &tok;
+
+        pthread_t th;
+        assert(pthread_create(&th, NULL, http_server_thread_fn, &sarg) == 0);
+        for (int w = 0; w < 200 && bound_port == 0u; ++w) {
+            struct timespec ts = { 0, 5000000L };
+            nanosleep(&ts, NULL);
+        }
+        assert(bound_port != 0u);
+
+        const char *csrf_req =
+            "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n"
+            "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+        char *r_csrf = tcp_http_exchange_raw(bound_port, csrf_req, strlen(csrf_req));
+        assert(strstr(r_csrf, "403 Forbidden") != NULL);
+        assert(strstr(r_csrf, "Access-Control-Allow-Origin") == NULL);
+        free(r_csrf);
+
+        const char *opt_req =
+            "OPTIONS /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n"
+            "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        char *r_opt = tcp_http_exchange_raw(bound_port, opt_req, strlen(opt_req));
+        assert(strstr(r_opt, "403 Forbidden") != NULL);
+        assert(strstr(r_opt, "Access-Control-Allow-Origin") == NULL);
+        free(r_opt);
+
+        /* Server must STILL be alive after rejected /shutdown attempts */
+        char *r_h = tcp_http_exchange(bound_port, "GET", "/health", NULL);
+        assert(strstr(r_h, "200 OK") != NULL);
+        free(r_h);
+
+        /* Valid loopback non-Origin POST /shutdown succeeds without wildcard CORS */
+        char *r_ok = tcp_http_exchange(bound_port, "POST", "/shutdown", "{}");
+        assert(strstr(r_ok, "200 OK") != NULL);
+        assert(strstr(r_ok, "Access-Control-Allow-Origin") == NULL);
+        free(r_ok);
+        pthread_join(th, NULL);
+        bpe_free(&tok);
+    }
+
+    /* 6. Prefix-Cache disk quota eviction (`IK2_PREFIX_CACHE_MAX_BYTES`) */
+    {
+        const char *qdir = "test_pfx_quota_tmp";
+        (void)mkdir(qdir, 0755);
+        setenv("IK2_PREFIX_CACHE_MAX_BYTES", "256", 1);
+        uint32_t p1[4] = { 1, 2, 3, 4 }, g1[8] = { 10, 11, 12, 13, 14, 15, 16, 17 };
+        uint32_t p2[4] = { 5, 6, 7, 8 }, g2[8] = { 20, 21, 22, 23, 24, 25, 26, 27 };
+        uint32_t p3[4] = { 9, 10, 11, 12 }, g3[8] = { 30, 31, 32, 33, 34, 35, 36, 37 };
+        assert(ik2_prefix_memo_save(qdir, 0x1111ULL, p1, 4u, g1, 8u, true) == 0);
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+        assert(ik2_prefix_memo_save(qdir, 0x1111ULL, p2, 4u, g2, 8u, true) == 0);
+        nanosleep(&ts, NULL);
+        assert(ik2_prefix_memo_save(qdir, 0x1111ULL, p3, 4u, g3, 8u, true) == 0);
+        unsetenv("IK2_PREFIX_CACHE_MAX_BYTES");
+
+        /* Each memo file is 128 + 32 = 160 B; cap 256 B keeps ONLY the newest (p3) and evicts p1 & p2! */
+        uint32_t out[8], n_got = 0u;
+        bool heos = false;
+        assert(ik2_prefix_memo_lookup(qdir, 0x1111ULL, p1, 4u, out, 8u, &n_got, &heos) != 0);
+        assert(ik2_prefix_memo_lookup(qdir, 0x1111ULL, p2, 4u, out, 8u, &n_got, &heos) != 0);
+        assert(ik2_prefix_memo_lookup(qdir, 0x1111ULL, p3, 4u, out, 8u, &n_got, &heos) == 0 && n_got == 8u);
+
+        /* Clean up test_pfx_quota_tmp */
+        DIR *d = opendir(qdir);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                char fp[512];
+                snprintf(fp, sizeof(fp), "%s/%s", qdir, de->d_name);
+                (void)unlink(fp);
+            }
+            closedir(d);
+        }
+        (void)rmdir(qdir);
+    }
+
+    printf("[test-agent] 8. P0 Hardening (o200k BPE, /shutdown CSRF, Disconnect, Turn-Ring & Quota): PASS\n");
+}
+
 int main(void) {
     printf("=== Wave-4.1 AgentCore C11 Verification & Silicon-Calibrated Agent Benchmarks ===\n");
     test_grammar_pda_and_tools();
@@ -1891,6 +2145,7 @@ int main(void) {
     test_live_http_sse_multiturn_daemon();
     test_adversarial_audit_regressions();
     test_wave4_1_inkling2_native_and_schema();
+    test_p0_hardening_regressions();
     test_steamdeck_agent_ab_benchmarks();
     printf("=== ALL WAVE-4 AGENTCORE C11 TESTS & BENCHMARKS PASSED ===\n");
     return 0;

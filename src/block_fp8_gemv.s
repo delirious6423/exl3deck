@@ -1866,12 +1866,15 @@ d2_gemm_m:
     s_add_u32       s41, s41, 16
 .Ld2m_no_pref:
 
-    ; Prefetch x[0] -> v[24:27] and x[1] -> v[28:31] (if M > 1) BEFORE v_pk_mul_f16
+    ; Prefetch x[0] (-> v[28:31] for M==1; else x[0] -> v[24:27], x[1] -> v[28:31]) BEFORE v_pk_mul_f16
     s_mov_b32       s37, s36
-    buffer_load_dwordx4 v[24:27], v3, s[24:27], s37 offen
     s_cmp_gt_u32    s10, 1
-    s_cbranch_scc0  .Ld2m_prescale
+    s_cbranch_scc0  .Ld2m_ld_m1
+    buffer_load_dwordx4 v[24:27], v3, s[24:27], s37 offen
     s_add_u32       s37, s37, s32
+    buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
+    s_branch        .Ld2m_prescale
+.Ld2m_ld_m1:
     buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
 
 .Ld2m_prescale:
@@ -1905,13 +1908,13 @@ d2_gemm_m:
 
     s_cmp_gt_u32    s10, 3
     s_cbranch_scc0  .Ld2m_m2_penult
+    s_cmp_gt_u32    s10, 4
+    s_cbranch_scc0  .Ld2m_m3_fast
     s_add_u32       s37, s37, s32
     buffer_load_dwordx4 v[24:27], v3, s[24:27], s37 offen
     s_waitcnt       vmcnt(2)
     D2M_DOT4_TOK    v33, v41, v49, v57, v28, v29, v30, v31
 
-    s_cmp_gt_u32    s10, 4
-    s_cbranch_scc0  .Ld2m_m3_penult
     s_add_u32       s37, s37, s32
     buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
     s_waitcnt       vmcnt(2)
@@ -1960,9 +1963,23 @@ d2_gemm_m:
     s_branch        .Ld2m_reduce
 
 .Ld2m_m0_last:
+    s_cmp_eq_u32    s35, 0
+    s_cbranch_scc1  .Ld2m_m0_np
+    buffer_load_ushort v24, v1, s[16:19], s14 offen slc
+    buffer_load_ushort v25, v1, s[16:19], s15 offen slc
+    buffer_load_ushort v26, v1, s[16:19], s28 offen slc
+    buffer_load_ushort v27, v1, s[16:19], s29 offen slc
+    buffer_load_ushort v20, v2, s[20:23], s30 offen slc
+    buffer_load_ushort v21, v2, s[20:23], s31 offen slc
+    buffer_load_ushort v22, v2, s[20:23], s40 offen slc
+    buffer_load_ushort v23, v2, s[20:23], s41 offen slc
+    s_waitcnt       vmcnt(8)
+    D2M_DOT4_TOK    v32, v40, v48, v56, v28, v29, v30, v31
+    s_branch        .Ld2m_k_next
+.Ld2m_m0_np:
     s_waitcnt       vmcnt(0)
-    D2M_DOT4_TOK    v32, v40, v48, v56, v24, v25, v26, v27
-    s_branch        .Ld2m_pref_after
+    D2M_DOT4_TOK    v32, v40, v48, v56, v28, v29, v30, v31
+    s_branch        .Ld2m_reduce
 
 .Ld2m_m1_penult:
     s_waitcnt       vmcnt(1)
@@ -1988,16 +2005,52 @@ d2_gemm_m:
 .Ld2m_m2_penult:
     s_waitcnt       vmcnt(1)
     D2M_DOT4_TOK    v33, v41, v49, v57, v28, v29, v30, v31
+    s_cmp_eq_u32    s35, 0
+    s_cbranch_scc1  .Ld2m_m2_np
+    buffer_load_ushort v24, v1, s[16:19], s14 offen slc
+    buffer_load_ushort v25, v1, s[16:19], s15 offen slc
+    buffer_load_ushort v26, v1, s[16:19], s28 offen slc
+    buffer_load_ushort v27, v1, s[16:19], s29 offen slc
+    s_waitcnt       vmcnt(4)
+    v_mov_b32       v28, v20
+    v_mov_b32       v29, v21
+    v_mov_b32       v30, v22
+    v_mov_b32       v31, v23
+    buffer_load_ushort v20, v2, s[20:23], s30 offen slc
+    buffer_load_ushort v21, v2, s[20:23], s31 offen slc
+    buffer_load_ushort v22, v2, s[20:23], s40 offen slc
+    buffer_load_ushort v23, v2, s[20:23], s41 offen slc
+    D2M_DOT4_TOK    v34, v42, v50, v58, v28, v29, v30, v31
+    s_branch        .Ld2m_k_next
+.Ld2m_m2_np:
     s_waitcnt       vmcnt(0)
     D2M_DOT4_TOK    v34, v42, v50, v58, v20, v21, v22, v23
-    s_branch        .Ld2m_pref_after
+    s_branch        .Ld2m_reduce
 
-.Ld2m_m3_penult:
+.Ld2m_m3_fast:
+    s_waitcnt       vmcnt(1)
+    D2M_DOT4_TOK    v33, v41, v49, v57, v28, v29, v30, v31
+    s_add_u32       s37, s37, s32
+    buffer_load_dwordx4 v[28:31], v3, s[24:27], s37 offen
     s_waitcnt       vmcnt(1)
     D2M_DOT4_TOK    v34, v42, v50, v58, v20, v21, v22, v23
+    s_cmp_eq_u32    s35, 0
+    s_cbranch_scc1  .Ld2m_m3_np
+    buffer_load_ushort v24, v1, s[16:19], s14 offen slc
+    buffer_load_ushort v25, v1, s[16:19], s15 offen slc
+    buffer_load_ushort v26, v1, s[16:19], s28 offen slc
+    buffer_load_ushort v27, v1, s[16:19], s29 offen slc
+    buffer_load_ushort v20, v2, s[20:23], s30 offen slc
+    buffer_load_ushort v21, v2, s[20:23], s31 offen slc
+    buffer_load_ushort v22, v2, s[20:23], s40 offen slc
+    buffer_load_ushort v23, v2, s[20:23], s41 offen slc
+    s_waitcnt       vmcnt(8)
+    D2M_DOT4_TOK    v35, v43, v51, v59, v28, v29, v30, v31
+    s_branch        .Ld2m_k_next
+.Ld2m_m3_np:
     s_waitcnt       vmcnt(0)
-    D2M_DOT4_TOK    v35, v43, v51, v59, v24, v25, v26, v27
-    s_branch        .Ld2m_pref_after
+    D2M_DOT4_TOK    v35, v43, v51, v59, v28, v29, v30, v31
+    s_branch        .Ld2m_reduce
 
 .Ld2m_m4_penult:
     s_waitcnt       vmcnt(1)
@@ -2023,9 +2076,27 @@ d2_gemm_m:
 .Ld2m_m5_penult:
     s_waitcnt       vmcnt(1)
     D2M_DOT4_TOK    v36, v44, v52, v60, v28, v29, v30, v31
+    s_cmp_eq_u32    s35, 0
+    s_cbranch_scc1  .Ld2m_m5_np
+    buffer_load_ushort v24, v1, s[16:19], s14 offen slc
+    buffer_load_ushort v25, v1, s[16:19], s15 offen slc
+    buffer_load_ushort v26, v1, s[16:19], s28 offen slc
+    buffer_load_ushort v27, v1, s[16:19], s29 offen slc
+    s_waitcnt       vmcnt(4)
+    v_mov_b32       v28, v20
+    v_mov_b32       v29, v21
+    v_mov_b32       v30, v22
+    v_mov_b32       v31, v23
+    buffer_load_ushort v20, v2, s[20:23], s30 offen slc
+    buffer_load_ushort v21, v2, s[20:23], s31 offen slc
+    buffer_load_ushort v22, v2, s[20:23], s40 offen slc
+    buffer_load_ushort v23, v2, s[20:23], s41 offen slc
+    D2M_DOT4_TOK    v37, v45, v53, v61, v28, v29, v30, v31
+    s_branch        .Ld2m_k_next
+.Ld2m_m5_np:
     s_waitcnt       vmcnt(0)
     D2M_DOT4_TOK    v37, v45, v53, v61, v20, v21, v22, v23
-    s_branch        .Ld2m_pref_after
+    s_branch        .Ld2m_reduce
 
 .Ld2m_m6_fast:
     s_waitcnt       vmcnt(1)
@@ -2051,18 +2122,6 @@ d2_gemm_m:
     s_waitcnt       vmcnt(0)
     D2M_DOT4_TOK    v38, v46, v54, v62, v28, v29, v30, v31
     s_branch        .Ld2m_reduce
-
-.Ld2m_pref_after:
-    s_cmp_eq_u32    s35, 0
-    s_cbranch_scc1  .Ld2m_reduce
-    buffer_load_ushort v24, v1, s[16:19], s14 offen slc
-    buffer_load_ushort v25, v1, s[16:19], s15 offen slc
-    buffer_load_ushort v26, v1, s[16:19], s28 offen slc
-    buffer_load_ushort v27, v1, s[16:19], s29 offen slc
-    buffer_load_ushort v20, v2, s[20:23], s30 offen slc
-    buffer_load_ushort v21, v2, s[20:23], s31 offen slc
-    buffer_load_ushort v22, v2, s[20:23], s40 offen slc
-    buffer_load_ushort v23, v2, s[20:23], s41 offen slc
 
 .Ld2m_k_next:
     s_add_u32       s36, s36, 512

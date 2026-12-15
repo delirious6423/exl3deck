@@ -1485,16 +1485,328 @@ static size_t bpe_encode_chunk_ex(const bpe_tokenizer_t *tok, const char *seg, s
     return emit_n;
 }
 
-static inline bool is_alpha_fast(uint8_t c) {
-    return (unsigned)((c | 0x20u) - 'a') < 26u;
+/*
+ * Exact UTF-8 + OpenAI o200k_base pre-tokenizer matching Inkling-2-Mini tokenizer.json:
+ *   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+ *  |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+ *  |\p{N}{1,3}
+ *  | ?[^\s\p{L}\p{N}]+[\r\n/]*
+ *  |\s*[\r\n]+
+ *  |\s+(?!\S)
+ *  |\s+
+ */
+enum {
+    BPE_CAT_OTHER = 0,
+    BPE_CAT_NL    = 1,
+    BPE_CAT_WS    = 2,
+    BPE_CAT_NUM   = 3,
+    BPE_CAT_LU    = 4,
+    BPE_CAT_LL    = 5,
+    BPE_CAT_LO    = 6,
+    BPE_CAT_MARK  = 7
+};
+
+static inline size_t bpe_utf8_next(const char *s, size_t len, size_t pos, uint32_t *cp_out) {
+    uint8_t b0 = (uint8_t)s[pos];
+    if (b0 < 0x80u) {
+        *cp_out = (uint32_t)b0;
+        return 1u;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && pos + 1u < len) {
+        uint8_t b1 = (uint8_t)s[pos + 1u];
+        if ((b1 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+            if (cp >= 0x80u) {
+                *cp_out = cp;
+                return 2u;
+            }
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2u < len) {
+        uint8_t b1 = (uint8_t)s[pos + 1u];
+        uint8_t b2 = (uint8_t)s[pos + 2u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12)
+                        | ((uint32_t)(b1 & 0x3Fu) << 6)
+                        | (uint32_t)(b2 & 0x3Fu);
+            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                *cp_out = cp;
+                return 3u;
+            }
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3u < len) {
+        uint8_t b1 = (uint8_t)s[pos + 1u];
+        uint8_t b2 = (uint8_t)s[pos + 2u];
+        uint8_t b3 = (uint8_t)s[pos + 3u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18)
+                        | ((uint32_t)(b1 & 0x3Fu) << 12)
+                        | ((uint32_t)(b2 & 0x3Fu) << 6)
+                        | (uint32_t)(b3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                *cp_out = cp;
+                return 4u;
+            }
+        }
+    }
+    *cp_out = 0xFFFDu;
+    return 1u;
 }
 
-static inline bool is_alpha_or_hi(uint8_t c) {
-    return ((unsigned)((c | 0x20u) - 'a') < 26u) || (c >= 0x80u);
+static inline uint8_t bpe_unicode_cat(uint32_t cp) {
+    if (cp < 0x80u) {
+        if (cp >= 'a' && cp <= 'z') return BPE_CAT_LL;
+        if (cp >= 'A' && cp <= 'Z') return BPE_CAT_LU;
+        if (cp >= '0' && cp <= '9') return BPE_CAT_NUM;
+        if (cp == '\n' || cp == '\r') return BPE_CAT_NL;
+        if (cp == ' ' || cp == '\t' || cp == '\v' || cp == '\f') return BPE_CAT_WS;
+        return BPE_CAT_OTHER;
+    }
+    /* Whitespace (Unicode Zs/Zl/Zp + NEL) */
+    if (cp == 0x0085u || cp == 0x00A0u || cp == 0x1680u ||
+        (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u || cp == 0x2029u ||
+        cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u) {
+        return BPE_CAT_WS;
+    }
+    /* Combining Marks (\p{M}: Mn/Mc/Me, including emoji variation selectors & keycap) */
+    if ((cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+        (cp >= 0x1DC0u && cp <= 0x1DFFu) || (cp >= 0x20D0u && cp <= 0x20FFu) ||
+        cp == 0x3099u || cp == 0x309Au ||
+        (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xFE20u && cp <= 0xFE2Fu) ||
+        (cp >= 0xE0100u && cp <= 0xE01EFu)) {
+        return BPE_CAT_MARK;
+    }
+    /* Numbers (\p{N}: Nd/Nl/No) */
+    if (cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u ||
+        (cp >= 0x00BCu && cp <= 0x00BEu) ||
+        (cp >= 0x0660u && cp <= 0x0669u) || (cp >= 0x06F0u && cp <= 0x06F9u) ||
+        (cp >= 0x0966u && cp <= 0x096Fu) ||
+        cp == 0x2070u || (cp >= 0x2074u && cp <= 0x2079u) ||
+        (cp >= 0x2080u && cp <= 0x2089u) || (cp >= 0x2150u && cp <= 0x218Bu) ||
+        (cp >= 0x2460u && cp <= 0x249Bu) || (cp >= 0x24EAu && cp <= 0x24FFu) ||
+        (cp >= 0x3021u && cp <= 0x3029u) || (cp >= 0x3038u && cp <= 0x303Au) ||
+        (cp >= 0xFF10u && cp <= 0xFF19u)) {
+        return BPE_CAT_NUM;
+    }
+    /* Latin-1 Supplement letters */
+    if (cp <= 0x00FFu) {
+        if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu)) return BPE_CAT_LU;
+        if (cp == 0x00AAu || cp == 0x00B5u || cp == 0x00BAu ||
+            (cp >= 0x00DFu && cp <= 0x00F6u) || (cp >= 0x00F8u && cp <= 0x00FFu)) return BPE_CAT_LL;
+        return BPE_CAT_OTHER;
+    }
+    /* Latin Extended-A/B */
+    if (cp <= 0x024Fu) {
+        if (cp <= 0x017Eu) {
+            if (cp == 0x0138u || cp == 0x0149u || cp == 0x017Fu) return BPE_CAT_LL;
+            if (cp == 0x0178u) return BPE_CAT_LU;
+            if (cp <= 0x0137u || (cp >= 0x014Au && cp <= 0x0177u)) return (cp & 1u) ? BPE_CAT_LL : BPE_CAT_LU;
+            return (cp & 1u) ? BPE_CAT_LU : BPE_CAT_LL;
+        }
+        return BPE_CAT_LO;
+    }
+    /* Greek & Cyrillic */
+    if (cp >= 0x0370u && cp <= 0x052Fu) {
+        if ((cp >= 0x0391u && cp <= 0x03ABu && cp != 0x03A2u) ||
+            (cp >= 0x0400u && cp <= 0x042Fu)) return BPE_CAT_LU;
+        if ((cp >= 0x03B1u && cp <= 0x03CEu) ||
+            (cp >= 0x0430u && cp <= 0x045Fu)) return BPE_CAT_LL;
+        if (cp >= 0x0370u && cp <= 0x03FFu && cp != 0x037Eu && cp != 0x0387u) return BPE_CAT_LO;
+        if (cp >= 0x0460u && cp <= 0x052Fu) return (cp & 1u) ? BPE_CAT_LL : BPE_CAT_LU;
+        return BPE_CAT_OTHER;
+    }
+    /* CJK Unified Ideographs, Ext A..G, Compatibility, Kana, Hangul, Bopomofo */
+    if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
+        (cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0x20000u && cp <= 0x323AFu) ||
+        (cp >= 0x3041u && cp <= 0x3096u) || (cp >= 0x309Du && cp <= 0x309Fu) ||
+        (cp >= 0x30A1u && cp <= 0x30FAu) || (cp >= 0x30FCu && cp <= 0x30FFu) ||
+        (cp >= 0x3105u && cp <= 0x312Fu) || (cp >= 0x3131u && cp <= 0x318Eu) ||
+        (cp >= 0x31A0u && cp <= 0x31BFu) || (cp >= 0x31F0u && cp <= 0x31FFu) ||
+        (cp >= 0x1100u && cp <= 0x11FFu) || (cp >= 0xAC00u && cp <= 0xD7A3u) ||
+        cp == 0x3005u || (cp >= 0x3031u && cp <= 0x3035u) ||
+        cp == 0x303Bu || cp == 0x303Cu ||
+        (cp >= 0xFF66u && cp <= 0xFF9Fu)) {
+        return BPE_CAT_LO;
+    }
+    /* Fullwidth ASCII Latin letters */
+    if (cp >= 0xFF21u && cp <= 0xFF3Au) return BPE_CAT_LU;
+    if (cp >= 0xFF41u && cp <= 0xFF5Au) return BPE_CAT_LL;
+    /* Other alphabetic scripts (Armenian, Hebrew, Arabic, Devanagari, Thai, Georgian, etc.) */
+    if ((cp >= 0x0531u && cp <= 0x0556u) || (cp >= 0x10A0u && cp <= 0x10C5u)) return BPE_CAT_LU;
+    if ((cp >= 0x0561u && cp <= 0x0587u)) return BPE_CAT_LL;
+    if ((cp >= 0x05D0u && cp <= 0x05EAu) || (cp >= 0x0620u && cp <= 0x064Au) ||
+        (cp >= 0x066Eu && cp <= 0x06D3u) || (cp >= 0x0904u && cp <= 0x0939u) ||
+        (cp >= 0x0958u && cp <= 0x0961u) || (cp >= 0x0E01u && cp <= 0x0E30u) ||
+        (cp >= 0x0E40u && cp <= 0x0E46u) || (cp >= 0x10D0u && cp <= 0x10FAu) ||
+        (cp >= 0x1E00u && cp <= 0x1EFFu)) {
+        return BPE_CAT_LO;
+    }
+    return BPE_CAT_OTHER;
 }
 
-static inline bool is_digit_fast(uint8_t c) {
-    return (unsigned)(c - '0') < 10u;
+static inline bool bpe_cat_is_letter(uint8_t c) {
+    return c == BPE_CAT_LU || c == BPE_CAT_LL || c == BPE_CAT_LO;
+}
+static inline bool bpe_cat_is_prefix_ok(uint8_t c) {
+    return c != BPE_CAT_NL && !bpe_cat_is_letter(c) && c != BPE_CAT_NUM;
+}
+static inline bool bpe_cat_is_U(uint8_t c) {
+    return c == BPE_CAT_LU || c == BPE_CAT_LO || c == BPE_CAT_MARK;
+}
+static inline bool bpe_cat_is_L(uint8_t c) {
+    return c == BPE_CAT_LL || c == BPE_CAT_LO || c == BPE_CAT_MARK;
+}
+static inline bool bpe_cat_is_space(uint8_t c) {
+    return c == BPE_CAT_NL || c == BPE_CAT_WS;
+}
+static inline bool bpe_cat_is_non_ws_ln(uint8_t c) {
+    return !bpe_cat_is_space(c) && !bpe_cat_is_letter(c) && c != BPE_CAT_NUM;
+}
+
+static inline size_t bpe_match_contraction(const char *s, size_t len, size_t pos) {
+    if (pos + 1u >= len || s[pos] != '\'') return pos;
+    uint8_t c1 = (uint8_t)s[pos + 1u] | 0x20u;
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return pos + 2u;
+    if (pos + 2u < len) {
+        uint8_t c2 = (uint8_t)s[pos + 2u] | 0x20u;
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+            return pos + 3u;
+        }
+    }
+    return pos;
+}
+
+static size_t bpe_match_alt1_body(const char *s, size_t len, size_t p) {
+    size_t q = p;
+    size_t last_l_end = 0u;
+    while (q < len) {
+        uint32_t cp;
+        size_t cl = bpe_utf8_next(s, len, q, &cp);
+        uint8_t cat = bpe_unicode_cat(cp);
+        if (!bpe_cat_is_U(cat)) break;
+        q += cl;
+        if (bpe_cat_is_L(cat)) last_l_end = q;
+    }
+    size_t r = q;
+    while (r < len) {
+        uint32_t cp;
+        size_t cl = bpe_utf8_next(s, len, r, &cp);
+        uint8_t cat = bpe_unicode_cat(cp);
+        if (!bpe_cat_is_L(cat)) break;
+        r += cl;
+    }
+    size_t end = (r > q) ? r : last_l_end;
+    if (end <= p) return 0u;
+    return bpe_match_contraction(s, len, end);
+}
+
+static size_t bpe_match_alt2_body(const char *s, size_t len, size_t p) {
+    size_t q = p;
+    while (q < len) {
+        uint32_t cp;
+        size_t cl = bpe_utf8_next(s, len, q, &cp);
+        uint8_t cat = bpe_unicode_cat(cp);
+        if (!bpe_cat_is_U(cat)) break;
+        q += cl;
+    }
+    if (q == p) return 0u;
+    size_t r = q;
+    while (r < len) {
+        uint32_t cp;
+        size_t cl = bpe_utf8_next(s, len, r, &cp);
+        uint8_t cat = bpe_unicode_cat(cp);
+        if (!bpe_cat_is_L(cat)) break;
+        r += cl;
+    }
+    return bpe_match_contraction(s, len, r);
+}
+
+static size_t bpe_next_pretoken_o200k(const char *s, size_t len, size_t i) {
+    uint32_t cp0 = 0u;
+    size_t cl0 = bpe_utf8_next(s, len, i, &cp0);
+    uint8_t cat0 = bpe_unicode_cat(cp0);
+
+    /* Alt 1: [^\r\n\p{L}\p{N}]? U* L+ contraction? */
+    if (bpe_cat_is_prefix_ok(cat0) && i + cl0 < len) {
+        size_t end = bpe_match_alt1_body(s, len, i + cl0);
+        if (end > 0u) return end;
+    }
+    if (bpe_cat_is_U(cat0) || bpe_cat_is_L(cat0)) {
+        size_t end = bpe_match_alt1_body(s, len, i);
+        if (end > 0u) return end;
+    }
+
+    /* Alt 2: [^\r\n\p{L}\p{N}]? U+ L* contraction? */
+    if (bpe_cat_is_prefix_ok(cat0) && i + cl0 < len) {
+        size_t end = bpe_match_alt2_body(s, len, i + cl0);
+        if (end > 0u) return end;
+    }
+    if (bpe_cat_is_U(cat0)) {
+        size_t end = bpe_match_alt2_body(s, len, i);
+        if (end > 0u) return end;
+    }
+
+    /* Alt 3: \p{N}{1,3} */
+    if (cat0 == BPE_CAT_NUM) {
+        size_t p = i + cl0;
+        for (int cnt = 1; cnt < 3 && p < len; ++cnt) {
+            uint32_t cp;
+            size_t cl = bpe_utf8_next(s, len, p, &cp);
+            if (bpe_unicode_cat(cp) != BPE_CAT_NUM) break;
+            p += cl;
+        }
+        return p;
+    }
+
+    /* Alt 4: ' '?[^\s\p{L}\p{N}]+[\r\n/]* */
+    {
+        size_t p = i;
+        bool ok = false;
+        if (cp0 == ' ' && i + 1u < len) {
+            uint32_t cp1;
+            size_t cl1 = bpe_utf8_next(s, len, i + 1u, &cp1);
+            if (bpe_cat_is_non_ws_ln(bpe_unicode_cat(cp1))) {
+                p = i + 1u + cl1;
+                ok = true;
+            }
+        } else if (bpe_cat_is_non_ws_ln(cat0)) {
+            p = i + cl0;
+            ok = true;
+        }
+        if (ok) {
+            while (p < len) {
+                uint32_t cp;
+                size_t cl = bpe_utf8_next(s, len, p, &cp);
+                if (!bpe_cat_is_non_ws_ln(bpe_unicode_cat(cp))) break;
+                p += cl;
+            }
+            while (p < len && (s[p] == '\r' || s[p] == '\n' || s[p] == '/')) {
+                p++;
+            }
+            return p;
+        }
+    }
+
+    /* Alt 5: \s*[\r\n]+ | Alt 6: \s+(?!\S) | Alt 7: \s+ */
+    if (bpe_cat_is_space(cat0)) {
+        size_t p = i;
+        size_t last_nl_end = 0u;
+        size_t prev_ws_start = i;
+        while (p < len) {
+            uint32_t cp;
+            size_t cl = bpe_utf8_next(s, len, p, &cp);
+            uint8_t cat = bpe_unicode_cat(cp);
+            if (!bpe_cat_is_space(cat)) break;
+            prev_ws_start = p;
+            p += cl;
+            if (cat == BPE_CAT_NL) last_nl_end = p;
+        }
+        if (last_nl_end > i) return last_nl_end;              /* Alt 5 */
+        if (p == len) return p;                               /* Alt 6 at EOF */
+        if (prev_ws_start > i) return prev_ws_start;          /* Alt 6 before \S */
+        return p;                                             /* Alt 7 single \s before \S */
+    }
+
+    return i + cl0;
 }
 
 static size_t bpe_encode_segment(const bpe_tokenizer_t *tok, const char *seg, size_t len,
@@ -1508,32 +1820,8 @@ static size_t bpe_encode_segment(const bpe_tokenizer_t *tok, const char *seg, si
     size_t total = 0, i = 0;
     while (i < len && total < max_out && !truncated) {
         size_t start = i;
-        uint8_t c = (uint8_t)seg[i];
-        if (c == '\r' || c == '\n') {
-            i++;
-            while (i < len && (seg[i] == '\r' || seg[i] == '\n')) i++;
-        } else if (c == ' ' && i + 1u < len && is_alpha_or_hi((uint8_t)seg[i + 1u])) {
-            i += 2u;
-            while (i < len && is_alpha_or_hi((uint8_t)seg[i])) i++;
-        } else if (is_alpha_or_hi(c)) {
-            i++;
-            while (i < len && is_alpha_or_hi((uint8_t)seg[i])) i++;
-        } else if (is_digit_fast(c)) {
-            i++;
-            if (i < len && is_digit_fast((uint8_t)seg[i])) {
-                i++;
-                if (i < len && is_digit_fast((uint8_t)seg[i])) i++;
-            }
-        } else if (c == ' ' && i + 1u < len && is_digit_fast((uint8_t)seg[i + 1u])) {
-            i++;
-        } else if (c == ' ') {
-            while (i < len && seg[i] == ' ' && !(i + 1u < len && is_alpha_or_hi((uint8_t)seg[i + 1u]))) i++;
-            if (i == start) i++;
-        } else {
-            out_ids[total++] = b1_tab[c];
-            i++;
-            continue;
-        }
+        i = bpe_next_pretoken_o200k(seg, len, i);
+        if (i <= start) i = start + 1u;
         size_t clen = i - start;
         if (clen == 1u) {
             out_ids[total++] = b1_tab[(uint8_t)seg[start]];

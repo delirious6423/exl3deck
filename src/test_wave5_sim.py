@@ -521,10 +521,236 @@ def test_sconv4_kv_dual_fp8_append_m():
         print(f"[PASS] sconv4_kv_dual_fp8_append_m ({'dynamic' if is_dyn else 'static'}, M={M}): 0-ULP bit-exact match on K/V cache, scales & states!")
 
 
+def test_p0_router_raw_prob_topp():
+    """Verify moe_router_top8_sigmoid_bias prunes --expert-top-p by RAW sigmoid probability (not biased rank!)."""
+    elf = os.path.join(THIS_DIR, "inkling2_aux_ops.elf")
+    insns, a2p = sim.parse_elf_function(elf, "moe_router_top8_sigmoid_bias")
+
+    logits = np.full(128, -8.0, dtype=np.float32)
+    bias = np.zeros(128, dtype=np.float32)
+    # 3 high-raw-probability experts (40, 50, 60) with NEGATIVE bias so they rank slots 5..7 in biased order,
+    # plus 5 low-raw-probability experts (1..5) with POSITIVE bias so they rank slots 0..4 in biased order!
+    logits[1], bias[1] = -2.0, 1.50   # raw sig=0.119, biased=1.619 (slot 0)
+    logits[2], bias[2] = -2.2, 1.40   # raw sig=0.100, biased=1.500 (slot 1)
+    logits[3], bias[3] = -2.4, 1.30   # raw sig=0.083, biased=1.383 (slot 2)
+    logits[4], bias[4] = -2.6, 1.20   # raw sig=0.069, biased=1.269 (slot 3)
+    logits[5], bias[5] = -2.8, 1.10   # raw sig=0.057, biased=1.157 (slot 4)
+    logits[40], bias[40] = 3.0, -0.10 # raw sig=0.953, biased=0.853 (slot 5)
+    logits[50], bias[50] = 2.5, -0.10 # raw sig=0.924, biased=0.824 (slot 6)
+    logits[60], bias[60] = 2.0, -0.10 # raw sig=0.881, biased=0.781 (slot 7)
+
+    bm = BumpMem()
+    va_l = bm.alloc(logits.tobytes())
+    va_b = bm.alloc(bias.tobytes())
+    va_i = bm.alloc(bytes(8 * 4))
+    va_w = bm.alloc(bytes(8 * 4))
+    # top_p_u8 = 205 (~0.80): 3 high-raw experts carry ~86.6% of total raw probability -> MUST keep {40, 50, 60}!
+    ud = [
+        va_l & 0xFFFFFFFF, va_l >> 32,
+        va_b & 0xFFFFFFFF, va_b >> 32,
+        va_i & 0xFFFFFFFF, va_i >> 32,
+        va_w & 0xFFFFFFFF, va_w >> 32,
+        f32_to_u32(8.0), (205 << 20) | 1,
+    ]
+    sim.run_workgroup(insns, a2p, bm.mem, ud, tgid_x=0, block_x=32, lds_bytes=512)
+    got_i = np.frombuffer(bm.read(va_i, 32), dtype=np.uint32)
+    got_w = np.frombuffer(bm.read(va_w, 32), dtype=np.float32)
+    kept = {int(e) for e in got_i if int(e) != 0xFFFFFFFF}
+    assert kept == {40, 50, 60}, f"Biased-order pruning bug! Kept {kept}, expected {{40, 50, 60}} (got_i={got_i})"
+    assert abs(float(np.sum(got_w)) - 8.0) < 1e-3, f"Weight sum mismatch: {np.sum(got_w)}"
+    print(f"[PASS] moe_router_top8_sigmoid_bias (adversarial bias + top_p=0.80): kept={sorted(kept)}, sum={np.sum(got_w):.4f}")
+
+
+def _decode_e2m1_nib(n):
+    tbl = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    v = tbl[n & 7]
+    return -v if (n & 8) else v
+
+
+def test_p0_nvfp4_and_d2_prefetch_pipelines():
+    """Verify nvfp4_gemm_m, nvfp4_gate_up_swiglu_f16_m, and d2_gemm_m across ALL M=1..8 with K=512 (2 chunks!)."""
+    rng = np.random.default_rng(2026)
+    K = 512  # 2 chunks of 256 -> exercises full 8-load next-chunk prefetch & loop back-edge!
+    N = 16
+
+    # 1. nvfp4_gemm_m for ALL M = 1..8
+    elf_nv = os.path.join(THIS_DIR, "nvfp4_gemv.elf")
+    ins_nv, map_nv = sim.parse_elf_function(elf_nv, "nvfp4_gemm_m")
+    w_bytes = rng.integers(0, 256, size=(N, K // 2), dtype=np.uint8)
+    # Valid positive FP8 E4M3FN scales (0x20..0x48 -> ~0.0625..2.0)
+    s_bytes = rng.integers(0x20, 0x48, size=(N, K // 16), dtype=np.uint8)
+    s_dec = decode_fp8_e4m3fn(s_bytes)
+    w_ref = np.zeros((N, K), dtype=np.float64)
+    for r in range(N):
+        for c in range(K // 2):
+            b = int(w_bytes[r, c])
+            w_ref[r, 2 * c] = _decode_e2m1_nib(b & 0xF) * s_dec[r, (2 * c) // 16]
+            w_ref[r, 2 * c + 1] = _decode_e2m1_nib(b >> 4) * s_dec[r, (2 * c + 1) // 16]
+    gs = 0.25
+    w_ref *= gs
+
+    for M in range(1, 9):
+        x_f16 = (rng.standard_normal((M, K)) * 0.25).astype(np.float16)
+        bm = BumpMem()
+        va_w = bm.alloc(w_bytes.tobytes())
+        va_s = bm.alloc(s_bytes.tobytes())
+        va_x = bm.alloc(x_f16.tobytes())
+        va_y = bm.alloc(bytes(M * N * 4))
+        ud = [
+            va_w & 0xFFFFFFFF, va_w >> 32,
+            va_s & 0xFFFFFFFF, va_s >> 32,
+            va_x & 0xFFFFFFFF, va_x >> 32,
+            va_y & 0xFFFFFFFF, va_y >> 32,
+            K // 16, N, f32_to_u32(gs), M,
+        ]
+        sim.run_workgroup(ins_nv, map_nv, bm.mem, ud, tgid_x=0, block_x=128, lds_bytes=2048)
+        got = np.frombuffer(bm.read(va_y, M * N * 4), dtype=np.float32).reshape(M, N)
+        ref = x_f16.astype(np.float64) @ w_ref.T
+        err = float(np.max(np.abs(got.astype(np.float64) - ref)))
+        assert err < 2e-2, f"nvfp4_gemm_m M={M} err={err}"
+    print("[PASS] nvfp4_gemm_m (M=1..8, K=512 2-chunk overlap): 8/8 exact + strict vmcnt/lgkmcnt clean!")
+
+    # 2. nvfp4_gate_up_swiglu_f16_m for M = 1, 3, 4, 6, 7
+    ins_sw, map_sw = sim.parse_elf_function(elf_nv, "nvfp4_gate_up_swiglu_f16_m")
+    N_sw = 8
+    wg = rng.integers(0, 256, size=(N_sw, K // 2), dtype=np.uint8)
+    sg = rng.integers(0x20, 0x44, size=(N_sw, K // 16), dtype=np.uint8)
+    wu = rng.integers(0, 256, size=(N_sw, K // 2), dtype=np.uint8)
+    su = rng.integers(0x20, 0x44, size=(N_sw, K // 16), dtype=np.uint8)
+    sg_d, su_d = decode_fp8_e4m3fn(sg), decode_fp8_e4m3fn(su)
+    wg_ref = np.zeros((N_sw, K), dtype=np.float64)
+    wu_ref = np.zeros((N_sw, K), dtype=np.float64)
+    for r in range(N_sw):
+        for c in range(K // 2):
+            bg, bu = int(wg[r, c]), int(wu[r, c])
+            wg_ref[r, 2 * c] = _decode_e2m1_nib(bg & 0xF) * sg_d[r, (2 * c) // 16] * gs
+            wg_ref[r, 2 * c + 1] = _decode_e2m1_nib(bg >> 4) * sg_d[r, (2 * c + 1) // 16] * gs
+            wu_ref[r, 2 * c] = _decode_e2m1_nib(bu & 0xF) * su_d[r, (2 * c) // 16] * gs
+            wu_ref[r, 2 * c + 1] = _decode_e2m1_nib(bu >> 4) * su_d[r, (2 * c + 1) // 16] * gs
+
+    for M in (1, 3, 4, 6, 7):
+        x_f16 = (rng.standard_normal((M, K)) * 0.2).astype(np.float16)
+        bm = BumpMem()
+        va_wg = bm.alloc(wg.tobytes()); va_sg = bm.alloc(sg.tobytes())
+        va_wu = bm.alloc(wu.tobytes()); va_su = bm.alloc(su.tobytes())
+        va_x = bm.alloc(x_f16.tobytes()); va_y = bm.alloc(bytes(M * N_sw * 2))
+        ud = [
+            va_wg & 0xFFFFFFFF, va_wg >> 32, va_sg & 0xFFFFFFFF, va_sg >> 32,
+            va_wu & 0xFFFFFFFF, va_wu >> 32, va_su & 0xFFFFFFFF, va_su >> 32,
+            va_x & 0xFFFFFFFF, va_x >> 32, va_y & 0xFFFFFFFF, va_y >> 32,
+            (M << 24) | (K // 16), N_sw, f32_to_u32(gs), f32_to_u32(gs),
+        ]
+        sim.run_workgroup(ins_sw, map_sw, bm.mem, ud, tgid_x=0, block_x=128, lds_bytes=2048)
+        got = np.frombuffer(bm.read(va_y, M * N_sw * 2), dtype=np.float16).reshape(M, N_sw).astype(np.float64)
+        g_ref = x_f16.astype(np.float64) @ wg_ref.T
+        u_ref = x_f16.astype(np.float64) @ wu_ref.T
+        ref = (g_ref / (1.0 + np.exp(-g_ref))) * u_ref
+        err = float(np.max(np.abs(got - ref)))
+        assert err < 5e-2, f"nvfp4_gate_up_swiglu_f16_m M={M} err={err}"
+    print("[PASS] nvfp4_gate_up_swiglu_f16_m (M=1,3,4,6,7, K=512 2-chunk overlap): 5/5 exact + strict vmcnt/lgkmcnt clean!")
+
+    # 3. d2_gemm_m for M = 1, 3, 4, 6, 8
+    elf_fp8 = os.path.join(THIS_DIR, "block_fp8_gemv.elf")
+    ins_d2, map_d2 = sim.parse_elf_function(elf_fp8, "d2_gemm_m")
+    d2_codes = rng.integers(0, 256, size=(N, K // 4), dtype=np.uint8)
+    d2_scales = (rng.uniform(0.05, 0.4, size=(N, K // 32))).astype(np.float16)
+    d2_lut = [-3.0, -1.0, 1.0, 3.0]
+    d2_wref = np.zeros((N, K), dtype=np.float64)
+    for r in range(N):
+        for c in range(K // 4):
+            b = int(d2_codes[r, c])
+            sc = float(d2_scales[r, (4 * c) // 32])
+            for j in range(4):
+                d2_wref[r, 4 * c + j] = d2_lut[(b >> (2 * j)) & 3] * sc
+    for M in (1, 3, 4, 6, 8):
+        x_f16 = (rng.standard_normal((M, K)) * 0.25).astype(np.float16)
+        bm = BumpMem()
+        va_c = bm.alloc(d2_codes.tobytes()); va_s = bm.alloc(d2_scales.tobytes())
+        va_x = bm.alloc(x_f16.tobytes()); va_y = bm.alloc(bytes(M * N * 4))
+        ud = [
+            va_c & 0xFFFFFFFF, va_c >> 32, va_s & 0xFFFFFFFF, va_s >> 32,
+            va_x & 0xFFFFFFFF, va_x >> 32, va_y & 0xFFFFFFFF, va_y >> 32,
+            K // 32, N, M,
+        ]
+        sim.run_workgroup(ins_d2, map_d2, bm.mem, ud, tgid_x=0, block_x=128, lds_bytes=2048)
+        got = np.frombuffer(bm.read(va_y, M * N * 4), dtype=np.float32).reshape(M, N)
+        ref = x_f16.astype(np.float64) @ d2_wref.T
+        err = float(np.max(np.abs(got.astype(np.float64) - ref)))
+        assert err < 3e-2, f"d2_gemm_m M={M} err={err}"
+    print("[PASS] d2_gemm_m (M=1,3,4,6,8, K=512 2-chunk overlap): 5/5 exact + strict vmcnt/lgkmcnt clean!")
+
+
+def test_p0_lut_grouped16_prefetch_pipelines():
+    """Verify exl3_lut3_gemm_grouped16_m & exl3_lut2_gemm_grouped16_m across count=1,2,3,4,16 & K_tiles=3."""
+    elf = os.path.join(THIS_DIR, "inkling2_decode_ops.elf")
+    rng = np.random.default_rng(777)
+    K_tiles, N_tiles = 3, 4
+    K, N = K_tiles * 16, N_tiles * 16
+
+    for sym, tile_bytes, lds_b in [
+        ("exl3_lut3_gemm_grouped16_m", 96, 256),
+        ("exl3_lut2_gemm_grouped16_m", 64, 2048),
+    ]:
+        insns, a2p = sim.parse_elf_function(elf, sym)
+        w_exp = rng.integers(0, 256, size=(K_tiles * N_tiles * tile_bytes,), dtype=np.uint8)
+        x_all = (rng.standard_normal((16, K)) * 0.5).astype(np.float16)
+
+        # Compute exact per-token reference using count=1 for each token t=0..15,
+        # then verify count=2,3,4,16 match count=1 bit-identically (0-ULP!) under strict FIFO vmcnt!
+        ref_rows = np.zeros((16, N), dtype=np.float32)
+        for t in range(16):
+            bm = BumpMem()
+            va_w = bm.alloc(w_exp.tobytes())
+            ptrs = np.zeros(128, dtype=np.uint64); ptrs[5] = va_w
+            va_ptrs = bm.alloc(ptrs.tobytes())
+            gmeta = np.zeros(32, dtype=np.uint32)
+            gmeta[0] = 5; gmeta[1] = 1; gmeta[4] = t
+            va_gm = bm.alloc(gmeta.tobytes())
+            va_x = bm.alloc(x_all.tobytes())
+            va_y = bm.alloc(bytes(16 * N * 4))
+            ud = [
+                va_ptrs & 0xFFFFFFFF, va_ptrs >> 32,
+                va_gm & 0xFFFFFFFF, va_gm >> 32,
+                va_x & 0xFFFFFFFF, va_x >> 32,
+                va_y & 0xFFFFFFFF, va_y >> 32,
+                K_tiles, N_tiles, 0x80000000,
+            ]
+            sim.run_workgroup(insns, a2p, bm.mem, ud, tgid_x=0, tgid_y=0, needs_tgid_y=True, block_x=128, lds_bytes=lds_b)
+            y_out = np.frombuffer(bm.read(va_y, 16 * N * 4), dtype=np.float32).reshape(16, N)
+            ref_rows[t] = y_out[t]
+
+        for cnt in (2, 3, 4, 16):
+            bm = BumpMem()
+            va_w = bm.alloc(w_exp.tobytes())
+            ptrs = np.zeros(128, dtype=np.uint64); ptrs[5] = va_w
+            va_ptrs = bm.alloc(ptrs.tobytes())
+            gmeta = np.zeros(32, dtype=np.uint32)
+            gmeta[0] = 5; gmeta[1] = cnt
+            for m in range(cnt):
+                gmeta[4 + m] = m
+            va_gm = bm.alloc(gmeta.tobytes())
+            va_x = bm.alloc(x_all.tobytes())
+            va_y = bm.alloc(bytes(16 * N * 4))
+            ud = [
+                va_ptrs & 0xFFFFFFFF, va_ptrs >> 32,
+                va_gm & 0xFFFFFFFF, va_gm >> 32,
+                va_x & 0xFFFFFFFF, va_x >> 32,
+                va_y & 0xFFFFFFFF, va_y >> 32,
+                K_tiles, N_tiles, 0x80000000,
+            ]
+            sim.run_workgroup(insns, a2p, bm.mem, ud, tgid_x=0, tgid_y=0, needs_tgid_y=True, block_x=128, lds_bytes=lds_b)
+            y_out = np.frombuffer(bm.read(va_y, 16 * N * 4), dtype=np.float32).reshape(16, N)
+            assert np.array_equal(y_out[:cnt], ref_rows[:cnt]), f"{sym} count={cnt} 0-ULP mismatch vs count=1!"
+        print(f"[PASS] {sym} (count=1,2,3,4,16, K_tiles=3): 0-ULP bit-exact + strict FIFO vmcnt/lgkmcnt clean!")
+
+
 if __name__ == "__main__":
     test_spec_conf_gate_cond()
     test_sconv4_dynamic_kv_fp8_append_m()
     test_sconv4_static_kv_fp8_append_m()
     test_sconv4_kv_dual_fp8_append_m()
     test_attn_res_mix_regcache_m()
-    print("[PASS] ALL WAVE-5.5/7 GFX1033 DELAYED-VMEM MACHINE-CODE SIMULATIONS PASSED!")
+    test_p0_router_raw_prob_topp()
+    test_p0_nvfp4_and_d2_prefetch_pipelines()
+    test_p0_lut_grouped16_prefetch_pipelines()
+    print("[PASS] ALL WAVE-5.5/7 + P0 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")

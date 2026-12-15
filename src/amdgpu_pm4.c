@@ -706,6 +706,35 @@ int gfx_kernel_load_elf(gfx_device_t *dev, const char *elf_path,
     free(buf);
 
     pthread_mutex_lock(&g_elf_cache_mu);
+    /* Re-check cache under lock to eliminate cold-load TOCTOU duplicate BOs */
+    pm4_elf_cache_entry_t *dup_hit = NULL;
+    for (size_t i = 0; i < PM4_ELF_CACHE_MAX; ++i) {
+        pm4_elf_cache_entry_t *e = &g_elf_cache[i];
+        if (e->in_use && e->dev_handle == dev->dev_handle && e->drm_fd == dev->drm_fd &&
+            e->st_dev == (uint64_t)sb.st_dev && e->st_ino == (uint64_t)sb.st_ino &&
+            e->st_mtime_sec == (int64_t)sb.st_mtim.tv_sec &&
+            e->st_mtime_nsec == (int64_t)sb.st_mtim.tv_nsec &&
+            e->st_size == (size_t)sb.st_size) {
+            dup_hit = e;
+            break;
+        }
+    }
+    if (dup_hit) {
+        dup_hit->refcount++;
+        out->code_bo = dup_hit->shared_bo;
+        out->code_offset = sym_offset;
+        out->vgprs = vgprs;
+        out->sgprs = sgprs;
+        out->user_sgprs = user_sgprs;
+        out->lds_bytes = lds_bytes;
+        snprintf(out->name, sizeof(out->name), "%s", sym_name ? sym_name : "");
+        pthread_mutex_unlock(&g_elf_cache_mu);
+        gfx_bo_free(&code_bo);
+        free(syms_arr);
+        free(ht_slots);
+        free(str_arena);
+        return 0;
+    }
     free_slot = NULL;
     for (size_t i = 0; i < PM4_ELF_CACHE_MAX; ++i) {
         if (!g_elf_cache[i].in_use) {
@@ -919,7 +948,7 @@ void pm4_profiler_print_summary(const pm4_profiler_t *prof, const char *label) {
             last_tag = (prof->ev_tags[i] && prof->ev_tags[i][0]) ? prof->ev_tags[i] : "unknown";
             uint32_t j = 0;
             for (; j < n_kstats; ++j) {
-                if (kstats[j].name == last_tag) break;
+                if (strcmp(kstats[j].name, last_tag) == 0) break;
             }
             if (j == n_kstats && n_kstats < PM4_PROF_MAX_KERNELS) {
                 kstats[j].name = last_tag;

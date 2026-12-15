@@ -1159,6 +1159,9 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             if (use_qkvg_fused) {
                 emit_qkvg_fused_m(ib, k, rt, lw, vlayer, rt->x_norm_f16_va,
                                   rt->k_buf_va, rt->v_buf_va, 1u, false);
+            } else if (lw->dense_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                emit_nvfp4_dense_m_ex(ib, k, lw->wq_fp8_va, lw->wq_nv_scale_va, rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, 1u, false);
+                emit_nvfp4_dense_m_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_nv_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, 1u, false);
             } else {
                 emit_block_fp8_fast_ex(ib, k, lw->wq_fp8_va, lw->wq_scale_va, rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, false);
                 emit_block_fp8_fast_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, false);
@@ -1189,7 +1192,11 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 if (!shared_kv) {
                     emit_rmsnorm_bf16w_dual_m(ib, k, h_k_va, k_norm_va, rt->x_norm_f32_va, rt->x_norm_f16_va, IK2_HIDDEN_DIM, 1u);
                 }
-                emit_block_fp8_fast_ex(ib, k, lw->wk_fp8_va, lw->wk_scale_va, rt->x_norm_f16_va, rt->k_buf_va, IK2_HIDDEN_DIM, 1024u, !shared_kv);
+                if (lw->dense_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                    emit_nvfp4_dense_m_ex(ib, k, lw->wk_fp8_va, lw->wk_nv_scale_va, rt->x_norm_f16_va, rt->k_buf_va, IK2_HIDDEN_DIM, 1024u, 1u, !shared_kv);
+                } else {
+                    emit_block_fp8_fast_ex(ib, k, lw->wk_fp8_va, lw->wk_scale_va, rt->x_norm_f16_va, rt->k_buf_va, IK2_HIDDEN_DIM, 1024u, !shared_kv);
+                }
                 if (has_k_dyn) {
                     uint32_t ud_kp[11] = {
                         (uint32_t)(lw->k_sconv_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->k_sconv_proj_va >> 32),
@@ -1207,7 +1214,11 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
                 if (!shared_kv) {
                     emit_rmsnorm_bf16w_dual_m(ib, k, h_v_va, v_norm_va, rt->x_norm_f32_va, rt->x_norm_f16_va, IK2_HIDDEN_DIM, 1u);
                 }
-                emit_block_fp8_fast_ex(ib, k, lw->wv_fp8_va, lw->wv_scale_va, rt->x_norm_f16_va, rt->v_buf_va, IK2_HIDDEN_DIM, 1024u, true);
+                if (lw->dense_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                    emit_nvfp4_dense_m_ex(ib, k, lw->wv_fp8_va, lw->wv_nv_scale_va, rt->x_norm_f16_va, rt->v_buf_va, IK2_HIDDEN_DIM, 1024u, 1u, true);
+                } else {
+                    emit_block_fp8_fast_ex(ib, k, lw->wv_fp8_va, lw->wv_scale_va, rt->x_norm_f16_va, rt->v_buf_va, IK2_HIDDEN_DIM, 1024u, true);
+                }
                 if (has_v_dyn) {
                     uint32_t ud_vp[11] = {
                         (uint32_t)(lw->v_sconv_proj_va & 0xFFFFFFFFu), (uint32_t)(lw->v_sconv_proj_va >> 32),
@@ -1740,6 +1751,11 @@ int ik2_emit_pre_moe_subbench(pm4_ib_t *ib, const ik2_kernels_t *k,
             if (shared_kv && (k->k_block_fp8_qkvg_fused_4row_m.code_bo.bo_handle || k->k_block_fp8_qkvg_fused_m.code_bo.bo_handle) &&
                 rt->qkvg_desc_cpu) {
                 emit_qkvg_fused_m(ib, k, rt, lw, vl, rt->x_norm_f16_va, rt->k_buf_va, rt->v_buf_va, 1u, false);
+            } else if (lw->dense_nvfp4 && k->k_nvfp4_gemm_m.code_bo.bo_handle) {
+                emit_nvfp4_dense_m_ex(ib, k, lw->wq_fp8_va, lw->wq_nv_scale_va, rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, 1u, false);
+                emit_nvfp4_dense_m_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_nv_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, 1u, false);
+                emit_nvfp4_dense_m_ex(ib, k, lw->wk_fp8_va, lw->wk_nv_scale_va, rt->x_norm_f16_va, rt->k_buf_va, IK2_HIDDEN_DIM, 1024u, 1u, false);
+                emit_nvfp4_dense_m_ex(ib, k, lw->wv_fp8_va, lw->wv_nv_scale_va, rt->x_norm_f16_va, rt->v_buf_va, IK2_HIDDEN_DIM, 1024u, 1u, false);
             } else {
                 emit_block_fp8_fast_ex(ib, k, lw->wq_fp8_va, lw->wq_scale_va, rt->x_norm_f16_va, rt->q_buf_va, IK2_HIDDEN_DIM, 3072u, false);
                 emit_block_fp8_fast_ex(ib, k, lw->gate_attn_fp8_va, lw->gate_attn_scale_va, rt->x_norm_f16_va, rt->attn_gate_va, IK2_HIDDEN_DIM, 3072u, false);
@@ -4514,6 +4530,7 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
         uint64_t d_va = rt->sconv_dual_desc_va + (uint64_t)doff;
         ik2_emit_sconv4_kv_dual_fp8_append_m(ib, k, d_va, seq_pos, kv_cap, M, IK2_KV_HEADS, ro_flag, true);
         if (rec) {
+            rec->used_sconv_dual[vlayer]   = tree_fuse_dyn_kv ? 2u : 1u;
             rec->fused_sconv_kv_vl[vlayer] = 0u;
             rec->off_kv_pos[vlayer]        = pm4_ib_last_user_data_dw(ib) + 2u;
         }
@@ -5626,6 +5643,38 @@ void ik2_patch_retained_tree_ib(ik2_retained_tree_ib_t *ret, const ik2_runtime_t
             const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
             bool multi_x = (ret->used_qkvg[vl] == 2u);
             populate_tree_qkvg_descs(rt, lw, vl, ret->qkvg_k_dst[vl], ret->qkvg_v_dst[vl], M, multi_x, ret->has_nv4_qkvg);
+        }
+        if (ret->used_sconv_dual[vl] && rt->sconv_dual_desc_cpu) {
+            uint32_t pl = 0u, pass = 0u;
+            ik2_virt_to_phys(vl, &pl, &pass);
+            const ik2_layer_weights_t *lw = &rt->phys_layers[pl];
+            const ik2_virt_state_t *vs = &rt->virt_state[vl];
+            bool is_dyn = (ret->used_sconv_dual[vl] == 2u);
+            const uint64_t f16_ms    = (uint64_t)M * (uint64_t)IK2_HIDDEN_DIM * sizeof(uint16_t);
+            const uint64_t h_m_bytes = (uint64_t)M * (uint64_t)IK2_HIDDEN_DIM * sizeof(float);
+            uint64_t tm_dyn_w_k = rt->dyn_sconv_w_va;
+            uint64_t tm_dyn_w_v = rt->x_rot_va + 3u * f16_ms + 2u * h_m_bytes;
+            size_t doff = (size_t)rt->tree_qkvg_bank_off + (size_t)vl * 128u;
+            ik2_sconv_dual_side_t *ds = (ik2_sconv_dual_side_t *)((uint8_t *)rt->sconv_dual_desc_cpu + doff);
+            uint32_t base_f = is_dyn ? (1u | 16u) : 0u;
+            ds[0].x_ptr        = rt->k_buf_va;
+            ds[0].static_w_ptr = lw->k_sconv_w_va;
+            ds[0].dyn_w_ptr    = is_dyn ? tm_dyn_w_k : 0ull;
+            ds[0].state_ptr    = vs->k_sconv_state_va;
+            ds[0].kv_cache_ptr = vs->k_cache_va;
+            ds[0].kv_scale_ptr = vs->kv_scale_va;
+            ds[0].side_flags   = base_f;
+            ds[0].clip_bits    = IK2_QK_CLIP_BITS;
+            ds[0].pad0 = 0u; ds[0].pad1 = 0u;
+            ds[1].x_ptr        = rt->v_buf_va;
+            ds[1].static_w_ptr = lw->v_sconv_w_va;
+            ds[1].dyn_w_ptr    = is_dyn ? tm_dyn_w_v : 0ull;
+            ds[1].state_ptr    = vs->v_sconv_state_va;
+            ds[1].kv_cache_ptr = vs->v_cache_va;
+            ds[1].kv_scale_ptr = vs->kv_scale_va;
+            ds[1].side_flags   = base_f | 2u;
+            ds[1].clip_bits    = 1u;
+            ds[1].pad0 = 0u; ds[1].pad1 = 0u;
         }
         if (ret->q_l2_per_node[vl] && tree_depth_cpu) {
             for (uint32_t m = 0u; m < M; ++m) {
