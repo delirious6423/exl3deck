@@ -257,8 +257,28 @@ void ik2_turn_ring_record_live_append(ik2_turn_ring_t *ring,
     }
 }
 
-int ik2_turn_ring_save_checkpoint(ik2_turn_ring_t *ring,
-                                  const ik2_prefix_binding_t *bind) {
+static void as_enforce_pin_cap(ik2_turn_ring_t *ring, int skip_slot) {
+    uint32_t n_pinned = 0u;
+    int oldest_pin = -1;
+    uint64_t oldest_tick = UINT64_MAX;
+    for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
+        if ((int)i == skip_slot) continue;
+        if (ring->slots[i].in_use && ring->slots[i].pinned) {
+            n_pinned++;
+            if (ring->slots[i].last_used_tick < oldest_tick) {
+                oldest_tick = ring->slots[i].last_used_tick;
+                oldest_pin  = (int)i;
+            }
+        }
+    }
+    if (n_pinned >= IK2_TURN_RING_PIN_SLOTS && oldest_pin >= 0) {
+        ring->slots[oldest_pin].pinned = false;
+    }
+}
+
+int ik2_turn_ring_save_checkpoint_ex(ik2_turn_ring_t *ring,
+                                     const ik2_prefix_binding_t *bind,
+                                     bool pin) {
     if (!ring || !ring->initialized || !bind || ring->live_n_tokens == 0u) return -EINVAL;
     const uint32_t n_tok = ring->live_n_tokens;
 
@@ -268,29 +288,45 @@ int ik2_turn_ring_save_checkpoint(ik2_turn_ring_t *ring,
         if (s->in_use && s->n_tokens == n_tok &&
             memcmp(s->tokens, ring->live_tokens, (size_t)n_tok * sizeof(uint32_t)) == 0) {
             s->last_used_tick = ++ring->tick;
+            if (pin && !s->pinned) {
+                as_enforce_pin_cap(ring, (int)i);
+                s->pinned = true;
+            }
             return 0;
         }
     }
 
-    /* Pick empty or LRU slot (protecting the shortest shared system+tools slot 0 if >= 2 slots active!) */
+    /* Pick empty or LRU slot (never evict explicitly pinned slots; legacy min_tok_slot fallback if none pinned) */
     int victim = -1;
     for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
         if (!ring->slots[i].in_use) { victim = (int)i; break; }
     }
     if (victim < 0) {
+        uint32_t n_pinned = 0u;
         uint32_t min_tok_slot = 0u;
-        for (uint32_t i = 1u; i < IK2_TURN_RING_SLOTS; ++i) {
-            if (ring->slots[i].n_tokens < ring->slots[min_tok_slot].n_tokens) min_tok_slot = i;
+        for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
+            if (ring->slots[i].pinned) n_pinned++;
+            if (i > 0u && ring->slots[i].n_tokens < ring->slots[min_tok_slot].n_tokens) {
+                min_tok_slot = i;
+            }
         }
         uint64_t oldest = UINT64_MAX;
         for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
-            if (i == min_tok_slot) continue; /* Keep base system+tools checkpoint pinned! */
+            if (n_pinned > 0u) {
+                if (ring->slots[i].pinned) continue; /* Protect up to IK2_TURN_RING_PIN_SLOTS base checkpoints! */
+            } else {
+                if (i == min_tok_slot) continue;     /* Legacy fallback when no explicit pins exist */
+            }
             if (ring->slots[i].last_used_tick < oldest) {
                 oldest = ring->slots[i].last_used_tick;
                 victim = (int)i;
             }
         }
         if (victim < 0) victim = 0;
+    }
+
+    if (pin) {
+        as_enforce_pin_cap(ring, victim);
     }
 
     ik2_turn_slot_t *s = &ring->slots[victim];
@@ -328,10 +364,16 @@ int ik2_turn_ring_save_checkpoint(ik2_turn_ring_t *ring,
     }
 
     s->in_use         = true;
+    s->pinned         = pin;
     s->n_tokens       = n_tok;
     s->dflash_ctx_len = ring->live_dflash_ctx;
     s->last_used_tick = ++ring->tick;
     return 0;
+}
+
+int ik2_turn_ring_save_checkpoint(ik2_turn_ring_t *ring,
+                                  const ik2_prefix_binding_t *bind) {
+    return ik2_turn_ring_save_checkpoint_ex(ring, bind, false);
 }
 
 uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
@@ -355,14 +397,26 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
         live_lcp++;
     }
 
+    uint32_t min_swa_cap = UINT32_MAX;
+    for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        if (!bind->vl[vl].is_full_attn && bind->vl[vl].kv_cap > 0u && bind->vl[vl].kv_cap < min_swa_cap) {
+            min_swa_cap = bind->vl[vl].kv_cap;
+        }
+    }
+    if (min_swa_cap == UINT32_MAX) min_swa_cap = IK2_SWA_WINDOW;
+    const uint32_t eff_swa_win = (min_swa_cap < IK2_SWA_WINDOW) ? min_swa_cap : IK2_SWA_WINDOW;
+
     /*
      * Case 1 (Monotonic Multi-Turn Agent Continuation — 0 bytes copied!):
      *   The entire committed live GPU sequence `0 .. live_n_tokens` is a prefix of
-     *   `prompt_tokens` (`live_lcp == ring->live_n_tokens > 0`).
+     *   `prompt_tokens` (`live_lcp == ring->live_n_tokens > 0`) AND no rejected
+     *   speculative overshoot wrapped past the live SWA window `[live_p_min .. live_n_tokens)`.
      *   `kv_bo`, `sconv4`, and `dflash_kv` are ALREADY sitting at `live_n_tokens`!
      */
-    if (!ring->live_dirty && ring->live_n_tokens > 0u && live_lcp == ring->live_n_tokens &&
-        ring->live_n_tokens <= max_restore_tokens) {
+    uint32_t live_p_min = (ring->live_n_tokens > eff_swa_win) ? (ring->live_n_tokens - eff_swa_win) : 0u;
+    bool live_swa_wrapped = (ring->high_water_tokens > live_p_min + min_swa_cap);
+    if (!ring->live_dirty && !live_swa_wrapped && ring->live_n_tokens > 0u &&
+        live_lcp == ring->live_n_tokens && ring->live_n_tokens <= max_restore_tokens) {
         ring->hits_live++;
         ring->saved_prefill_tokens += live_lcp;
         if (mode_out) *mode_out = IK2_RING_HIT_LIVE_EXACT;
@@ -374,18 +428,11 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
      * Case 2 (Branching / Rewind to Saved Checkpoint Slot):
      *   Any checkpoint with `s->n_tokens <= live_lcp` STILL has 100% intact linear
      *   Full-Attn KV in `kv_bo[0 .. s->n_tokens)`! Check SWA/DF2 ring wrap safety:
-     *   either `ring->live_n_tokens <= swa_cap` (no SWA slot in `[0..s->n_tokens)` was
-     *   overwritten) OR `s->swa_ring_bak` restores the exact SWA+DF2 circular window!
+     *   either `high_water_tokens <= p_min + min_swa_cap` (no needed SWA slot in
+     *   `[p_min..s->n_tokens)` was overwritten) OR `s->swa_ring_bak` restores it!
      */
     int best_slot = -1;
     uint32_t best_toks = 0u;
-    uint32_t min_swa_cap = UINT32_MAX;
-    for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
-        if (!bind->vl[vl].is_full_attn && bind->vl[vl].kv_cap > 0u && bind->vl[vl].kv_cap < min_swa_cap) {
-            min_swa_cap = bind->vl[vl].kv_cap;
-        }
-    }
-    if (min_swa_cap == UINT32_MAX) min_swa_cap = 1024u;
 
     for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
         const ik2_turn_slot_t *s = &ring->slots[i];
@@ -393,7 +440,10 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
         if (s->n_tokens <= best_toks) continue;
         if (memcmp(s->tokens, prompt_tokens, (size_t)s->n_tokens * sizeof(uint32_t)) != 0) continue;
 
-        bool swa_wrapped = (ring->high_water_tokens > min_swa_cap);
+        /* P1 W_ring=2048 guard-band wrap check: needed SWA positions [p_min .. s->n_tokens) are untouched
+         * iff high_water_tokens <= p_min + min_swa_cap (grants 1,024-tok zero-copy rewind at any depth!) */
+        uint32_t p_min = (s->n_tokens > eff_swa_win) ? (s->n_tokens - eff_swa_win) : 0u;
+        bool swa_wrapped = (ring->high_water_tokens > p_min + min_swa_cap);
         bool df_wrapped  = (bind->dflash_kv && bind->dflash_kv_cap > 0u &&
                             ring->high_water_tokens > bind->dflash_kv_cap);
         if (swa_wrapped && !s->swa_ring_bak) continue;
@@ -405,8 +455,10 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
 
     if (best_slot >= 0) {
         ik2_turn_slot_t *s = &ring->slots[best_slot];
+        uint32_t best_p_min = (s->n_tokens > eff_swa_win) ? (s->n_tokens - eff_swa_win) : 0u;
+        bool best_swa_wrapped = (ring->high_water_tokens > best_p_min + min_swa_cap);
         as_unpack_sconv(bind, s->sconv_slab);
-        if (ring->high_water_tokens > min_swa_cap && s->swa_ring_bak) {
+        if (best_swa_wrapped && s->swa_ring_bak) {
             as_unpack_swa_window(bind, s->n_tokens, s->swa_ring_bak);
         }
         if (bind->dflash_kv && bind->dflash_kv_cap > 0u &&
@@ -416,7 +468,12 @@ uint32_t ik2_turn_ring_match_and_restore(ik2_turn_ring_t *ring,
         s->last_used_tick     = ++ring->tick;
         ring->live_n_tokens   = s->n_tokens;
         ring->live_dflash_ctx = s->dflash_ctx_len;
-        ring->high_water_tokens = s->n_tokens;
+        /* Reset high_water_tokens only when [0..s->n_tokens) had zero overwritten slots or was restored;
+         * preserve high_water_tokens on guard-band zero-copy rewinds (s->n_tokens > eff_swa_win) so earlier
+         * overwritten slots remain soundly marked wrapped! */
+        if (s->n_tokens <= eff_swa_win || (best_swa_wrapped && s->swa_ring_bak != NULL)) {
+            ring->high_water_tokens = s->n_tokens;
+        }
         ring->live_dirty      = false;
         ring->hits_slot++;
         ring->saved_prefill_tokens += s->n_tokens;

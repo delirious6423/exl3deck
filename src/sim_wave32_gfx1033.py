@@ -215,6 +215,8 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
 
     def read_v(ws, tok):
         tok = tok.strip()
+        if tok.startswith("-v") and tok[2:].isdigit():
+            return ws.v[int(tok[2:])] ^ np.uint32(0x80000000)
         if tok.startswith("v") and tok[1:].isdigit():
             return ws.v[int(tok[1:])].copy()
         sv = read_s(ws, tok)
@@ -405,6 +407,15 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 v = (read_s(ws, ops[1]) << (read_s(ws, ops[2]) & 31)) & 0xFFFFFFFF
                 write_s(ws, ops[0], v)
                 ws.scc = int(v != 0)
+            elif op == "s_lshl_b64":
+                d0, _ = parse_reg_range(ops[0], "s")
+                s0, _ = parse_reg_range(ops[1], "s")
+                v64 = (int(ws.s[s0]) | (int(ws.s[s0 + 1]) << 32))
+                sh = read_s(ws, ops[2]) & 63
+                res = (v64 << sh) & 0xFFFFFFFFFFFFFFFF
+                ws.s[d0] = np.uint32(res & 0xFFFFFFFF)
+                ws.s[d0 + 1] = np.uint32((res >> 32) & 0xFFFFFFFF)
+                ws.scc = int(res != 0)
             elif op == "s_lshr_b32":
                 v = (read_s(ws, ops[1]) >> (read_s(ws, ops[2]) & 31)) & 0xFFFFFFFF
                 write_s(ws, ops[0], v)

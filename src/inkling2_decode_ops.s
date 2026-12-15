@@ -32,18 +32,10 @@
 ; Clobbers \tmp. Result is uniform across all 32 lanes.
 ; ----------------------------------------------------------------------------
 .macro WAVE32_REDUCE_ADD val, tmp
-    ds_swizzle_b32  \tmp, \val offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x101F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x201F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
+    v_add_f32_dpp   \val, \val, \val row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \val, \val, \val row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \val, \val, \val row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \val, \val, \val row_xmask:8 row_mask:0xf bank_mask:0xf
     v_permlanex16_b32 \tmp, \val, 0, 0
     v_add_f32       \val, \val, \tmp
 .endm
@@ -53,18 +45,10 @@
 ; Clobbers \tmp. Result is uniform across all 32 lanes.
 ; ----------------------------------------------------------------------------
 .macro WAVE32_REDUCE_MAX val, tmp
-    ds_swizzle_b32  \tmp, \val offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_max_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_max_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x101F
-    s_waitcnt       lgkmcnt(0)
-    v_max_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x201F
-    s_waitcnt       lgkmcnt(0)
-    v_max_f32       \val, \val, \tmp
+    v_max_f32_dpp   \val, \val, \val row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_max_f32_dpp   \val, \val, \val row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_max_f32_dpp   \val, \val, \val row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_max_f32_dpp   \val, \val, \val row_xmask:8 row_mask:0xf bank_mask:0xf
     v_permlanex16_b32 \tmp, \val, 0, 0
     v_max_f32       \val, \val, \tmp
 .endm
@@ -710,12 +694,18 @@ embed_lookup_bf16_to_f32:
 ; Sign-bit XOR WHT butterfly (inspired by ExLlamaV3 shuffle_had_h2x32):
 ;   bit == 0 -> val + tmp; bit == 1 -> (-val) + tmp = tmp - val (0 vcc, 2.5x fewer ops!)
 .macro WHT_SWZ_STAGE val, tmp, lane, bit_idx, swz_imm, t_a, t_b
-    ds_swizzle_b32  \tmp, \val offset:\swz_imm
-    s_waitcnt       lgkmcnt(0)
     v_lshlrev_b32   \t_a, (31 - \bit_idx), \lane
     v_and_b32       \t_a, 0x80000000, \t_a
-    v_xor_b32       \val, \val, \t_a
-    v_add_f32       \val, \val, \tmp
+    v_xor_b32       \tmp, \val, \t_a
+    .if \bit_idx == 0
+        v_add_f32_dpp \val, \val, \tmp row_xmask:1 row_mask:0xf bank_mask:0xf
+    .elseif \bit_idx == 1
+        v_add_f32_dpp \val, \val, \tmp row_xmask:2 row_mask:0xf bank_mask:0xf
+    .elseif \bit_idx == 2
+        v_add_f32_dpp \val, \val, \tmp row_xmask:4 row_mask:0xf bank_mask:0xf
+    .else
+        v_add_f32_dpp \val, \val, \tmp row_xmask:8 row_mask:0xf bank_mask:0xf
+    .endif
 .endm
 
 .macro WHT_HALF_STAGE val, tmp, lane, s_p0, s_p1, t_a, t_b
@@ -1055,17 +1045,10 @@ exl3_trellis_gemv:
     s_cbranch_scc1  .Ltrellis_k_loop
 
     ; Reduce acc_c0 and acc_c1 across each 4-lane group (t%4 = 0..3)
-    ds_swizzle_b32  v22, v16 offset:0x041F
-    ds_swizzle_b32  v23, v17 offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
-
-    ds_swizzle_b32  v22, v16 offset:0x081F
-    ds_swizzle_b32  v23, v17 offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
+    v_add_f32_dpp   v16, v16, v16 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v16, v16, v16 row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:2 row_mask:0xf bank_mask:0xf
 
     ; Lanes with (v0 & 3) == 0 write y_pre[n_tile*16 + c0] and y_pre[n_tile*16 + c1]
     v_and_b32       v22, 3, v0
@@ -1825,17 +1808,10 @@ exl3_trellis_gemv_indirect:
 .Ltind_reduce:
 
     ; 4-lane reduction across t%4 = 0..3
-    ds_swizzle_b32  v22, v16 offset:0x041F
-    ds_swizzle_b32  v23, v17 offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
-
-    ds_swizzle_b32  v22, v16 offset:0x081F
-    ds_swizzle_b32  v23, v17 offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
+    v_add_f32_dpp   v16, v16, v16 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v16, v16, v16 row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:2 row_mask:0xf bank_mask:0xf
 
     v_and_b32       v22, 3, v0
     v_cmp_eq_u32    vcc_lo, 0, v22
@@ -2151,17 +2127,10 @@ exl3_trellis_gemv_top8:
     EXL3_TRELLIS_STEP8 v24, v25, v27, v28, v29, v30, v2, s10, s16, s17, s18
 
 .Ltop8_reduce:
-    ds_swizzle_b32  v22, v16 offset:0x041F
-    ds_swizzle_b32  v23, v17 offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
-
-    ds_swizzle_b32  v22, v16 offset:0x081F
-    ds_swizzle_b32  v23, v17 offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
+    v_add_f32_dpp   v16, v16, v16 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v16, v16, v16 row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:2 row_mask:0xf bank_mask:0xf
 
     v_and_b32       v22, 3, v0
     v_cmp_eq_u32    vcc_lo, 0, v22
@@ -2313,38 +2282,33 @@ exl3_hadamard128_scale_top8:
 
     ; Batched 4-way WHT stages (4x fewer lgkmcnt(0) stalls!)
     .irp stg, 0,1,2,3
-        .if \stg == 0
-            ds_swizzle_b32  v17, v4 offset:0x041F
-            ds_swizzle_b32  v18, v5 offset:0x041F
-            ds_swizzle_b32  v19, v6 offset:0x041F
-            ds_swizzle_b32  v20, v7 offset:0x041F
-        .elseif \stg == 1
-            ds_swizzle_b32  v17, v4 offset:0x081F
-            ds_swizzle_b32  v18, v5 offset:0x081F
-            ds_swizzle_b32  v19, v6 offset:0x081F
-            ds_swizzle_b32  v20, v7 offset:0x081F
-        .elseif \stg == 2
-            ds_swizzle_b32  v17, v4 offset:0x101F
-            ds_swizzle_b32  v18, v5 offset:0x101F
-            ds_swizzle_b32  v19, v6 offset:0x101F
-            ds_swizzle_b32  v20, v7 offset:0x101F
-        .else
-            ds_swizzle_b32  v17, v4 offset:0x201F
-            ds_swizzle_b32  v18, v5 offset:0x201F
-            ds_swizzle_b32  v19, v6 offset:0x201F
-            ds_swizzle_b32  v20, v7 offset:0x201F
-        .endif
         v_lshlrev_b32   v21, (31 - \stg), v0
         v_and_b32       v21, 0x80000000, v21
-        s_waitcnt       lgkmcnt(0)
-        v_xor_b32       v4, v4, v21
-        v_xor_b32       v5, v5, v21
-        v_xor_b32       v6, v6, v21
-        v_xor_b32       v7, v7, v21
-        v_add_f32       v4, v4, v17
-        v_add_f32       v5, v5, v18
-        v_add_f32       v6, v6, v19
-        v_add_f32       v7, v7, v20
+        v_xor_b32       v17, v4, v21
+        v_xor_b32       v18, v5, v21
+        v_xor_b32       v19, v6, v21
+        v_xor_b32       v20, v7, v21
+        .if \stg == 0
+            v_add_f32_dpp v4, v4, v17 row_xmask:1 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v5, v5, v18 row_xmask:1 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v6, v6, v19 row_xmask:1 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v7, v7, v20 row_xmask:1 row_mask:0xf bank_mask:0xf
+        .elseif \stg == 1
+            v_add_f32_dpp v4, v4, v17 row_xmask:2 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v5, v5, v18 row_xmask:2 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v6, v6, v19 row_xmask:2 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v7, v7, v20 row_xmask:2 row_mask:0xf bank_mask:0xf
+        .elseif \stg == 2
+            v_add_f32_dpp v4, v4, v17 row_xmask:4 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v5, v5, v18 row_xmask:4 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v6, v6, v19 row_xmask:4 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v7, v7, v20 row_xmask:4 row_mask:0xf bank_mask:0xf
+        .else
+            v_add_f32_dpp v4, v4, v17 row_xmask:8 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v5, v5, v18 row_xmask:8 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v6, v6, v19 row_xmask:8 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v7, v7, v20 row_xmask:8 row_mask:0xf bank_mask:0xf
+        .endif
     .endr
 
     v_lshlrev_b32   v21, 27, v0
@@ -2686,17 +2650,10 @@ exl3_trellis_gemv_top8_pk:
     EXL3_TRELLIS_STEP8_PK v24, v25, v27, v28, v29, v30, v2, s10, s16, s17, s18
 
 .Ltop8pk_reduce:
-    ds_swizzle_b32  v22, v16 offset:0x041F
-    ds_swizzle_b32  v23, v17 offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
-
-    ds_swizzle_b32  v22, v16 offset:0x081F
-    ds_swizzle_b32  v23, v17 offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
+    v_add_f32_dpp   v16, v16, v16 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v16, v16, v16 row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:2 row_mask:0xf bank_mask:0xf
 
     v_and_b32       v22, 3, v0
     v_cmp_eq_u32    vcc_lo, 0, v22
@@ -2871,17 +2828,10 @@ exl3_trellis_gemv_top8_v2:
     EXL3_TRELLIS_STEP8_PK v10, v11, v27, v28, v29, v30, v2, s10, s16, s17, s18
 
 .Lv2_reduce:
-    ds_swizzle_b32  v22, v16 offset:0x041F
-    ds_swizzle_b32  v23, v17 offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
-
-    ds_swizzle_b32  v22, v16 offset:0x081F
-    ds_swizzle_b32  v23, v17 offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       v16, v16, v22
-    v_add_f32       v17, v17, v23
+    v_add_f32_dpp   v16, v16, v16 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v16, v16, v16 row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   v17, v17, v17 row_xmask:2 row_mask:0xf bank_mask:0xf
 
     v_and_b32       v22, 3, v0
     v_cmp_eq_u32    vcc_lo, 0, v22
@@ -3741,38 +3691,33 @@ exl3_h128_svh_reduce8_m:
 
     ; Batched 4-way WHT128 on v4..v7
     .irp stg, 0,1,2,3
-        .if \stg == 0
-            ds_swizzle_b32  v17, v4 offset:0x041F
-            ds_swizzle_b32  v18, v5 offset:0x041F
-            ds_swizzle_b32  v19, v6 offset:0x041F
-            ds_swizzle_b32  v20, v7 offset:0x041F
-        .elseif \stg == 1
-            ds_swizzle_b32  v17, v4 offset:0x081F
-            ds_swizzle_b32  v18, v5 offset:0x081F
-            ds_swizzle_b32  v19, v6 offset:0x081F
-            ds_swizzle_b32  v20, v7 offset:0x081F
-        .elseif \stg == 2
-            ds_swizzle_b32  v17, v4 offset:0x101F
-            ds_swizzle_b32  v18, v5 offset:0x101F
-            ds_swizzle_b32  v19, v6 offset:0x101F
-            ds_swizzle_b32  v20, v7 offset:0x101F
-        .else
-            ds_swizzle_b32  v17, v4 offset:0x201F
-            ds_swizzle_b32  v18, v5 offset:0x201F
-            ds_swizzle_b32  v19, v6 offset:0x201F
-            ds_swizzle_b32  v20, v7 offset:0x201F
-        .endif
         v_lshlrev_b32   v21, (31 - \stg), v0
         v_and_b32       v21, 0x80000000, v21
-        s_waitcnt       lgkmcnt(0)
-        v_xor_b32       v4, v4, v21
-        v_xor_b32       v5, v5, v21
-        v_xor_b32       v6, v6, v21
-        v_xor_b32       v7, v7, v21
-        v_add_f32       v4, v4, v17
-        v_add_f32       v5, v5, v18
-        v_add_f32       v6, v6, v19
-        v_add_f32       v7, v7, v20
+        v_xor_b32       v17, v4, v21
+        v_xor_b32       v18, v5, v21
+        v_xor_b32       v19, v6, v21
+        v_xor_b32       v20, v7, v21
+        .if \stg == 0
+            v_add_f32_dpp v4, v4, v17 row_xmask:1 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v5, v5, v18 row_xmask:1 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v6, v6, v19 row_xmask:1 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v7, v7, v20 row_xmask:1 row_mask:0xf bank_mask:0xf
+        .elseif \stg == 1
+            v_add_f32_dpp v4, v4, v17 row_xmask:2 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v5, v5, v18 row_xmask:2 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v6, v6, v19 row_xmask:2 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v7, v7, v20 row_xmask:2 row_mask:0xf bank_mask:0xf
+        .elseif \stg == 2
+            v_add_f32_dpp v4, v4, v17 row_xmask:4 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v5, v5, v18 row_xmask:4 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v6, v6, v19 row_xmask:4 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v7, v7, v20 row_xmask:4 row_mask:0xf bank_mask:0xf
+        .else
+            v_add_f32_dpp v4, v4, v17 row_xmask:8 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v5, v5, v18 row_xmask:8 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v6, v6, v19 row_xmask:8 row_mask:0xf bank_mask:0xf
+            v_add_f32_dpp v7, v7, v20 row_xmask:8 row_mask:0xf bank_mask:0xf
+        .endif
     .endr
 
     v_lshlrev_b32   v21, 27, v0

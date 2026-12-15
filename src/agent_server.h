@@ -26,7 +26,8 @@ extern "C" {
  * 1. 8-Slot In-VRAM Multi-Turn LCP Checkpoint Ring (`0.002 ms` Live Hit)
  * ============================================================================ */
 
-#define IK2_TURN_RING_SLOTS 8u
+#define IK2_TURN_RING_SLOTS     8u
+#define IK2_TURN_RING_PIN_SLOTS 2u
 
 typedef enum {
     IK2_RING_MISS            = 0, /* Cold start: 0 matching prefix tokens */
@@ -36,6 +37,7 @@ typedef enum {
 
 typedef struct {
     bool      in_use;
+    bool      pinned;        /* Protected base System+Tools slot (up to IK2_TURN_RING_PIN_SLOTS) */
     uint32_t  n_tokens;
     uint32_t  dflash_ctx_len;
     uint64_t  last_used_tick;
@@ -96,6 +98,9 @@ void     ik2_turn_ring_record_live_append(ik2_turn_ring_t *ring,
 /* Snapshot current live GPU state (`sconv4` + SWA/DF2 rings) into an LRU turn-boundary slot */
 int      ik2_turn_ring_save_checkpoint(ik2_turn_ring_t *ring,
                                        const ik2_prefix_binding_t *bind);
+int      ik2_turn_ring_save_checkpoint_ex(ik2_turn_ring_t *ring,
+                                          const ik2_prefix_binding_t *bind,
+                                          bool pin);
 
 /*
  * Match `prompt_tokens[0 .. max_restore_tokens)` against live GPU state & saved

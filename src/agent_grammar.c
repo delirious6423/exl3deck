@@ -792,6 +792,7 @@ void ik2_grammar_free(ik2_grammar_t *g) {
     free(g->empty_cols);
     free(g->safe_str_bits);
     free(g->safe_str_cp_len);
+    free(g->in_shortlist_bits);
     ik2_grammar_init_none(g);
 }
 
@@ -994,10 +995,13 @@ int ik2_grammar_bind_vocab(ik2_grammar_t *g,
                            uint32_t shortlist_sz,
                            bool use_shortlist) {
     if (!g || !tok || tok->vocab_size == 0u) return -EINVAL;
-    free(g->bucket_cols);     g->bucket_cols     = NULL;
-    free(g->empty_cols);      g->empty_cols      = NULL;
-    free(g->safe_str_bits);   g->safe_str_bits   = NULL;
-    free(g->safe_str_cp_len); g->safe_str_cp_len = NULL;
+    free(g->bucket_cols);       g->bucket_cols       = NULL;
+    free(g->empty_cols);        g->empty_cols        = NULL;
+    free(g->safe_str_bits);     g->safe_str_bits     = NULL;
+    free(g->safe_str_cp_len);   g->safe_str_cp_len   = NULL;
+    free(g->in_shortlist_bits); g->in_shortlist_bits = NULL;
+    g->aux_shortlist_ids = NULL;
+    g->aux_shortlist_sz  = 0u;
 
     uint32_t eff = (use_shortlist && shortlist_ids && shortlist_sz > 0u)
                        ? shortlist_sz : tok->vocab_size;
@@ -1006,6 +1010,19 @@ int ik2_grammar_bind_vocab(ik2_grammar_t *g,
     g->shortlist_sz  = shortlist_sz;
     g->use_shortlist       = (g->shortlist_ids != NULL);
     g->eff_vocab           = eff;
+    if (shortlist_ids && shortlist_sz > 0u) {
+        g->aux_shortlist_ids = shortlist_ids;
+        g->aux_shortlist_sz  = shortlist_sz;
+        size_t sl_words = ((size_t)tok->vocab_size + 63u) / 64u;
+        g->in_shortlist_bits = (uint64_t *)calloc(sl_words ? sl_words : 1u, sizeof(uint64_t));
+        if (!g->in_shortlist_bits) return -ENOMEM;
+        for (uint32_t s = 0u; s < shortlist_sz; ++s) {
+            uint32_t tid = shortlist_ids[s];
+            if (tid < tok->vocab_size) {
+                g->in_shortlist_bits[tid >> 6] |= (1ULL << (tid & 63u));
+            }
+        }
+    }
     g->eos_col             = UINT32_MAX;
     const bool is_ink_env  = (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2);
     const bool use_end_msg = (is_ink_env || g->allow_ink2_end_msg);
@@ -2522,6 +2539,265 @@ uint32_t ik2_grammar_mask_logits(const ik2_grammar_t *g,
 
     if (valid_cnt == 0u && g->eos_col < eff_vocab) {
         logits_rw[g->eos_col] = 0.0f;
+        valid_cnt = 1u;
+    }
+    return valid_cnt;
+}
+
+/* ============================================================================
+ * 5b. Pillar 2A Lossless Dynamic Grammar-Shortlist Fast Path
+ * ============================================================================ */
+
+static int ag_cmp_u32_asc(const void *a, const void *b) {
+    uint32_t ua = *(const uint32_t *)a;
+    uint32_t ub = *(const uint32_t *)b;
+    return (ua > ub) - (ua < ub);
+}
+
+bool ik2_grammar_is_closed_state(const ik2_grammar_t *g,
+                                 const ik2_grammar_state_t *st) {
+    if (!ik2_grammar_is_active(g) || !st || !g->tok || !g->bucket_cols) return false;
+    if (st->free_text != 0u) return false;
+
+    if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2) {
+        if (st->env_phase == INK_ENV_FREE_TEXT) return false;
+        if (st->env_phase == INK_ENV_NEED_END_MSG ||
+            st->env_phase == INK_ENV_AFTER_CALL   ||
+            st->env_phase == INK_ENV_AFTER_TEXT   ||
+            st->env_phase == INK_ENV_HEAD_FN) {
+            return true;
+        }
+    }
+    if (st->root_done != 0u) return true;
+    if (st->env_phase == 0u) {
+        if (st->env_pos == 0u && g->is_tool_grammar && g->tool_choice == IK2_TOOL_CHOICE_AUTO) {
+            return false;
+        }
+        return true;
+    }
+    if (st->env_phase == 2u) return true;
+    if (st->sp < 0) return true;
+
+    const ik2_gframe_t *f = &st->stack[st->sp];
+    const ik2_schema_node_t *node = &g->nodes[f->schema_node];
+    uint8_t ph = f->phase;
+
+    if (ph == PH_VAL_START) {
+        if (st->sp == 0 && g->is_tool_grammar && g->envelope != IK2_TOOL_ENV_INKLING2 &&
+            g->tool_choice == IK2_TOOL_CHOICE_AUTO && g->env_prefix_len == 0u) {
+            return false;
+        }
+        if (node->type == IK2_SCH_ANY) return false;
+        return true;
+    }
+    if (ph == PH_STR_BODY || ph == PH_STR_ESC ||
+        ph == PH_STR_U1 || ph == PH_STR_U2 || ph == PH_STR_U3 || ph == PH_STR_U4) {
+        return false;
+    }
+    if (ph == PH_OBJ_KEY || ph == PH_OBJ_KEY_ESC ||
+        ph == PH_OBJ_KEY_U1 || ph == PH_OBJ_KEY_U2 || ph == PH_OBJ_KEY_U3 || ph == PH_OBJ_KEY_U4) {
+        if (node->type != IK2_SCH_OBJECT || node->additional_props) return false;
+        return true;
+    }
+    return true;
+}
+
+bool ik2_grammar_all_legal_in_shortlist(const ik2_grammar_t *g,
+                                        const ik2_grammar_state_t *st) {
+    if (!ik2_grammar_is_closed_state(g, st)) return false;
+    if (g->use_shortlist) return true;
+    if (!g->in_shortlist_bits || !g->aux_shortlist_ids || g->aux_shortlist_sz == 0u) return false;
+
+    uint64_t bmask[4];
+    bool allow_eos = false;
+    ag_compute_valid_first_bytes(g, st, bmask, &allow_eos);
+
+    uint32_t n_b0 = (uint32_t)(__builtin_popcountll(bmask[0]) + __builtin_popcountll(bmask[1]) +
+                               __builtin_popcountll(bmask[2]) + __builtin_popcountll(bmask[3]));
+    if (n_b0 > 48u) return false;
+
+    if (allow_eos && g->eos_col < g->eff_vocab) {
+        uint32_t tid = g->eos_col;
+        if (tid >= g->tok->vocab_size ||
+            ((g->in_shortlist_bits[tid >> 6] >> (tid & 63u)) & 1ULL) == 0ULL) {
+            return false;
+        }
+    }
+    {
+        const uint32_t sp_cols[4] = {
+            g->col_end_msg, g->col_invoke_json, g->col_content_text, g->col_msg_model
+        };
+        for (uint32_t si = 0u; si < 4u; ++si) {
+            uint32_t sc = sp_cols[si];
+            if (sc < g->eff_vocab && ik2_grammar_accepts_col(g, st, sc, NULL)) {
+                if (sc >= g->tok->vocab_size ||
+                    ((g->in_shortlist_bits[sc >> 6] >> (sc & 63u)) & 1ULL) == 0ULL) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    for (uint32_t w = 0u; w < 4u; ++w) {
+        uint64_t m = bmask[w];
+        while (m) {
+            uint32_t bit = (uint32_t)__builtin_ctzll(m);
+            m &= m - 1ULL;
+            uint32_t b0 = (w << 6) + bit;
+            uint32_t lo = g->bucket_off[b0];
+            uint32_t hi = g->bucket_off[b0 + 1u];
+            for (uint32_t idx = lo; idx < hi; ++idx) {
+                uint32_t tid = g->bucket_cols[idx];
+                if (tid < g->tok->vocab_size &&
+                    ((g->in_shortlist_bits[tid >> 6] >> (tid & 63u)) & 1ULL) != 0ULL) {
+                    continue; /* already inside static 32K shortlist */
+                }
+                if (ik2_grammar_accepts_col(g, st, tid, NULL)) {
+                    return false; /* found a legal token outside shortlist -> keep full 201K! */
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool ik2_grammar_extract_legal_ids(const ik2_grammar_t *g,
+                                   const ik2_grammar_state_t *st,
+                                   uint32_t *out_ids,
+                                   uint32_t max_ids,
+                                   uint32_t *out_count) {
+    if (out_count) *out_count = 0u;
+    if (!out_ids || max_ids == 0u || !ik2_grammar_is_closed_state(g, st)) return false;
+
+    uint64_t bmask[4];
+    bool allow_eos = false;
+    ag_compute_valid_first_bytes(g, st, bmask, &allow_eos);
+
+    uint32_t n_b0 = (uint32_t)(__builtin_popcountll(bmask[0]) + __builtin_popcountll(bmask[1]) +
+                               __builtin_popcountll(bmask[2]) + __builtin_popcountll(bmask[3]));
+    if (n_b0 > 48u) return false;
+
+    uint32_t cnt = 0u;
+    if (allow_eos && g->eos_col < g->eff_vocab) {
+        uint32_t tid = g->use_shortlist ? g->shortlist_ids[g->eos_col] : g->eos_col;
+        if (cnt >= max_ids) return false;
+        out_ids[cnt++] = tid;
+    }
+    {
+        const uint32_t sp_cols[4] = {
+            g->col_end_msg, g->col_invoke_json, g->col_content_text, g->col_msg_model
+        };
+        for (uint32_t si = 0u; si < 4u; ++si) {
+            uint32_t sc = sp_cols[si];
+            if (sc < g->eff_vocab && ik2_grammar_accepts_col(g, st, sc, NULL)) {
+                uint32_t tid = g->use_shortlist ? g->shortlist_ids[sc] : sc;
+                if (cnt >= max_ids) return false;
+                out_ids[cnt++] = tid;
+            }
+        }
+    }
+
+    for (uint32_t w = 0u; w < 4u; ++w) {
+        uint64_t m = bmask[w];
+        while (m) {
+            uint32_t bit = (uint32_t)__builtin_ctzll(m);
+            m &= m - 1ULL;
+            uint32_t b0 = (w << 6) + bit;
+            uint32_t lo = g->bucket_off[b0];
+            uint32_t hi = g->bucket_off[b0 + 1u];
+            for (uint32_t idx = lo; idx < hi; ++idx) {
+                uint32_t col = g->bucket_cols[idx];
+                if (ik2_grammar_accepts_col(g, st, col, NULL)) {
+                    if (cnt >= max_ids) return false;
+                    out_ids[cnt++] = g->use_shortlist ? g->shortlist_ids[col] : col;
+                }
+            }
+        }
+    }
+
+    if (cnt == 0u) return false;
+    if (cnt > 1u) {
+        qsort(out_ids, cnt, sizeof(uint32_t), ag_cmp_u32_asc);
+        uint32_t u = 1u;
+        for (uint32_t i = 1u; i < cnt; ++i) {
+            if (out_ids[i] != out_ids[u - 1u]) out_ids[u++] = out_ids[i];
+        }
+        cnt = u;
+    }
+    if (out_count) *out_count = cnt;
+    return true;
+}
+
+uint32_t ik2_grammar_argmax_subset(const ik2_grammar_t *g,
+                                   const ik2_grammar_state_t *st,
+                                   const float *logits_row,
+                                   const uint32_t *subset_ids,
+                                   uint32_t subset_valid,
+                                   uint32_t subset_stride,
+                                   const ik2_logits_stats_t *gpu_st,
+                                   bool has_penalties) {
+    if (!subset_ids || subset_valid == 0u) return 0u;
+    if (subset_valid > subset_stride) subset_valid = subset_stride;
+
+    if (!has_penalties && gpu_st && gpu_st->argmax_id < subset_valid) {
+        if (!ik2_grammar_is_active(g) || !st ||
+            ik2_grammar_accepts_token(g, st, subset_ids[gpu_st->argmax_id], NULL)) {
+            return gpu_st->argmax_id;
+        }
+        if (gpu_st->topk_ids[15] < subset_stride) {
+            uint32_t best_c = UINT32_MAX;
+            float    best_v = -1e30f;
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                uint32_t c = gpu_st->topk_ids[k];
+                if (c < subset_valid && ik2_grammar_accepts_token(g, st, subset_ids[c], NULL)) {
+                    float v = logits_row[c];
+                    if (best_c == UINT32_MAX || v > best_v || (v == best_v && c < best_c)) {
+                        best_v = v;
+                        best_c = c;
+                    }
+                }
+            }
+            if (best_c != UINT32_MAX) return best_c;
+        }
+    }
+
+    uint32_t best_c = UINT32_MAX;
+    float    best_v = -1e30f;
+    for (uint32_t c = 0u; c < subset_valid; ++c) {
+        float v = logits_row[c];
+        if (best_c != UINT32_MAX && v < best_v) continue;
+        if (best_c != UINT32_MAX && v == best_v && c > best_c) continue;
+        if (!ik2_grammar_is_active(g) || !st ||
+            ik2_grammar_accepts_token(g, st, subset_ids[c], NULL)) {
+            best_v = v;
+            best_c = c;
+        }
+    }
+    return (best_c != UINT32_MAX) ? best_c : 0u;
+}
+
+uint32_t ik2_grammar_mask_subset(const ik2_grammar_t *g,
+                                 const ik2_grammar_state_t *st,
+                                 float *logits_rw,
+                                 const uint32_t *subset_ids,
+                                 uint32_t subset_valid,
+                                 uint32_t subset_stride) {
+    if (!logits_rw || !subset_ids || subset_stride == 0u) return 0u;
+    if (subset_valid > subset_stride) subset_valid = subset_stride;
+    uint32_t valid_cnt = 0u;
+    for (uint32_t c = 0u; c < subset_valid; ++c) {
+        if (!ik2_grammar_is_active(g) || !st ||
+            ik2_grammar_accepts_token(g, st, subset_ids[c], NULL)) {
+            valid_cnt++;
+        } else {
+            logits_rw[c] = -1e30f;
+        }
+    }
+    for (uint32_t c = subset_valid; c < subset_stride; ++c) {
+        logits_rw[c] = -1e30f;
+    }
+    if (valid_cnt == 0u && subset_valid > 0u) {
+        logits_rw[0] = 0.0f;
         valid_cnt = 1u;
     }
     return valid_cnt;

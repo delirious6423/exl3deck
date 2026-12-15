@@ -779,6 +779,45 @@ int main(void) { setvbuf(stdout, NULL, _IONBF, 0);
         printf("[PASS] P0 SAM HT load cap, bounded probe, and lookup_branches bounds checks.\n");
     }
 
+    /* 7. P1 Shadow-SAM JSON escape/unescape + O(1) cur_q cursor lock-on */
+    {
+        const char *code = "int foo(void) {\n\tprintf(\"hi\\\\n\");\n\treturn 0;\n}";
+        size_t need = ik2_ngram_json_escape_text(code, strlen(code), NULL, 0u);
+        assert(need > strlen(code));
+        char esc[256], unesc[256];
+        size_t nw = ik2_ngram_json_escape_text(code, strlen(code), esc, sizeof(esc));
+        assert(nw == need);
+        assert(strstr(esc, "\\n\\tprintf(\\\"hi\\\\\\\\n\\\");\\n") != NULL);
+        size_t nu = ik2_ngram_json_unescape_text(esc, nw, unesc, sizeof(unesc));
+        assert(nu == strlen(code) && memcmp(unesc, code, nu) == 0);
+
+        /* Verify Shadow-SAM seeding + cur_q sync + unbroken JSON-escaped lock-on */
+        ik2_ngram_index_t idx;
+        assert(ik2_ngram_init(&idx) == 0);
+        assert(idx.cur_q == 0);
+        uint32_t shadow_toks[12] = { 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112 };
+        ik2_ngram_seed_span(&idx, shadow_toks, 12u);
+        assert(idx.cur_q == 0 && idx.sam_last == 0); /* Sentinel cleanly resets cursor */
+
+        /* Append unrelated prompt tokens, then begin emitting shadow_toks[0..3] */
+        uint32_t live_toks[6] = { 500, 501, 502, 101, 102, 103 };
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            ik2_ngram_append(&idx, live_toks[i]);
+            assert(idx.cur_q == idx.sam_last && idx.cur_q > 0);
+        }
+        uint32_t ml = 0u;
+        int32_t rq = ik2_ngram_query_root_state(&idx, 104u, &ml);
+        assert(rq > 0 && ml == 4u);
+        ik2_sam_tree_t tree;
+        uint32_t nd = ik2_ngram_draft_tree(&idx, 104u, 16u, &tree);
+        assert(nd == 8u && tree.root_match_len == 4u);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            assert(tree.tokens[1u + i] == shadow_toks[4u + i]);
+        }
+        ik2_ngram_free(&idx);
+        printf("[PASS] P1 Shadow-SAM JSON escape/unescape & O(1) cur_q cursor lock-on.\n");
+    }
+
     printf("[PASS] ALL 4 STEAM DECK OLED HARDWARE REGRESSION & NON-REGRESSION GATES VERIFIED!\n");
     return 0;
 }

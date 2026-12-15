@@ -1209,23 +1209,41 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
      */
     size_t submit_count = ib->count;
     if (ib_bo->cpu_ptr == (void *)ib->dwords) {
-        if ((ib->count + 10u) > (ib_bo->size / 4u)) {
-            fprintf(stderr, "[pm4] IB too full for end-of-IB GL2 flush (count=%zu, cap=%zu)\n",
-                    ib->count, ib_bo->size / 4u);
-            return -ENOSPC;
+        uint32_t *base = (uint32_t *)ib_bo->cpu_ptr;
+        bool has_tail_flush =
+            (ib->state_init && ib->count >= 10u &&
+             base[ib->count - 10u] == PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0) &&
+             base[ib->count - 9u]  == ((0x07u) | (4u << 8)) &&
+             base[ib->count - 8u]  == PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6) &&
+             base[ib->count - 7u]  == 0x00000000u &&
+             base[ib->count - 6u]  == 0xFFFFFFFFu &&
+             base[ib->count - 5u]  == 0x00FFFFFFu &&
+             base[ib->count - 4u]  == 0x00000000u &&
+             base[ib->count - 3u]  == 0x00000000u &&
+             base[ib->count - 2u]  == 0x0000000Au);
+        if (has_tail_flush) {
+            /* Upgrade existing unconditional CS_PARTIAL_FLUSH + ACQUIRE_MEM in place (avoids 2nd CS flush stall!) */
+            base[ib->count - 1u] |= 0x0000C3F0u;
+            submit_count = ib->count;
+        } else {
+            if ((ib->count + 10u) > (ib_bo->size / 4u)) {
+                fprintf(stderr, "[pm4] IB too full for end-of-IB GL2 flush (count=%zu, cap=%zu)\n",
+                        ib->count, ib_bo->size / 4u);
+                return -ENOSPC;
+            }
+            uint32_t *tail = base + ib->count;
+            tail[0] = PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0);
+            tail[1] = (0x07u) | (4u << 8);
+            tail[2] = PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6);
+            tail[3] = 0x00000000u;
+            tail[4] = 0xFFFFFFFFu;
+            tail[5] = 0x00FFFFFFu;
+            tail[6] = 0x00000000u;
+            tail[7] = 0x00000000u;
+            tail[8] = 0x0000000Au;
+            tail[9] = 0x0000C3F0u; /* drop GLI_INV (bit 0) to keep SQ I$ warm; keep GL2_WB|GL2_INV for GTT CPU writes */
+            submit_count = ib->count + 10u;
         }
-        uint32_t *tail = (uint32_t *)ib_bo->cpu_ptr + ib->count;
-        tail[0] = PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0);
-        tail[1] = (0x07u) | (4u << 8);
-        tail[2] = PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6);
-        tail[3] = 0x00000000u;
-        tail[4] = 0xFFFFFFFFu;
-        tail[5] = 0x00FFFFFFu;
-        tail[6] = 0x00000000u;
-        tail[7] = 0x00000000u;
-        tail[8] = 0x0000000Au;
-        tail[9] = 0x0000C3F0u; /* drop GLI_INV (bit 0) to keep SQ I$ warm; keep GL2_WB|GL2_INV for GTT CPU writes */
-        submit_count = ib->count + 10u;
     }
 
     const gfx_bo_t *prof_bo = (ib->prof && ib->prof->enabled && ib->prof->ts_bo.bo_handle)

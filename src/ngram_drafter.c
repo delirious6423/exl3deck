@@ -120,6 +120,73 @@ size_t ik2_ngram_normalize_crlf(char *buf, size_t len) {
     return w;
 }
 
+size_t ik2_ngram_json_escape_text(const char *src, size_t src_len, char *dst, size_t dst_cap) {
+    static const char hex[17] = "0123456789abcdef";
+    if (!src || src_len == 0u) {
+        if (dst && dst_cap > 0u) dst[0] = '\0';
+        return 0u;
+    }
+    size_t w = 0u;
+    const size_t max_w = (dst && dst_cap > 0u) ? (dst_cap - 1u) : 0u;
+    for (size_t i = 0u; i < src_len; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        char tmp[6];
+        size_t n = 1u;
+        if (c == '"')       { tmp[0] = '\\'; tmp[1] = '"';  n = 2u; }
+        else if (c == '\\') { tmp[0] = '\\'; tmp[1] = '\\'; n = 2u; }
+        else if (c == '\n') { tmp[0] = '\\'; tmp[1] = 'n';  n = 2u; }
+        else if (c == '\r') { tmp[0] = '\\'; tmp[1] = 'r';  n = 2u; }
+        else if (c == '\t') { tmp[0] = '\\'; tmp[1] = 't';  n = 2u; }
+        else if (c == '\b') { tmp[0] = '\\'; tmp[1] = 'b';  n = 2u; }
+        else if (c == '\f') { tmp[0] = '\\'; tmp[1] = 'f';  n = 2u; }
+        else if (c < 0x20u) {
+            tmp[0] = '\\'; tmp[1] = 'u'; tmp[2] = '0'; tmp[3] = '0';
+            tmp[4] = hex[(c >> 4) & 0xFu];
+            tmp[5] = hex[c & 0xFu];
+            n = 6u;
+        } else {
+            tmp[0] = (char)c;
+        }
+        if (dst) {
+            if (w + n > max_w) break;
+            memcpy(dst + w, tmp, n);
+        }
+        w += n;
+    }
+    if (dst && dst_cap > 0u) dst[w] = '\0';
+    return w;
+}
+
+size_t ik2_ngram_json_unescape_text(const char *src, size_t src_len, char *dst, size_t dst_cap) {
+    if (!src || src_len == 0u) {
+        if (dst && dst_cap > 0u) dst[0] = '\0';
+        return 0u;
+    }
+    size_t w = 0u;
+    const size_t max_w = (dst && dst_cap > 0u) ? (dst_cap - 1u) : 0u;
+    for (size_t i = 0u; i < src_len; ++i) {
+        char out_c = src[i];
+        if (out_c == '\\' && (i + 1u) < src_len) {
+            char nx = src[i + 1u];
+            if      (nx == 'n')  { out_c = '\n'; i++; }
+            else if (nx == 'r')  { out_c = '\r'; i++; }
+            else if (nx == 't')  { out_c = '\t'; i++; }
+            else if (nx == '"')  { out_c = '"';  i++; }
+            else if (nx == '\\') { out_c = '\\'; i++; }
+            else if (nx == 'b')  { out_c = '\b'; i++; }
+            else if (nx == 'f')  { out_c = '\f'; i++; }
+            else if (nx == '/')  { out_c = '/';  i++; }
+        }
+        if (dst) {
+            if (w >= max_w) break;
+            dst[w] = out_c;
+        }
+        w++;
+    }
+    if (dst && dst_cap > 0u) dst[w] = '\0';
+    return w;
+}
+
 uint32_t ik2_ngram_bucket(uint32_t match_len) {
     if (match_len < 8u)  return 0u;
     if (match_len < 24u) return 1u;
@@ -207,7 +274,7 @@ void ik2_ngram_reset(ik2_ngram_index_t *idx) {
     idx->sam_last      = 0;
     idx->pending_last  = -1;
     idx->unary_run_len = 0u;
-    idx->cur_q        = -1;
+    idx->cur_q         = 0;
 
     idx->sam_len[0]       = 0u;
     idx->sam_link[0]      = -1;
@@ -310,6 +377,7 @@ void ik2_ngram_append_sentinel(ik2_ngram_index_t *idx) {
     idx->sam_last      = 0;
     idx->pending_last  = -1;
     idx->unary_run_len = 0u;
+    idx->cur_q         = 0;
 }
 
 void ik2_ngram_append(ik2_ngram_index_t *idx, uint32_t token_id) {
@@ -336,12 +404,14 @@ void ik2_ngram_append(ik2_ngram_index_t *idx, uint32_t token_id) {
         if (idx->sam_len[existing] == idx->sam_len[p] + 1u) {
             idx->sam_last     = existing;
             idx->pending_last = existing;
+            idx->cur_q        = existing;
             return;
         }
         int32_t clone = sam_clone_state(idx, existing, idx->sam_len[p] + 1u);
         if (clone < 0) {
             idx->sam_last     = existing;
             idx->pending_last = existing;
+            idx->cur_q        = existing;
             return;
         }
         while (p >= 0 && sam_get_trans(idx, p, token_id) == existing) {
@@ -351,6 +421,7 @@ void ik2_ngram_append(ik2_ngram_index_t *idx, uint32_t token_id) {
         idx->sam_link[existing] = clone;
         idx->sam_last           = clone;
         idx->pending_last       = clone;
+        idx->cur_q              = clone;
         return;
     }
 
@@ -388,6 +459,7 @@ void ik2_ngram_append(ik2_ngram_index_t *idx, uint32_t token_id) {
 
     idx->sam_last     = cur;
     idx->pending_last = cur;
+    idx->cur_q        = cur;
 }
 
 void ik2_ngram_seed_span(ik2_ngram_index_t *idx, const uint32_t *toks, size_t n_toks) {
@@ -443,6 +515,26 @@ static inline void sam_ensure_ready_state(const ik2_ngram_index_t *idx,
     }
     *state_io = q;
     *ml_io    = ml;
+}
+
+int32_t ik2_ngram_query_root_state(const ik2_ngram_index_t *idx, uint32_t cur_tok, uint32_t *ml_out) {
+    if (ml_out) *ml_out = 0u;
+    if (!idx || !idx->tokens || !idx->sam_len || idx->sam_sz <= 1u ||
+        idx->len < 2u || cur_tok == IK2_NGRAM_SENTINEL) {
+        return -1;
+    }
+    int32_t q = idx->sam_last;
+    if (q < 0 || (uint32_t)q >= idx->sam_sz) {
+        return -1;
+    }
+    uint32_t ml = (q > 0) ? idx->sam_len[q] : 0u;
+    sam_advance_with_fallback(idx, &q, &ml, cur_tok);
+    sam_ensure_ready_state(idx, &q, &ml);
+    if (q <= 0 || (uint32_t)q >= idx->sam_sz || idx->sam_ready_pos[q] < 0) {
+        return -1;
+    }
+    if (ml_out) *ml_out = ml;
+    return q;
 }
 
 typedef struct {
@@ -641,12 +733,9 @@ uint32_t ik2_ngram_draft_tree_ex(const ik2_ngram_index_t *idx, uint32_t cur_tok,
     if (max_leaves < 1u) max_leaves = 1u;
     if (max_leaves > IK2_SAM_TREE_MAX_LEAVES) max_leaves = IK2_SAM_TREE_MAX_LEAVES;
 
-    /* 1. Find longest suffix match ending with cur_tok */
-    int32_t  q_root  = idx->sam_last;
-    if (q_root < 0 || (uint32_t)q_root >= idx->sam_sz) q_root = 0;
-    uint32_t ml_root = (q_root > 0) ? idx->sam_len[q_root] : 0u;
-    sam_advance_with_fallback(idx, &q_root, &ml_root, cur_tok);
-    sam_ensure_ready_state(idx, &q_root, &ml_root);
+    /* 1. Find longest suffix match ending with cur_tok via O(1) live cursor */
+    uint32_t ml_root = 0u;
+    int32_t  q_root  = ik2_ngram_query_root_state(idx, cur_tok, &ml_root);
 
     /* Root eligibility: ml >= 3, OR ml == 2 ONLY if unambiguous (sam_alt_pos[q] < 0) */
     const bool valid_root = (q_root > 0) &&
@@ -751,10 +840,8 @@ uint32_t ik2_ngram_lookup(const ik2_ngram_index_t *idx, uint32_t cur_tok,
         return 0u;
     }
 
-    int32_t  q  = idx->sam_last;
-    uint32_t ml = (q > 0) ? idx->sam_len[q] : 0u;
-    sam_advance_with_fallback(idx, &q, &ml, cur_tok);
-    sam_ensure_ready_state(idx, &q, &ml);
+    uint32_t ml = 0u;
+    int32_t  q  = ik2_ngram_query_root_state(idx, cur_tok, &ml);
 
     if (q <= 0 || idx->sam_ready_pos[q] < 0 ||
         !(ml >= 3u || (ml == 2u && idx->sam_alt_pos[q] < 0))) {
@@ -985,25 +1072,9 @@ uint32_t ik2_ngram_lookup_branches(const ik2_ngram_index_t *idx, uint32_t cur_to
         !out_branches || max_draft == 0u || max_branches == 0u) return 0u;
     if (max_draft > 32u) max_draft = 32u;
 
-    /* Query root state matching longest suffix ending in cur_tok */
-    int32_t q = idx->sam_last;
-    if (q < 0 || (uint32_t)q >= idx->sam_sz) return 0u;
-    uint32_t ml = idx->sam_len[q];
-    while (q > 0 && sam_get_trans(idx, q, cur_tok) < 0) {
-        q = idx->sam_link[q];
-        if (q < 0 || (uint32_t)q >= idx->sam_sz) return 0u;
-        ml = idx->sam_len[q];
-    }
-    int32_t nxt = sam_get_trans(idx, q, cur_tok);
-    if (nxt <= 0 || (uint32_t)nxt >= idx->sam_sz) return 0u;
-    q = nxt;
-    ml = ml + 1u;
-
-    while (q > 0 && idx->sam_ready_pos[q] < 0) {
-        q = idx->sam_link[q];
-        if (q < 0 || (uint32_t)q >= idx->sam_sz) return 0u;
-        ml = idx->sam_len[q];
-    }
+    /* Query root state matching longest suffix ending in cur_tok via O(1) cursor */
+    uint32_t ml = 0u;
+    int32_t  q  = ik2_ngram_query_root_state(idx, cur_tok, &ml);
     if (q <= 0 || ml < 2u || idx->sam_ready_pos[q] < 0) return 0u;
     /* Ambiguous 2-gram guard (M-3): block ml == 2 whenever sam_alt_pos >= 0 */
     if (ml == 2u && idx->sam_alt_pos[q] >= 0) return 0u;
@@ -1427,6 +1498,7 @@ int ik2_ngram_load_snapshot(ik2_ngram_index_t *idx, const char *snap_path,
     idx->sam_last      = hdr.sam_last;
     idx->pending_last  = hdr.pending_last;
     idx->unary_run_len = hdr.unary_run_len;
+    idx->cur_q         = hdr.sam_last;
 
     if (hdr.len > 0u) {
         memcpy(idx->tokens, pl + offs[0], (size_t)hdr.len * sizeof(uint32_t));

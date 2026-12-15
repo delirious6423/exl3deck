@@ -744,6 +744,78 @@ def test_p0_lut_grouped16_prefetch_pipelines():
         print(f"[PASS] {sym} (count=1,2,3,4,16, K_tiles=3): 0-ULP bit-exact + strict FIFO vmcnt/lgkmcnt clean!")
 
 
+def test_p1_apply_sparse_penalties_m():
+    """Verify P1 GPU sparse CSR penalty kernel (shared + per-row tree mode, multi-iter >64 entries, NaN/Inf safe)."""
+    elf = os.path.join(THIS_DIR, "inkling2_aux_ops.elf")
+    insns, a2p = sim.parse_elf_function(elf, "apply_sparse_penalties_m")
+    rng = np.random.default_rng(2026)
+    V = 512
+    M = 3
+    rep_p = np.float32(1.15)
+    inv_rep_p = np.float32(1.0 / float(rep_p))
+
+    # Build ik2_sparse_pen_buf_t (header 32 B + row_cnt[64]*4 B + entries[64][256]*8 B = 131360 B)
+    buf_size = 288 + 64 * 256 * 8
+    logits_init = rng.uniform(-15.0, 15.0, size=(M, V)).astype(np.float32)
+    logits_init[1, 77] = np.float32("nan")
+    logits_init[1, 78] = np.float32("inf")
+
+    # Test 1: Per-row tree mode (M=3: row0=140 entries, row1=80 entries incl NaN/Inf & OOB col, row2=0 entries)
+    pen_buf = bytearray(buf_size)
+    flags = 1 | 2 | 4  # active | apply_rep | per_row
+    struct.pack_into("<IIff", pen_buf, 0, flags, 0, float(rep_p), float(inv_rep_p))
+    ref = logits_init.copy()
+    row_specs = [
+        (rng.choice(V, size=140, replace=False), rng.uniform(0.0, 0.8, size=140).astype(np.float32)),
+        (np.concatenate([np.array([77, 78, V + 5]), rng.choice([c for c in range(V) if c not in (77, 78)], size=77, replace=False)]),
+         rng.uniform(0.0, 0.5, size=80).astype(np.float32)),
+        (np.array([], dtype=np.int64), np.array([], dtype=np.float32)),
+    ]
+    for m, (cols, adds) in enumerate(row_specs):
+        struct.pack_into("<I", pen_buf, 32 + m * 4, len(cols))
+        for i, (c, a) in enumerate(zip(cols, adds)):
+            struct.pack_into("<If", pen_buf, 288 + m * 2048 + i * 8, int(c), float(a))
+            if 0 <= int(c) < V and np.isfinite(ref[m, int(c)]):
+                lv = float(ref[m, int(c)])
+                lv = (lv / float(rep_p)) if lv > 0.0 else (lv * float(rep_p))
+                ref[m, int(c)] = np.float32(lv - float(a))
+
+    bm = BumpMem()
+    va_log = bm.alloc(logits_init.tobytes())
+    va_pen = bm.alloc(bytes(pen_buf))
+    ud = [va_log & 0xFFFFFFFF, va_log >> 32, va_pen & 0xFFFFFFFF, va_pen >> 32, V, M]
+    tot_cyc = 0
+    for m in range(M):
+        tot_cyc += sim.run_workgroup(insns, a2p, bm.mem, ud, tgid_x=m, block_x=64, lds_bytes=0)
+    got = np.frombuffer(bm.read(va_log, logits_init.nbytes), dtype=np.float32).reshape(M, V)
+    assert np.isnan(got[1, 77]) and np.isinf(got[1, 78]), "NaN/Inf must remain untouched!"
+    fin_mask = np.isfinite(ref)
+    max_err = float(np.max(np.abs(got[fin_mask] - ref[fin_mask])))
+    assert max_err <= 2e-6, f"apply_sparse_penalties_m per-row max_err={max_err}"
+
+    # Test 2: Shared mode (M=2, 95 entries, freq/pres only, no rep)
+    pen_buf2 = bytearray(buf_size)
+    cols2 = rng.choice(V, size=95, replace=False)
+    adds2 = rng.uniform(0.05, 0.9, size=95).astype(np.float32)
+    struct.pack_into("<IIff", pen_buf2, 0, 1, len(cols2), 1.0, 1.0)
+    ref2 = logits_init[:2].copy()
+    for i, (c, a) in enumerate(zip(cols2, adds2)):
+        struct.pack_into("<If", pen_buf2, 288 + i * 8, int(c), float(a))
+        for m in range(2):
+            if np.isfinite(ref2[m, int(c)]):
+                ref2[m, int(c)] = np.float32(float(ref2[m, int(c)]) - float(a))
+    bm2 = BumpMem()
+    va_log2 = bm2.alloc(logits_init[:2].tobytes())
+    va_pen2 = bm2.alloc(bytes(pen_buf2))
+    ud2 = [va_log2 & 0xFFFFFFFF, va_log2 >> 32, va_pen2 & 0xFFFFFFFF, va_pen2 >> 32, V, 2]
+    for m in range(2):
+        sim.run_workgroup(insns, a2p, bm2.mem, ud2, tgid_x=m, block_x=64, lds_bytes=0)
+    got2 = np.frombuffer(bm2.read(va_log2, ref2.nbytes), dtype=np.float32).reshape(2, V)
+    fin2 = np.isfinite(ref2)
+    assert float(np.max(np.abs(got2[fin2] - ref2[fin2]))) <= 1e-6
+    print(f"[PASS] apply_sparse_penalties_m (per-row CSR + shared + NaN/Inf): max_err={max_err:.2e}, sim_cycles={tot_cyc}")
+
+
 if __name__ == "__main__":
     test_spec_conf_gate_cond()
     test_sconv4_dynamic_kv_fp8_append_m()
@@ -753,4 +825,5 @@ if __name__ == "__main__":
     test_p0_router_raw_prob_topp()
     test_p0_nvfp4_and_d2_prefetch_pipelines()
     test_p0_lut_grouped16_prefetch_pipelines()
-    print("[PASS] ALL WAVE-5.5/7 + P0 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")
+    test_p1_apply_sparse_penalties_m()
+    print("[PASS] ALL WAVE-5.5/7 + P0/P1 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")

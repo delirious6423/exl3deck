@@ -40,18 +40,10 @@
 .endm
 
 .macro SPEC_WAVE32_SUM val, tmp
-    ds_swizzle_b32  \tmp, \val offset:0x041F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x081F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x101F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
-    ds_swizzle_b32  \tmp, \val offset:0x201F
-    s_waitcnt       lgkmcnt(0)
-    v_add_f32       \val, \val, \tmp
+    v_add_f32_dpp   \val, \val, \val row_xmask:1 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \val, \val, \val row_xmask:2 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \val, \val, \val row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp   \val, \val, \val row_xmask:8 row_mask:0xf bank_mask:0xf
     v_permlanex16_b32 \tmp, \val, 0, 0
     v_add_f32       \val, \val, \tmp
 .endm
@@ -522,21 +514,13 @@ exl3_trellis_gemm_top8_m:
 
     ; ===================== 4-LANE REDUCE & STORE M TOKENS =====================
 .Lgm_reduce:
-    ; Batched 8-way ds_swizzle_b32 reduction (4 lgkmcnt(0) waits instead of 32!)
+    ; Pure-VALU DPP16 4-lane reduction (0 ds_swizzle, 0 lgkmcnt waits!)
     .irp grp, 16,24
         .irp i, 0,1,2,3,4,5,6,7
-            ds_swizzle_b32  v[48+\i], v[\grp+\i] offset:0x041F
-        .endr
-        s_waitcnt       lgkmcnt(0)
-        .irp i, 0,1,2,3,4,5,6,7
-            v_add_f32       v[\grp+\i], v[\grp+\i], v[48+\i]
+            v_add_f32_dpp   v[\grp+\i], v[\grp+\i], v[\grp+\i] row_xmask:1 row_mask:0xf bank_mask:0xf
         .endr
         .irp i, 0,1,2,3,4,5,6,7
-            ds_swizzle_b32  v[48+\i], v[\grp+\i] offset:0x081F
-        .endr
-        s_waitcnt       lgkmcnt(0)
-        .irp i, 0,1,2,3,4,5,6,7
-            v_add_f32       v[\grp+\i], v[\grp+\i], v[48+\i]
+            v_add_f32_dpp   v[\grp+\i], v[\grp+\i], v[\grp+\i] row_xmask:2 row_mask:0xf bank_mask:0xf
         .endr
     .endr
 
@@ -749,13 +733,9 @@ block_fp8_gemm_lut_m:
 
 .Lfp8m_reduce:
     ; Batched 8-way Wave32 reduction (4 lgkmcnt(0) waits instead of 32!)
-    .irp swz, 0x041F,0x081F,0x101F,0x201F
+    .irp xm, 1,2,4,8
         .irp m, 0,1,2,3,4,5,6,7
-            ds_swizzle_b32  v[24+\m], v[16+\m] offset:\swz
-        .endr
-        s_waitcnt       lgkmcnt(0)
-        .irp m, 0,1,2,3,4,5,6,7
-            v_add_f32       v[16+\m], v[16+\m], v[24+\m]
+            v_add_f32_dpp   v[16+\m], v[16+\m], v[16+\m] row_xmask:\xm row_mask:0xf bank_mask:0xf
         .endr
     .endr
     .irp m, 0,1,2,3,4,5,6,7
@@ -1699,12 +1679,18 @@ moe_weighted_reduce8_m:
 ; System SGPRs (grid_y=8 > 1): s12 = tgid_x (0..D/128-1), s13 = tgid_y (slot 0..7)
 ; ============================================================================
 .macro SPEC_WHT_SWZ val, tmp, lane, bit_idx, swz_imm, t_a, t_b
-    ds_swizzle_b32  \tmp, \val offset:\swz_imm
-    s_waitcnt       lgkmcnt(0)
     v_lshlrev_b32   \t_a, (31 - \bit_idx), \lane
     v_and_b32       \t_a, 0x80000000, \t_a
-    v_xor_b32       \val, \val, \t_a
-    v_add_f32       \val, \val, \tmp
+    v_xor_b32       \tmp, \val, \t_a
+    .if \bit_idx == 0
+        v_add_f32_dpp \val, \val, \tmp row_xmask:1 row_mask:0xf bank_mask:0xf
+    .elseif \bit_idx == 1
+        v_add_f32_dpp \val, \val, \tmp row_xmask:2 row_mask:0xf bank_mask:0xf
+    .elseif \bit_idx == 2
+        v_add_f32_dpp \val, \val, \tmp row_xmask:4 row_mask:0xf bank_mask:0xf
+    .else
+        v_add_f32_dpp \val, \val, \tmp row_xmask:8 row_mask:0xf bank_mask:0xf
+    .endif
 .endm
 
 .macro SPEC_WHT_HALF val, tmp, lane, s_p0, s_p1, t_a, t_b
@@ -1874,34 +1860,11 @@ exl3_hadamard128_scale_top8_m:
 ;   s16 = tgid_x (kv_head 0..7), s17 = tgid_y (split 0..S_splits-1)
 ; ============================================================================
 .macro SPEC_WAVE32_SUM3 a, b, c, t0, t1, t2
-    ds_swizzle_b32    \t0, \a offset:0x041F
-    ds_swizzle_b32    \t1, \b offset:0x041F
-    ds_swizzle_b32    \t2, \c offset:0x041F
-    s_waitcnt         lgkmcnt(0)
-    v_add_f32         \a, \a, \t0
-    v_add_f32         \b, \b, \t1
-    v_add_f32         \c, \c, \t2
-    ds_swizzle_b32    \t0, \a offset:0x081F
-    ds_swizzle_b32    \t1, \b offset:0x081F
-    ds_swizzle_b32    \t2, \c offset:0x081F
-    s_waitcnt         lgkmcnt(0)
-    v_add_f32         \a, \a, \t0
-    v_add_f32         \b, \b, \t1
-    v_add_f32         \c, \c, \t2
-    ds_swizzle_b32    \t0, \a offset:0x101F
-    ds_swizzle_b32    \t1, \b offset:0x101F
-    ds_swizzle_b32    \t2, \c offset:0x101F
-    s_waitcnt         lgkmcnt(0)
-    v_add_f32         \a, \a, \t0
-    v_add_f32         \b, \b, \t1
-    v_add_f32         \c, \c, \t2
-    ds_swizzle_b32    \t0, \a offset:0x201F
-    ds_swizzle_b32    \t1, \b offset:0x201F
-    ds_swizzle_b32    \t2, \c offset:0x201F
-    s_waitcnt         lgkmcnt(0)
-    v_add_f32         \a, \a, \t0
-    v_add_f32         \b, \b, \t1
-    v_add_f32         \c, \c, \t2
+    .irp xm, 1,2,4,8
+        v_add_f32_dpp \a, \a, \a row_xmask:\xm row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp \b, \b, \b row_xmask:\xm row_mask:0xf bank_mask:0xf
+        v_add_f32_dpp \c, \c, \c row_xmask:\xm row_mask:0xf bank_mask:0xf
+    .endr
     v_permlanex16_b32 \t0, \a, 0, 0
     v_permlanex16_b32 \t1, \b, 0, 0
     v_permlanex16_b32 \t2, \c, 0, 0
@@ -4463,13 +4426,9 @@ block_fp8_gemm_lut4_m:
     s_branch        .Lfp8m4_k_loop
 
 .Lfp8m4_reduce:
-    .irp swz, 0x041F,0x081F,0x101F,0x201F
+    .irp xm, 1,2,4,8
         .irp m, 0,1,2,3,4,5,6,7
-            ds_swizzle_b32  v[24+\m], v[16+\m] offset:\swz
-        .endr
-        s_waitcnt       lgkmcnt(0)
-        .irp m, 0,1,2,3,4,5,6,7
-            v_add_f32       v[16+\m], v[16+\m], v[24+\m]
+            v_add_f32_dpp   v[16+\m], v[16+\m], v[16+\m] row_xmask:\xm row_mask:0xf bank_mask:0xf
         .endr
     .endr
     .irp m, 0,1,2,3,4,5,6,7

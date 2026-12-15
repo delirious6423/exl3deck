@@ -349,7 +349,28 @@ typedef struct {
     /* Opt-in --fast-dense-nvfp4: In-place FP8->NVFP4 dense attention kernels (+0 B RAM) */
     gfx_kernel_t k_nvfp4_qkvg_4desc_4row_m;
     gfx_kernel_t k_fp8_to_nvfp4_repack;
+    /* P1 Step 2: GPU Sparse CSR Penalty Kernel (<5 us before logits_topk_stats_m) */
+    gfx_kernel_t k_apply_sparse_penalties_m;
 } ik2_kernels_t;
+
+#define IK2_SPARSE_PEN_MAX_ROWS    64u
+#define IK2_SPARSE_PEN_MAX_ENTRIES 256u
+#define IK2_DYN_SL_MAX_TOKENS      4096u
+
+typedef struct {
+    uint32_t col;
+    float    add_pen;
+} ik2_sparse_pen_entry_t; /* 8 bytes */
+
+typedef struct {
+    uint32_t flags;       /* bit0=active, bit1=apply_rep, bit2=per_row_mode */
+    uint32_t shared_cnt;  /* entry count for shared mode (0..256) */
+    float    rep_p;       /* repetition penalty (> 0.0f) */
+    float    inv_rep_p;   /* (float)(1.0 / (double)rep_p) */
+    uint32_t pad[4];      /* pad header to 32 bytes */
+    uint32_t row_cnt[IK2_SPARSE_PEN_MAX_ROWS];
+    ik2_sparse_pen_entry_t entries[IK2_SPARSE_PEN_MAX_ROWS][IK2_SPARSE_PEN_MAX_ENTRIES];
+} ik2_sparse_pen_buf_t;
 
 typedef struct {
     uint32_t argmax_id;
@@ -455,6 +476,11 @@ typedef struct {
     uint64_t            gate_tmp_va;      /* Rank-64 gate pre-activation [2304] */
     uint64_t            logits_out_va;    /* Final output logits FP32[vocab_size] */
     uint64_t            logits_stats_va;  /* Optional ik2_logits_stats_t[M_logits] (144 B/row) */
+    uint64_t            sparse_pen_va;    /* Optional ik2_sparse_pen_buf_t* in scratch_bo */
+    bool                sparse_pen_active;/* true when apply_sparse_penalties_m runs before logits_topk_stats_m */
+    uint64_t            dyn_shortlist_ids_va; /* Optional per-step grammar-legal uint32_t[] */
+    uint32_t            dyn_shortlist_size;   /* Exact valid column count (V for softcap/pen/stats) */
+    uint32_t            dyn_shortlist_pad;    /* Multiple-of-4 row count for FP8 shortlist GEMV/GEMM */
 
     uint32_t            max_seq;
     uint32_t            vocab_size;
@@ -612,6 +638,7 @@ typedef struct {
     bool     used_fused_rel;
     bool     used_fused_kv;
     bool     greedy_argmax_only;
+    bool     sparse_pen_active;
 } ik2_retained_m1_ib_t;
 
 int  ik2_build_retained_m1_ib(ik2_retained_m1_ib_t *ret, uint32_t *ib_backing, size_t ib_cap_dw,
@@ -630,6 +657,7 @@ typedef struct {
     bool     is_tree;
     uint8_t  tree_splitk_mode; /* 0=off (<64), 1=S8 all (>=64,<4096), 2=S8 SWA / S16 Full (>=4096) */
     bool     greedy_argmax_only;
+    bool     sparse_pen_active;
     int32_t  unembed_row;
     uint32_t turbo_topk;
     uint32_t expert_top_p_u8;

@@ -96,8 +96,13 @@ void     ik2_ngram_append_sentinel(ik2_ngram_index_t *idx);
 void     ik2_ngram_seed_span(ik2_ngram_index_t *idx, const uint32_t *toks, size_t n_toks);
 size_t   ik2_ngram_normalize_crlf(char *buf, size_t len);
 
-/* Direct O(1) generation-tagged SAM transition lookup (-1 if absent) */
+/* P1 Shadow-SAM JSON-string escape/unescape transforms (unlocks SAM lock-on inside JSON tool args!) */
+size_t   ik2_ngram_json_escape_text(const char *src, size_t src_len, char *dst, size_t dst_cap);
+size_t   ik2_ngram_json_unescape_text(const char *src, size_t src_len, char *dst, size_t dst_cap);
+
+/* Direct O(1) generation-tagged SAM transition & root cursor lock-on helpers (-1 if absent) */
 int32_t  sam_get_trans(const ik2_ngram_index_t *idx, int32_t state, uint32_t tok);
+int32_t  ik2_ngram_query_root_state(const ik2_ngram_index_t *idx, uint32_t cur_tok, uint32_t *ml_out);
 
 /* Counterfactual bucket scoring (drop-in compatible with inkling2_cli.c) */
 uint32_t ik2_ngram_bucket(uint32_t match_len);
