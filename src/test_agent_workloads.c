@@ -27,7 +27,9 @@
 #include "agent_grammar.h"
 #include "agent_server.h"
 #include "bpe_tokenizer.h"
+#include "engram_loader.h"
 #include "inkling2_engine.h"
+#include "inkling2_vision.h"
 #include "ngram_drafter.h"
 #include "prefix_cache.h"
 
@@ -2337,6 +2339,86 @@ static void test_p1_turn_ring_pin_and_wring2048(void) {
     printf("[test-agent] 10. P1 Turn-Ring PIN_SLOTS=2 & W_ring=2048 Zero-Copy Guard Band: PASS\n");
 }
 
+static void test_p3_engram_vision_and_multimodal_serving(void) {
+    /* 1. BF16 NVMe SSD Engram Loader (MADV_RANDOM + LRU + async posix_fadvise prefetch) */
+    const char *ng_path = "test_p3_engram.safetensors";
+    const uint32_t n_rows = 64u, dim = 32u;
+    const char *hdr = "{\"ngram_embedding.weight\":{\"dtype\":\"BF16\",\"shape\":[64,32],\"data_offsets\":[0,4096]}}";
+    uint64_t hlen = (uint64_t)strlen(hdr);
+    uint16_t *tbl = (uint16_t *)calloc((size_t)n_rows * dim, sizeof(uint16_t));
+    assert(tbl != NULL);
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        for (uint32_t d = 0u; d < dim; ++d) {
+            float v = (float)(r + 1u) * 0.25f + (float)d * 0.01f;
+            uint32_t u; memcpy(&u, &v, 4);
+            tbl[r * dim + d] = (uint16_t)(u >> 16);
+        }
+    }
+    FILE *fp = fopen(ng_path, "wb");
+    assert(fp != NULL);
+    fwrite(&hlen, 8, 1, fp); fwrite(hdr, 1, (size_t)hlen, fp);
+    fwrite(tbl, 2, (size_t)n_rows * dim, fp);
+    fclose(fp);
+    free(tbl);
+
+    ik2_engram_loader_t el;
+    assert(ik2_engram_init(&el, NULL, ng_path, 1u, 16u) == 0);
+    assert(el.vocab_size == 64u && el.dim == 32u);
+    uint32_t ng_toks[3] = { 123u, 456u, 789u };
+    uint64_t h1 = ik2_engram_hash_ngram(ng_toks, 3u, el.vocab_size);
+    uint64_t h2 = ik2_engram_hash_ngram(ng_toks, 3u, el.vocab_size);
+    assert(h1 == h2 && h1 < el.vocab_size);
+    uint64_t qids[3] = { 5u, 17u, 5u };
+    ik2_engram_prefetch(&el, qids, 2u);
+    float out_f32[3 * 32];
+    assert(ik2_engram_gather_f32(&el, qids, 3u, out_f32) == 0);
+    assert(fabsf(out_f32[0] - 1.50f) < 0.02f);         /* row 5, d=0 -> 6*0.25=1.50 */
+    assert(fabsf(out_f32[32] - 4.50f) < 0.02f);        /* row 17, d=0 -> 18*0.25=4.50 */
+    assert(fabsf(out_f32[64] - out_f32[0]) < 1e-6f);   /* row 5 cache hit! */
+    assert(el.hits >= 1u && el.misses == 2u);
+    ik2_engram_free(&el);
+    remove(ng_path);
+
+    /* 2. Zero-dep Image Decoders (PPM P6, data:image/ppm;base64,... URI, 24-bit BMP) + Bilinear Resize */
+    /* P6 2x2 image (11 bytes header "P6\n2 2\n255\n" + 12 bytes RGB) */
+    const uint8_t ppm[23] = {
+        'P','6','\n','2',' ','2','\n','2','5','5','\n',
+        255,0,0,  0,255,0,  0,0,255,  255,255,255
+    };
+    ik2_rgb_image_t img = {0}, rsz = {0};
+    assert(ik2_image_decode_bytes(ppm, sizeof(ppm), &img) == 0);
+    assert(img.width == 2u && img.height == 2u && img.rgb[0] == 255u && img.rgb[4] == 255u);
+    assert(ik2_image_resize_rgb(&img, 40u, 40u, &rsz) == 0);
+    assert(rsz.width == 40u && rsz.height == 40u);
+    ik2_image_free(&rsz);
+    ik2_image_free(&img);
+
+    /* Base64 data URI of the exact same 2x2 PPM ("P6\n2 2\n255\n" + 12 bytes) */
+    const char *uri = "data:image/x-portable-pixmap;base64,UDYKMiAyCjI1NQr/AAAAAP8AAAD///// ";
+    assert(ik2_image_load_source(uri, &img) == 0);
+    assert(img.width == 2u && img.height == 2u && img.rgb[0] == 255u && img.rgb[11] == 255u);
+    ik2_image_free(&img);
+
+    /* 3. OpenAI multipart `image_url` parsing + Inkling-2 `<|content_image|><|unused_200054|><|end_message|>` */
+    const char *mm_req =
+        "{\"model\":\"inkling2\",\"messages\":[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/x-portable-pixmap;base64,UDYKMiAyCjI1NQr/AAAAAP8AAAD/////\"}},"
+        "{\"type\":\"text\",\"text\":\"Describe this 2x2 test pattern.\"}"
+        "]}],\"max_tokens\":32}";
+    ik2_agent_request_t req;
+    char *pbuf = NULL, *sbuf = NULL, *tbuf = NULL, err[128] = {0};
+    bool wstream = false;
+    assert(ik2_agent_parse_openai_request(mm_req, strlen(mm_req), IK2_CHAT_FMT_INKLING2,
+                                          &req, &pbuf, &sbuf, &tbuf, &wstream, err, sizeof(err)) == 0);
+    assert(req.num_images == 1u && req.image_urls[0] != NULL);
+    assert(strncmp(req.image_urls[0], "data:image/x-portable-pixmap;base64,", 36) == 0);
+    assert(strstr(req.prompt, "<|message_user|><|content_image|><|unused_200054|><|end_message|>") != NULL);
+    assert(strstr(req.prompt, "Describe this 2x2 test pattern.") != NULL);
+    ik2_agent_request_free_images(&req);
+    free(pbuf); free(sbuf); free(tbuf);
+    printf("[test-agent] 11. P3 BF16 SSD Engram, Image Codec (PPM/Base64/Resize), & OpenAI image_url Parsing: PASS\n");
+}
+
 int main(void) {
     printf("=== Wave-4.1 AgentCore C11 Verification & Silicon-Calibrated Agent Benchmarks ===\n");
     test_grammar_pda_and_tools();
@@ -2349,6 +2431,7 @@ int main(void) {
     test_p0_hardening_regressions();
     test_p1_grammar_shortlist_fastpath();
     test_p1_turn_ring_pin_and_wring2048();
+    test_p3_engram_vision_and_multimodal_serving();
     test_steamdeck_agent_ab_benchmarks();
     printf("=== ALL WAVE-4 AGENTCORE C11 TESTS & BENCHMARKS PASSED ===\n");
     return 0;

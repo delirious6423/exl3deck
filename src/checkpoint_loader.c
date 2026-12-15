@@ -162,10 +162,14 @@ static void *ckpt_open_worker(void *arg) {
 
 static int open_shards_parallel_impl(ik2_checkpoint_t *ckpt, const char *dir_path,
                                      char **names, size_t count, size_t n_open) {
-    st_file_t tmp_shards[IK2_MAX_SHARDS];
-    int ok_flags[IK2_MAX_SHARDS];
-    memset(tmp_shards, 0, sizeof(tmp_shards));
-    memset(ok_flags, 0, sizeof(ok_flags));
+    st_file_t *tmp_shards = (st_file_t *)calloc(n_open, sizeof(st_file_t));
+    int *ok_flags = (int *)calloc(n_open, sizeof(int));
+    if (!tmp_shards || !ok_flags) {
+        free(tmp_shards);
+        free(ok_flags);
+        for (size_t i = 0; i < count; ++i) free(names[i]);
+        return -ENOMEM;
+    }
 
     ckpt_open_job_t job = {
         .dir_path = dir_path,
@@ -198,6 +202,8 @@ static int open_shards_parallel_impl(ik2_checkpoint_t *ckpt, const char *dir_pat
         }
         free(names[i]);
     }
+    free(tmp_shards);
+    free(ok_flags);
     return 0;
 }
 
@@ -322,7 +328,8 @@ int ik2_checkpoint_load_ex(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
     }
     ckpt->budget_bytes = budget_bytes;
     ckpt->mock_cpu_mode = mock_cpu_mode;
-    rt_out->mcg_mult = 0xCBAC1FEDu;
+    (void)ik2_model_arch_load_dir(&ckpt->arch, model_dir);
+    rt_out->mcg_mult = ckpt->arch.mcg_mult ? ckpt->arch.mcg_mult : 0xCBAC1FEDu;
 
     int r = open_shards_in_dir(ckpt, model_dir);
     if (r != 0) return r;
@@ -333,10 +340,57 @@ int ik2_checkpoint_load_ex(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
     }
 
     for (size_t i = 0; i < ckpt->num_shards; ++i) {
+        ik2_model_arch_probe_shard(&ckpt->arch, &ckpt->shards[i]);
         if (strcmp(ckpt->shard_names[i], "dense-00001.safetensors") == 0) {
             ckpt->dense_shard_idx = (int32_t)i;
-            break;
         }
+    }
+    if (ckpt->dense_shard_idx < 0) {
+        for (size_t i = 0; i < ckpt->num_shards; ++i) {
+            if (st_find(&ckpt->shards[i], "model.llm.embed.trellis") ||
+                st_find(&ckpt->shards[i], "model.embed_tokens.weight") ||
+                st_find(&ckpt->shards[i], "lm_head.weight")) {
+                ckpt->dense_shard_idx = (int32_t)i;
+                break;
+            }
+        }
+    }
+    if (ckpt->arch.mcg_mult != 0u) {
+        rt_out->mcg_mult = ckpt->arch.mcg_mult;
+    }
+
+    /* Probe optional MTP (Multi-Token Prediction) draft head layers (Qwen4/DeepSeek-style) */
+    ckpt->num_mtp_heads = 0u;
+    for (uint32_t ml = 0u; ml < IK2_MAX_MTP_LAYERS; ++ml) {
+        char p1[160], p2[160], p3[160], p4[160];
+        const st_file_t *sh = NULL;
+        const st_tensor_t *eh = NULL;
+        snprintf(p1, sizeof(p1), "mtp.layers.%u.eh_proj.weight", ml);
+        eh = ik2_checkpoint_find(ckpt, p1, &sh);
+        if (!eh) {
+            snprintf(p1, sizeof(p1), "model.mtp.layers.%u.eh_proj.weight", ml);
+            eh = ik2_checkpoint_find(ckpt, p1, &sh);
+        }
+        if (!eh) {
+            snprintf(p1, sizeof(p1), "mtp.layers.%u.eh_proj.trellis", ml);
+            eh = ik2_checkpoint_find(ckpt, p1, &sh);
+        }
+        if (eh && sh) {
+            ik2_mtp_head_src_t *mh = &ckpt->mtp_heads[ckpt->num_mtp_heads++];
+            mh->shard     = sh;
+            mh->eh_proj   = eh;
+            mh->layer_idx = ml;
+            mh->present   = true;
+            snprintf(p2, sizeof(p2), "mtp.layers.%u.enorm.weight", ml);
+            mh->enorm = ik2_checkpoint_find(ckpt, p2, NULL);
+            snprintf(p3, sizeof(p3), "mtp.layers.%u.hnorm.weight", ml);
+            mh->hnorm = ik2_checkpoint_find(ckpt, p3, NULL);
+            snprintf(p4, sizeof(p4), "mtp.layers.%u.shared_head.norm.weight", ml);
+            mh->shared_head_norm = ik2_checkpoint_find(ckpt, p4, NULL);
+        }
+    }
+    if (ckpt->num_mtp_heads > ckpt->arch.num_nextn_predict_layers) {
+        ckpt->arch.num_nextn_predict_layers = ckpt->num_mtp_heads;
     }
 
     /* Optional zero-copy USERPTR import (enable with --userptr 1; default uses
@@ -1502,10 +1556,191 @@ void ik2_checkpoint_free(ik2_checkpoint_t *ckpt) {
                 gfx_bo_free(&ckpt->gpu_bos[i]);
             }
         }
+    } else {
+        free(ckpt->shortlist_ids_cpu);
     }
     free(ckpt->gpu_bos);
     for (size_t i = 0; i < ckpt->num_shards; ++i) {
         st_close(&ckpt->shards[i]);
     }
     memset(ckpt, 0, sizeof(*ckpt));
+}
+
+/* Standard IEEE 802.3 CRC32 (matches Python zlib.crc32) */
+static uint32_t ik2_crc32_ieee(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+int ik2_load_nvfp4_calib(ik2_nvfp4_calib_t *cal, const char *path) {
+    if (!cal || !path || !path[0]) return -EINVAL;
+    memset(cal, 0, sizeof(*cal));
+    for (uint32_t pl = 0u; pl < IK2_NUM_PHYS_LAYERS; ++pl) {
+        for (int m = 0; m < 6; ++m) {
+            cal->repack_gs[pl][m]  = 1.0f / 256.0f;
+            cal->clip_alpha[pl][m] = 1.0f;
+            cal->rms_match[pl][m]  = 1.0f;
+        }
+    }
+    cal->lm_repack_gs  = 1.0f / 256.0f;
+    cal->lm_clip_alpha = 1.0f;
+    cal->lm_rms_match  = 1.0f;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -errno;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -EIO; }
+    long fsz = ftell(fp);
+    if (fsz < 32l || fsz > (16l * 1024l * 1024l)) { fclose(fp); return -EINVAL; }
+    rewind(fp);
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf) { fclose(fp); return -ENOMEM; }
+    if (fread(buf, 1, (size_t)fsz, fp) != (size_t)fsz) {
+        free(buf);
+        fclose(fp);
+        return -EIO;
+    }
+    fclose(fp);
+
+    static const uint8_t k_magic[8] = { 'I', 'K', '2', 'L', 'H', '0', '1', '\0' };
+    uint32_t ver = 0u, n_ent = 0u, n_seq = 0u, flags = 0u, crc = 0u;
+    memcpy(&ver,   buf + 8,  4);
+    memcpy(&n_ent, buf + 12, 4);
+    memcpy(&n_seq, buf + 16, 4);
+    memcpy(&flags, buf + 20, 4);
+    memcpy(&crc,   buf + 24, 4);
+
+    if (memcmp(buf, k_magic, 8) != 0 || ver != 1u ||
+        (size_t)fsz != 32u + (size_t)n_ent * 24u) {
+        free(buf);
+        return -EBADMSG;
+    }
+    if (ik2_crc32_ieee(buf + 32u, (size_t)n_ent * 24u) != crc) {
+        free(buf);
+        return -EBADMSG;
+    }
+
+    for (uint32_t i = 0u; i < n_ent; ++i) {
+        const uint8_t *e = buf + 32u + (size_t)i * 24u;
+        uint32_t pl = 0u, mid = 0u;
+        float gs = 0.0f, alpha = 1.0f, rms_m = 1.0f;
+        memcpy(&pl,    e + 0,  4);
+        memcpy(&mid,   e + 4,  4);
+        memcpy(&gs,    e + 8,  4);
+        memcpy(&alpha, e + 12, 4);
+        memcpy(&rms_m, e + 16, 4);
+        if (!(gs > 0.0f && gs < 16.0f)) gs = 1.0f / 256.0f;
+        if (!(alpha >= 0.5f && alpha <= 1.0f)) alpha = 1.0f;
+        if (!(rms_m >= 0.85f && rms_m <= 1.15f)) rms_m = 1.0f;
+
+        if (pl == 0xFFFFFFFFu && mid == 0u) {
+            cal->lm_repack_gs  = gs;
+            cal->lm_clip_alpha = alpha;
+            cal->lm_rms_match  = rms_m;
+            cal->has_lm        = true;
+        } else if (pl < IK2_NUM_PHYS_LAYERS && mid < 6u) {
+            cal->repack_gs[pl][mid]  = gs;
+            cal->clip_alpha[pl][mid] = alpha;
+            cal->rms_match[pl][mid]  = rms_m;
+            cal->has_mat[pl][mid]    = true;
+        }
+    }
+    free(buf);
+    cal->loaded      = true;
+    cal->num_entries = n_ent;
+    cal->num_seqs    = n_seq;
+    cal->flags       = flags;
+    return 0;
+}
+
+int ik2_load_draft_vocab_sidecar(const char *path, uint32_t max_vocab,
+                                 uint32_t **ids_out, uint32_t *count_out,
+                                 uint32_t *pinned_cjk_out) {
+    if (!path || !ids_out || !count_out) return -EINVAL;
+    *ids_out = NULL;
+    *count_out = 0u;
+    if (pinned_cjk_out) *pinned_cjk_out = 0u;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -errno;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -EIO; }
+    long fsz = ftell(fp);
+    if (fsz < 32l || fsz > (8l * 1024l * 1024l)) { fclose(fp); return -EINVAL; }
+    rewind(fp);
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf) { fclose(fp); return -ENOMEM; }
+    if (fread(buf, 1, (size_t)fsz, fp) != (size_t)fsz) {
+        free(buf);
+        fclose(fp);
+        return -EIO;
+    }
+    fclose(fp);
+
+    static const uint8_t k_magic[8] = { 'I', 'K', '2', 'D', 'V', '0', '1', '\0' };
+    uint32_t ver = 0u, vsz = 0u, sl_sz = 0u, p_cjk = 0u, p_sb = 0u, crc = 0u;
+    memcpy(&ver,   buf + 8,  4);
+    memcpy(&vsz,   buf + 12, 4);
+    memcpy(&sl_sz, buf + 16, 4);
+    memcpy(&p_cjk, buf + 20, 4);
+    memcpy(&p_sb,  buf + 24, 4);
+    memcpy(&crc,   buf + 28, 4);
+    (void)p_sb;
+
+    if (memcmp(buf, k_magic, 8) != 0 || ver != 1u || sl_sz == 0u ||
+        (size_t)fsz != 32u + (size_t)sl_sz * sizeof(uint32_t)) {
+        free(buf);
+        return -EBADMSG;
+    }
+    if (ik2_crc32_ieee(buf + 32u, (size_t)sl_sz * sizeof(uint32_t)) != crc) {
+        free(buf);
+        return -EBADMSG;
+    }
+    uint32_t bound = (max_vocab > 0u) ? max_vocab : vsz;
+    uint32_t *ids = (uint32_t *)malloc((size_t)sl_sz * sizeof(uint32_t));
+    if (!ids) { free(buf); return -ENOMEM; }
+    memcpy(ids, buf + 32u, (size_t)sl_sz * sizeof(uint32_t));
+    free(buf);
+
+    for (uint32_t i = 0u; i < sl_sz; ++i) {
+        if (bound > 0u && ids[i] >= bound) {
+            free(ids);
+            return -ERANGE;
+        }
+    }
+    *ids_out = ids;
+    *count_out = sl_sz;
+    if (pinned_cjk_out) *pinned_cjk_out = p_cjk;
+    return 0;
+}
+
+int ik2_checkpoint_override_shortlist(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
+                                      ik2_runtime_t *rt, const uint32_t *ids, uint32_t count) {
+    if (!ckpt || !rt || !ids || count == 0u) return -EINVAL;
+    size_t nbytes = (size_t)count * sizeof(uint32_t);
+    if (ckpt->mock_cpu_mode || !dev) {
+        uint32_t *cp = (uint32_t *)malloc(nbytes);
+        if (!cp) return -ENOMEM;
+        memcpy(cp, ids, nbytes);
+        free(ckpt->shortlist_ids_cpu);
+        ckpt->shortlist_ids_cpu = cp;
+        ckpt->shortlist_size    = count;
+        rt->shortlist_size      = count;
+        return 0;
+    }
+    gfx_bo_t new_bo = {0};
+    if (gfx_bo_alloc(dev, nbytes, false, &new_bo) != 0) return -ENOMEM;
+    memcpy(new_bo.cpu_ptr, ids, nbytes);
+    gfx_bo_free(&ckpt->shortlist_bo);
+    ckpt->shortlist_bo      = new_bo;
+    ckpt->shortlist_ids_cpu = (uint32_t *)ckpt->shortlist_bo.cpu_ptr;
+    ckpt->shortlist_size    = count;
+    rt->shortlist_ids_va    = ckpt->shortlist_bo.gpu_va;
+    rt->shortlist_size      = count;
+    return 0;
 }

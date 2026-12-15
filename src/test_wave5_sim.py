@@ -1508,6 +1508,224 @@ def test_p2_kv_aged_3bpe_roundtrip():
     print(f"[PASS] kv_compress_aged_3bpe + kv_dequant_aged_3bpe (50 B/head/tok = 3.125 bpe): lm_ref_err={max(max_lm_err, max_lm_err2):.2e}, min_cos_f32={min_cos:.4f}, mean_cos_fp8={mean_cos2:.4f} (min={min_cos2:.4f}), sim_cycles={tot_cyc}")
 
 
+def _decode_exl3_mul1_f16(cw16: int, mult: int = 0x83DCD12D) -> float:
+    """Exact ExLlamaV3 `mul1` procedural codebook (0x83DCD12D, 0x1EEE, 0xC931)."""
+    h = (int(cw16) * mult) & 0xFFFFFFFF
+    bsum = (h & 0xFF) + ((h >> 8) & 0xFF) + ((h >> 16) & 0xFF) + ((h >> 24) & 0xFF)
+    t_f16 = np.uint16(0x6400 + bsum).view(np.float16)
+    a = np.uint16(0x1EEE).view(np.float16)
+    b = np.uint16(0xC931).view(np.float16)
+    return float(np.float16(a * t_f16 + b))
+
+
+def _decode_exl3_mul1_matrix(trellis_u8: np.ndarray, K_tiles: int, N_tiles: int, k_bits: int) -> np.ndarray:
+    tile_bytes = 32 * k_bits
+    tile_dwords = 8 * k_bits
+    W = np.zeros((K_tiles * 16, N_tiles * 16), dtype=np.float64)
+    for kt in range(K_tiles):
+        for nt in range(N_tiles):
+            off = (kt * N_tiles + nt) * tile_bytes
+            dws = np.frombuffer(trellis_u8[off:off + tile_bytes], dtype=np.uint32)
+            for lane in range(32):
+                v_end = (lane + 1) * tile_dwords
+                s2 = (-v_end) & 31
+                i2 = (v_end - 1) >> 5
+                i1 = (i2 - 1) % tile_dwords
+                i0 = (i1 - 1) % tile_dwords
+                d0, d1 = int(dws[i2]), int(dws[i1])
+                d2 = int(dws[i0]) if k_bits > 4 else 0
+                comb = ((d2 << 64) | (d1 << 32) | d0) >> s2
+                col0, col1 = lane >> 2, (lane >> 2) + 8
+                r0 = (lane & 3) * 2
+                coords = [
+                    (r0 + 9, col1), (r0 + 8, col1), (r0 + 1, col1), (r0, col1),
+                    (r0 + 9, col0), (r0 + 8, col0), (r0 + 1, col0), (r0, col0),
+                ]
+                for m_i, (rr, cc) in enumerate(coords):
+                    cw = (comb >> (m_i * k_bits)) & 0xFFFF
+                    W[kt * 16 + rr, nt * 16 + cc] = _decode_exl3_mul1_f16(cw)
+    return W
+
+
+def test_p3_exl3_mul1_gemv_and_gemm():
+    """Verify P3 exl3_mul1_gemv_k (K=2,3,4,6,8 depth-2 ping-pong pipeline) + exl3_mul1_gemm_m (M=4)."""
+    elf = os.path.join(THIS_DIR, "exl3_mul1_ops.elf")
+    ins_g, map_g = sim.parse_elf_function(elf, "exl3_mul1_gemv_k")
+    ins_m, map_m = sim.parse_elf_function(elf, "exl3_mul1_gemm_m")
+    rng = np.random.default_rng(9001)
+    Kt, Nt, M = 3, 2, 4
+    K, N = Kt * 16, Nt * 16
+    X_f16 = (rng.standard_normal((M, K)) * 0.4).astype(np.float16)
+    tot_cyc = 0
+
+    for kb in (2, 3, 4, 6, 8):
+        tr = rng.integers(0, 256, size=(Kt * Nt * 32 * kb,), dtype=np.uint8)
+        W_ref = _decode_exl3_mul1_matrix(tr, Kt, Nt, kb)
+        bm = BumpMem()
+        va_tr = bm.alloc(tr.tobytes())
+        va_x = bm.alloc(X_f16.tobytes())
+        va_y = bm.alloc(bytes(M * N * 4))
+        ud_g = [va_tr & 0xFFFFFFFF, va_tr >> 32, va_x & 0xFFFFFFFF, va_x >> 32,
+                va_y & 0xFFFFFFFF, va_y >> 32, Kt, Nt, kb, 0]
+        for nt in range(Nt):
+            tot_cyc += sim.run_workgroup(ins_g, map_g, bm.mem, ud_g, tgid_x=nt, block_x=32)
+        yg = np.frombuffer(bm.read(va_y, N * 4), dtype=np.float32)
+        ref = X_f16[0].astype(np.float64) @ W_ref
+        err = float(np.max(np.abs(yg - ref)))
+        assert err < 2e-2, f"exl3_mul1_gemv_k K={kb} err={err}"
+
+        if kb in (3, 6):
+            bm2 = BumpMem()
+            va_tr2 = bm2.alloc(tr.tobytes())
+            va_x2 = bm2.alloc(X_f16.tobytes())
+            va_y2 = bm2.alloc(bytes(M * N * 4))
+            ud_m = [va_tr2 & 0xFFFFFFFF, va_tr2 >> 32, va_x2 & 0xFFFFFFFF, va_x2 >> 32,
+                    va_y2 & 0xFFFFFFFF, va_y2 >> 32, Kt, Nt, kb, M, 0]
+            for nt in range(Nt):
+                tot_cyc += sim.run_workgroup(ins_m, map_m, bm2.mem, ud_m, tgid_x=nt, tgid_y=0, needs_tgid_y=True, block_x=32)
+            ym = np.frombuffer(bm2.read(va_y2, M * N * 4), dtype=np.float32).reshape(M, N)
+            ref_m = X_f16.astype(np.float64) @ W_ref
+            err_m = float(np.max(np.abs(ym - ref_m)))
+            assert err_m < 2e-2, f"exl3_mul1_gemm_m K={kb} err={err_m}"
+    print(f"[PASS] P3 exl3_mul1_gemv_k (K=2,3,4,6,8 depth-2 VMEM pipe) + exl3_mul1_gemm_m (M=4): 0-poison, sim_cycles={tot_cyc}")
+
+
+def test_p3_qsa_sparse_attn_and_vit_ops():
+    """Verify P3 qsa_sparse_flash_attn_f16 + fp8_to_nvfp4_repack_calib + all 4 inkling2_vision_ops kernels."""
+    rng = np.random.default_rng(9002)
+    # 1. QSA sparse flash attention (GQA 6Q/2KV, K_sel=3, blk=4, seq=24, with deferred sink)
+    elf_q = os.path.join(THIS_DIR, "exl3_mul1_ops.elf")
+    ins_q, map_q = sim.parse_elf_function(elf_q, "qsa_sparse_flash_attn_f16")
+    M, Hq, Hkv, seq_l, K_sel, blk_sz = 2, 6, 2, 24, 3, 4
+    Q = (rng.standard_normal((M, Hq, 128)) * 0.4).astype(np.float32)
+    K = (rng.standard_normal((seq_l, Hkv, 128)) * 0.4).astype(np.float16)
+    V = (rng.standard_normal((seq_l, Hkv, 128)) * 0.4).astype(np.float16)
+    tidx = np.array([[[0, 2, 5], [1, 3, 5]], [[0, 4, 5], [0, 2, 4]]], dtype=np.uint32)
+    scale_f = float(1.0 / np.sqrt(128.0))
+    sink_f = 0.5
+    bm = BumpMem()
+    va_q = bm.alloc(Q.tobytes())
+    va_k = bm.alloc(K.tobytes())
+    va_v = bm.alloc(V.tobytes())
+    va_i = bm.alloc(tidx.tobytes())
+    va_o = bm.alloc(bytes(M * Hq * 128 * 4))
+    ud_q = [
+        va_q & 0xFFFFFFFF, va_q >> 32, va_k & 0xFFFFFFFF, va_k >> 32,
+        va_v & 0xFFFFFFFF, va_v >> 32, va_i & 0xFFFFFFFF, va_i >> 32,
+        va_o & 0xFFFFFFFF, va_o >> 32, seq_l, Hq | (Hkv << 16),
+        K_sel | (blk_sz << 16), f32_to_u32(scale_f), f32_to_u32(sink_f),
+    ]
+    tot_cyc = 0
+    for m in range(M):
+        for hq in range(Hq):
+            tot_cyc += sim.run_workgroup(ins_q, map_q, bm.mem, ud_q, tgid_x=hq, tgid_y=m, needs_tgid_y=True, block_x=32)
+    O_got = np.frombuffer(bm.read(va_o, M * Hq * 128 * 4), dtype=np.float32).reshape(M, Hq, 128)
+    max_qsa_err = 0.0
+    for m in range(M):
+        for hq in range(Hq):
+            hkv = (hq * Hkv) // Hq
+            pos = [int(b) * blk_sz + t for b in tidx[m, hkv] for t in range(blk_sz) if int(b) * blk_sz + t < seq_l]
+            ks = K[pos, hkv].astype(np.float64)
+            vs = V[pos, hkv].astype(np.float64)
+            sc = (Q[m, hq].astype(np.float64) * scale_f) @ ks.T
+            mx = max(float(np.max(sc)), sink_f)
+            ew = np.exp(sc - mx)
+            lsum = float(np.sum(ew)) + float(np.exp(sink_f - mx))
+            ref = (ew @ vs) / lsum
+            max_qsa_err = max(max_qsa_err, float(np.max(np.abs(O_got[m, hq] - ref))))
+    assert max_qsa_err < 3e-3, f"qsa_sparse_flash_attn_f16 err={max_qsa_err}"
+
+    # 2. Calibrated fp8_to_nvfp4_repack_calib (outlier +17.6 with gs=1/64 -> no clipping!)
+    elf_nv = os.path.join(THIS_DIR, "nvfp4_gemv.elf")
+    ins_rp, map_rp = sim.parse_elf_function(elf_nv, "fp8_to_nvfp4_repack_calib")
+    bm_rp = BumpMem()
+    w_fp8 = np.full((1, 128), 0x38, dtype=np.uint8)
+    w_fp8[0, 0] = 0x7B  # +352 * 0.05 = +17.6
+    sc_fp8 = np.array([0.05], dtype=np.float32)
+    va_wf = bm_rp.alloc(w_fp8.tobytes())
+    va_sf = bm_rp.alloc(sc_fp8.tobytes())
+    va_q4 = bm_rp.alloc(bytes(64))
+    va_s4 = bm_rp.alloc(bytes(8))
+    ud_rp = [va_wf & 0xFFFFFFFF, va_wf >> 32, va_sf & 0xFFFFFFFF, va_sf >> 32,
+             va_q4 & 0xFFFFFFFF, va_q4 >> 32, va_s4 & 0xFFFFFFFF, va_s4 >> 32,
+             1, 1, f32_to_u32(1.0 / 64.0), f32_to_u32(1.0)]
+    tot_cyc += sim.run_workgroup(ins_rp, map_rp, bm_rp.mem, ud_rp, tgid_x=0, tgid_y=0, needs_tgid_y=True, block_x=32)
+    q4_b = np.frombuffer(bm_rp.read(va_q4, 64), dtype=np.uint8)
+    s4_b = np.frombuffer(bm_rp.read(va_s4, 8), dtype=np.uint8)
+    fp4_lut = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    nib0 = int(q4_b[0]) & 0x0F
+    dec0 = (-1.0 if (nib0 & 8) else 1.0) * fp4_lut[nib0 & 7] * float(decode_fp8_e4m3fn(s4_b[0:1])[0]) * (1.0 / 64.0)
+    assert abs(dec0 - 17.6) < 1.0, f"fp8_to_nvfp4_repack_calib clipped outlier: got {dec0}"
+
+    # 3. ViT kernels (LN + Bias/LayerScale/Add + Bias/GELU + MHSA)
+    elf_v = os.path.join(THIS_DIR, "inkling2_vision_ops.elf")
+    ins_ln, map_ln = sim.parse_elf_function(elf_v, "vit_layernorm_bf16_f16")
+    ins_ls, map_ls = sim.parse_elf_function(elf_v, "vit_bias_layerscale_add")
+    ins_ge, map_ge = sim.parse_elf_function(elf_v, "vit_bias_gelu_f16")
+    ins_mh, map_mh = sim.parse_elf_function(elf_v, "vit_mhsa_f16")
+    Mv, Dv, Hv = 3, 128, 2  # H=2, head_dim=64 -> D=128
+    vx = (rng.standard_normal((Mv, Dv)) * 0.7).astype(np.float32)
+    vy = (rng.standard_normal((Mv, Dv)) * 0.5).astype(np.float32)
+    w_bf = ((np.float32(1.0) + rng.standard_normal(Dv).astype(np.float32) * 0.1).view(np.uint32) >> 16).astype(np.uint16)
+    b_bf = ((rng.standard_normal(Dv).astype(np.float32) * 0.05).view(np.uint32) >> 16).astype(np.uint16)
+    g_bf = (np.full(Dv, 0.25, dtype=np.float32).view(np.uint32) >> 16).astype(np.uint16)
+    bmv = BumpMem()
+    va_vx = bmv.alloc(vx.tobytes())
+    va_vy = bmv.alloc(vy.tobytes())
+    va_wb = bmv.alloc(w_bf.tobytes())
+    va_bb = bmv.alloc(b_bf.tobytes())
+    va_gb = bmv.alloc(g_bf.tobytes())
+    va_o16 = bmv.alloc(bytes(Mv * Dv * 2))
+    # LN
+    ud_ln = [va_vx & 0xFFFFFFFF, va_vx >> 32, va_wb & 0xFFFFFFFF, va_wb >> 32,
+             va_bb & 0xFFFFFFFF, va_bb >> 32, va_o16 & 0xFFFFFFFF, va_o16 >> 32,
+             0, 0, Dv, Mv, f32_to_u32(1e-5)]
+    for m in range(Mv):
+        tot_cyc += sim.run_workgroup(ins_ln, map_ln, bmv.mem, ud_ln, tgid_x=m, block_x=32)
+    ln_out = np.frombuffer(bmv.read(va_o16, Mv * Dv * 2), dtype=np.float16).reshape(Mv, Dv).astype(np.float64)
+    w_f = (w_bf.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    b_f = (b_bf.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    mu = vx.astype(np.float64).mean(axis=1, keepdims=True)
+    var = ((vx.astype(np.float64) - mu) ** 2).mean(axis=1, keepdims=True)
+    ln_ref = (vx.astype(np.float64) - mu) / np.sqrt(var + 1e-5) * w_f + b_f
+    assert float(np.max(np.abs(ln_out - ln_ref))) < 3e-3
+    # GELU
+    ud_ge = [va_vy & 0xFFFFFFFF, va_vy >> 32, va_bb & 0xFFFFFFFF, va_bb >> 32,
+             va_o16 & 0xFFFFFFFF, va_o16 >> 32, Dv, Mv]
+    for m in range(Mv):
+        for dt in range(Dv // 32):
+            tot_cyc += sim.run_workgroup(ins_ge, map_ge, bmv.mem, ud_ge, tgid_x=dt, tgid_y=m, needs_tgid_y=True, block_x=32)
+    ge_out = np.frombuffer(bmv.read(va_o16, Mv * Dv * 2), dtype=np.float16).reshape(Mv, Dv).astype(np.float64)
+    z = vy.astype(np.float64) + b_f
+    ge_ref = z / (1.0 + np.exp(-1.702 * z))
+    assert float(np.max(np.abs(ge_out - ge_ref))) < 3e-3
+    # MHSA
+    ud_mh = [va_vx & 0xFFFFFFFF, va_vx >> 32, va_vx & 0xFFFFFFFF, va_vx >> 32,
+             va_vy & 0xFFFFFFFF, va_vy >> 32, 0, 0, 0, 0, 0, 0,
+             va_o16 & 0xFFFFFFFF, va_o16 >> 32, Mv, Hv]
+    for m in range(Mv):
+        for h in range(Hv):
+            tot_cyc += sim.run_workgroup(ins_mh, map_mh, bmv.mem, ud_mh, tgid_x=h, tgid_y=m, needs_tgid_y=True, block_x=32)
+    mh_out = np.frombuffer(bmv.read(va_o16, Mv * Dv * 2), dtype=np.float16).reshape(Mv, Hv, 64).astype(np.float64)
+    vx3 = vx.reshape(Mv, Hv, 64).astype(np.float64)
+    vy3 = vy.reshape(Mv, Hv, 64).astype(np.float64)
+    for h in range(Hv):
+        sc = (vx3[:, h, :] @ vx3[:, h, :].T) * 0.125
+        sc -= sc.max(axis=1, keepdims=True)
+        w = np.exp(sc); w /= w.sum(axis=1, keepdims=True)
+        assert float(np.max(np.abs(mh_out[:, h, :] - (w @ vy3[:, h, :])))) < 3e-3
+    # Bias + LayerScale + Add
+    ud_ls = [va_vx & 0xFFFFFFFF, va_vx >> 32, va_vy & 0xFFFFFFFF, va_vy >> 32,
+             va_bb & 0xFFFFFFFF, va_bb >> 32, va_gb & 0xFFFFFFFF, va_gb >> 32, Dv, Mv]
+    for m in range(Mv):
+        for dt in range(Dv // 32):
+            tot_cyc += sim.run_workgroup(ins_ls, map_ls, bmv.mem, ud_ls, tgid_x=dt, tgid_y=m, needs_tgid_y=True, block_x=32)
+    ls_out = np.frombuffer(bmv.read(va_vx, Mv * Dv * 4), dtype=np.float32).reshape(Mv, Dv)
+    ls_ref = vx + 0.25 * (vy + b_f.astype(np.float32))
+    assert float(np.max(np.abs(ls_out - ls_ref))) < 1e-5
+    print(f"[PASS] P3 qsa_sparse_flash_attn_f16 (err={max_qsa_err:.2e}) + fp8_to_nvfp4_repack_calib (outlier={dec0:.2f}) + vit_ops (LN/GELU/MHSA/LS): sim_cycles={tot_cyc}")
+
+
 if __name__ == "__main__":
     test_spec_conf_gate_cond()
     test_sconv4_dynamic_kv_fp8_append_m()
@@ -1525,4 +1743,6 @@ if __name__ == "__main__":
     test_p2_rmsnorm_bf16w_dual_i8_m()
     test_p2_moe_group_route_and_grouped16_fastpaths()
     test_p2_kv_aged_3bpe_roundtrip()
-    print("[PASS] ALL WAVE-5.5/7 + P0/P1/P2 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")
+    test_p3_exl3_mul1_gemv_and_gemm()
+    test_p3_qsa_sparse_attn_and_vit_ops()
+    print("[PASS] ALL WAVE-5.5/7 + P0/P1/P2/P3 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")

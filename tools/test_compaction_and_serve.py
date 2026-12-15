@@ -552,6 +552,33 @@ def test_p0_serving_and_compaction_regressions() -> None:
     print("[PASS] P0 Serving & Compaction regressions (--raw-output, CJK tokens, SessionForest, LSM preservation, JSONL raw prompt + cancel resync).")
 
 
+def test_p3_multimodal_image_url_and_tools() -> None:
+    """Verify P3 OpenAI image_url multipart handling + CLI --vision forwarding."""
+    from exl3deck_compaction import extract_image_urls, message_text
+    from exl3deck_serve import CLIInferenceBackend, format_chat_prompt
+
+    data_uri = "data:image/x-portable-pixmap;base64,UDYKMiAyCjI1NQr/AAAAAP8AAAD/////"
+    mm_msg = {
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": data_uri}},
+            {"type": "text", "text": "What colors are shown?"},
+        ],
+    }
+    urls = extract_image_urls(mm_msg)
+    assert urls == [data_uri], f"Unexpected extracted image URLs: {urls}"
+    txt = message_text(mm_msg)
+    assert "<|content_image|><|unused_200054|><|end_message|>" in txt
+    assert "What colors are shown?" in txt
+    prompt = format_chat_prompt([mm_msg])
+    assert "<|unused_200054|>" in prompt
+
+    cli = CLIInferenceBackend(cli_path="/tmp/inkling2_cli", model_dir="/tmp/model")
+    cmd = cli.build_command("/tmp/p.txt", 32, 0.0, 3, False, image_urls=urls)
+    assert "--vision" in cmd and "1" in cmd and "--image" in cmd and data_uri in cmd
+    print("[PASS] P3 Multimodal image_url extraction, placeholder preservation, and CLI --vision forwarding.")
+
+
 if __name__ == "__main__":
     test_atomic_tool_cycles_and_evidence()
     test_sticky_sawtooth_vs_naive_sliding_ab()
@@ -561,4 +588,5 @@ if __name__ == "__main__":
     test_adversarial_hardening_regressions()
     test_wave55_lsm_hysteresis_forest_and_chatml_safety()
     test_p0_serving_and_compaction_regressions()
-    print("[PASS] ALL WAVE-5 / 5.5 PYTHON COMPACTION & SERVING TESTS PASSED!")
+    test_p3_multimodal_image_url_and_tools()
+    print("[PASS] ALL WAVE-5 / 5.5 + P0/P3 PYTHON COMPACTION & SERVING TESTS PASSED!")

@@ -45,6 +45,7 @@ from exl3deck_compaction import (
     CompactionConfig,
     CompactionStats,
     StickySawtoothCompactor,
+    extract_image_urls,
     message_text,
     read_mem_available_mib,
 )
@@ -325,6 +326,7 @@ class CLIInferenceBackend(InferenceBackend):
         temperature: float,
         loop_passes: int,
         ephemeral: bool,
+        image_urls: Optional[List[str]] = None,
     ) -> List[str]:
         cmd = [
             self.cli_path,
@@ -340,6 +342,8 @@ class CLIInferenceBackend(InferenceBackend):
             cmd.extend(["--layers-per-submit", str(self.layers_per_submit)])
         if self.prefix_cache_dir and not ephemeral:
             cmd.extend(["--prefix-cache", self.prefix_cache_dir])
+        if image_urls:
+            cmd.extend(["--vision", "1", "--image", image_urls[0]])
         cmd.extend(self.extra_args)
         return cmd
 
@@ -579,6 +583,9 @@ def make_handler(state: Exl3DeckServerState):
                         state.last_compaction_stats = c_stats
 
                 prompt = format_chat_prompt(effective_messages)
+                req_images: List[str] = []
+                for em in effective_messages:
+                    req_images.extend(extract_image_urls(em))
                 comp_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
 
@@ -623,6 +630,7 @@ def make_handler(state: Exl3DeckServerState):
                                 "loop_passes": loop_passes,
                                 "reasoning_effort": effort_label,
                                 "compacted": c_stats.compacted,
+                                "image_count": len(req_images),
                                 "sticky_reused": c_stats.sticky_reused,
                             },
                         },
