@@ -76,9 +76,14 @@ typedef struct {
     void              *mmap_base;
     size_t             mmap_size;
     bool               byte_level;
+    bool               is_tiktoken;     /* true when loaded from .tiktoken base64-rank vocab */
 } bpe_tokenizer_t;
 
 int      bpe_load_json(bpe_tokenizer_t *tok, const char *tokenizer_json_path);
+int      bpe_load_tiktoken(bpe_tokenizer_t *tok, const char *tiktoken_path,
+                           const char *const *special_strs, const uint32_t *special_ids,
+                           size_t num_specials);
+int      bpe_load_auto(bpe_tokenizer_t *tok, const char *path_or_dir);
 int      bpe_save_compiled(const bpe_tokenizer_t *tok, const char *bin_path,
                            uint64_t src_size, int64_t mtime_sec, int64_t mtime_nsec, uint64_t sample_hash);
 int      bpe_load_compiled(bpe_tokenizer_t *tok, const char *bin_path,

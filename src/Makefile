@@ -17,7 +17,7 @@ KERNELS := bw_slc_bench.bin exl3_mcg_gemv.bin block_fp8_gemv.bin nvfp4_gemv.bin 
            inkling2_spec_ops.bin inkling2_tiled_ops.bin inkling2_roof_ops.bin \
            peak_tflops_bench.bin inkling2_ultra_ops.bin inkling2_pk16_ops.bin \
            inkling2_pk16_max.bin inkling2_aux_ops.bin inkling2_fused_ops.bin \
-           inkling2_dp4a_ops.bin
+           inkling2_dp4a_ops.bin exl3_mul1_ops.bin inkling2_vision_ops.bin
 ELFS    := $(KERNELS:.bin=.elf)
 
 .PRECIOUS: %.elf
@@ -31,17 +31,17 @@ pm4_bench: amdgpu_pm4.c bench_main.c amdgpu_pm4.h
 test_loader: safetensors_loader.c test_loader.c safetensors_loader.h
 	$(CC) $(CFLAGS) safetensors_loader.c test_loader.c -o $@
 
-test_e2e_runtime: bpe_tokenizer.c bpe_tokenizer.h checkpoint_loader.c checkpoint_loader.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h test_e2e_runtime.c
-	$(CC) $(CFLAGS) bpe_tokenizer.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c prefix_cache.c test_e2e_runtime.c -o $@ -lm -pthread
+test_e2e_runtime: bpe_tokenizer.c bpe_tokenizer.h model_arch.c model_arch.h checkpoint_loader.c checkpoint_loader.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h test_e2e_runtime.c
+	$(CC) $(CFLAGS) bpe_tokenizer.c model_arch.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c prefix_cache.c test_e2e_runtime.c -o $@ -lm -pthread
 
 test_deck_hw_regressions: ngram_drafter.c ngram_drafter.h test_deck_hw_regressions.c
 	$(CC) $(CFLAGS) ngram_drafter.c test_deck_hw_regressions.c -o $@ -lm
 
-test_agent_workloads: amdgpu_pm4.c amdgpu_pm4.h agent_grammar.c agent_grammar.h agent_server.c agent_server.h bpe_tokenizer.c bpe_tokenizer.h inkling2_engine.c inkling2_engine.h safetensors_loader.c safetensors_loader.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h test_agent_workloads.c
-	$(CC) $(CFLAGS) amdgpu_pm4.c agent_grammar.c agent_server.c bpe_tokenizer.c inkling2_engine.c safetensors_loader.c ngram_drafter.c prefix_cache.c test_agent_workloads.c -o $@ $(LDFLAGS)
+test_agent_workloads: amdgpu_pm4.c amdgpu_pm4.h agent_grammar.c agent_grammar.h agent_server.c agent_server.h bpe_tokenizer.c bpe_tokenizer.h model_arch.c model_arch.h engram_loader.c engram_loader.h inkling2_vision.c inkling2_vision.h inkling2_engine.c inkling2_engine.h safetensors_loader.c safetensors_loader.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h test_agent_workloads.c
+	$(CC) $(CFLAGS) amdgpu_pm4.c agent_grammar.c agent_server.c bpe_tokenizer.c model_arch.c engram_loader.c inkling2_vision.c inkling2_engine.c safetensors_loader.c ngram_drafter.c prefix_cache.c test_agent_workloads.c -o $@ $(LDFLAGS)
 
-inkling2_cli: amdgpu_pm4.c amdgpu_pm4.h agent_grammar.c agent_grammar.h agent_server.c agent_server.h bpe_tokenizer.c bpe_tokenizer.h checkpoint_loader.c checkpoint_loader.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h inkling2_cli.c
-	$(CC) $(CFLAGS) amdgpu_pm4.c agent_grammar.c agent_server.c bpe_tokenizer.c checkpoint_loader.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c prefix_cache.c inkling2_cli.c -o $@ $(LDFLAGS)
+inkling2_cli: amdgpu_pm4.c amdgpu_pm4.h agent_grammar.c agent_grammar.h agent_server.c agent_server.h bpe_tokenizer.c bpe_tokenizer.h model_arch.c model_arch.h checkpoint_loader.c checkpoint_loader.h engram_loader.c engram_loader.h inkling2_vision.c inkling2_vision.h safetensors_loader.c safetensors_loader.h inkling2_engine.c inkling2_engine.h inkling2_forward.c inkling2_forward.h ngram_drafter.c ngram_drafter.h prefix_cache.c prefix_cache.h inkling2_cli.c
+	$(CC) $(CFLAGS) amdgpu_pm4.c agent_grammar.c agent_server.c bpe_tokenizer.c model_arch.c checkpoint_loader.c engram_loader.c inkling2_vision.c safetensors_loader.c inkling2_engine.c inkling2_forward.c ngram_drafter.c prefix_cache.c inkling2_cli.c -o $@ $(LDFLAGS)
 
 kernels: $(KERNELS)
 

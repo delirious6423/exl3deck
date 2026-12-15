@@ -51,6 +51,8 @@ case "$CMD" in
     echo "[2/5] Writing GRUB drop-in (${GIB} GiB: pages=${PAGES}, gttsize=${MIB})..."
     mkdir -p /etc/default/grub.d
     cat > "$GRUB_DROPIN" << EOF
+# Managed by setup_steamos_gtt_12gb.sh (idempotent; avoids duplicate kernel args)
+GRUB_CMDLINE_LINUX="\$(echo "\${GRUB_CMDLINE_LINUX}" | sed -E 's/(^| )(ttm\.pages_limit|ttm\.page_pool_size|amdgpu\.gttsize)=[^ ]+//g')"
 GRUB_CMDLINE_LINUX="\${GRUB_CMDLINE_LINUX} ttm.pages_limit=${PAGES} ttm.page_pool_size=${PAGES} amdgpu.gttsize=${MIB}"
 EOF
 
@@ -58,6 +60,8 @@ EOF
     mkdir -p /etc/atomic-update.conf.d
     cat > "$KEEP_FILE" << EOF
 ${GRUB_DROPIN}
+${SERVICE_FILE}
+${KEEP_FILE}
 EOF
 
     echo "[4/5] Installing self-healing systemd sync service..."
@@ -69,7 +73,7 @@ DefaultDependencies=no
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c 'grep -q "ttm.pages_limit=${PAGES}" /proc/cmdline || /usr/bin/update-grub'
+ExecStart=/bin/bash -c 'if ! grep -q "ttm.pages_limit=${PAGES}" /proc/cmdline; then ro=0; if command -v steamos-readonly >/dev/null 2>&1 && steamos-readonly status 2>/dev/null | grep -qi enabled; then steamos-readonly disable && ro=1; fi; trap "[ \"\$ro\" -eq 1 ] && steamos-readonly enable || true" EXIT; /usr/bin/update-grub; fi'
 
 [Install]
 WantedBy=multi-user.target

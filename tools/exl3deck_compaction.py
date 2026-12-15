@@ -39,8 +39,27 @@ def estimate_tokens(text: str) -> int:
     return max(1, toks)
 
 
+def extract_image_urls(msg: Dict[str, Any]) -> List[str]:
+    """Extract OpenAI `image_url` / `input_image` URIs from multipart message content."""
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return []
+    urls: List[str] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype in ("image_url", "input_image", "image") or "image_url" in item:
+            iu = item.get("image_url")
+            if isinstance(iu, dict) and isinstance(iu.get("url"), str) and iu["url"]:
+                urls.append(iu["url"])
+            elif isinstance(iu, str) and iu:
+                urls.append(iu)
+    return urls
+
+
 def message_text(msg: Dict[str, Any]) -> str:
-    """Flatten OpenAI message content (str or list of content parts) to text."""
+    """Flatten OpenAI message content (str or list of content parts) to text, preserving image placeholders."""
     content = msg.get("content", "")
     if isinstance(content, str):
         return content
@@ -48,8 +67,11 @@ def message_text(msg: Dict[str, Any]) -> str:
         parts: List[str] = []
         for item in content:
             if isinstance(item, dict):
-                if item.get("type") == "text":
+                itype = item.get("type")
+                if itype == "text":
                     parts.append(str(item.get("text", "")))
+                elif itype in ("image_url", "input_image", "image") or "image_url" in item:
+                    parts.append("<|content_image|><|unused_200054|><|end_message|>")
                 elif "text" in item:
                     parts.append(str(item["text"]))
             elif isinstance(item, str):

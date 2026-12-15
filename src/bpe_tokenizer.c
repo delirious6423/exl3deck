@@ -494,13 +494,27 @@ static void build_fast_lookup_tables(bpe_tokenizer_t *tok) {
     tok->byte_pair_tok  = (uint32_t *)malloc(65536u * sizeof(uint32_t));
     tok->byte_pair_rank = (uint32_t *)malloc(65536u * sizeof(uint32_t));
     if (tok->byte_pair_tok && tok->byte_pair_rank) {
-        for (uint32_t b0 = 0; b0 < 256u; ++b0) {
-            uint32_t id0 = tok->byte_tok_id[b0];
-            uint32_t row = b0 << 8;
-            for (uint32_t b1 = 0; b1 < 256u; ++b1) {
-                const bpe_merge_t *m = merge_lookup(tok, id0, tok->byte_tok_id[b1]);
-                tok->byte_pair_tok[row | b1]  = m ? m->merged_id : UINT32_MAX;
-                tok->byte_pair_rank[row | b1] = m ? m->rank      : UINT32_MAX;
+        if (tok->is_tiktoken) {
+            for (uint32_t b0 = 0; b0 < 256u; ++b0) {
+                uint32_t row = b0 << 8;
+                char p2[2];
+                p2[0] = (char)b0;
+                for (uint32_t b1 = 0; b1 < 256u; ++b1) {
+                    p2[1] = (char)b1;
+                    uint32_t mid = bpe_lookup_id(tok, p2, 2u);
+                    tok->byte_pair_tok[row | b1]  = mid;
+                    tok->byte_pair_rank[row | b1] = mid;
+                }
+            }
+        } else {
+            for (uint32_t b0 = 0; b0 < 256u; ++b0) {
+                uint32_t id0 = tok->byte_tok_id[b0];
+                uint32_t row = b0 << 8;
+                for (uint32_t b1 = 0; b1 < 256u; ++b1) {
+                    const bpe_merge_t *m = merge_lookup(tok, id0, tok->byte_tok_id[b1]);
+                    tok->byte_pair_tok[row | b1]  = m ? m->merged_id : UINT32_MAX;
+                    tok->byte_pair_rank[row | b1] = m ? m->rank      : UINT32_MAX;
+                }
             }
         }
     }
@@ -1097,6 +1111,173 @@ int bpe_load_json(bpe_tokenizer_t *tok, const char *path) {
     return 0;
 }
 
+static int bpe_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int bpe_b64_decode(const char *src, size_t slen, uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    size_t out = 0u;
+    uint32_t acc = 0u;
+    int bits = 0;
+    for (size_t i = 0u; i < slen; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+        int v = bpe_b64_val(c);
+        if (v < 0) return -EINVAL;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out >= dst_cap) return -ENOSPC;
+            dst[out++] = (uint8_t)((acc >> bits) & 0xFFu);
+        }
+    }
+    *out_len = out;
+    return 0;
+}
+
+int bpe_load_tiktoken(bpe_tokenizer_t *tok, const char *tiktoken_path,
+                      const char *const *special_strs, const uint32_t *special_ids,
+                      size_t num_specials) {
+    if (!tok || !tiktoken_path) return -EINVAL;
+    memset(tok, 0, sizeof(*tok));
+    tok->instance_uid = atomic_fetch_add_explicit(&g_bpe_uid_counter, 1u, memory_order_relaxed);
+    tok->byte_level   = false;
+    tok->is_tiktoken  = true;
+    init_byte_level_tables();
+
+    FILE *fp = fopen(tiktoken_path, "rb");
+    if (!fp) return -errno;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -EIO; }
+    long fsz_l = ftell(fp);
+    if (fsz_l <= 0) { fclose(fp); return -EINVAL; }
+    rewind(fp);
+    size_t fsz = (size_t)fsz_l;
+    char *buf = (char *)malloc(fsz + 1u);
+    if (!buf) { fclose(fp); return -ENOMEM; }
+    size_t nr = fread(buf, 1, fsz, fp);
+    fclose(fp);
+    buf[nr] = '\0';
+
+    /* Count non-empty lines to size open-addressing hash table + arena once */
+    size_t n_lines = 0u;
+    for (size_t i = 0u; i < nr; ++i) {
+        if (buf[i] == '\n') n_lines++;
+    }
+    n_lines += num_specials + 64u;
+    size_t hcap = 1024u;
+    while (hcap < n_lines * 2u) hcap <<= 1u;
+
+    tok->hash_cap  = hcap;
+    tok->str_to_id = (bpe_vocab_entry_t *)calloc(hcap, sizeof(bpe_vocab_entry_t));
+    tok->arena_cap = nr + num_specials * 64u + 65536u;
+    tok->str_arena = (char *)calloc(1u, tok->arena_cap);
+    if (!tok->str_to_id || !tok->str_arena) {
+        free(buf);
+        bpe_free(tok);
+        return -ENOMEM;
+    }
+
+    uint8_t dec_buf[4096];
+    const char *p = buf;
+    const char *end = buf + nr;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= end) break;
+        const char *b64_s = p;
+        while (p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+        const char *b64_e = p;
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+        if (p >= end || *p == '\r' || *p == '\n') {
+            while (p < end && *p != '\n') p++;
+            continue;
+        }
+        uint32_t rank = parse_u32_fast(&p, end);
+        while (p < end && *p != '\n') p++;
+
+        size_t dlen = 0u;
+        if (bpe_b64_decode(b64_s, (size_t)(b64_e - b64_s), dec_buf, sizeof(dec_buf), &dlen) == 0 && dlen > 0u) {
+            if (vocab_insert(tok, (const char *)dec_buf, dlen, rank) != 0) {
+                free(buf);
+                bpe_free(tok);
+                return -ENOMEM;
+            }
+        }
+    }
+    free(buf);
+
+    /* Optional caller-supplied special tokens (e.g., Qwen4 <|im_start|>/<|im_end|> or Inkling-2) */
+    for (size_t i = 0u; i < num_specials; ++i) {
+        if (!special_strs || !special_strs[i] || !special_ids) continue;
+        size_t slen = strlen(special_strs[i]);
+        if (slen == 0u) continue;
+        uint32_t sid = special_ids[i];
+        if (vocab_insert(tok, special_strs[i], slen, sid) == 0 && sid < tok->vocab_size && tok->id_to_str[sid]) {
+            if (tok->num_special == tok->cap_special) {
+                size_t ncap = tok->cap_special ? tok->cap_special * 2u : 32u;
+                bpe_vocab_entry_t *grown = (bpe_vocab_entry_t *)realloc(
+                    tok->special_tokens, ncap * sizeof(bpe_vocab_entry_t));
+                if (!grown) { bpe_free(tok); return -ENOMEM; }
+                tok->special_tokens = grown;
+                tok->cap_special = ncap;
+            }
+            tok->special_tokens[tok->num_special].text = tok->id_to_str[sid];
+            tok->special_tokens[tok->num_special].id   = sid;
+            tok->special_tokens[tok->num_special].len  = (uint32_t)slen;
+            tok->num_special++;
+        }
+    }
+
+    if (tok->vocab_size == 0u) {
+        bpe_free(tok);
+        return -EINVAL;
+    }
+
+    tok->eos_id = bpe_lookup_id(tok, "<|content_model_end_sampling|>", 30);
+    if (tok->eos_id == UINT32_MAX) tok->eos_id = bpe_lookup_id(tok, "<|im_end|>", 10);
+    if (tok->eos_id == UINT32_MAX) tok->eos_id = bpe_lookup_id(tok, "<|endoftext|>", 13);
+    if (tok->eos_id == UINT32_MAX) tok->eos_id = 0u;
+    tok->bos_id = bpe_lookup_id(tok, "<|begin_of_text|>", 17);
+    if (tok->bos_id == UINT32_MAX) tok->bos_id = bpe_lookup_id(tok, "<|im_start|>", 12);
+    if (tok->bos_id == UINT32_MAX) tok->bos_id = tok->eos_id;
+
+    build_fast_lookup_tables(tok);
+    return 0;
+}
+
+int bpe_load_auto(bpe_tokenizer_t *tok, const char *path_or_dir) {
+    if (!tok || !path_or_dir) return -EINVAL;
+    struct stat sb;
+    if (stat(path_or_dir, &sb) != 0) return -errno;
+    if (S_ISDIR(sb.st_mode)) {
+        char cand[640];
+        snprintf(cand, sizeof(cand), "%s/tokenizer.json", path_or_dir);
+        if (stat(cand, &sb) == 0 && S_ISREG(sb.st_mode)) {
+            return bpe_load_json(tok, cand);
+        }
+        snprintf(cand, sizeof(cand), "%s/tiktoken/tokenizer.model", path_or_dir);
+        if (stat(cand, &sb) == 0 && S_ISREG(sb.st_mode)) {
+            return bpe_load_tiktoken(tok, cand, NULL, NULL, 0u);
+        }
+        snprintf(cand, sizeof(cand), "%s/tokenizer.tiktoken", path_or_dir);
+        if (stat(cand, &sb) == 0 && S_ISREG(sb.st_mode)) {
+            return bpe_load_tiktoken(tok, cand, NULL, NULL, 0u);
+        }
+        return -ENOENT;
+    }
+    size_t l = strlen(path_or_dir);
+    if ((l >= 9u && strcmp(path_or_dir + l - 9u, ".tiktoken") == 0) ||
+        (l >= 6u && strcmp(path_or_dir + l - 6u, ".model") == 0)) {
+        return bpe_load_tiktoken(tok, path_or_dir, NULL, NULL, 0u);
+    }
+    return bpe_load_json(tok, path_or_dir);
+}
+
 void bpe_free(bpe_tokenizer_t *tok) {
     if (!tok) return;
     free(tok->id_to_str);
@@ -1437,6 +1618,81 @@ static size_t bpe_encode_chunk_ex(const bpe_tokenizer_t *tok, const char *seg, s
                          ? out_ids
                          : ((len <= 4096u) ? g_tl_syms : (uint32_t *)malloc(len * sizeof(uint32_t)));
     if (!syms) return 0u;
+
+    if (tok->is_tiktoken) {
+        /* Exact tiktoken byte_pair_merge over raw byte spans using rank == token_id */
+        size_t stk_parts[257];
+        uint32_t stk_ranks[257];
+        size_t *parts = (len <= 256u) ? stk_parts : (size_t *)malloc((len + 1u) * sizeof(size_t));
+        uint32_t *ranks = (len <= 256u) ? stk_ranks : (uint32_t *)malloc((len + 1u) * sizeof(uint32_t));
+        if (!parts || !ranks) {
+            if (parts != stk_parts) free(parts);
+            if (ranks != stk_ranks) free(ranks);
+            if (!direct_out && syms != g_tl_syms) free(syms);
+            return 0u;
+        }
+        size_t np = len + 1u;
+        for (size_t i = 0u; i < np; ++i) parts[i] = i;
+        for (size_t i = 0u; i + 2u < np; ++i) {
+            ranks[i] = bpe_lookup_id(tok, seg + parts[i], parts[i + 2u] - parts[i]);
+        }
+        ranks[np - 2u] = UINT32_MAX;
+        ranks[np - 1u] = UINT32_MAX;
+
+        while (np > 2u) {
+            uint32_t best_r = UINT32_MAX;
+            size_t best_i = 0u;
+            for (size_t i = 0u; i + 2u < np; ++i) {
+                if (ranks[i] < best_r) {
+                    best_r = ranks[i];
+                    best_i = i;
+                }
+            }
+            if (best_r == UINT32_MAX) break;
+            /* Remove boundary parts[best_i + 1] */
+            for (size_t j = best_i + 1u; j + 1u < np; ++j) {
+                parts[j] = parts[j + 1u];
+                ranks[j] = ranks[j + 1u];
+            }
+            np--;
+            if (best_i + 2u < np) {
+                ranks[best_i] = bpe_lookup_id(tok, seg + parts[best_i], parts[best_i + 2u] - parts[best_i]);
+            } else {
+                ranks[best_i] = UINT32_MAX;
+            }
+            if (best_i > 0u && best_i + 1u < np) {
+                ranks[best_i - 1u] = bpe_lookup_id(tok, seg + parts[best_i - 1u], parts[best_i + 1u] - parts[best_i - 1u]);
+            }
+        }
+        size_t n = np - 1u;
+        for (size_t i = 0u; i < n; ++i) {
+            size_t slen = parts[i + 1u] - parts[i];
+            uint32_t id = (slen == 1u)
+                              ? tok->byte_tok_id[(uint8_t)seg[parts[i]]]
+                              : bpe_lookup_id(tok, seg + parts[i], slen);
+            syms[i] = (id != UINT32_MAX) ? id : tok->byte_tok_id[(uint8_t)seg[parts[i]]];
+        }
+        if (parts != stk_parts) free(parts);
+        if (ranks != stk_ranks) free(ranks);
+
+        if (mc && n <= 16u && len <= 30u) {
+            mc->tok_uid = tok->instance_uid;
+            mc->in_len  = (uint8_t)len;
+            mc->out_len = (uint8_t)n;
+            memcpy(mc->in_bytes, seg, len);
+            memcpy(mc->out_ids, syms, n * sizeof(uint32_t));
+        }
+        size_t emit_n = n;
+        if (emit_n > max_out) {
+            emit_n = max_out;
+            if (truncated) *truncated = true;
+        }
+        if (!direct_out) {
+            memcpy(out_ids, syms, emit_n * sizeof(uint32_t));
+            if (syms != g_tl_syms) free(syms);
+        }
+        return emit_n;
+    }
 
     for (size_t i = 0; i < len; ++i) {
         syms[i] = tok->byte_tok_id[(uint8_t)seg[i]];

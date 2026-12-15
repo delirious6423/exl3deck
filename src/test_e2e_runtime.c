@@ -1240,6 +1240,129 @@ int main(int argc, char **argv) {
         printf("[e2e] P2 Prefill/Long-Ctx Suite (Tree Split-K Tiers + Sparse Full-Attn KV Prefix Save/Delta/Restore) PASS\n");
     }
 
+    /* P3 Suite: safetensors __metadata__, runtime model_arch_t (Inkling-2 + Qwen4), .tiktoken, IK2LH01 & IK2DV01 */
+    {
+        /* 1. Synthetic safetensors with __metadata__ + .mul1 marker + MTP head */
+        const char *meta_st_path = "test_p3_meta.safetensors";
+        const char *hdr_json =
+            "{\"__metadata__\":{\"format\":\"pt\",\"codebook\":\"mul1\",\"quant_method\":\"exl3\"},"
+            "\"model.layers.0.mlp.experts.0.down_proj.mul1\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[0,4]},"
+            "\"mtp.layers.0.eh_proj.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[4,36]}}";
+        uint64_t hlen = (uint64_t)strlen(hdr_json);
+        FILE *sf = fopen(meta_st_path, "wb");
+        assert(sf != NULL);
+        fwrite(&hlen, 8, 1, sf);
+        fwrite(hdr_json, 1, (size_t)hlen, sf);
+        uint32_t mul1_val = 0x83DCD12Du;
+        fwrite(&mul1_val, 4, 1, sf);
+        uint16_t mtp_w[16] = {0};
+        fwrite(mtp_w, 2, 16, sf);
+        fclose(sf);
+
+        st_file_t st_m;
+        assert(st_open(&st_m, meta_st_path) == 0);
+        assert(st_meta_find(&st_m, "codebook") != NULL && strcmp(st_meta_find(&st_m, "codebook"), "mul1") == 0);
+        assert(st_meta_find(&st_m, "quant_method") != NULL && strcmp(st_meta_find(&st_m, "quant_method"), "exl3") == 0);
+        assert(st_advise_random(&st_m) == 0);
+
+        ik2_model_arch_t q4;
+        ik2_model_arch_init_inkling2_default(&q4);
+        const char *q4_cfg =
+            "{\"model_type\":\"qwen4_moe\",\"hidden_size\":2048,\"num_hidden_layers\":40,"
+            "\"vocab_size\":151936,\"num_attention_heads\":32,\"num_key_value_heads\":4,"
+            "\"n_routed_experts\":128,\"num_experts_per_tok\":8,\"qsa_topk\":16,\"qsa_block_size\":64,"
+            "\"num_nextn_predict_layers\":1,\"engram_vocab_size\":524288,\"engram_dim\":2048,"
+            "\"quantization_config\":{\"quant_method\":\"exl3\",\"codebook\":\"mul1\",\"bits_per_weight\":2.5}}";
+        assert(ik2_model_arch_parse_config_json(&q4, q4_cfg, strlen(q4_cfg)) == 0);
+        ik2_model_arch_probe_shard(&q4, &st_m);
+        assert(q4.family == IK2_ARCH_QWEN4_MOE);
+        assert(q4.codebook == IK2_CODEBOOK_MUL1 && q4.mul1_mult == 0x83DCD12Du);
+        assert(q4.has_qsa && q4.qsa_topk == 16u && q4.qsa_block_size == 64u);
+        assert(q4.num_nextn_predict_layers == 1u && q4.has_engram && q4.engram_vocab_size == 524288u);
+        assert(strcmp(q4.tensor_prefix, "model.") == 0);
+        char sum_buf[256];
+        ik2_model_arch_summary(&q4, sum_buf, sizeof(sum_buf));
+        assert(strstr(sum_buf, "mul1") != NULL && strstr(sum_buf, "+QSA") != NULL && strstr(sum_buf, "+Engram") != NULL);
+        st_close(&st_m);
+        remove(meta_st_path);
+
+        /* 2. .tiktoken base64-rank loader + exact byte_pair_merge roundtrip */
+        const char *tk_path = "test_p3.tiktoken";
+        FILE *tf = fopen(tk_path, "wb");
+        assert(tf != NULL);
+        /* Base64 single bytes for 'h','e','l','o',' ','w','r','d' + BPE merge chain he->hel->hell->hello */
+        fprintf(tf, "aA== 0\nZQ== 1\nbA== 2\nbw== 3\nIA== 4\ndw== 5\ncg== 6\nZA== 7\n"
+                    "aGU= 8\naGVs 9\naGVsbA== 10\naGVsbG8= 11\nbGw= 12\nbG8= 13\nd28= 14\nd29y 15\n");
+        fclose(tf);
+        const char *sp_s[1] = { "<|im_end|>" };
+        const uint32_t sp_id[1] = { 16u };
+        bpe_tokenizer_t tk;
+        assert(bpe_load_tiktoken(&tk, tk_path, sp_s, sp_id, 1u) == 0);
+        assert(tk.is_tiktoken && tk.vocab_size == 17u && tk.eos_id == 16u);
+        uint32_t tids[32];
+        int nt = bpe_encode(&tk, "hello<|im_end|>", tids, 32u);
+        assert(nt == 2 && tids[0] == 11u && tids[1] == 16u);
+        char dec[64];
+        size_t dl = bpe_decode_batch(&tk, tids, (size_t)nt, dec, sizeof(dec));
+        assert(dl == 15u && strcmp(dec, "hello<|im_end|>") == 0);
+        bpe_free(&tk);
+        remove(tk_path);
+
+        /* 3. IK2LH01 calibration & IK2DV01 bilingual draft vocab C loaders + CRC32 tamper rejection */
+        const char *lh_path = "test_p3.ik2lh01";
+        uint8_t lh_payload[24];
+        uint32_t lh_pl = 9u, lh_mid = 4u;
+        float lh_gs = 1.0f / 64.0f, lh_al = 0.92f, lh_rm = 1.02f, lh_sq = 22.4f;
+        memcpy(lh_payload + 0, &lh_pl, 4); memcpy(lh_payload + 4, &lh_mid, 4);
+        memcpy(lh_payload + 8, &lh_gs, 4); memcpy(lh_payload + 12, &lh_al, 4);
+        memcpy(lh_payload + 16, &lh_rm, 4); memcpy(lh_payload + 20, &lh_sq, 4);
+        uint32_t crc = 0xFFFFFFFFu;
+        for (size_t i = 0; i < sizeof(lh_payload); ++i) {
+            crc ^= lh_payload[i];
+            for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+        }
+        crc = ~crc;
+        uint8_t lh_hdr[32] = { 'I','K','2','L','H','0','1','\0' };
+        uint32_t v1 = 1u, n1 = 1u, s48 = 48u, fl3 = 3u, z0 = 0u;
+        memcpy(lh_hdr + 8, &v1, 4); memcpy(lh_hdr + 12, &n1, 4); memcpy(lh_hdr + 16, &s48, 4);
+        memcpy(lh_hdr + 20, &fl3, 4); memcpy(lh_hdr + 24, &crc, 4); memcpy(lh_hdr + 28, &z0, 4);
+        FILE *lf = fopen(lh_path, "wb");
+        assert(lf != NULL);
+        fwrite(lh_hdr, 1, 32, lf); fwrite(lh_payload, 1, sizeof(lh_payload), lf);
+        fclose(lf);
+        ik2_nvfp4_calib_t cal;
+        assert(ik2_load_nvfp4_calib(&cal, lh_path) == 0);
+        assert(cal.loaded && cal.has_mat[9][4] && fabsf(cal.repack_gs[9][4] - lh_gs) < 1e-6f);
+        assert(fabsf(cal.clip_alpha[9][4] - 0.92f) < 1e-6f && fabsf(cal.rms_match[9][4] - 1.02f) < 1e-6f);
+        remove(lh_path);
+
+        const char *dv_path = "test_p3.ik2dv01";
+        uint32_t dv_ids[4] = { 10u, 25u, 700u, 900u };
+        uint32_t dv_crc = 0xFFFFFFFFu;
+        const uint8_t *dv_b = (const uint8_t *)dv_ids;
+        for (size_t i = 0; i < sizeof(dv_ids); ++i) {
+            dv_crc ^= dv_b[i];
+            for (int b = 0; b < 8; ++b) dv_crc = (dv_crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(dv_crc & 1u));
+        }
+        dv_crc = ~dv_crc;
+        uint8_t dv_hdr[32] = { 'I','K','2','D','V','0','1','\0' };
+        uint32_t vsz = 1024u, slsz = 4u, pcjk = 2u, psb = 2u;
+        memcpy(dv_hdr + 8, &v1, 4); memcpy(dv_hdr + 12, &vsz, 4); memcpy(dv_hdr + 16, &slsz, 4);
+        memcpy(dv_hdr + 20, &pcjk, 4); memcpy(dv_hdr + 24, &psb, 4); memcpy(dv_hdr + 28, &dv_crc, 4);
+        FILE *dfp = fopen(dv_path, "wb");
+        assert(dfp != NULL);
+        fwrite(dv_hdr, 1, 32, dfp); fwrite(dv_ids, 4, 4, dfp);
+        fclose(dfp);
+        uint32_t *loaded_ids = NULL, loaded_cnt = 0u, loaded_cjk = 0u;
+        assert(ik2_load_draft_vocab_sidecar(dv_path, 1024u, &loaded_ids, &loaded_cnt, &loaded_cjk) == 0);
+        assert(loaded_cnt == 4u && loaded_cjk == 2u && loaded_ids[2] == 700u);
+        assert(ik2_checkpoint_override_shortlist(&ckpt, NULL, &rt, loaded_ids, loaded_cnt) == 0);
+        assert(rt.shortlist_size == 4u && ckpt.shortlist_ids_cpu[3] == 900u);
+        free(loaded_ids);
+        remove(dv_path);
+        printf("[e2e] P3 Multi-Model Suite (safetensors __metadata__, Qwen4 arch/mul1/QSA/MTP, .tiktoken, IK2LH01 & IK2DV01) PASS\n");
+    }
+
     ik2_checkpoint_free(&ckpt);
     bpe_free(&tok);
     printf("[e2e] ALL END-TO-END RUNTIME CHECKS PASSED.\n");

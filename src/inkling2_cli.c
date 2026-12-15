@@ -11,8 +11,10 @@
 #include "amdgpu_pm4.h"
 #include "bpe_tokenizer.h"
 #include "checkpoint_loader.h"
+#include "engram_loader.h"
 #include "inkling2_engine.h"
 #include "inkling2_forward.h"
+#include "inkling2_vision.h"
 #include "agent_grammar.h"
 #include "agent_server.h"
 #include "ngram_drafter.h"
@@ -127,6 +129,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gate_up_swiglu_f16_m", 64, 64, 16, 0, &k->k_nvfp4_gate_up_swiglu_f16_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_qkvg_4desc_4row_m",    64, 56,  8, 0, &k->k_nvfp4_qkvg_4desc_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "fp8_to_nvfp4_repack",        28, 32, 10,    0, &k->k_fp8_to_nvfp4_repack) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "fp8_to_nvfp4_repack_calib",  28, 36, 12,    0, &k->k_fp8_to_nvfp4_repack_calib) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_loop_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "moe_router_top8", 32, 32, 6, 1024, &k->k_moe_router_top8) != 0) return -1;
@@ -275,6 +278,17 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_dp4a_h128_64x128", 120, 72, 15, 14080, &k->k_exl3_trellis_gemm_dp4a_h128_64x128) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemm_tiled_m",                  88, 64, 12, 10240, &k->k_nvfp4_gemm_tiled_m) != 0) return -1;
 
+    snprintf(p, sizeof(p), "%s/exl3_mul1_ops.elf", kdir);
+    if (gfx_kernel_load_elf(dev, p, "exl3_mul1_gemv_k",                    36, 40, 10,     0, &k->k_exl3_mul1_gemv_k) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_mul1_gemm_m",                    52, 48, 11,     0, &k->k_exl3_mul1_gemm_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "qsa_sparse_flash_attn_f16",           36, 48, 15,     0, &k->k_qsa_sparse_flash_attn_f16) != 0) return -1;
+
+    snprintf(p, sizeof(p), "%s/inkling2_vision_ops.elf", kdir);
+    if (gfx_kernel_load_elf(dev, p, "vit_layernorm_bf16_f16",              24, 36, 13,     0, &k->k_vit_layernorm_bf16_f16) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "vit_bias_layerscale_add",             16, 28, 10,     0, &k->k_vit_bias_layerscale_add) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "vit_bias_gelu_f16",                   16, 24,  8,     0, &k->k_vit_bias_gelu_f16) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "vit_mhsa_f16",                        32, 44, 16,     0, &k->k_vit_mhsa_f16) != 0) return -1;
+
     /* Mark every kernel that reads hardware tgid_y so RSRC2.TGID_Y_EN is ALWAYS active even when grid_y == 1 */
     k->k_flash_attn_swa_gqa_rel_splitk.needs_tgid_y = true;
     k->k_flash_attn_rel_merge_splitk.needs_tgid_y   = true;
@@ -342,11 +356,25 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_exl3_hadamard128_scale_f32_m.needs_tgid_y       = true;
     k->k_kv_compress_aged_3bpe.needs_tgid_y              = true;
     k->k_kv_dequant_aged_3bpe.needs_tgid_y               = true;
+    k->k_fp8_to_nvfp4_repack_calib.needs_tgid_y          = true;
+    k->k_exl3_mul1_gemm_m.needs_tgid_y                   = true;
+    k->k_qsa_sparse_flash_attn_f16.needs_tgid_y          = true;
+    k->k_vit_bias_layerscale_add.needs_tgid_y            = true;
+    k->k_vit_bias_gelu_f16.needs_tgid_y                  = true;
+    k->k_vit_mhsa_f16.needs_tgid_y                       = true;
 
     return 0;
 }
 
 static void free_all_kernels(ik2_kernels_t *k) {
+    gfx_kernel_free(&k->k_vit_mhsa_f16);
+    gfx_kernel_free(&k->k_vit_bias_gelu_f16);
+    gfx_kernel_free(&k->k_vit_bias_layerscale_add);
+    gfx_kernel_free(&k->k_vit_layernorm_bf16_f16);
+    gfx_kernel_free(&k->k_qsa_sparse_flash_attn_f16);
+    gfx_kernel_free(&k->k_exl3_mul1_gemm_m);
+    gfx_kernel_free(&k->k_exl3_mul1_gemv_k);
+    gfx_kernel_free(&k->k_fp8_to_nvfp4_repack_calib);
     gfx_kernel_free(&k->k_kv_dequant_aged_3bpe);
     gfx_kernel_free(&k->k_kv_compress_aged_3bpe);
     gfx_kernel_free(&k->k_rmsnorm_bf16w_dual_i8_m);
@@ -1628,7 +1656,7 @@ static void run_stage_breakdown(gfx_device_t *dev, gfx_bo_t *ib_bo,
            total, (total > 0.0) ? (1000.0 / total) : 0.0, eff_gbps, (eff_gbps / 80.0) * 100.0);
 }
 
-static inline float df2_bf16_to_f32(uint16_t b) {
+static inline float df2_bdf2_f16_to_f32(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
     float f;
     memcpy(&f, &u, sizeof(f));
@@ -1661,11 +1689,11 @@ static void df2_conv_prepare(const float *x_norm32, const float *delta,
         uint16_t *yt = y_f16 + (size_t)t * D;
         for (uint32_t c = 0; c < D; ++c) {
             uint32_t g = c >> 4;
-            float w0 = base_k ? df2_bf16_to_f32(base_k[0u * D + c]) : 1.0f;
+            float w0 = base_k ? df2_bdf2_f16_to_f32(base_k[0u * D + c]) : 1.0f;
             if (dt0) w0 += dt0[g];
             float acc = w0 * xt[c];
             if (xt1) {
-                float w1 = base_k ? df2_bf16_to_f32(base_k[1u * D + c]) : 0.0f;
+                float w1 = base_k ? df2_bdf2_f16_to_f32(base_k[1u * D + c]) : 0.0f;
                 if (dt1) w1 += dt1[g];
                 acc += w1 * xt1[c];
             }
@@ -1685,11 +1713,11 @@ static void df2_conv_finish_add(const float *sub_out, const float *delta,
         float *xt = x_blk + (size_t)t * D;
         for (uint32_t c = 0; c < D; ++c) {
             uint32_t g = c >> 4;
-            float w0 = base_k ? df2_bf16_to_f32(base_k[2u * D + c]) : 1.0f;
+            float w0 = base_k ? df2_bdf2_f16_to_f32(base_k[2u * D + c]) : 1.0f;
             if (dt0) w0 += dt0[g];
             float acc = w0 * st[c];
             if (st1) {
-                float w1 = base_k ? df2_bf16_to_f32(base_k[3u * D + c]) : 0.0f;
+                float w1 = base_k ? df2_bdf2_f16_to_f32(base_k[3u * D + c]) : 0.0f;
                 if (dt1) w1 += dt1[g];
                 acc += w1 * st1[c];
             }
@@ -3274,6 +3302,408 @@ static int run_test_spec_kernels(gfx_device_t *dev, const ik2_kernels_t *kernels
             rc = -ENOMEM;
         }
         gfx_bo_free(&kr_bo); gfx_bo_free(&ks_bo); gfx_bo_free(&kc_bo); gfx_bo_free(&kx_bo);
+    }
+
+    /* 13. P3 Zero-LUT `mul1` EXL3 kernels (exl3_mul1_gemv_k K=2,3,4,6 + exl3_mul1_gemm_m M=4,K=3) */
+    if (rc == 0 && kernels->k_exl3_mul1_gemv_k.code_bo.bo_handle &&
+        kernels->k_exl3_mul1_gemm_m.code_bo.bo_handle) {
+        const uint32_t Kt = 4u, Nt = 4u, K = Kt * 16u, N = Nt * 16u, M_m = 4u;
+        const uint32_t k_cases[4] = { 2u, 3u, 4u, 6u };
+        const float mul1_a = (float)df2_f16_to_f32(0x1EEEu);
+        const float mul1_b = (float)df2_f16_to_f32(0xC931u);
+        double worst_err = 0.0;
+        bool all_ok = true;
+        gfx_bo_t tr_bo = {0}, x_bo = {0}, y_bo = {0};
+        if (gfx_bo_alloc(dev, Kt * Nt * 32u * 8u, false, &tr_bo) == 0 &&
+            gfx_bo_alloc(dev, M_m * K * sizeof(uint16_t), false, &x_bo) == 0 &&
+            gfx_bo_alloc(dev, M_m * N * sizeof(float), false, &y_bo) == 0) {
+            uint16_t *x_h = (uint16_t *)x_bo.cpu_ptr;
+            for (uint32_t i = 0u; i < M_m * K; ++i) {
+                float fv = 0.4f * sinf((float)(i + 1u) * 0.23f);
+                x_h[i] = df2_f32_to_f16(fv);
+            }
+            for (int ci = 0; ci < 4; ++ci) {
+                uint32_t kb = k_cases[ci];
+                uint32_t tile_dw = 8u * kb, tile_b = 32u * kb;
+                uint8_t *tr = (uint8_t *)tr_bo.cpu_ptr;
+                for (uint32_t i = 0u; i < Kt * Nt * tile_b; ++i) tr[i] = (uint8_t)((i * 73u + kb * 19u + 7u) & 0xFFu);
+
+                /* Exact CPU float64 reference matching ExLlamaV3 `mul1` */
+                double W_ref[64][64];
+                memset(W_ref, 0, sizeof(W_ref));
+                for (uint32_t kt = 0u; kt < Kt; ++kt) {
+                    for (uint32_t nt = 0u; nt < Nt; ++nt) {
+                        const uint32_t *dws = (const uint32_t *)(tr + (kt * Nt + nt) * tile_b);
+                        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                            uint32_t v_end = (lane + 1u) * tile_dw;
+                            uint32_t s2 = (0u - v_end) & 31u;
+                            uint32_t i2 = (v_end - 1u) >> 5;
+                            uint32_t i1 = (i2 == 0u) ? (tile_dw - 1u) : (i2 - 1u);
+                            uint32_t i0 = (i1 == 0u) ? (tile_dw - 1u) : (i1 - 1u);
+                            uint32_t d0 = dws[i2], d1 = dws[i1], d2 = (kb > 4u) ? dws[i0] : 0u;
+                            uint32_t lo  = (s2 == 0u) ? d0 : ((d1 << (32u - s2)) | (d0 >> s2));
+                            uint32_t mid = (s2 == 0u) ? d1 : ((d2 << (32u - s2)) | (d1 >> s2));
+                            uint32_t hi  = (s2 == 0u) ? d2 : (d2 >> s2);
+                            uint32_t col0 = lane >> 2, col1 = col0 + 8u, r0 = (lane & 3u) * 2u;
+                            uint32_t rr[8] = { r0+9u, r0+8u, r0+1u, r0, r0+9u, r0+8u, r0+1u, r0 };
+                            uint32_t cc[8] = { col1, col1, col1, col1, col0, col0, col0, col0 };
+                            for (uint32_t m_i = 0u; m_i < 8u; ++m_i) {
+                                uint32_t bit = m_i * kb;
+                                uint32_t w_lo = (bit < 32u) ? lo : mid;
+                                uint32_t w_hi = (bit < 32u) ? mid : hi;
+                                uint32_t sh   = bit & 31u;
+                                uint32_t cw   = ((sh == 0u) ? w_lo : ((w_hi << (32u - sh)) | (w_lo >> sh))) & 0xFFFFu;
+                                uint32_t h    = cw * 0x83DCD12Du;
+                                uint32_t bsum = (h & 0xFFu) + ((h >> 8) & 0xFFu) + ((h >> 16) & 0xFFu) + ((h >> 24) & 0xFFu);
+                                float t_f16   = df2_f16_to_f32((uint16_t)(0x6400u + bsum));
+                                float w_val   = df2_f16_to_f32(df2_f32_to_f16(mul1_a * t_f16 + mul1_b));
+                                W_ref[kt * 16u + rr[m_i]][nt * 16u + cc[m_i]] = (double)w_val;
+                            }
+                        }
+                    }
+                }
+
+                memset(y_bo.cpu_ptr, 0, M_m * N * sizeof(float));
+                pm4_ib_t ib;
+                pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                uint32_t ud_g[10] = {
+                    (uint32_t)(tr_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(tr_bo.gpu_va >> 32),
+                    (uint32_t)(x_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(x_bo.gpu_va >> 32),
+                    (uint32_t)(y_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(y_bo.gpu_va >> 32),
+                    Kt, Nt, kb, 0u
+                };
+                pm4_dispatch_kernel(&ib, &kernels->k_exl3_mul1_gemv_k, Nt, 1, 1, 32, 1, 1, ud_g, 10);
+                gfx_bo_t *rlist[4] = { &tr_bo, &x_bo, &y_bo, (gfx_bo_t *)&kernels->k_exl3_mul1_gemv_k.code_bo };
+                if (gfx_submit_and_wait(dev, &ib_bo, &ib, rlist, 4, NULL) != 0) { all_ok = false; break; }
+                const float *yg = (const float *)y_bo.cpu_ptr;
+                for (uint32_t n = 0u; n < N; ++n) {
+                    double ref = 0.0;
+                    for (uint32_t k = 0u; k < K; ++k) ref += (double)df2_f16_to_f32(x_h[k]) * W_ref[k][n];
+                    double e = fabs((double)yg[n] - ref);
+                    if (e > worst_err) worst_err = e;
+                }
+
+                if (kb == 3u) {
+                    memset(y_bo.cpu_ptr, 0, M_m * N * sizeof(float));
+                    pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                    uint32_t ud_m[11] = {
+                        (uint32_t)(tr_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(tr_bo.gpu_va >> 32),
+                        (uint32_t)(x_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(x_bo.gpu_va >> 32),
+                        (uint32_t)(y_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(y_bo.gpu_va >> 32),
+                        Kt, Nt, kb, M_m, 0u
+                    };
+                    pm4_dispatch_kernel(&ib, &kernels->k_exl3_mul1_gemm_m, Nt, (M_m + 3u) / 4u, 1, 32, 1, 1, ud_m, 11);
+                    gfx_bo_t *rlist2[4] = { &tr_bo, &x_bo, &y_bo, (gfx_bo_t *)&kernels->k_exl3_mul1_gemm_m.code_bo };
+                    if (gfx_submit_and_wait(dev, &ib_bo, &ib, rlist2, 4, NULL) != 0) { all_ok = false; break; }
+                    for (uint32_t m = 0u; m < M_m; ++m) {
+                        for (uint32_t n = 0u; n < N; ++n) {
+                            double ref = 0.0;
+                            for (uint32_t k = 0u; k < K; ++k) ref += (double)df2_f16_to_f32(x_h[m * K + k]) * W_ref[k][n];
+                            double e = fabs((double)yg[m * N + n] - ref);
+                            if (e > worst_err) worst_err = e;
+                        }
+                    }
+                }
+            }
+            bool ok = all_ok && (worst_err < 1.5e-2);
+            printf("[test-spec-kernels] P3 exl3_mul1_gemv_k (K=2,3,4,6) + exl3_mul1_gemm_m (M=4): max_abs=%.6f (%s)\n",
+                   worst_err, ok ? "PASS" : "FAIL");
+            if (!ok) rc = 1;
+        } else {
+            rc = -ENOMEM;
+        }
+        gfx_bo_free(&y_bo); gfx_bo_free(&x_bo); gfx_bo_free(&tr_bo);
+    }
+
+    /* 14. P3 QSA Top-K Sparse Flash-Attention (qsa_sparse_flash_attn_f16: GQA 24Q/8KV, deferred sink) */
+    if (rc == 0 && kernels->k_qsa_sparse_flash_attn_f16.code_bo.bo_handle) {
+        const uint32_t M_q = 2u, H_q = 24u, H_kv = 8u, seq_l = 128u, K_sel = 4u, blk_sz = 16u;
+        gfx_bo_t qq_bo = {0}, kk_bo = {0}, vv_bo = {0}, idx_bo = {0}, oo_bo = {0};
+        if (gfx_bo_alloc(dev, M_q * H_q * 128u * sizeof(float), false, &qq_bo) == 0 &&
+            gfx_bo_alloc(dev, seq_l * H_kv * 128u * sizeof(uint16_t), false, &kk_bo) == 0 &&
+            gfx_bo_alloc(dev, seq_l * H_kv * 128u * sizeof(uint16_t), false, &vv_bo) == 0 &&
+            gfx_bo_alloc(dev, M_q * H_kv * K_sel * sizeof(uint32_t), false, &idx_bo) == 0 &&
+            gfx_bo_alloc(dev, M_q * H_q * 128u * sizeof(float), false, &oo_bo) == 0) {
+            float *qf = (float *)qq_bo.cpu_ptr;
+            uint16_t *kh = (uint16_t *)kk_bo.cpu_ptr, *vh = (uint16_t *)vv_bo.cpu_ptr;
+            uint32_t *tidx = (uint32_t *)idx_bo.cpu_ptr;
+            for (uint32_t i = 0u; i < M_q * H_q * 128u; ++i) qf[i] = 0.5f * sinf((float)(i + 1u) * 0.11f);
+            for (uint32_t i = 0u; i < seq_l * H_kv * 128u; ++i) {
+                kh[i] = df2_f32_to_f16(0.5f * cosf((float)(i + 3u) * 0.07f));
+                vh[i] = df2_f32_to_f16(0.5f * sinf((float)(i + 5u) * 0.13f));
+            }
+            for (uint32_t m = 0u; m < M_q; ++m) {
+                for (uint32_t h = 0u; h < H_kv; ++h) {
+                    tidx[(m * H_kv + h) * K_sel + 0u] = 0u;
+                    tidx[(m * H_kv + h) * K_sel + 1u] = (2u + h) % 8u;
+                    tidx[(m * H_kv + h) * K_sel + 2u] = (5u + m) % 8u;
+                    tidx[(m * H_kv + h) * K_sel + 3u] = 7u;
+                }
+            }
+            float scale_f = 1.0f / sqrtf(128.0f), sink_f = 0.75f;
+            uint32_t scale_u = 0u, sink_u = 0u;
+            memcpy(&scale_u, &scale_f, 4); memcpy(&sink_u, &sink_f, 4);
+            pm4_ib_t ib;
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+            uint32_t ud_qsa[15] = {
+                (uint32_t)(qq_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(qq_bo.gpu_va >> 32),
+                (uint32_t)(kk_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(kk_bo.gpu_va >> 32),
+                (uint32_t)(vv_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(vv_bo.gpu_va >> 32),
+                (uint32_t)(idx_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(idx_bo.gpu_va >> 32),
+                (uint32_t)(oo_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(oo_bo.gpu_va >> 32),
+                seq_l, H_q | (H_kv << 16), K_sel | (blk_sz << 16), scale_u, sink_u
+            };
+            pm4_dispatch_kernel(&ib, &kernels->k_qsa_sparse_flash_attn_f16, H_q, M_q, 1, 32, 1, 1, ud_qsa, 15);
+            gfx_bo_t *rlist[6] = { &qq_bo, &kk_bo, &vv_bo, &idx_bo, &oo_bo,
+                                   (gfx_bo_t *)&kernels->k_qsa_sparse_flash_attn_f16.code_bo };
+            double ms = 0.0;
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, rlist, 6, &ms) != 0) {
+                rc = 1;
+            } else {
+                const float *og = (const float *)oo_bo.cpu_ptr;
+                double max_err = 0.0;
+                for (uint32_t m = 0u; m < M_q; ++m) {
+                    for (uint32_t hq = 0u; hq < H_q; ++hq) {
+                        uint32_t hkv = (hq * H_kv) / H_q;
+                        double scores[64], mmax = (double)sink_f;
+                        uint32_t pos_list[64], np = 0u;
+                        for (uint32_t b = 0u; b < K_sel; ++b) {
+                            uint32_t bid = tidx[(m * H_kv + hkv) * K_sel + b];
+                            for (uint32_t t = 0u; t < blk_sz; ++t) {
+                                uint32_t p = bid * blk_sz + t;
+                                if (p >= seq_l) continue;
+                                double dot = 0.0;
+                                for (uint32_t d = 0u; d < 128u; ++d) {
+                                    double qv = (double)qf[(m * H_q + hq) * 128u + d] * (double)scale_f;
+                                    dot += qv * (double)df2_f16_to_f32(kh[(p * H_kv + hkv) * 128u + d]);
+                                }
+                                scores[np] = dot; pos_list[np] = p; np++;
+                                if (dot > mmax) mmax = dot;
+                            }
+                        }
+                        double lsum = exp((double)sink_f - mmax);
+                        double acc[128] = {0};
+                        for (uint32_t i = 0u; i < np; ++i) {
+                            double w = exp(scores[i] - mmax);
+                            lsum += w;
+                            uint32_t p = pos_list[i];
+                            for (uint32_t d = 0u; d < 128u; ++d)
+                                acc[d] += w * (double)df2_f16_to_f32(vh[(p * H_kv + hkv) * 128u + d]);
+                        }
+                        for (uint32_t d = 0u; d < 128u; ++d) {
+                            double e = fabs((double)og[(m * H_q + hq) * 128u + d] - acc[d] / lsum);
+                            if (e > max_err) max_err = e;
+                        }
+                    }
+                }
+                bool ok = (max_err < 3e-3);
+                printf("[test-spec-kernels] P3 qsa_sparse_flash_attn_f16 (24Q/8KV, K_sel=4x16, sink): max_abs=%.6f, %.3f ms (%s)\n",
+                       max_err, ms, ok ? "PASS" : "FAIL");
+                if (!ok) rc = 1;
+            }
+        } else {
+            rc = -ENOMEM;
+        }
+        gfx_bo_free(&oo_bo); gfx_bo_free(&idx_bo); gfx_bo_free(&vv_bo); gfx_bo_free(&kk_bo); gfx_bo_free(&qq_bo);
+    }
+
+    /* 15. P3 Calibrated fp8_to_nvfp4_repack_calib (verifies zero clipping on |w|=18.0 outliers!) */
+    if (rc == 0 && kernels->k_fp8_to_nvfp4_repack_calib.code_bo.bo_handle &&
+        kernels->k_nvfp4_gemm_m.code_bo.bo_handle) {
+        const uint32_t Nr = 16u, Kr = 128u;
+        gfx_bo_t wf_bo = {0}, sf_bo = {0}, nq_bo = {0}, ns_bo = {0}, xr_bo = {0}, yr_bo = {0};
+        if (gfx_bo_alloc(dev, Nr * Kr, false, &wf_bo) == 0 &&
+            gfx_bo_alloc(dev, 64u, false, &sf_bo) == 0 &&
+            gfx_bo_alloc(dev, Nr * (Kr / 2u), false, &nq_bo) == 0 &&
+            gfx_bo_alloc(dev, Nr * (Kr / 16u), false, &ns_bo) == 0 &&
+            gfx_bo_alloc(dev, Kr * sizeof(uint16_t), false, &xr_bo) == 0 &&
+            gfx_bo_alloc(dev, Nr * sizeof(float), false, &yr_bo) == 0) {
+            uint8_t *wf = (uint8_t *)wf_bo.cpu_ptr;
+            float *sf = (float *)sf_bo.cpu_ptr;
+            sf[0] = 0.05f; /* FP8 max 448 * 0.05 = 22.4 (exceeds naive 1/256 max 10.5!) */
+            for (uint32_t i = 0u; i < Nr * Kr; ++i) wf[i] = (uint8_t)((i * 37u) & 0x7Eu);
+            wf[0] = 0x7Bu; /* +352 * 0.05 = +17.6 outlier! */
+            uint16_t *xh = (uint16_t *)xr_bo.cpu_ptr;
+            for (uint32_t k = 0u; k < Kr; ++k) xh[k] = df2_f32_to_f16((k == 0u) ? 1.0f : 0.0f);
+
+            float cal_gs = 1.0f / 64.0f, cal_alpha = 1.0f;
+            uint32_t gs_u = 0u, al_u = 0u;
+            memcpy(&gs_u, &cal_gs, 4); memcpy(&al_u, &cal_alpha, 4);
+            pm4_ib_t ib;
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+            uint32_t ud_rp[12] = {
+                (uint32_t)(wf_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(wf_bo.gpu_va >> 32),
+                (uint32_t)(sf_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(sf_bo.gpu_va >> 32),
+                (uint32_t)(nq_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(nq_bo.gpu_va >> 32),
+                (uint32_t)(ns_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(ns_bo.gpu_va >> 32),
+                1u, Nr, gs_u, al_u
+            };
+            pm4_dispatch_kernel(&ib, &kernels->k_fp8_to_nvfp4_repack_calib, Nr, 1, 1, 32, 1, 1, ud_rp, 12);
+            uint32_t ud_gm[12] = {
+                (uint32_t)(nq_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(nq_bo.gpu_va >> 32),
+                (uint32_t)(ns_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(ns_bo.gpu_va >> 32),
+                (uint32_t)(xr_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(xr_bo.gpu_va >> 32),
+                (uint32_t)(yr_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(yr_bo.gpu_va >> 32),
+                Kr / 16u, Nr, gs_u, 1u
+            };
+            pm4_dispatch_kernel(&ib, &kernels->k_nvfp4_gemm_m, 1, 1, 1, 128, 1, 1, ud_gm, 12);
+            gfx_bo_t *rlist[8] = { &wf_bo, &sf_bo, &nq_bo, &ns_bo, &xr_bo, &yr_bo,
+                                   (gfx_bo_t *)&kernels->k_fp8_to_nvfp4_repack_calib.code_bo,
+                                   (gfx_bo_t *)&kernels->k_nvfp4_gemm_m.code_bo };
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, rlist, 8, NULL) != 0) {
+                rc = 1;
+            } else {
+                float y0 = ((const float *)yr_bo.cpu_ptr)[0];
+                bool ok = (fabsf(y0 - 17.6f) < 1.0f); /* naive 1/256 clips to 10.5! */
+                printf("[test-spec-kernels] P3 fp8_to_nvfp4_repack_calib (outlier +17.6, gs=1/64): got=%.3f vs 17.600 (%s)\n",
+                       y0, ok ? "PASS" : "FAIL");
+                if (!ok) rc = 1;
+            }
+        } else {
+            rc = -ENOMEM;
+        }
+        gfx_bo_free(&yr_bo); gfx_bo_free(&xr_bo); gfx_bo_free(&ns_bo);
+        gfx_bo_free(&nq_bo); gfx_bo_free(&sf_bo); gfx_bo_free(&wf_bo);
+    }
+
+    /* 16. P3 ViT GPU Primitives (vit_layernorm_bf16_f16 + vit_bias_layerscale_add + vit_bias_gelu_f16 + vit_mhsa_f16) */
+    if (rc == 0 && kernels->k_vit_layernorm_bf16_f16.code_bo.bo_handle &&
+        kernels->k_vit_bias_layerscale_add.code_bo.bo_handle &&
+        kernels->k_vit_bias_gelu_f16.code_bo.bo_handle &&
+        kernels->k_vit_mhsa_f16.code_bo.bo_handle) {
+        const uint32_t Mv = 5u, Dv = 1024u, Hv = 16u;
+        gfx_bo_t vx_bo = {0}, vy_bo = {0}, v16_bo = {0}, vp_bo = {0};
+        if (gfx_bo_alloc(dev, Mv * Dv * sizeof(float), false, &vx_bo) == 0 &&
+            gfx_bo_alloc(dev, Mv * Dv * sizeof(float), false, &vy_bo) == 0 &&
+            gfx_bo_alloc(dev, Mv * Dv * sizeof(uint16_t), false, &v16_bo) == 0 &&
+            gfx_bo_alloc(dev, 4u * Dv * sizeof(uint16_t), false, &vp_bo) == 0) {
+            float *xf = (float *)vx_bo.cpu_ptr, *yf = (float *)vy_bo.cpu_ptr;
+            uint16_t *wb = (uint16_t *)vp_bo.cpu_ptr;
+            uint16_t *bb = wb + Dv, *gb = bb + Dv;
+            for (uint32_t i = 0u; i < Mv * Dv; ++i) {
+                xf[i] = 0.8f * sinf((float)(i + 1u) * 0.03f) + 0.15f;
+                yf[i] = 0.5f * cosf((float)(i + 2u) * 0.05f);
+            }
+            for (uint32_t d = 0u; d < Dv; ++d) {
+                float w = 1.0f + 0.1f * sinf((float)d * 0.1f);
+                float b = 0.05f * cosf((float)d * 0.2f);
+                float g = 0.25f;
+                uint32_t wu, bu, gu;
+                memcpy(&wu, &w, 4); memcpy(&bu, &b, 4); memcpy(&gu, &g, 4);
+                wb[d] = (uint16_t)(wu >> 16);
+                bb[d] = (uint16_t)(bu >> 16);
+                gb[d] = (uint16_t)(gu >> 16);
+            }
+            uint64_t w_va = vp_bo.gpu_va, b_va = vp_bo.gpu_va + Dv * 2u, g_va = vp_bo.gpu_va + Dv * 4u;
+            pm4_ib_t ib;
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+            uint32_t ud_ln[13] = {
+                (uint32_t)(vx_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(vx_bo.gpu_va >> 32),
+                (uint32_t)(w_va & 0xFFFFFFFFu),          (uint32_t)(w_va >> 32),
+                (uint32_t)(b_va & 0xFFFFFFFFu),          (uint32_t)(b_va >> 32),
+                (uint32_t)(v16_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(v16_bo.gpu_va >> 32),
+                0u, 0u, Dv, Mv, 0x3727C5ACu
+            };
+            pm4_dispatch_kernel(&ib, &kernels->k_vit_layernorm_bf16_f16, Mv, 1, 1, 32, 1, 1, ud_ln, 13);
+            gfx_bo_t *rlist[8] = { &vx_bo, &vy_bo, &v16_bo, &vp_bo,
+                                   (gfx_bo_t *)&kernels->k_vit_layernorm_bf16_f16.code_bo,
+                                   (gfx_bo_t *)&kernels->k_vit_bias_layerscale_add.code_bo,
+                                   (gfx_bo_t *)&kernels->k_vit_bias_gelu_f16.code_bo,
+                                   (gfx_bo_t *)&kernels->k_vit_mhsa_f16.code_bo };
+            double ln_err = 0.0, ls_err = 0.0, gelu_err = 0.0, mhsa_err = 0.0;
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, rlist, 8, NULL) == 0) {
+                const uint16_t *o16 = (const uint16_t *)v16_bo.cpu_ptr;
+                for (uint32_t m = 0u; m < Mv; ++m) {
+                    double mu = 0.0, v2 = 0.0;
+                    for (uint32_t d = 0u; d < Dv; ++d) mu += xf[m * Dv + d];
+                    mu /= (double)Dv;
+                    for (uint32_t d = 0u; d < Dv; ++d) { double df = xf[m * Dv + d] - mu; v2 += df * df; }
+                    double rstd = 1.0 / sqrt(v2 / (double)Dv + 1e-5);
+                    for (uint32_t d = 0u; d < Dv; ++d) {
+                        uint32_t wu = (uint32_t)wb[d] << 16, bu = (uint32_t)bb[d] << 16;
+                        float wf, bf; memcpy(&wf, &wu, 4); memcpy(&bf, &bu, 4);
+                        double ref = (xf[m * Dv + d] - mu) * rstd * (double)wf + (double)bf;
+                        double e = fabs((double)df2_f16_to_f32(o16[m * Dv + d]) - ref);
+                        if (e > ln_err) ln_err = e;
+                    }
+                }
+                /* Test vit_bias_gelu_f16 + vit_mhsa_f16 + vit_bias_layerscale_add */
+                pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                uint32_t ud_g[8] = {
+                    (uint32_t)(vy_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(vy_bo.gpu_va >> 32),
+                    (uint32_t)(b_va & 0xFFFFFFFFu),          (uint32_t)(b_va >> 32),
+                    (uint32_t)(v16_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(v16_bo.gpu_va >> 32),
+                    Dv, Mv
+                };
+                pm4_dispatch_kernel(&ib, &kernels->k_vit_bias_gelu_f16, Dv / 32u, Mv, 1, 32, 1, 1, ud_g, 8);
+                if (gfx_submit_and_wait(dev, &ib_bo, &ib, rlist, 8, NULL) == 0) {
+                    for (uint32_t i = 0u; i < Mv * Dv; ++i) {
+                        uint32_t bu = (uint32_t)bb[i % Dv] << 16; float bf; memcpy(&bf, &bu, 4);
+                        double z = (double)yf[i] + (double)bf;
+                        double ref = z / (1.0 + exp(-1.702 * z));
+                        double e = fabs((double)df2_f16_to_f32(o16[i]) - ref);
+                        if (e > gelu_err) gelu_err = e;
+                    }
+                }
+                pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                uint32_t ud_mh[16] = {
+                    (uint32_t)(vx_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(vx_bo.gpu_va >> 32),
+                    (uint32_t)(vx_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(vx_bo.gpu_va >> 32),
+                    (uint32_t)(vy_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(vy_bo.gpu_va >> 32),
+                    0u, 0u, 0u, 0u, 0u, 0u,
+                    (uint32_t)(v16_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(v16_bo.gpu_va >> 32),
+                    Mv, Hv
+                };
+                pm4_dispatch_kernel(&ib, &kernels->k_vit_mhsa_f16, Hv, Mv, 1, 32, 1, 1, ud_mh, 16);
+                if (gfx_submit_and_wait(dev, &ib_bo, &ib, rlist, 8, NULL) == 0) {
+                    for (uint32_t m = 0u; m < Mv; ++m) {
+                        for (uint32_t h = 0u; h < Hv; ++h) {
+                            double sc[16], mm = -1e30;
+                            for (uint32_t k = 0u; k < Mv; ++k) {
+                                double dot = 0.0;
+                                for (uint32_t d = 0u; d < 64u; ++d)
+                                    dot += (double)xf[m * Dv + h * 64u + d] * (double)xf[k * Dv + h * 64u + d];
+                                sc[k] = dot * 0.125;
+                                if (sc[k] > mm) mm = sc[k];
+                            }
+                            double ls = 0.0;
+                            for (uint32_t k = 0u; k < Mv; ++k) ls += exp(sc[k] - mm);
+                            for (uint32_t d = 0u; d < 64u; ++d) {
+                                double acc = 0.0;
+                                for (uint32_t k = 0u; k < Mv; ++k)
+                                    acc += exp(sc[k] - mm) * (double)yf[k * Dv + h * 64u + d];
+                                double e = fabs((double)df2_f16_to_f32(o16[m * Dv + h * 64u + d]) - acc / ls);
+                                if (e > mhsa_err) mhsa_err = e;
+                            }
+                        }
+                    }
+                }
+                float x0_before = xf[0], y0_val = yf[0];
+                pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+                uint32_t ud_ls[10] = {
+                    (uint32_t)(vx_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(vx_bo.gpu_va >> 32),
+                    (uint32_t)(vy_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(vy_bo.gpu_va >> 32),
+                    (uint32_t)(b_va & 0xFFFFFFFFu),         (uint32_t)(b_va >> 32),
+                    (uint32_t)(g_va & 0xFFFFFFFFu),         (uint32_t)(g_va >> 32),
+                    Dv, Mv
+                };
+                pm4_dispatch_kernel(&ib, &kernels->k_vit_bias_layerscale_add, Dv / 32u, Mv, 1, 32, 1, 1, ud_ls, 10);
+                if (gfx_submit_and_wait(dev, &ib_bo, &ib, rlist, 8, NULL) == 0) {
+                    uint32_t bu = (uint32_t)bb[0] << 16, gu = (uint32_t)gb[0] << 16;
+                    float bf, gf; memcpy(&bf, &bu, 4); memcpy(&gf, &gu, 4);
+                    ls_err = fabs((double)xf[0] - ((double)x0_before + (double)gf * ((double)y0_val + (double)bf)));
+                }
+                bool ok = (ln_err < 3e-3 && gelu_err < 3e-3 && mhsa_err < 3e-3 && ls_err < 1e-5);
+                printf("[test-spec-kernels] P3 vit_ops (LN=%.5f, GELU=%.5f, MHSA=%.5f, LS=%.6f) (%s)\n",
+                       ln_err, gelu_err, mhsa_err, ls_err, ok ? "PASS" : "FAIL");
+                if (!ok) rc = 1;
+            } else {
+                rc = 1;
+            }
+        } else {
+            rc = -ENOMEM;
+        }
+        gfx_bo_free(&vp_bo); gfx_bo_free(&v16_bo); gfx_bo_free(&vy_bo); gfx_bo_free(&vx_bo);
     }
 
 done:
@@ -5933,7 +6363,16 @@ static void print_usage(const char *prog) {
     printf("  --agent-jsonl              Run persistent stdin/stdout JSONL agent pipe daemon\n");
     printf("  --serve-mock               Run CPU deterministic mock backend (for CI/eval without GPU)\n");
     printf("  --dflash2 <0|1>            Load DFlash2 r4 speculative drafter (default: 0)\n");
-    printf("  --vision <0|1>             Include vision tower in --dry-run memory plan (default: 0)\n");
+    printf("  --vision <0|1>             Load on-demand NVFP4 ViT encoder / include in dry-run (default: 0)\n");
+    printf("  --mmproj <path>            Explicit path to dense-00002.safetensors NVFP4 ViT shard\n");
+    printf("  --image <path|data-uri>    Input image (PPM/BMP/PNG/data URI) for ViT multimodal encoding\n");
+    printf("  --vision-max-side <px>     Max aligned image side in px (40..640, default: 320)\n");
+    printf("  --test-vision <path>       Run live 23-layer NVFP4 ViT encoder self-test on an image and exit\n");
+    printf("  --tokenizer <path>         Explicit tokenizer path (.json or .tiktoken/.model)\n");
+    printf("  --nvfp4-calib <path>       Load 3-loop Hessian IK2LH01 calibration sidecar for --fast-dense-nvfp4\n");
+    printf("  --draft-vocab-sidecar <p>  Load bilingual-pinned IK2DV01 draft shortlist sidecar (e.g. 49K)\n");
+    printf("  --ngram-path <path>        Attach BF16 NVMe SSD Engram shard (MADV_RANDOM + async prefetch)\n");
+    printf("  --engram-cache-mb <N>      Host-RAM LRU cache budget for SSD Engram in MiB (default: 32)\n");
     printf("  --dry-run                  Print 12 GiB unified memory plan and exit\n");
     printf("  --gpu-priority <p>         AMDGPU ctx priority: very_low|low|normal|high (default: low)\n");
     printf("  --layers-per-submit <N>    Async prefill sub-IB pacing (M>=8), 0=single-IB (default: 0)\n\n");
@@ -6053,6 +6492,15 @@ int main(int argc, char **argv) {
     uint32_t layers_per_submit = 0u;
     bool prefill_dp4a = (getenv("IK2_PREFILL_DP4A") != NULL && atoi(getenv("IK2_PREFILL_DP4A")) != 0);
     bool kv_aged_3bit = false;
+    const char *nvfp4_calib_path = NULL;
+    const char *draft_vocab_sidecar_path = NULL;
+    const char *ngram_ssd_path = NULL;
+    uint32_t    engram_cache_mb = 32u;
+    const char *mmproj_path = NULL;
+    const char *image_path = NULL;
+    const char *test_vision_path = NULL;
+    uint32_t    vision_max_side = 320u;
+    const char *tokenizer_override_path = NULL;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -6093,6 +6541,15 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--allow-swap") == 0 && i + 1 < argc) allow_swap = atoi(argv[++i]) != 0;
         else if (strcmp(argv[i], "--dflash2") == 0 && i + 1 < argc) cfg.use_dflash2 = atoi(argv[++i]) != 0;
         else if (strcmp(argv[i], "--vision") == 0 && i + 1 < argc) cfg.use_vision = atoi(argv[++i]) != 0;
+        else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) { mmproj_path = argv[++i]; cfg.use_vision = true; }
+        else if (strcmp(argv[i], "--image") == 0 && i + 1 < argc) { image_path = argv[++i]; cfg.use_vision = true; }
+        else if (strcmp(argv[i], "--vision-max-side") == 0 && i + 1 < argc) { vision_max_side = (uint32_t)strtoul(argv[++i], NULL, 10); }
+        else if (strcmp(argv[i], "--test-vision") == 0 && i + 1 < argc) { test_vision_path = argv[++i]; cfg.use_vision = true; }
+        else if (strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) { tokenizer_override_path = argv[++i]; }
+        else if (strcmp(argv[i], "--nvfp4-calib") == 0 && i + 1 < argc) { nvfp4_calib_path = argv[++i]; }
+        else if (strcmp(argv[i], "--draft-vocab-sidecar") == 0 && i + 1 < argc) { draft_vocab_sidecar_path = argv[++i]; }
+        else if (strcmp(argv[i], "--ngram-path") == 0 && i + 1 < argc) { ngram_ssd_path = argv[++i]; }
+        else if (strcmp(argv[i], "--engram-cache-mb") == 0 && i + 1 < argc) { engram_cache_mb = (uint32_t)strtoul(argv[++i], NULL, 10); }
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) cfg.temperature = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) cfg.top_p = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) cfg.seed = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -6450,7 +6907,7 @@ int main(int argc, char **argv) {
         gfx_device_close(&dev);
         return 1;
     }
-    fprintf(log_fp, "[inkling2] Loaded all 140 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
+    fprintf(log_fp, "[inkling2] Loaded all 147 gfx1033 ELF kernels from %s\n", cfg.kernel_dir);
 
     if (test_spec_kernels) {
         int trc = run_test_spec_kernels(&dev, &kernels);
@@ -6462,11 +6919,69 @@ int main(int argc, char **argv) {
         return trc;
     }
 
-    /* Load BPE tokenizer from model_dir/tokenizer.json */
+    if (test_vision_path) {
+        ik2_vision_ctx_t vctx;
+        ik2_rgb_image_t vimg;
+        int vrc = ik2_image_load_source(test_vision_path, &vimg);
+        if (vrc != 0) {
+            fprintf(stderr, "[test-vision] FAIL: could not decode image '%s' (rc=%d)\n", test_vision_path, vrc);
+        } else {
+            vrc = ik2_vision_load(&vctx, &dev, cfg.model_dir, mmproj_path);
+            if (vrc != 0) {
+                fprintf(stderr, "[test-vision] FAIL: could not load dense-00002.safetensors (rc=%d)\n", vrc);
+            } else {
+                float *vemb = NULL;
+                uint32_t n_vis = 0u, n_sub = 0u;
+                double vms = 0.0;
+                vrc = ik2_vision_encode_rgb(&vctx, &dev, &kernels, &vimg, vision_max_side,
+                                            &vemb, &n_vis, &vms, &n_sub);
+                if (vrc == 0 && vemb && n_vis > 0u) {
+                    size_t n_el = (size_t)n_vis * IK2_VIT_TEXT_DIM;
+                    size_t n_nan = 0u;
+                    double l2 = 0.0;
+                    for (size_t i = 0u; i < n_el; ++i) {
+                        if (!isfinite(vemb[i])) n_nan++;
+                        else l2 += (double)vemb[i] * (double)vemb[i];
+                    }
+                    double rms = sqrt(l2 / (double)n_el);
+                    bool ok = (n_nan == 0u && rms > 1e-4 && rms < 1e4);
+                    printf("[test-vision] Encoded %ux%u -> %u visual tokens [dim=%u] in %.2f ms (%u sub-IB submits, slab=%.1f MiB, rms=%.4f, nans=%zu) (%s)\n",
+                           vimg.width, vimg.height, n_vis, IK2_VIT_TEXT_DIM, vms, n_sub,
+                           (double)vctx.weights_used / (1024.0 * 1024.0), rms, n_nan, ok ? "PASS" : "FAIL");
+                    if (!ok) vrc = 1;
+                } else {
+                    fprintf(stderr, "[test-vision] FAIL: encode error rc=%d\n", vrc);
+                    vrc = 1;
+                }
+                free(vemb);
+                ik2_vision_free(&vctx);
+            }
+            ik2_image_free(&vimg);
+        }
+        free(tools_owned);
+        free(json_schema_owned);
+        free(prompt_file_buf);
+        free_all_kernels(&kernels);
+        gfx_device_close(&dev);
+        if (gfx_bo_active_count() != 0) {
+            fprintf(stderr, "[test-vision] FAIL: BO leak active=%lld\n", (long long)gfx_bo_active_count());
+            vrc = 3;
+        }
+        return vrc;
+    }
+
+    /* Load BPE / .tiktoken tokenizer (supports tokenizer.json and .tiktoken/.model) */
     char tok_path[512];
-    snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", cfg.model_dir);
+    if (tokenizer_override_path && tokenizer_override_path[0]) {
+        snprintf(tok_path, sizeof(tok_path), "%s", tokenizer_override_path);
+    } else {
+        snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", cfg.model_dir);
+    }
     bpe_tokenizer_t tok;
-    bool has_tok = (bpe_load_json(&tok, tok_path) == 0);
+    bool has_tok = (bpe_load_auto(&tok, tok_path) == 0);
+    if (!has_tok && !tokenizer_override_path) {
+        has_tok = (bpe_load_auto(&tok, cfg.model_dir) == 0);
+    }
     uint32_t max_prompt_cap = (cfg.max_ctx > 256u) ? cfg.max_ctx : 256u;
     uint32_t *prompt_ids = (uint32_t *)malloc((size_t)max_prompt_cap * sizeof(uint32_t));
     int n_prompt = 0;
@@ -6661,6 +7176,61 @@ int main(int argc, char **argv) {
         free_all_kernels(&kernels);
         gfx_device_close(&dev);
         return (r == 0 && !ib.overflow) ? 0 : 1;
+    }
+
+    /* Real Inkling-2-Mini-EXL3 mode: log runtime model_arch + optional IK2DV01 / SSD Engram / Vision */
+    {
+        char arch_buf[256];
+        ik2_model_arch_summary(&ckpt.arch, arch_buf, sizeof(arch_buf));
+        fprintf(log_fp, "[inkling2] Arch: %s (mtp_heads=%u, tiktoken=%d)\n",
+                arch_buf, ckpt.num_mtp_heads, (int)ckpt.arch.has_tiktoken);
+    }
+    if (draft_vocab_sidecar_path && draft_vocab_sidecar_path[0]) {
+        uint32_t *sl_ids = NULL, sl_cnt = 0u, sl_cjk = 0u;
+        int slrc = ik2_load_draft_vocab_sidecar(draft_vocab_sidecar_path,
+                                                rt.vocab_size ? rt.vocab_size : 201024u,
+                                                &sl_ids, &sl_cnt, &sl_cjk);
+        if (slrc == 0 && sl_ids && sl_cnt > 0u) {
+            if (ik2_checkpoint_override_shortlist(&ckpt, &dev, &rt, sl_ids, sl_cnt) == 0) {
+                fprintf(log_fp, "[inkling2] Loaded IK2DV01 bilingual draft vocab sidecar '%s' (%u tokens, %u pinned CJK)\n",
+                        draft_vocab_sidecar_path, sl_cnt, sl_cjk);
+            }
+            free(sl_ids);
+        } else {
+            fprintf(stderr, "[inkling2] WARNING: failed to load --draft-vocab-sidecar '%s' (rc=%d); keeping default shortlist.\n",
+                    draft_vocab_sidecar_path, slrc);
+        }
+    }
+    ik2_engram_loader_t engram_loader;
+    memset(&engram_loader, 0, sizeof(engram_loader));
+    if (ngram_ssd_path && ngram_ssd_path[0]) {
+        int erc = ik2_engram_init(&engram_loader, &dev, ngram_ssd_path, engram_cache_mb, 64u);
+        if (erc == 0) {
+            fprintf(log_fp, "[inkling2] Attached BF16 SSD Engram '%s' (vocab=%llu, dim=%u, lru_slots=%u, MADV_RANDOM+async_prefetch)\n",
+                    ngram_ssd_path, (unsigned long long)engram_loader.vocab_size,
+                    engram_loader.dim, engram_loader.cache_slots);
+        } else {
+            fprintf(stderr, "[inkling2] WARNING: failed to attach --ngram-path '%s' (rc=%d)\n", ngram_ssd_path, erc);
+        }
+    }
+    ik2_vision_ctx_t vision_ctx;
+    memset(&vision_ctx, 0, sizeof(vision_ctx));
+    float *cli_vis_emb = NULL;
+    uint32_t cli_vis_tokens = 0u;
+    if (cfg.use_vision && image_path && image_path[0]) {
+        ik2_rgb_image_t vimg;
+        if (ik2_image_load_source(image_path, &vimg) == 0 &&
+            ik2_vision_load(&vision_ctx, &dev, cfg.model_dir, mmproj_path) == 0) {
+            double vms = 0.0; uint32_t nsub = 0u;
+            if (ik2_vision_encode_rgb(&vision_ctx, &dev, &kernels, &vimg, vision_max_side,
+                                      &cli_vis_emb, &cli_vis_tokens, &vms, &nsub) == 0) {
+                fprintf(log_fp, "[inkling2] Encoded --image '%s' (%ux%u -> %u visual tokens in %.1f ms, %u submits)\n",
+                        image_path, vimg.width, vimg.height, cli_vis_tokens, vms, nsub);
+            }
+            ik2_image_free(&vimg);
+        } else {
+            fprintf(stderr, "[inkling2] WARNING: failed to load vision encoder or image '%s'\n", image_path);
+        }
     }
 
     /* Real Inkling-2-Mini-EXL3 mode: load optional DFlash2 r4 drafter + allocate M-sized scratch */
@@ -7465,11 +8035,24 @@ int main(int argc, char **argv) {
     }
 
     /* Opt-in --fast-dense-nvfp4 1: In-place GPU repack of Dense FP8 QKVG+O -> Block-16 NVFP4 (+0 B resident RAM!) */
+    ik2_nvfp4_calib_t nv4_calib;
+    memset(&nv4_calib, 0, sizeof(nv4_calib));
+    if (nvfp4_calib_path && nvfp4_calib_path[0]) {
+        if (ik2_load_nvfp4_calib(&nv4_calib, nvfp4_calib_path) == 0) {
+            fprintf(log_fp, "[inkling2] Loaded IK2LH01 3-loop Hessian NVFP4 calib '%s' (%u entries, %u seqs)\n",
+                    nvfp4_calib_path, nv4_calib.num_entries, nv4_calib.num_seqs);
+        } else {
+            fprintf(stderr, "[inkling2] WARNING: failed to load --nvfp4-calib '%s'; using default gs=1/256.\n",
+                    nvfp4_calib_path);
+        }
+    }
     if (fast_dense_nvfp4 && !ckpt.using_userptr && ckpt.dense_bo_count > 0 &&
         kernels.k_fp8_to_nvfp4_repack.code_bo.bo_handle &&
         kernels.k_nvfp4_qkvg_4desc_4row_m.code_bo.bo_handle &&
         kernels.k_nvfp4_gemm_m.code_bo.bo_handle &&
         kernels.k_sconv4_bulk_copy_vec4.code_bo.bo_handle) {
+        const bool use_cal_k = (nv4_calib.loaded && kernels.k_fp8_to_nvfp4_repack_calib.code_bo.bo_handle != NULL);
+        const gfx_kernel_t *k_rp = use_cal_k ? &kernels.k_fp8_to_nvfp4_repack_calib : &kernels.k_fp8_to_nvfp4_repack;
         const size_t stage_bytes = 4ull * 1024ull * 1024ull; /* holds largest 3.98 MiB NVFP4 matrix */
         const size_t desc_bytes  = 65536ull;                 /* up to 2048 x 32 B copy descriptors (144 mats * 8 slices = 1152) */
         gfx_bo_t tmp_nv4_bo = {0};
@@ -7495,20 +8078,36 @@ int main(int argc, char **argv) {
                     { lw->dense_o_fp8_va,   lw->dense_o_scale_va,   IK2_HIDDEN_DIM, 3072u },
                     { lw->wr_fp8_va,        lw->wr_scale_va,        384u,  IK2_HIDDEN_DIM },
                 };
+                /* Compute unified QKVG repack gs (max over wq/wk/wv/gate so 4-desc fused kernel shares 1 gs cleanly) */
+                float qkvg_gs = 1.0f / 256.0f;
+                if (use_cal_k) {
+                    float mgs = nv4_calib.repack_gs[pl][0];
+                    for (int qi = 0; qi < 4; ++qi) {
+                        if (nv4_calib.has_mat[pl][qi] && nv4_calib.repack_gs[pl][qi] > mgs) {
+                            mgs = nv4_calib.repack_gs[pl][qi];
+                        }
+                    }
+                    qkvg_gs = mgs;
+                }
                 for (int mi = 0; mi < 6; ++mi) {
                     if (!mats[mi].w_va || !mats[mi].s_va) continue;
                     size_t fp4_b = (size_t)mats[mi].N * (size_t)(mats[mi].K / 2u);
                     size_t sc_b  = (size_t)mats[mi].N * (size_t)(mats[mi].K / 16u);
                     uint64_t sc_stage_va = tmp_nv4_bo.gpu_va + fp4_b;
-                    uint32_t ud_rp[10] = {
+                    float rp_gs = (mi < 4) ? qkvg_gs : (use_cal_k ? nv4_calib.repack_gs[pl][mi] : (1.0f / 256.0f));
+                    float rp_al = use_cal_k ? nv4_calib.clip_alpha[pl][mi] : 1.0f;
+                    uint32_t rp_gs_u = 0u, rp_al_u = 0u;
+                    memcpy(&rp_gs_u, &rp_gs, 4);
+                    memcpy(&rp_al_u, &rp_al, 4);
+                    uint32_t ud_rp[12] = {
                         (uint32_t)(mats[mi].w_va & 0xFFFFFFFFu),      (uint32_t)(mats[mi].w_va >> 32),
                         (uint32_t)(mats[mi].s_va & 0xFFFFFFFFu),      (uint32_t)(mats[mi].s_va >> 32),
                         (uint32_t)(tmp_nv4_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(tmp_nv4_bo.gpu_va >> 32),
                         (uint32_t)(sc_stage_va & 0xFFFFFFFFu),        (uint32_t)(sc_stage_va >> 32),
-                        mats[mi].K / 128u, mats[mi].N
+                        mats[mi].K / 128u, mats[mi].N, rp_gs_u, rp_al_u
                     };
-                    pm4_dispatch_kernel(&nvib, &kernels.k_fp8_to_nvfp4_repack,
-                                        mats[mi].N, mats[mi].K / 128u, 1, 32, 1, 1, ud_rp, 10);
+                    pm4_dispatch_kernel(&nvib, k_rp,
+                                        mats[mi].N, mats[mi].K / 128u, 1, 32, 1, 1, ud_rp, use_cal_k ? 12u : 10u);
                     uint32_t total_v4 = (uint32_t)((fp4_b + sc_b) / 16u);
                     uint32_t slices   = (cp_idx + dense_cp_slices <= max_descs) ? dense_cp_slices : 1u;
                     uint32_t per_s    = (total_v4 + slices - 1u) / slices;
@@ -7546,7 +8145,7 @@ int main(int argc, char **argv) {
                 size_t k_i = 0;
                 for (size_t bi = 0; bi < ckpt.dense_bo_count; ++bi) nv_res[k_i++] = &ckpt.gpu_bos[bi];
                 nv_res[k_i++] = &tmp_nv4_bo;
-                nv_res[k_i++] = &kernels.k_fp8_to_nvfp4_repack.code_bo;
+                nv_res[k_i++] = (gfx_bo_t *)&k_rp->code_bo;
                 nv_res[k_i++] = &kernels.k_sconv4_bulk_copy_vec4.code_bo;
 
                 double nvms = 0.0;
@@ -7578,15 +8177,19 @@ int main(int argc, char **argv) {
                             uint64_t w_src  = rt.lm_head_fp8_va + (uint64_t)r0 * (uint64_t)IK2_HIDDEN_DIM;
                             uint64_t s_src  = rt.lm_head_scale_va + (uint64_t)(r0 / 128u) * (uint64_t)(IK2_HIDDEN_DIM / 128u) * sizeof(float);
                             uint64_t sc_dst = sc_lm_bo.gpu_va + (uint64_t)r0 * (uint64_t)(IK2_HIDDEN_DIM / 16u);
-                            uint32_t ud_rp[10] = {
+                            float lm_gs = use_cal_k ? nv4_calib.lm_repack_gs : (1.0f / 256.0f);
+                            float lm_al = use_cal_k ? nv4_calib.lm_clip_alpha : 1.0f;
+                            uint32_t lm_gs_u = 0u, lm_al_u = 0u;
+                            memcpy(&lm_gs_u, &lm_gs, 4); memcpy(&lm_al_u, &lm_al, 4);
+                            uint32_t ud_rp[12] = {
                                 (uint32_t)(w_src & 0xFFFFFFFFu),             (uint32_t)(w_src >> 32),
                                 (uint32_t)(s_src & 0xFFFFFFFFu),             (uint32_t)(s_src >> 32),
                                 (uint32_t)(tmp_nv4_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(tmp_nv4_bo.gpu_va >> 32),
                                 (uint32_t)(sc_dst & 0xFFFFFFFFu),            (uint32_t)(sc_dst >> 32),
-                                IK2_HIDDEN_DIM / 128u, nr_c
+                                IK2_HIDDEN_DIM / 128u, nr_c, lm_gs_u, lm_al_u
                             };
-                            pm4_dispatch_kernel(&nvib, &kernels.k_fp8_to_nvfp4_repack,
-                                                nr_c, IK2_HIDDEN_DIM / 128u, 1, 32, 1, 1, ud_rp, 10);
+                            pm4_dispatch_kernel(&nvib, k_rp,
+                                                nr_c, IK2_HIDDEN_DIM / 128u, 1, 32, 1, 1, ud_rp, use_cal_k ? 12u : 10u);
                             uint32_t total_v4 = (uint32_t)(((size_t)nr_c * (size_t)(IK2_HIDDEN_DIM / 2u)) / 16u);
                             uint32_t per_s    = (total_v4 + cp_slices - 1u) / cp_slices;
                             uint32_t d_base   = d_idx;
@@ -7659,6 +8262,21 @@ int main(int argc, char **argv) {
                         lw->wv_nv_scale_va        = lw->wv_fp8_va        + (uint64_t)1024u * (IK2_HIDDEN_DIM / 2u);
                         lw->gate_attn_nv_scale_va = lw->gate_attn_fp8_va + (uint64_t)3072u * (IK2_HIDDEN_DIM / 2u);
                         lw->dense_o_nv_scale_va   = lw->dense_o_fp8_va   + (uint64_t)IK2_HIDDEN_DIM * (3072u / 2u);
+                        if (use_cal_k) {
+                            float qgs = nv4_calib.repack_gs[pl][0], qrms = 0.0f; int qcnt = 0;
+                            for (int qi = 0; qi < 4; ++qi) {
+                                if (nv4_calib.has_mat[pl][qi]) {
+                                    if (nv4_calib.repack_gs[pl][qi] > qgs) qgs = nv4_calib.repack_gs[pl][qi];
+                                    qrms += nv4_calib.rms_match[pl][qi]; qcnt++;
+                                }
+                            }
+                            float dq_qkvg = qgs * ((qcnt > 0) ? (qrms / (float)qcnt) : 1.0f);
+                            float dq_o    = nv4_calib.repack_gs[pl][4] * nv4_calib.rms_match[pl][4];
+                            float dq_wr   = nv4_calib.repack_gs[pl][5] * nv4_calib.rms_match[pl][5];
+                            memcpy(&lw->qkvg_nv_gs_bits,    &dq_qkvg, 4);
+                            memcpy(&lw->dense_o_nv_gs_bits, &dq_o,    4);
+                            memcpy(&lw->wr_nv_gs_bits,      &dq_wr,   4);
+                        }
                         lw->dense_nvfp4           = true;
                         if (lw->wr_fp8_va && lw->wr_scale_va) {
                             lw->wr_nv_scale_va = lw->wr_fp8_va + (uint64_t)384u * (IK2_HIDDEN_DIM / 2u);
@@ -7667,6 +8285,10 @@ int main(int argc, char **argv) {
                     }
                     if (lm_ok) {
                         rt.lm_head_nv_scale_va = rt.lm_head_fp8_va + lm_fp4_total;
+                        if (use_cal_k) {
+                            float dq_lm = nv4_calib.lm_repack_gs * nv4_calib.lm_rms_match;
+                            memcpy(&rt.lm_head_nvfp4_gs_bits, &dq_lm, 4);
+                        }
                         rt.lm_head_nvfp4       = true;
                     }
                     fprintf(log_fp, "[inkling2] --fast-dense-nvfp4: repacked 120 QKVG+O + %u Wr%s -> Block-16 NVFP4 in-place (+0 B RAM, -43.8%% BW) in %.1f ms\n",
@@ -8204,6 +8826,9 @@ cleanup:
     free(prompt_ids);
     free(prompt_file_buf);
     free(resources);
+    free(cli_vis_emb);
+    ik2_vision_free(&vision_ctx);
+    ik2_engram_free(&engram_loader);
     ik2_dflash2_free(&df_ckpt);
     gfx_bo_free(&d2_bo);
     ik2_expert_cache_free(&ecache);

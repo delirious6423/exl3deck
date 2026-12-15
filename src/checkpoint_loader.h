@@ -7,6 +7,7 @@
 
 #include "amdgpu_pm4.h"
 #include "inkling2_forward.h"
+#include "model_arch.h"
 #include "safetensors_loader.h"
 
 #include <stdbool.h>
@@ -17,7 +18,19 @@
 extern "C" {
 #endif
 
-#define IK2_MAX_SHARDS 40
+#define IK2_MAX_SHARDS 128
+#define IK2_MAX_MTP_LAYERS 4
+
+/* MTP (Multi-Token Prediction) draft head source descriptors (Qwen4 / DeepSeek-style) */
+typedef struct {
+    const st_file_t   *shard;
+    const st_tensor_t *enorm;
+    const st_tensor_t *hnorm;
+    const st_tensor_t *eh_proj;
+    const st_tensor_t *shared_head_norm;
+    uint32_t           layer_idx;
+    bool               present;
+} ik2_mtp_head_src_t;
 
 typedef struct {
     const st_file_t   *shard;
@@ -64,6 +77,11 @@ typedef struct {
     size_t    used_bytes;      /* actual tensor bytes packed into slabs */
     size_t    budget_bytes;
     bool      mock_cpu_mode;   /* true when running without /dev/dri for CI tests */
+
+    /* P3 Runtime Multi-Model Architecture + MTP discovery */
+    ik2_model_arch_t   arch;
+    ik2_mtp_head_src_t mtp_heads[IK2_MAX_MTP_LAYERS];
+    uint32_t           num_mtp_heads;
 } ik2_checkpoint_t;
 
 /*
@@ -154,6 +172,35 @@ void ik2_checkpoint_free(ik2_checkpoint_t *ckpt);
 const st_tensor_t *ik2_checkpoint_find(const ik2_checkpoint_t *ckpt,
                                        const char *tensor_name,
                                        const st_file_t **owner_shard_out);
+
+/* P3: 3-Loop Joint Hessian NVFP4 Calibration Sidecar ("IK2LH01") */
+typedef struct {
+    bool     loaded;
+    uint32_t num_entries;
+    uint32_t num_seqs;
+    uint32_t flags;
+    /* Per physical layer [24] x dense matrix [6: wq,wk,wv,gate,o,wr] */
+    float    repack_gs[IK2_NUM_PHYS_LAYERS][6];
+    float    clip_alpha[IK2_NUM_PHYS_LAYERS][6];
+    float    rms_match[IK2_NUM_PHYS_LAYERS][6];
+    bool     has_mat[IK2_NUM_PHYS_LAYERS][6];
+    /* LM head calibration */
+    float    lm_repack_gs;
+    float    lm_clip_alpha;
+    float    lm_rms_match;
+    bool     has_lm;
+} ik2_nvfp4_calib_t;
+
+int  ik2_load_nvfp4_calib(ik2_nvfp4_calib_t *cal, const char *path);
+
+/* P3: Bilingual-Pinned 49K DFlash2 Draft Vocab Sidecar ("IK2DV01") */
+int  ik2_load_draft_vocab_sidecar(const char *path, uint32_t max_vocab,
+                                  uint32_t **ids_out, uint32_t *count_out,
+                                  uint32_t *pinned_cjk_out);
+
+/* Override loaded checkpoint shortlist with a validated IK2DV01 sidecar (any multiple of 128) */
+int  ik2_checkpoint_override_shortlist(ik2_checkpoint_t *ckpt, gfx_device_t *dev,
+                                       ik2_runtime_t *rt, const uint32_t *ids, uint32_t count);
 
 #ifdef __cplusplus
 }

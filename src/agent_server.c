@@ -1061,7 +1061,17 @@ typedef struct {
     as_sbuf_t   reasoning;
     const char *tcalls_raw;
     size_t      tcalls_len;
+    uint32_t    num_images;
 } as_msg_t;
+
+void ik2_agent_request_free_images(ik2_agent_request_t *req) {
+    if (!req) return;
+    for (uint32_t i = 0u; i < req->num_images && i < IK2_MAX_REQ_IMAGES; ++i) {
+        free(req->image_urls[i]);
+        req->image_urls[i] = NULL;
+    }
+    req->num_images = 0u;
+}
 
 static const char *as_memmem(const char *hay, size_t hlen, const char *needle, size_t nlen) {
     if (!hay || !needle || nlen == 0u || hlen < nlen) return NULL;
@@ -1421,26 +1431,75 @@ static int as_parse_openai_request_with_default(const char *body, size_t body_le
                                 } else if (*c.s == '{') {
                                     c.s++;
                                     as_jskip_ws(&c);
+                                    char ptype[32] = {0};
+                                    as_sbuf_t img_uri;
+                                    memset(&img_uri, 0, sizeof(img_uri));
                                     while (c.s < c.end && *c.s != '}') {
                                         char pk[32];
-                                        if (as_jparse_str_fixed(&c, pk, sizeof(pk)) != 0) { rc = -EINVAL; goto fail; }
+                                        if (as_jparse_str_fixed(&c, pk, sizeof(pk)) != 0) { free(img_uri.buf); rc = -EINVAL; goto fail; }
                                         as_jskip_ws(&c);
-                                        if (c.s >= c.end || *c.s != ':') { rc = -EINVAL; goto fail; }
+                                        if (c.s >= c.end || *c.s != ':') { free(img_uri.buf); rc = -EINVAL; goto fail; }
                                         c.s++;
                                         as_jskip_ws(&c);
-                                        if (strcmp(pk, "text") == 0 && c.s < c.end && *c.s == '"') {
-                                            if (as_jparse_str_sb(&c, &m->content) != 0) { rc = -EINVAL; goto fail; }
+                                        if (strcmp(pk, "type") == 0 && c.s < c.end && *c.s == '"') {
+                                            if (as_jparse_str_fixed(&c, ptype, sizeof(ptype)) != 0) { free(img_uri.buf); rc = -EINVAL; goto fail; }
+                                        } else if (strcmp(pk, "text") == 0 && c.s < c.end && *c.s == '"') {
+                                            if (as_jparse_str_sb(&c, &m->content) != 0) { free(img_uri.buf); rc = -EINVAL; goto fail; }
+                                        } else if (strcmp(pk, "image_url") == 0) {
+                                            if (c.s < c.end && *c.s == '"') {
+                                                if (!img_uri.buf) as_sb_init(&img_uri, 128u);
+                                                if (as_jparse_str_sb(&c, &img_uri) != 0) { free(img_uri.buf); rc = -EINVAL; goto fail; }
+                                            } else if (c.s < c.end && *c.s == '{') {
+                                                c.s++;
+                                                as_jskip_ws(&c);
+                                                while (c.s < c.end && *c.s != '}') {
+                                                    char ik[32];
+                                                    if (as_jparse_str_fixed(&c, ik, sizeof(ik)) != 0) { free(img_uri.buf); rc = -EINVAL; goto fail; }
+                                                    as_jskip_ws(&c);
+                                                    if (c.s >= c.end || *c.s != ':') { free(img_uri.buf); rc = -EINVAL; goto fail; }
+                                                    c.s++;
+                                                    as_jskip_ws(&c);
+                                                    if (strcmp(ik, "url") == 0 && c.s < c.end && *c.s == '"') {
+                                                        if (!img_uri.buf) as_sb_init(&img_uri, 128u);
+                                                        if (as_jparse_str_sb(&c, &img_uri) != 0) { free(img_uri.buf); rc = -EINVAL; goto fail; }
+                                                    } else {
+                                                        const char *d0; size_t dl;
+                                                        if (as_jcapture_raw(&c, &d0, &dl) != 0) { free(img_uri.buf); rc = -EINVAL; goto fail; }
+                                                    }
+                                                    as_jskip_ws(&c);
+                                                    if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); continue; }
+                                                    if (c.s < c.end && *c.s == '}') break;
+                                                    free(img_uri.buf); rc = -EINVAL; goto fail;
+                                                }
+                                                if (c.s >= c.end || *c.s != '}') { free(img_uri.buf); rc = -EINVAL; goto fail; }
+                                                c.s++;
+                                            } else {
+                                                const char *d0; size_t dl;
+                                                if (as_jcapture_raw(&c, &d0, &dl) != 0) { free(img_uri.buf); rc = -EINVAL; goto fail; }
+                                            }
                                         } else {
                                             const char *d0; size_t dl;
-                                            if (as_jcapture_raw(&c, &d0, &dl) != 0) { rc = -EINVAL; goto fail; }
+                                            if (as_jcapture_raw(&c, &d0, &dl) != 0) { free(img_uri.buf); rc = -EINVAL; goto fail; }
                                         }
                                         as_jskip_ws(&c);
                                         if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); continue; }
                                         if (c.s < c.end && *c.s == '}') break;
-                                        rc = -EINVAL; goto fail;
+                                        free(img_uri.buf); rc = -EINVAL; goto fail;
                                     }
-                                    if (c.s >= c.end || *c.s != '}') { rc = -EINVAL; goto fail; }
+                                    if (c.s >= c.end || *c.s != '}') { free(img_uri.buf); rc = -EINVAL; goto fail; }
                                     c.s++;
+                                    bool is_img_part = (strcmp(ptype, "image_url") == 0 ||
+                                                        strcmp(ptype, "input_image") == 0 ||
+                                                        strcmp(ptype, "image") == 0 ||
+                                                        img_uri.len > 0u);
+                                    if (is_img_part && img_uri.len > 0u) {
+                                        if (req_out->num_images < IK2_MAX_REQ_IMAGES) {
+                                            req_out->image_urls[req_out->num_images++] = img_uri.buf;
+                                            m->num_images++;
+                                            img_uri.buf = NULL;
+                                        }
+                                    }
+                                    free(img_uri.buf);
                                 } else {
                                     const char *d0; size_t dl;
                                     if (as_jcapture_raw(&c, &d0, &dl) != 0) { rc = -EINVAL; goto fail; }
@@ -1853,13 +1912,21 @@ static int as_parse_openai_request_with_default(const char *body, size_t body_le
                 } else if (strcmp(r, "tool") == 0) {
                     char resolved_fn[64];
                     as_resolve_tool_msg_name(msgs, i, resolved_fn);
+                    for (uint32_t im = 0u; im < msgs[i].num_images; ++im) {
+                        as_sb_append_cstr(&pbuf, "<|message_tool|><|content_image|><|unused_200054|><|end_message|>");
+                    }
                     as_sb_append_cstr(&pbuf, "<|message_tool|>");
                     if (resolved_fn[0]) as_sb_append_cstr(&pbuf, resolved_fn);
                     as_sb_append_cstr(&pbuf, "<|content_text|>");
                     as_sb_append_n(&pbuf, msgs[i].content.buf, msgs[i].content.len);
                     as_sb_append_cstr(&pbuf, "<|end_message|>");
                 } else {
-                    as_append_role_turn(&pbuf, chat_fmt, r, msgs[i].content.buf, msgs[i].content.len);
+                    for (uint32_t im = 0u; im < msgs[i].num_images; ++im) {
+                        as_sb_append_cstr(&pbuf, "<|message_user|><|content_image|><|unused_200054|><|end_message|>");
+                    }
+                    if (msgs[i].content.len > 0u || msgs[i].num_images == 0u) {
+                        as_append_role_turn(&pbuf, chat_fmt, r, msgs[i].content.buf, msgs[i].content.len);
+                    }
                 }
             } else {
                 if (msgs[i].tcalls_raw && msgs[i].tcalls_len > 0u) {
@@ -1916,6 +1983,7 @@ fail:
     free(*prompt_buf_out); *prompt_buf_out = NULL;
     free(*schema_buf_out); *schema_buf_out = NULL;
     free(*tools_buf_out);  *tools_buf_out  = NULL;
+    ik2_agent_request_free_images(req_out);
     for (size_t i = 0u; i < n_msgs; ++i) {
         free(msgs[i].content.buf);
         free(msgs[i].reasoning.buf);
@@ -2757,6 +2825,7 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
                     }
 
                     ik2_agent_response_free(&resp);
+                    ik2_agent_request_free_images(&areq);
                     free(pbuf);
                     free(sbuf);
                     free(tbuf);
@@ -2847,6 +2916,7 @@ int ik2_agent_jsonl_serve(ik2_chat_format_t chat_fmt,
             free(jout.buf);
         }
         ik2_agent_response_free(&resp);
+        ik2_agent_request_free_images(&areq);
         free(pbuf);
         free(sbuf);
         free(tbuf);

@@ -129,6 +129,8 @@ typedef enum {
 
 typedef bool (*ik2_stream_token_cb_t)(const char *utf8_piece, size_t len, void *user_ctx);
 
+#define IK2_MAX_REQ_IMAGES 8u
+
 typedef struct {
     const char           *prompt;             /* Formatted prompt ready for BPE encoding */
     size_t                prompt_len;
@@ -155,10 +157,16 @@ typedef struct {
     /* Stop sequences */
     ik2_stop_set_t        stops;
 
+    /* P3 Multimodal image_url attachments (heap-allocated URI/path strings; free via ik2_agent_request_free_images) */
+    char                 *image_urls[IK2_MAX_REQ_IMAGES];
+    uint32_t              num_images;
+
     /* Optional token streaming callback (for SSE `stream: true`) */
     ik2_stream_token_cb_t stream_cb;
     void                 *stream_ctx;
 } ik2_agent_request_t;
+
+void ik2_agent_request_free_images(ik2_agent_request_t *req);
 
 typedef struct {
     char     id[128];

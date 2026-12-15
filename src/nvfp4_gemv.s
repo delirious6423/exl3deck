@@ -1912,48 +1912,81 @@ nvfp4_qkvg_4desc_4row_m:
 .type fp8_to_nvfp4_repack,@function
 
 fp8_to_nvfp4_repack:
-    s_cmp_lt_u32    s10, s9
+    ; Default compatibility entry (10 user SGPRs: s10=tgid_x, s11=tgid_y; gs=1/256, clip_alpha=1.0)
+    s_mov_b32       s12, s10
+    s_mov_b32       s13, s11
+    s_mov_b32       s10, 0x3B800000             ; global_scale = 1/256.0f
+    s_mov_b32       s11, 0x3F800000             ; clip_alpha   = 1.0f
+    s_branch        .Lfn_calib_body
+
+; ============================================================================
+; 6b. fp8_to_nvfp4_repack_calib — P3 Calibrated Block-FP8 -> NVFP4 (IK2LH01)
+;     Accepts per-matrix calibrated global_scale (s10, 0=>1/256) and Hessian
+;     clip_alpha (s11, 0=>1.0f), eliminating hardcoded 1/256 |w|>10.5 clipping!
+;
+; User SGPR ABI (12):
+;   s[0:1] = w_fp8_ptr, s[2:3] = scale_fp8_ptr, s[4:5] = fp4_out_ptr,
+;   s[6:7] = scale_out_ptr, s8 = K_blocks, s9 = N_dim,
+;   s10 = global_scale_bits (FP32, 0=>1/256.0f),
+;   s11 = clip_alpha_bits   (FP32, 0=>1.0f)
+; System SGPRs (needs_tgid_y=true): s12 = tgid_x (row), s13 = tgid_y (k_blk)
+; Launch: grid=(N, K/128, 1), block=(32, 1, 1), vgprs=28, sgprs=36, lds=0
+; ============================================================================
+.globl fp8_to_nvfp4_repack_calib
+.p2align 8
+.type fp8_to_nvfp4_repack_calib,@function
+
+fp8_to_nvfp4_repack_calib:
+    s_mov_b32       s14, 0x3B800000
+    s_cmp_eq_u32    s10, 0
+    s_cselect_b32   s10, s14, s10
+    s_mov_b32       s14, 0x3F800000
+    s_cmp_eq_u32    s11, 0
+    s_cselect_b32   s11, s14, s11
+
+.Lfn_calib_body:
+    s_cmp_lt_u32    s12, s9
     s_cbranch_scc0  .Lfn_exit
-    s_cmp_lt_u32    s11, s8
+    s_cmp_lt_u32    s13, s8
     s_cbranch_scc0  .Lfn_exit
 
-    ; Load FP32 block scale s12 = scale_fp8[(row >> 7) * K_blocks + k_blk]
-    s_lshr_b32      s13, s10, 7
-    s_mul_i32       s13, s13, s8
-    s_add_u32       s13, s13, s11
-    s_lshl_b32      s13, s13, 2
-    s_load_dword    s12, s[2:3], s13
+    ; Load FP32 block scale s14 = scale_fp8[(row >> 7) * K_blocks + k_blk]
+    s_lshr_b32      s15, s12, 7
+    s_mul_i32       s15, s15, s8
+    s_add_u32       s15, s15, s13
+    s_lshl_b32      s15, s15, 2
+    s_load_dword    s14, s[2:3], s15
 
     ; w_in_ptr = w_fp8_va + row * (K_blocks * 128) + k_blk * 128 (64-bit)
-    s_lshl_b32      s14, s8, 7              ; K
-    s_mul_i32       s15, s10, s14
-    s_mul_hi_u32    s16, s10, s14
-    s_lshl_b32      s17, s11, 7
-    s_add_u32       s15, s15, s17
-    s_addc_u32      s16, s16, 0
-    s_add_u32       s14, s0, s15
-    s_addc_u32      s15, s1, s16
+    s_lshl_b32      s16, s8, 7              ; K
+    s_mul_i32       s17, s12, s16
+    s_mul_hi_u32    s18, s12, s16
+    s_lshl_b32      s19, s13, 7
+    s_add_u32       s17, s17, s19
+    s_addc_u32      s18, s18, 0
+    s_add_u32       s16, s0, s17
+    s_addc_u32      s17, s1, s18
 
     v_lshlrev_b32   v1, 2, v0               ; lane * 4 B
-    global_load_dword v4, v1, s[14:15]
+    global_load_dword v4, v1, s[16:17]
     s_waitcnt       vmcnt(0) lgkmcnt(0)
 
-    ; Decode 4 FP8 bytes -> FP32 v[5:8] scaled by s12
+    ; Decode 4 FP8 bytes -> FP32 v[5:8] scaled by s14
     v_and_b32       v14, 0xFF, v4
     NVFP4_DECODE_FP8_FAST v5, v14, v15, v16
-    v_mul_f32       v5, v5, s12
+    v_mul_f32       v5, v5, s14
 
     v_bfe_u32       v14, v4, 8, 8
     NVFP4_DECODE_FP8_FAST v6, v14, v15, v16
-    v_mul_f32       v6, v6, s12
+    v_mul_f32       v6, v6, s14
 
     v_bfe_u32       v14, v4, 16, 8
     NVFP4_DECODE_FP8_FAST v7, v14, v15, v16
-    v_mul_f32       v7, v7, s12
+    v_mul_f32       v7, v7, s14
 
     v_lshrrev_b32   v14, 24, v4
     NVFP4_DECODE_FP8_FAST v8, v14, v15, v16
-    v_mul_f32       v8, v8, s12
+    v_mul_f32       v8, v8, s14
 
     ; Quad-max reduction over 4 lanes (= 16 consecutive weights) in 2 DPP ops!
     v_and_b32       v9,  0x7FFFFFFF, v5
@@ -1968,8 +2001,12 @@ fp8_to_nvfp4_repack:
     v_max_f32_dpp   v10, v9, v9 quad_perm:[2,3,0,1]
     v_max_f32       v9,  v9, v10            ; v9 = max(|blk16|)
 
-    ; Encode s_raw = clamp(max * (256.0 / 6.0), 0.0, 448.0) -> nearest positive FP8 E4M3FN byte v11 (0..126)
-    v_mul_f32       v9,  v9, 0x422AAAAB     ; 256.0f / 6.0f
+    ; Encode s_raw = clamp(max * clip_alpha / (6.0 * global_scale), 0.0, 448.0) -> FP8 E4M3FN byte v11
+    v_mov_b32       v10, s10
+    v_mul_f32       v10, 0x40C00000, v10    ; 6.0f * global_scale
+    v_rcp_f32       v10, v10                ; 1 / (6.0f * global_scale)
+    v_mul_f32       v9,  v9, s11            ; max * clip_alpha
+    v_mul_f32       v9,  v9, v10
     v_max_f32       v9,  0,  v9
     v_min_f32       v9,  0x43E00000, v9     ; 448.0f
 
@@ -1988,9 +2025,9 @@ fp8_to_nvfp4_repack:
     v_cmp_lt_f32    vcc_lo, v9, 0x3C800000  ; < 2^-6
     v_cndmask_b32   v11, v11, v12, vcc_lo   ; v11 = exact nearest FP8 E4M3FN byte (0..126)
 
-    ; Reconstruct exact effective scale s_eff = decode_fp8(v11) * (1/256.0) & inv_s
+    ; Reconstruct exact effective scale s_eff = decode_fp8(v11) * global_scale & inv_s
     NVFP4_DECODE_FP8_FAST v12, v11, v15, v16
-    v_mul_f32       v12, v12, 0x3B800000    ; * (1/256.0f)
+    v_mul_f32       v12, v12, s10           ; * global_scale
     v_cmp_gt_f32    vcc_lo, v12, 0
     v_rcp_f32       v13, v12
     v_cndmask_b32   v12, 0, v13, vcc_lo     ; inv_s = (s_eff > 0) ? 1/s_eff : 0
@@ -2005,32 +2042,32 @@ fp8_to_nvfp4_repack:
     v_lshl_or_b32    v13, v17, 12, v13
 
     ; Store 64 B packed FP4 row chunk: fp4_out_va + row*(K_blocks*64) + k_blk*64 + lane*2
-    s_lshl_b32      s14, s8, 6              ; K / 2
-    s_mul_i32       s15, s10, s14
-    s_mul_hi_u32    s16, s10, s14
-    s_lshl_b32      s17, s11, 6
-    s_add_u32       s15, s15, s17
-    s_addc_u32      s16, s16, 0
-    s_add_u32       s14, s4, s15
-    s_addc_u32      s15, s5, s16
+    s_lshl_b32      s16, s8, 6              ; K / 2
+    s_mul_i32       s17, s12, s16
+    s_mul_hi_u32    s18, s12, s16
+    s_lshl_b32      s19, s13, 6
+    s_add_u32       s17, s17, s19
+    s_addc_u32      s18, s18, 0
+    s_add_u32       s16, s4, s17
+    s_addc_u32      s17, s5, s18
     v_lshlrev_b32   v2, 1, v0               ; lane * 2 B
-    global_store_short v2, v13, s[14:15]
+    global_store_short v2, v13, s[16:17]
 
     ; Store 8 B FP8 block-16 scales (lanes r==0): scale_out_va + row*(K_blocks*8) + k_blk*8 + q
-    s_lshl_b32      s14, s8, 3              ; K / 16
-    s_mul_i32       s15, s10, s14
-    s_mul_hi_u32    s16, s10, s14
-    s_lshl_b32      s17, s11, 3
-    s_add_u32       s15, s15, s17
-    s_addc_u32      s16, s16, 0
-    s_add_u32       s14, s6, s15
-    s_addc_u32      s15, s7, s16
+    s_lshl_b32      s16, s8, 3              ; K / 16
+    s_mul_i32       s17, s12, s16
+    s_mul_hi_u32    s18, s12, s16
+    s_lshl_b32      s19, s13, 3
+    s_add_u32       s17, s17, s19
+    s_addc_u32      s18, s18, 0
+    s_add_u32       s16, s6, s17
+    s_addc_u32      s17, s7, s18
     v_and_b32       v3, 3, v0               ; r = lane & 3
     v_lshrrev_b32   v2, 2, v0               ; q = lane >> 2 (0..7)
     v_cmp_eq_u32    vcc_lo, 0, v3
-    s_and_saveexec_b32 s18, vcc_lo
-    global_store_byte v2, v11, s[14:15]
-    s_or_b32        exec_lo, exec_lo, s18
+    s_and_saveexec_b32 s20, vcc_lo
+    global_store_byte v2, v11, s[16:17]
+    s_or_b32        exec_lo, exec_lo, s20
 
 .Lfn_exit:
     s_endpgm

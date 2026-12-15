@@ -155,6 +155,9 @@ typedef struct {
     uint64_t gate_attn_nv_scale_va;
     uint64_t dense_o_nv_scale_va;
     uint64_t wr_nv_scale_va;
+    uint32_t qkvg_nv_gs_bits;      /* P3 IK2LH01 calibrated global_scale (0 => 1/256) */
+    uint32_t dense_o_nv_gs_bits;
+    uint32_t wr_nv_gs_bits;
     bool     dense_nvfp4;
     bool     wr_nvfp4;
 
@@ -361,6 +364,15 @@ typedef struct {
     /* P2 Step 4 (L7): Opt-in 3.125-bpe WHT128 Lloyd-Max aged KV compress/dequant */
     gfx_kernel_t k_kv_compress_aged_3bpe;
     gfx_kernel_t k_kv_dequant_aged_3bpe;
+    /* P3: Calibrated NVFP4 repack, Zero-LUT mul1 EXL3, QSA Sparse Attn, & On-Demand ViT */
+    gfx_kernel_t k_fp8_to_nvfp4_repack_calib;
+    gfx_kernel_t k_exl3_mul1_gemv_k;
+    gfx_kernel_t k_exl3_mul1_gemm_m;
+    gfx_kernel_t k_qsa_sparse_flash_attn_f16;
+    gfx_kernel_t k_vit_layernorm_bf16_f16;
+    gfx_kernel_t k_vit_bias_layerscale_add;
+    gfx_kernel_t k_vit_bias_gelu_f16;
+    gfx_kernel_t k_vit_mhsa_f16;
 } ik2_kernels_t;
 
 #define IK2_SPARSE_PEN_MAX_ROWS    64u
@@ -411,6 +423,7 @@ typedef struct {
     uint64_t            lm_head_fp8_va;   /* F8_E4M3[201024, 2304] */
     uint64_t            lm_head_scale_va; /* F32[1571, 18] */
     uint64_t            lm_head_nv_scale_va; /* Optional in-place Block-16 NVFP4 scales */
+    uint32_t            lm_head_nvfp4_gs_bits; /* P3 IK2LH01 calibrated LM head global_scale (0 => 1/256) */
     bool                lm_head_nvfp4;    /* true when lm_head repacked in-place FP8->NVFP4 */
     uint64_t            shortlist_ids_va; /* Optional uint32[32768] df2-vocab-32k.u32 */
     uint32_t            shortlist_size;   /* 32768 when shortlist enabled, else 0 */

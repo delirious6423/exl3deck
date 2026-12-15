@@ -9,6 +9,7 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include "safetensors_loader.h"
 
 #include <ctype.h>
@@ -222,6 +223,63 @@ static bool skip_json_value(json_cur_t *c) {
     return c->p > start;
 }
 
+static size_t st_unescape_copy(char *dst, size_t dst_cap, const char *src, size_t src_len) {
+    if (dst_cap == 0u) return 0u;
+    size_t out = 0u;
+    for (size_t i = 0u; i < src_len && out + 1u < dst_cap; ++i) {
+        if (src[i] == '\\' && i + 1u < src_len) {
+            char nx = src[++i];
+            switch (nx) {
+                case '"':  dst[out++] = '"';  break;
+                case '\\': dst[out++] = '\\'; break;
+                case '/':  dst[out++] = '/';  break;
+                case 'n':  dst[out++] = '\n'; break;
+                case 'r':  dst[out++] = '\r'; break;
+                case 't':  dst[out++] = '\t'; break;
+                default:   dst[out++] = nx;   break;
+            }
+        } else {
+            dst[out++] = src[i];
+        }
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+static bool parse_metadata_obj(json_cur_t *c, st_file_t *st) {
+    skip_ws(c);
+    if (c->p >= c->end) return false;
+    if (*c->p != '{') {
+        return skip_json_value(c);
+    }
+    c->p++;
+    while (c->p < c->end) {
+        skip_ws(c);
+        if (c->p >= c->end) return false;
+        if (*c->p == '}') { c->p++; return true; }
+        const char *k; size_t klen;
+        if (!parse_string(c, &k, &klen)) return false;
+        skip_ws(c);
+        if (c->p >= c->end || *c->p != ':') return false;
+        c->p++;
+        skip_ws(c);
+        if (c->p < c->end && *c->p == '"') {
+            const char *v; size_t vlen;
+            if (!parse_string(c, &v, &vlen)) return false;
+            if (st->num_meta < ST_MAX_META) {
+                st_meta_entry_t *e = &st->meta[st->num_meta++];
+                st_unescape_copy(e->key, sizeof(e->key), k, klen);
+                st_unescape_copy(e->val, sizeof(e->val), v, vlen);
+            }
+        } else {
+            if (!skip_json_value(c)) return false;
+        }
+        skip_ws(c);
+        if (c->p < c->end && *c->p == ',') c->p++;
+    }
+    return false;
+}
+
 static bool parse_tensor_obj(json_cur_t *c, st_tensor_t *t) {
     skip_ws(c);
     if (c->p >= c->end || *c->p != '{') return false;
@@ -355,7 +413,7 @@ int st_open(st_file_t *st, const char *path) {
         cur.p++;
 
         if (nlen == 12u && name[0] == '_' && memcmp(name, "__metadata__", 12) == 0) {
-            if (!skip_json_value(&cur)) { st_close(st); return -1; }
+            if (!parse_metadata_obj(&cur, st)) { st_close(st); return -1; }
         } else {
             if (st->num_tensors == cap) {
                 cap *= 2u;
@@ -435,7 +493,22 @@ void st_close(st_file_t *st) {
         st->fd = -1;
     }
     st->num_tensors = 0;
+    st->num_meta = 0;
     st->file_size = 0;
+}
+
+const char *st_meta_find(const st_file_t *st, const char *key) {
+    if (!st || !key) return NULL;
+    for (size_t i = 0u; i < st->num_meta; ++i) {
+        if (strcmp(st->meta[i].key, key) == 0) return st->meta[i].val;
+    }
+    return NULL;
+}
+
+int st_advise_random(const st_file_t *st) {
+    if (!st || !st->mapped || st->file_size == 0u) return -EINVAL;
+    if (madvise(st->mapped, st->file_size, MADV_RANDOM) != 0) return -errno;
+    return 0;
 }
 
 const st_tensor_t *st_find_n(const st_file_t *st, const char *name, size_t name_len) {

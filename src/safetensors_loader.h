@@ -20,6 +20,9 @@ extern "C" {
 
 #define ST_MAX_NAME_LEN 256
 #define ST_MAX_DIMS     6
+#define ST_MAX_META     32
+#define ST_META_KEY_LEN 64
+#define ST_META_VAL_LEN 256
 
 typedef enum {
     ST_DTYPE_UNKNOWN = 0,
@@ -47,19 +50,32 @@ typedef struct {
 } st_tensor_t;
 
 typedef struct {
-    int          fd;
-    uint8_t     *mapped;
-    size_t       file_size;
-    size_t       data_base_offset; /* 8 + header_len */
-    st_tensor_t *tensors;
-    size_t       num_tensors;
-    uint32_t    *ht_slots;         /* Open-addressed Wyhash64 index: 0=empty, idx+1 */
-    size_t       ht_mask;          /* (ht_cap - 1), power of 2 */
+    char key[ST_META_KEY_LEN];
+    char val[ST_META_VAL_LEN];
+} st_meta_entry_t;
+
+typedef struct {
+    int             fd;
+    uint8_t        *mapped;
+    size_t          file_size;
+    size_t          data_base_offset; /* 8 + header_len */
+    st_tensor_t    *tensors;
+    size_t          num_tensors;
+    uint32_t       *ht_slots;         /* Open-addressed Wyhash64 index: 0=empty, idx+1 */
+    size_t          ht_mask;          /* (ht_cap - 1), power of 2 */
+    st_meta_entry_t meta[ST_MAX_META];/* Parsed __metadata__ string key/value pairs */
+    size_t          num_meta;
 } st_file_t;
 
-/* Open and mmap a .safetensors shard, parsing its JSON tensor index in O(N) */
+/* Open and mmap a .safetensors shard, parsing its JSON tensor index + __metadata__ in O(N) */
 int  st_open(st_file_t *st, const char *path);
 void st_close(st_file_t *st);
+
+/* Lookup a string entry parsed from the safetensors __metadata__ header (NULL if absent) */
+const char *st_meta_find(const st_file_t *st, const char *key);
+
+/* Advise OS page cache for random access (prevents 128 KiB readahead thrashing on SSD Engram) */
+int st_advise_random(const st_file_t *st);
 
 /* O(1) Wyhash64 tensor metadata lookup and zero-copy pointer inside mmap'd file */
 const st_tensor_t *st_find(const st_file_t *st, const char *name);
