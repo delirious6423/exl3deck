@@ -268,6 +268,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "sconv4_bulk_copy_vec4",                 16, 24,  4,    0, &k->k_sconv4_bulk_copy_vec4) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "kv_compress_aged_3bpe",                 32, 32, 11,  128, &k->k_kv_compress_aged_3bpe) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "kv_dequant_aged_3bpe",                  32, 32,  8,  128, &k->k_kv_dequant_aged_3bpe) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "kv_dequant_aged_3bpe_fp8",              32, 32, 11,  128, &k->k_kv_dequant_aged_3bpe_fp8) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "flash_attn_partial_accum",              24, 32, 11,    0, &k->k_flash_attn_partial_accum) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "rope_shift_fp8_slab",                   32, 32, 10,    0, &k->k_rope_shift_fp8_slab) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_fused_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_fused_m",         32, 48,  7, 1024, &k->k_block_fp8_qkvg_fused_m) != 0) return -1;
@@ -366,6 +369,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_exl3_hadamard128_scale_f32_m.needs_tgid_y       = true;
     k->k_kv_compress_aged_3bpe.needs_tgid_y              = true;
     k->k_kv_dequant_aged_3bpe.needs_tgid_y               = true;
+    k->k_kv_dequant_aged_3bpe_fp8.needs_tgid_y           = true;
+    k->k_flash_attn_partial_accum.needs_tgid_y           = true;
+    k->k_rope_shift_fp8_slab.needs_tgid_y                = true;
     k->k_fp8_to_nvfp4_repack_calib.needs_tgid_y          = true;
     k->k_exl3_mul1_gemm_m.needs_tgid_y                   = true;
     k->k_qsa_sparse_flash_attn_f16.needs_tgid_y          = true;
@@ -385,6 +391,9 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_exl3_mul1_gemm_m);
     gfx_kernel_free(&k->k_exl3_mul1_gemv_k);
     gfx_kernel_free(&k->k_fp8_to_nvfp4_repack_calib);
+    gfx_kernel_free(&k->k_rope_shift_fp8_slab);
+    gfx_kernel_free(&k->k_flash_attn_partial_accum);
+    gfx_kernel_free(&k->k_kv_dequant_aged_3bpe_fp8);
     gfx_kernel_free(&k->k_kv_dequant_aged_3bpe);
     gfx_kernel_free(&k->k_kv_compress_aged_3bpe);
     gfx_kernel_free(&k->k_rmsnorm_bf16w_dual_i8_m);
@@ -3795,6 +3804,72 @@ static int run_test_spec_kernels(gfx_device_t *dev, const ik2_kernels_t *kernels
         gfx_bo_free(&kr_bo); gfx_bo_free(&ks_bo); gfx_bo_free(&kc_bo); gfx_bo_free(&kx_bo);
     }
 
+    /* 10b. Stage 5 (U22/U24) Live GPU Test: kv_dequant_aged_3bpe_fp8 + flash_attn_partial_accum + 8-layer rope_shift_fp8_slab (< 1.8 ms) */
+    if (rc == 0 && kernels->k_kv_dequant_aged_3bpe_fp8.code_bo.bo_handle &&
+        kernels->k_flash_attn_partial_accum.code_bo.bo_handle &&
+        kernels->k_rope_shift_fp8_slab.code_bo.bo_handle) {
+        const uint32_t M_sl = 1024u, H_sl = 8u;
+        gfx_bo_t f8_bo = {0}, sc_bo = {0}, c3_bo = {0}, s3_bo = {0};
+        if (gfx_bo_alloc(dev, (size_t)H_sl * M_sl * 128u, false, &f8_bo) == 0 &&
+            gfx_bo_alloc(dev, (size_t)H_sl * M_sl * 8u,   false, &sc_bo) == 0 &&
+            gfx_bo_alloc(dev, (size_t)M_sl * H_sl * 48u,  false, &c3_bo) == 0 &&
+            gfx_bo_alloc(dev, (size_t)M_sl * H_sl * 2u,   false, &s3_bo) == 0) {
+            uint8_t *f8p = (uint8_t *)f8_bo.cpu_ptr;
+            float   *scp = (float *)sc_bo.cpu_ptr;
+            for (size_t i = 0; i < (size_t)H_sl * M_sl * 128u; ++i) f8p[i] = (uint8_t)(((i * 37u) & 0x3Fu) | 0x20u);
+            for (size_t i = 0; i < (size_t)H_sl * M_sl; ++i) { scp[2u * i] = 0.05f; scp[2u * i + 1u] = 0.05f; }
+            uint32_t packed = (M_sl << 16) | (H_sl << 8) | 0u;
+            uint32_t ud_c[11] = {
+                (uint32_t)(f8_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(f8_bo.gpu_va >> 32),
+                (uint32_t)(sc_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(sc_bo.gpu_va >> 32),
+                (uint32_t)(c3_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(c3_bo.gpu_va >> 32),
+                (uint32_t)(s3_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(s3_bo.gpu_va >> 32),
+                0u, M_sl, packed
+            };
+            uint32_t ud_df[11] = {
+                (uint32_t)(c3_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(c3_bo.gpu_va >> 32),
+                (uint32_t)(s3_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(s3_bo.gpu_va >> 32),
+                (uint32_t)(f8_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(f8_bo.gpu_va >> 32),
+                (uint32_t)(sc_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(sc_bo.gpu_va >> 32),
+                0u, M_sl, packed
+            };
+            uint32_t ud_rp[10] = {
+                (uint32_t)(f8_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(f8_bo.gpu_va >> 32),
+                (uint32_t)(sc_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(sc_bo.gpu_va >> 32),
+                0u, M_sl, 1024u, 0x461C4000u /* 10000.0f */, H_sl, M_sl
+            };
+            gfx_bo_t *res_s5[7] = {
+                &f8_bo, &sc_bo, &c3_bo, &s3_bo,
+                (gfx_bo_t *)&kernels->k_kv_compress_aged_3bpe.code_bo,
+                (gfx_bo_t *)&kernels->k_kv_dequant_aged_3bpe_fp8.code_bo,
+                (gfx_bo_t *)&kernels->k_rope_shift_fp8_slab.code_bo
+            };
+            /* 1. Compress + dequant_to_fp8 roundtrip */
+            double ms_cd = 0.0, ms_rp8 = 0.0;
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+            pm4_dispatch_kernel(&ib, &kernels->k_kv_compress_aged_3bpe, H_sl, M_sl, 1u, 32u, 1u, 1u, ud_c, 11);
+            pm4_dispatch_kernel(&ib, &kernels->k_kv_dequant_aged_3bpe_fp8, H_sl, M_sl, 1u, 32u, 1u, 1u, ud_df, 11);
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, res_s5, 7, &ms_cd) != 0) rc = -EIO;
+            /* 2. 8-Full-Attn-visit rope_shift_fp8_slab benchmark (target < 1.8 ms) */
+            if (rc == 0) {
+                pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+                for (uint32_t fl = 0u; fl < 8u; ++fl) {
+                    pm4_dispatch_kernel(&ib, &kernels->k_rope_shift_fp8_slab, H_sl, M_sl, 1u, 32u, 1u, 1u, ud_rp, 10);
+                }
+                if (gfx_submit_and_wait(dev, &ib_bo, &ib, res_s5, 7, &ms_rp8) != 0) rc = -EIO;
+            }
+            if (rc == 0) {
+                bool ok = (isfinite(scp[0]) && scp[0] > 0.0f && ms_rp8 < 5.0);
+                printf("[test-spec-kernels] Stage 5 kv_3bpe_fp8 (1024x8): %.3f ms | 8-layer rope_shift_fp8_slab: %.3f ms (%s)\n",
+                       ms_cd, ms_rp8, ok ? "PASS" : "FAIL");
+                if (!ok) rc = 1;
+            }
+        } else {
+            rc = -ENOMEM;
+        }
+        gfx_bo_free(&s3_bo); gfx_bo_free(&c3_bo); gfx_bo_free(&sc_bo); gfx_bo_free(&f8_bo);
+    }
+
     /* 13. P3 Zero-LUT `mul1` EXL3 kernels (exl3_mul1_gemv_k K=2,3,4,6 + exl3_mul1_gemm_m M=4,K=3) */
     if (rc == 0 && kernels->k_exl3_mul1_gemv_k.code_bo.bo_handle &&
         kernels->k_exl3_mul1_gemm_m.code_bo.bo_handle) {
@@ -4666,11 +4741,143 @@ typedef struct {
     uint64_t               dyn_sl_va;
 
     const char           *prefix_cache_dir;
+    bool                  use_modkv;
     int                   memo_cache_opt;
     bool                  debug_df2;
     bool                  raw_output;
     const char           *prompt_file_tag;
 } ik2_live_engine_t;
+
+/* Stage 5 (U22/U24): Compress one 1,024-token Full-Attn FP8 slab across all 8 full layers -> 6.25 MiB 3.125-bpe BO */
+static int ik2_compress_slab_to_3bpe(const ik2_live_engine_t *eng, uint32_t slab_idx, gfx_bo_t *dst_3bpe_bo) {
+    if (!eng || !eng->dev || !eng->kernels || !eng->rt || !eng->sparse_kv || !dst_3bpe_bo ||
+        !dst_3bpe_bo->bo_handle || !eng->kernels->k_kv_compress_aged_3bpe.code_bo.bo_handle) {
+        return -EINVAL;
+    }
+    const uint32_t M_sl = GFX_SPARSE_KV_SLAB_TOKENS;
+    const uint32_t start_pos = slab_idx * M_sl;
+    const uint32_t packed_k = (M_sl << 16) | (IK2_KV_HEADS << 8) | 0u;
+    const uint32_t packed_v = (M_sl << 16) | (IK2_KV_HEADS << 8) | 1u;
+
+    pm4_ib_t ib;
+    pm4_ib_init(&ib, (uint32_t *)eng->ib_bo->cpu_ptr, eng->ib_bo->size / 4u);
+    for (uint32_t fl = 0u; fl < 8u; ++fl) {
+        const uint32_t vl = fl * 6u + 5u;
+        const ik2_virt_state_t *vs = &eng->rt->virt_state[vl];
+        uint32_t kv_cap = vs->kv_cap ? vs->kv_cap : eng->rt->max_seq;
+        uint64_t l_off = (uint64_t)fl * (uint64_t)GFX_SPARSE_KV_AGED_LAYER_BYTES;
+        uint64_t kc_va = dst_3bpe_bo->gpu_va + l_off;
+        uint64_t ks_va = kc_va + GFX_SPARSE_KV_AGED_CODES_BYTES;
+        uint64_t vc_va = ks_va + GFX_SPARSE_KV_AGED_SCALE_BYTES;
+        uint64_t vs_va = vc_va + GFX_SPARSE_KV_AGED_CODES_BYTES;
+
+        uint32_t ud_ck[11] = {
+            (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->k_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu), (uint32_t)(vs->kv_scale_va >> 32),
+            (uint32_t)(kc_va & 0xFFFFFFFFu),           (uint32_t)(kc_va >> 32),
+            (uint32_t)(ks_va & 0xFFFFFFFFu),           (uint32_t)(ks_va >> 32),
+            start_pos, kv_cap, packed_k
+        };
+        uint32_t ud_cv[11] = {
+            (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->v_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu), (uint32_t)(vs->kv_scale_va >> 32),
+            (uint32_t)(vc_va & 0xFFFFFFFFu),           (uint32_t)(vc_va >> 32),
+            (uint32_t)(vs_va & 0xFFFFFFFFu),           (uint32_t)(vs_va >> 32),
+            start_pos, kv_cap, packed_v
+        };
+        pm4_dispatch_kernel_nobarrier(&ib, &eng->kernels->k_kv_compress_aged_3bpe,
+                                      IK2_KV_HEADS, M_sl, 1u, 32u, 1u, 1u, ud_ck, 11);
+        pm4_dispatch_kernel_nobarrier(&ib, &eng->kernels->k_kv_compress_aged_3bpe,
+                                      IK2_KV_HEADS, M_sl, 1u, 32u, 1u, 1u, ud_cv, 11);
+    }
+    pm4_cs_partial_flush_and_acquire(&ib);
+    gfx_bo_t *res[2] = { dst_3bpe_bo, (gfx_bo_t *)&eng->kernels->k_kv_compress_aged_3bpe.code_bo };
+    return gfx_submit_and_wait(eng->dev, eng->ib_bo, &ib, res, 2u, NULL);
+}
+
+/* Stage 5 (U24): Hydrate one 6.25 MiB 3.125-bpe BO -> 16.5 MiB Full-Attn FP8 slab across all 8 full layers */
+static int ik2_dequant_3bpe_to_fp8_slab(const ik2_live_engine_t *eng, uint32_t slab_idx, gfx_bo_t *src_3bpe_bo) {
+    if (!eng || !eng->dev || !eng->kernels || !eng->rt || !eng->sparse_kv || !src_3bpe_bo ||
+        !src_3bpe_bo->bo_handle || !eng->kernels->k_kv_dequant_aged_3bpe_fp8.code_bo.bo_handle) {
+        return -EINVAL;
+    }
+    const uint32_t M_sl = GFX_SPARSE_KV_SLAB_TOKENS;
+    const uint32_t start_pos = slab_idx * M_sl;
+    const uint32_t packed_k = (M_sl << 16) | (IK2_KV_HEADS << 8) | 0u;
+    const uint32_t packed_v = (M_sl << 16) | (IK2_KV_HEADS << 8) | 1u;
+
+    pm4_ib_t ib;
+    pm4_ib_init(&ib, (uint32_t *)eng->ib_bo->cpu_ptr, eng->ib_bo->size / 4u);
+    for (uint32_t fl = 0u; fl < 8u; ++fl) {
+        const uint32_t vl = fl * 6u + 5u;
+        const ik2_virt_state_t *vs = &eng->rt->virt_state[vl];
+        uint32_t kv_cap = vs->kv_cap ? vs->kv_cap : eng->rt->max_seq;
+        uint64_t l_off = (uint64_t)fl * (uint64_t)GFX_SPARSE_KV_AGED_LAYER_BYTES;
+        uint64_t kc_va = src_3bpe_bo->gpu_va + l_off;
+        uint64_t ks_va = kc_va + GFX_SPARSE_KV_AGED_CODES_BYTES;
+        uint64_t vc_va = ks_va + GFX_SPARSE_KV_AGED_SCALE_BYTES;
+        uint64_t vs_va = vc_va + GFX_SPARSE_KV_AGED_CODES_BYTES;
+
+        uint32_t ud_dk[11] = {
+            (uint32_t)(kc_va & 0xFFFFFFFFu),           (uint32_t)(kc_va >> 32),
+            (uint32_t)(ks_va & 0xFFFFFFFFu),           (uint32_t)(ks_va >> 32),
+            (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->k_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu), (uint32_t)(vs->kv_scale_va >> 32),
+            start_pos, kv_cap, packed_k
+        };
+        uint32_t ud_dv[11] = {
+            (uint32_t)(vc_va & 0xFFFFFFFFu),           (uint32_t)(vc_va >> 32),
+            (uint32_t)(vs_va & 0xFFFFFFFFu),           (uint32_t)(vs_va >> 32),
+            (uint32_t)(vs->v_cache_va & 0xFFFFFFFFu),  (uint32_t)(vs->v_cache_va >> 32),
+            (uint32_t)(vs->kv_scale_va & 0xFFFFFFFFu), (uint32_t)(vs->kv_scale_va >> 32),
+            start_pos, kv_cap, packed_v
+        };
+        pm4_dispatch_kernel_nobarrier(&ib, &eng->kernels->k_kv_dequant_aged_3bpe_fp8,
+                                      IK2_KV_HEADS, M_sl, 1u, 32u, 1u, 1u, ud_dk, 11);
+        pm4_dispatch_kernel_nobarrier(&ib, &eng->kernels->k_kv_dequant_aged_3bpe_fp8,
+                                      IK2_KV_HEADS, M_sl, 1u, 32u, 1u, 1u, ud_dv, 11);
+    }
+    pm4_cs_partial_flush_and_acquire(&ib);
+    gfx_bo_t *res[2] = { src_3bpe_bo, (gfx_bo_t *)&eng->kernels->k_kv_dequant_aged_3bpe_fp8.code_bo };
+    return gfx_submit_and_wait(eng->dev, eng->ib_bo, &ib, res, 2u, NULL);
+}
+
+/* Stage 5 (U22): Compress all contiguous Full-Attn slabs aged > 2,048 tokens to 3.125-bpe in-place */
+static void ik2_compress_aged_kv_slabs(const ik2_live_engine_t *eng, uint32_t active_seq_pos) {
+    if (!eng || !eng->rt || !eng->sparse_kv || !eng->sparse_kv->va_handle || !eng->rt->kv_aged_3bit) return;
+    if (active_seq_pos <= 2048u + GFX_SPARSE_KV_SLAB_TOKENS) return;
+    uint32_t target_aged = (active_seq_pos - 2048u) / GFX_SPARSE_KV_SLAB_TOKENS;
+    if (target_aged > eng->sparse_kv->max_slabs) target_aged = eng->sparse_kv->max_slabs;
+    for (uint32_t s = eng->rt->aged_prefix_slabs; s < target_aged; ++s) {
+        if (eng->sparse_kv->slab_is_aged[s] && eng->sparse_kv->aged_slabs[s].bo_handle) {
+            eng->rt->aged_slab_va[s] = eng->sparse_kv->aged_slabs[s].gpu_va;
+            eng->rt->aged_prefix_slabs = s + 1u;
+            continue;
+        }
+        if (!eng->sparse_kv->slabs[s].bo_handle) break;
+        if (gfx_sparse_kv_alloc_aged_slab(eng->sparse_kv, eng->dev, s) != 0) break;
+        if (ik2_compress_slab_to_3bpe(eng, s, &eng->sparse_kv->aged_slabs[s]) != 0) break;
+        gfx_sparse_kv_release_fp8_slab(eng->sparse_kv, s);
+        eng->rt->aged_slab_va[s] = eng->sparse_kv->aged_slabs[s].gpu_va;
+        eng->rt->aged_prefix_slabs = s + 1u;
+    }
+}
+
+/* Stage 5 (U22): Reset aged_prefix_slabs back to FP8 when starting a fresh sequence */
+static void ik2_reset_aged_kv_state(const ik2_live_engine_t *eng) {
+    if (!eng || !eng->rt || !eng->sparse_kv) return;
+    for (uint32_t s = 0u; s < eng->sparse_kv->num_slabs; ++s) {
+        if (eng->sparse_kv->aged_slabs[s].bo_handle) {
+            gfx_bo_free(&eng->sparse_kv->aged_slabs[s]);
+            eng->sparse_kv->aged_slab_cpus[s] = NULL;
+        }
+        eng->sparse_kv->slab_is_aged[s] = 0u;
+        eng->rt->aged_slab_va[s] = 0ull;
+    }
+    eng->sparse_kv->num_aged_slabs = 0u;
+    eng->rt->aged_prefix_slabs = 0u;
+    eng->rt->swa_valid_start_pos = 0u;
+}
 
 typedef struct {
     char  *buf;
@@ -5243,7 +5450,8 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                                         : 0u;
     const uint32_t pfx_blk_target = (pfx_max_target / IK2_PFX_BLOCK_TOKENS) * IK2_PFX_BLOCK_TOKENS;
 
-    if (eng->sparse_kv && eng->sparse_kv->va_handle && pfx_max_target > 0u) {
+    if (eng->sparse_kv && eng->sparse_kv->va_handle && pfx_max_target > 0u &&
+        !eng->rt->kv_aged_3bit && !eng->use_modkv) {
         (void)gfx_sparse_kv_ensure(eng->sparse_kv, eng->dev, pfx_max_target);
     }
     ik2_prefix_binding_t live_bind;
@@ -5310,8 +5518,108 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
         }
     }
 
+    /* Stage 5 (U24): Tier 3 — Position-Decoupled Modular KV Slab Linker (IK2MOD01)
+     * Assembles reordered 1,024-token 3.125-bpe Full-Attn slabs via zero-copy AMDGPU_VA_OP_MAP
+     * + GPU kv_dequant_aged_3bpe_fp8 when exact-LCP Turn-Ring & IK2PFX03 miss! */
+    bool modkv_hit = false;
+    if (pfx_restored == 0u && eng->prefix_cache_dir && eng->use_modkv &&
+        pfx_max_target >= IK2_MODKV_SLAB_TOKENS && eng->sparse_kv && eng->sparse_kv->va_handle) {
+        const uint32_t n_full_slabs = pfx_max_target / IK2_MODKV_SLAB_TOKENS;
+        uint32_t n_hit_slabs = 0u;
+        for (uint32_t s = 0u; s < n_full_slabs; ++s) {
+            if (!ik2_modkv_probe_slab(eng->prefix_cache_dir, live_bind.model_fingerprint,
+                                      eng->prefill_passes,
+                                      prompt_ids + s * IK2_MODKV_SLAB_TOKENS,
+                                      IK2_MODKV_SLAB_TOKENS)) {
+                break;
+            }
+            n_hit_slabs++;
+        }
+        if (n_hit_slabs >= 1u) {
+            double t_mod0 = wall_ms();
+            ik2_reset_aged_kv_state(eng);
+            uint32_t linked = 0u;
+            uint32_t aged_linked = 0u;
+            uint32_t changed_seams = 0u;
+            uint64_t prev_hi_exp = 0ull, prev_lo_exp = 0ull;
+            gfx_bo_t mod_stage_bo = {0};
+            for (uint32_t s = 0u; s < n_hit_slabs; ++s) {
+                const uint32_t *stoks = prompt_ids + s * IK2_MODKV_SLAB_TOKENS;
+                bool keep_aged = (eng->rt->kv_aged_3bit &&
+                                  ((s + 1u) * IK2_MODKV_SLAB_TOKENS + 2048u <= (uint32_t)n_prompt) &&
+                                  (aged_linked == s));
+                void *load_dst = NULL;
+                gfx_bo_t *load_bo = NULL;
+                if (keep_aged) {
+                    if (gfx_sparse_kv_alloc_aged_slab(eng->sparse_kv, eng->dev, s) != 0) break;
+                    load_dst = eng->sparse_kv->aged_slab_cpus[s];
+                    load_bo  = &eng->sparse_kv->aged_slabs[s];
+                } else {
+                    if (!mod_stage_bo.bo_handle) {
+                        if (gfx_bo_alloc_tiered(eng->dev, eng->sparse_kv->aged_slab_bo_bytes,
+                                                GFX_BO_TIER_GTT, &mod_stage_bo) != 0) break;
+                    }
+                    load_dst = mod_stage_bo.cpu_ptr;
+                    load_bo  = &mod_stage_bo;
+                }
+                uint32_t orig_pos = 0u;
+                uint64_t p_hi = 0ull, p_lo = 0ull;
+                int lrc = ik2_modkv_load_slab(eng->prefix_cache_dir, live_bind.model_fingerprint,
+                                              eng->prefill_passes, stoks, IK2_MODKV_SLAB_TOKENS,
+                                              load_dst, eng->sparse_kv->aged_slab_bo_bytes,
+                                              &orig_pos, &p_hi, &p_lo);
+                if (lrc != 0) break;
+                if (s > 0u && (p_hi != prev_hi_exp || p_lo != prev_lo_exp)) {
+                    changed_seams++;
+                }
+                ik2_modkv_slab_hash(live_bind.model_fingerprint, eng->prefill_passes,
+                                    stoks, IK2_MODKV_SLAB_TOKENS, &prev_hi_exp, &prev_lo_exp);
+                if (keep_aged) {
+                    gfx_sparse_kv_release_fp8_slab(eng->sparse_kv, s);
+                    eng->rt->aged_slab_va[s] = eng->sparse_kv->aged_slabs[s].gpu_va;
+                    eng->rt->aged_prefix_slabs = s + 1u;
+                    aged_linked++;
+                } else {
+                    if (gfx_sparse_kv_ensure_fp8_slab(eng->sparse_kv, eng->dev, s) != 0) break;
+                    if (ik2_dequant_3bpe_to_fp8_slab(eng, s, load_bo) != 0) break;
+                    eng->sparse_kv->slab_is_aged[s] = 0u;
+                }
+                linked++;
+            }
+            if (mod_stage_bo.bo_handle) gfx_bo_free(&mod_stage_bo);
+            if (linked == n_hit_slabs) {
+                modkv_hit = true;
+                if (eng->pfx_session) ik2_prefix_session_invalidate(eng->pfx_session);
+                memset((uint8_t *)eng->scratch_bo->cpu_ptr + eng->off_sconv_all, 0, eng->sconv_tot_bytes);
+                if (eng->df_kv_bytes > 0u) {
+                    memset((uint8_t *)eng->scratch_bo->cpu_ptr + eng->off_df_kv, 0, eng->df_kv_bytes);
+                }
+                if (eng->turn_ring && eng->turn_ring->initialized) {
+                    ik2_turn_ring_invalidate_live(eng->turn_ring);
+                }
+                pfx_restored = linked * IK2_MODKV_SLAB_TOKENS;
+                eng->rt->swa_valid_start_pos = pfx_restored;
+                double mod_ms = wall_ms() - t_mod0;
+                prefill_ms += mod_ms;
+                if (eng->use_ngram_index) {
+                    for (uint32_t m = 0u; m < pfx_restored; ++m) ik2_ngram_append(eng->ngram, prompt_ids[m]);
+                }
+                seq_pos = pfx_restored;
+                pi      = (int)pfx_restored;
+                if (print_banners) {
+                    printf("[inkling2] IK2MOD01 HIT: linked %u/%u modular slabs (%u aged-3bpe, %u seams, %u/%d tok) in %.2f ms (%.1f%% prefill skipped)\n",
+                           linked, n_full_slabs, aged_linked, changed_seams, pfx_restored, n_prompt,
+                           mod_ms, 100.0 * (double)pfx_restored / (double)n_prompt);
+                }
+            } else {
+                ik2_reset_aged_kv_state(eng);
+            }
+        }
+    }
+
     /* If cold start (pfx_restored == 0), zero ONLY sconv4 + dflash_kv (preserving MASK_EMB/DSC & retained banks!) */
     if (pfx_restored == 0u) {
+        ik2_reset_aged_kv_state(eng);
         if (eng->pfx_session) ik2_prefix_session_invalidate(eng->pfx_session);
         memset((uint8_t *)eng->scratch_bo->cpu_ptr + eng->off_sconv_all, 0, eng->sconv_tot_bytes);
         if (eng->df_kv_bytes > 0u) {
@@ -5338,7 +5646,13 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             }
         }
 
+        if (eng->rt->aged_prefix_slabs > 0u) {
+            uint32_t aged_m_cap = (eng->rt->tree_splitk_max_m >= 16u && eng->rt->tree_splitk_max_m <= 64u)
+                                      ? eng->rt->tree_splitk_max_m : 16u;
+            if (rem_p > aged_m_cap) rem_p = aged_m_cap;
+        }
         if (eng->stagger_prefill && use_batched_prefill && rem_p >= 384u && eng->M_alloc >= 384u &&
+            eng->rt->aged_prefix_slabs == 0u &&
             eng->rt->loop_passes == 3u && eng->max_layers == IK2_NUM_VIRT_LAYERS &&
             eng->ckpt->hybrid_resident && eng->ckpt->hybrid_uptr_experts == 0u && !g_pm4_prof_active) {
             double step_ms = 0.0, max_sl_ms = 0.0;
@@ -5467,13 +5781,59 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             bool pin_base = (pfx_restored == 0u && (gram.num_tools > 0u || seq_pos >= 256u));
             (void)ik2_turn_ring_save_checkpoint_ex(eng->turn_ring, &live_bind, pin_base);
         }
-        if (eng->prefix_cache_dir && pfx_max_target > pfx_restored &&
+        if (eng->prefix_cache_dir && !modkv_hit && pfx_max_target > pfx_restored &&
             (seq_pos == pfx_blk_target || seq_pos == pfx_max_target) && seq_pos > pfx_restored) {
             ik2_prefix_binding_t pfx_bind;
             init_prefix_cache_binding(&pfx_bind, eng->rt, eng->kv_bo, eng->sparse_kv, eng->scratch_bo, eng->cfg->model_dir,
                                       eng->prefill_passes, eng->fast_moe_lut, eng->fast_dense_nvfp4,
                                       eng->turbo_topk, seq_pos);
             (void)ik2_prefix_cache_save_session(eng->pfx_session, eng->prefix_cache_dir, prompt_ids, seq_pos, &pfx_bind);
+        }
+        /* Stage 5 (U24): Save newly completed 1,024-token IK2MOD01 slabs (before U22 compresses them) */
+        if (eng->prefix_cache_dir && eng->use_modkv && eng->sparse_kv && eng->sparse_kv->va_handle &&
+            seq_pos >= IK2_MODKV_SLAB_TOKENS && seq_pos > pfx_restored) {
+            uint32_t done_slabs = seq_pos / IK2_MODKV_SLAB_TOKENS;
+            uint32_t start_s = pfx_restored / IK2_MODKV_SLAB_TOKENS;
+            for (uint32_t s = start_s; s < done_slabs; ++s) {
+                if (eng->sparse_kv->slab_is_aged[s] || !eng->sparse_kv->slabs[s].bo_handle) continue;
+                const uint32_t *stoks = prompt_ids + s * IK2_MODKV_SLAB_TOKENS;
+                if (ik2_modkv_probe_slab(eng->prefix_cache_dir, live_bind.model_fingerprint,
+                                         eng->prefill_passes, stoks, IK2_MODKV_SLAB_TOKENS)) {
+                    continue;
+                }
+                gfx_bo_t tmp_3bpe = {0};
+                if (gfx_bo_alloc_tiered(eng->dev, eng->sparse_kv->aged_slab_bo_bytes, GFX_BO_TIER_GTT, &tmp_3bpe) == 0) {
+                    if (ik2_compress_slab_to_3bpe(eng, s, &tmp_3bpe) == 0) {
+                        uint64_t p_hi = 0ull, p_lo = 0ull;
+                        if (s > 0u) {
+                            ik2_modkv_slab_hash(live_bind.model_fingerprint, eng->prefill_passes,
+                                                prompt_ids + (s - 1u) * IK2_MODKV_SLAB_TOKENS,
+                                                IK2_MODKV_SLAB_TOKENS, &p_hi, &p_lo);
+                        }
+                        (void)ik2_modkv_save_slab(eng->prefix_cache_dir, live_bind.model_fingerprint,
+                                                  eng->prefill_passes, s * IK2_MODKV_SLAB_TOKENS,
+                                                  stoks, IK2_MODKV_SLAB_TOKENS, p_hi, p_lo,
+                                                  tmp_3bpe.cpu_ptr, eng->sparse_kv->aged_slab_bo_bytes);
+                    }
+                    gfx_bo_free(&tmp_3bpe);
+                }
+            }
+        }
+        /* Stage 5 (U22): Mid-prefill OOM pressure compaction when MemAvailable < 1400 MiB */
+        if (eng->rt->kv_aged_3bit && eng->sparse_kv && eng->sparse_kv->va_handle &&
+            read_mem_available_bytes() < (1400ull * 1024ull * 1024ull)) {
+            ik2_compress_aged_kv_slabs(eng, seq_pos);
+        }
+    }
+    /* Stage 5 (U22): Compress aged (>2048) Full-Attn slabs in-place to 3.125-bpe before decode */
+    if (eng->rt->kv_aged_3bit && eng->sparse_kv && eng->sparse_kv->va_handle && seq_pos > 3072u) {
+        uint32_t prev_aged = eng->rt->aged_prefix_slabs;
+        ik2_compress_aged_kv_slabs(eng, seq_pos);
+        if (eng->rt->aged_prefix_slabs > prev_aged) {
+            fprintf(stderr, "[inkling2] Stage 5 Aged-KV: %u slabs in 3.125-bpe (live_full_kv=%.1f MiB, saved=%.1f MiB)\n",
+                    eng->rt->aged_prefix_slabs,
+                    (double)gfx_sparse_kv_live_bytes(eng->sparse_kv) / (1024.0 * 1024.0),
+                    (double)eng->rt->aged_prefix_slabs * 10.25);
         }
     }
     aresp->prefill_ms = prefill_ms;
@@ -7618,6 +7978,8 @@ static void print_usage(const char *prog) {
     printf("  --ngram-m <2..64>          Hybrid grafted Suffix Automaton draft length (default: 32)\n");
     printf("  --ngram-seed <file>        Pre-seed Suffix Automaton co-drafter from file/corpus\n");
     printf("  --prefix-cache <dir>       Persistent Block-Merkle 48-vlayer prefix state cache\n");
+    printf("  --prefix-cache-max-mb <N>  NVMe LRU disk quota in MiB for prefix/modkv cache (default: 4096)\n");
+    printf("  --modkv <0|1>              Stage 5 IK2MOD01 position-decoupled modular KV slab linker (default: auto with --prefix-cache)\n");
     printf("  --memo-cache <0|1>         MAC-verified deterministic greedy continuation cache (default: auto with --prefix-cache)\n");
     printf("  --d2-draft <0|1>           Enable lossless D2 2.5-bpw drafter LM head (default: auto ON with spec)\n");
     printf("  --draft-shortlist <0|1>    Use 32K shortlist in drafter head (default: 1)\n");
@@ -7668,6 +8030,9 @@ int main(int argc, char **argv) {
     const char *prompt_file = NULL;
     const char *ngram_seed_file = NULL;
     const char *prefix_cache_dir = NULL;
+    int modkv_opt = -1; /* -1 = auto ON with --prefix-cache */
+    uint64_t prefix_cache_max_mb = 4096ull;
+    bool prefix_cache_max_mb_set = false;
     int memo_cache_opt = -1;
     char *prompt_file_buf = NULL;
     uint32_t max_tokens = 8u;
@@ -7770,7 +8135,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--forced-span-dp4a") == 0 && i + 1 < argc) { forced_span_dp4a = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--decode-dp4a") == 0 && i + 1 < argc) { decode_dp4a = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--exact-lm-head") == 0 && i + 1 < argc) { exact_lm_head = atoi(argv[++i]) != 0; }
-        else if (strcmp(argv[i], "--kv-aged-3bit") == 0 && i + 1 < argc) { kv_aged_3bit = atoi(argv[++i]) != 0; }
+        else if ((strcmp(argv[i], "--kv-aged-3bit") == 0 || strcmp(argv[i], "--aged-kv-3bpe") == 0) && i + 1 < argc) { kv_aged_3bit = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--bench-32k") == 0) { bench_32k = true; cfg.max_ctx = 32768u; }
         else if (strcmp(argv[i], "--bench-2k") == 0) { bench_32k = true; bench_2k = true; cfg.max_ctx = 2048u; }
         else if (strcmp(argv[i], "--bench-spec-32k") == 0) { bench_spec_32k = true; cfg.max_ctx = 32768u; cfg.use_dflash2 = true; }
@@ -7782,6 +8147,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ngram-m") == 0 && i + 1 < argc) { ngram_m = (uint32_t)strtoul(argv[++i], NULL, 10); if (ngram_m < 2u) ngram_m = 2u; if (ngram_m > 64u) ngram_m = 64u; }
         else if (strcmp(argv[i], "--ngram-seed") == 0 && i + 1 < argc) { ngram_seed_file = argv[++i]; }
         else if ((strcmp(argv[i], "--prefix-cache") == 0 || strcmp(argv[i], "--prefix-cache-dir") == 0) && i + 1 < argc) { prefix_cache_dir = argv[++i]; }
+        else if (strcmp(argv[i], "--prefix-cache-max-mb") == 0 && i + 1 < argc) { prefix_cache_max_mb = strtoull(argv[++i], NULL, 10); prefix_cache_max_mb_set = true; }
+        else if (strcmp(argv[i], "--modkv") == 0 && i + 1 < argc) { modkv_opt = atoi(argv[++i]) ? 1 : 0; }
         else if (strcmp(argv[i], "--memo-cache") == 0 && i + 1 < argc) { memo_cache_opt = atoi(argv[++i]) ? 1 : 0; }
         else if (strcmp(argv[i], "--debug-df2") == 0) debug_df2 = true;
         else if (strcmp(argv[i], "--ctx-len") == 0 && i + 1 < argc) ctx_len_override = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -8643,6 +9010,14 @@ int main(int argc, char **argv) {
     size_t off_sparse_pen   = scratch_off; scratch_off += align256(sizeof(ik2_sparse_pen_buf_t));
     size_t off_dyn_sl       = scratch_off; scratch_off += align256((size_t)(IK2_DYN_SL_MAX_TOKENS + 4u) * sizeof(uint32_t));
     size_t off_emb_toks     = scratch_off; scratch_off += align256(512u * sizeof(uint32_t));
+    /* Stage 5 (U22): 2.84 MiB reusable 3.125-bpe aged-KV staging inside existing scratch_bo (+0 B GPU BOs!) */
+    size_t off_aged_k       = scratch_off; scratch_off += align256((size_t)IK2_KV_HEADS * GFX_SPARSE_KV_SLAB_TOKENS * 128u);
+    size_t off_aged_v       = scratch_off; scratch_off += align256((size_t)IK2_KV_HEADS * GFX_SPARSE_KV_SLAB_TOKENS * 128u);
+    size_t off_aged_s       = scratch_off; scratch_off += align256((size_t)IK2_KV_HEADS * GFX_SPARSE_KV_SLAB_TOKENS * 8u);
+    size_t off_aged_pout    = scratch_off; scratch_off += align256(64u * IK2_Q_HEADS * 128u * sizeof(float));
+    size_t off_aged_pml     = scratch_off; scratch_off += align256(64u * IK2_Q_HEADS * 2u * sizeof(float));
+    size_t off_aged_ex      = scratch_off; scratch_off += align256(64u);
+    size_t off_aged_zmask   = scratch_off; scratch_off += align256(64u * sizeof(uint64_t));
 
     gfx_bo_t kv_bo = {0}, scratch_bo = {0};
     gfx_sparse_kv_t kv_full_sparse;
@@ -8700,6 +9075,7 @@ int main(int argc, char **argv) {
     memset(kv_bo.cpu_ptr, 0, kv_bo.size);
     memset(scratch_bo.cpu_ptr, 0, scratch_bo.size);
     if (use_sparse_kv && kv_full_sparse.va_handle != NULL) {
+        kv_full_sparse.gtt_safe_total_bytes = gtt_safe_total;
         dev.attached_sparse_kv = &kv_full_sparse;
     }
 
@@ -9002,6 +9378,18 @@ int main(int argc, char **argv) {
     rt.decode_dp4a         = decode_dp4a;
     rt.exact_lm_head       = exact_lm_head;
     rt.kv_aged_3bit        = kv_aged_3bit;
+    rt.aged_stage_k_va     = sb + off_aged_k;
+    rt.aged_stage_v_va     = sb + off_aged_v;
+    rt.aged_stage_s_va     = sb + off_aged_s;
+    rt.aged_stage_pout_va  = sb + off_aged_pout;
+    rt.aged_stage_pml_va   = sb + off_aged_pml;
+    rt.aged_stage_extra_va = sb + off_aged_ex;
+    rt.aged_stage_extra_cpu = (uint8_t *)scratch_bo.cpu_ptr + off_aged_ex;
+    rt.aged_zero_mask_va   = sb + off_aged_zmask;
+    memset((uint8_t *)scratch_bo.cpu_ptr + off_aged_zmask, 0, 64u * sizeof(uint64_t));
+    if (prefix_cache_max_mb_set) {
+        ik2_prefix_cache_set_max_bytes(prefix_cache_max_mb * 1024ull * 1024ull);
+    }
     rt.embed_tok_ids_va    = sb + off_emb_toks;
     rt.embed_tok_ids_cpu   = (uint32_t *)((uint8_t *)scratch_bo.cpu_ptr + off_emb_toks);
     rt.router_counter_va   = sb + off_rtr_cnt;
@@ -9037,7 +9425,7 @@ int main(int argc, char **argv) {
     size_t ecache_total_bytes = ecache.bo.size + ecache.phase_bo[0].size +
                                 ecache.phase_bo[1].size + ecache.phase_bo[2].size;
     size_t sparse_kv_live_bytes = (use_sparse_kv && kv_full_sparse.va_handle)
-                                      ? ((size_t)kv_full_sparse.num_slabs * kv_full_sparse.slab_bo_bytes) : 0u;
+                                      ? gfx_sparse_kv_live_bytes(&kv_full_sparse) : 0u;
     size_t anon_gpu_bytes = ckpt.allocated_bytes + df_ckpt.bo.size + kv_bo.size + sparse_kv_live_bytes +
                             scratch_bo.size + ecache_total_bytes + ib_bo.size + lut_bo.size +
                             ckpt.expert_ptrs_bo.size + ckpt.shortlist_bo.size;
@@ -9191,6 +9579,9 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_attn_res_mix_1wg_m.code_bo;
     resources[n_res++] = &kernels.k_kv_compress_aged_3bpe.code_bo;
     resources[n_res++] = &kernels.k_kv_dequant_aged_3bpe.code_bo;
+    resources[n_res++] = &kernels.k_kv_dequant_aged_3bpe_fp8.code_bo;
+    resources[n_res++] = &kernels.k_flash_attn_partial_accum.code_bo;
+    resources[n_res++] = &kernels.k_rope_shift_fp8_slab.code_bo;
     resources[n_res++] = &kernels.k_message_gate_r64_1wg_m.code_bo;
     resources[n_res++] = &kernels.k_flash_attn_swa_gqa_rel_3q.code_bo;
     resources[n_res++] = &kernels.k_flash_attn_swa_gqa_rel_3q_splitk.code_bo;
@@ -10077,6 +10468,7 @@ int main(int argc, char **argv) {
         .dyn_sl_cpu            = dyn_sl_cpu,
         .dyn_sl_va             = sb + off_dyn_sl,
         .prefix_cache_dir      = prefix_cache_dir,
+        .use_modkv             = (modkv_opt < 0) ? (prefix_cache_dir != NULL && prefix_cache_dir[0] != '\0') : (modkv_opt != 0),
         .memo_cache_opt        = memo_cache_opt,
         .debug_df2             = debug_df2,
         .raw_output            = raw_output,

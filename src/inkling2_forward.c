@@ -31,6 +31,108 @@ typedef struct {
     uint64_t tree_depth_ptr;
 } ik2_attn_rel_extra_t;
 
+/* Stage 5 (U22/U24): Effective SWA window clamped to [swa_valid_start_pos .. seq_len) */
+static inline uint32_t ik2_eff_swa_window(const ik2_runtime_t *rt, uint32_t seq_len) {
+    if (!rt || rt->swa_valid_start_pos == 0u || seq_len <= rt->swa_valid_start_pos) {
+        return IK2_SWA_WINDOW;
+    }
+    uint32_t span = seq_len - rt->swa_valid_start_pos;
+    return (span < IK2_SWA_WINDOW) ? span : IK2_SWA_WINDOW;
+}
+
+/* Stage 5 (U22): Dequantize leading 3.125-bpe aged Full-Attn slabs [0..aged_prefix_slabs)
+ * into scratch_bo FP8 staging and online-softmax-accumulate into attn_partial_{out,ml}_va. */
+static void ik2_emit_aged_3bpe_slabs_accum(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                           const ik2_runtime_t *rt, uint32_t vlayer,
+                                           uint32_t M, uint32_t dst_splits) {
+    if (!rt || rt->aged_prefix_slabs == 0u ||
+        !k->k_kv_dequant_aged_3bpe_fp8.code_bo.bo_handle ||
+        !k->k_flash_attn_partial_accum.code_bo.bo_handle ||
+        rt->aged_stage_k_va == 0ull || rt->aged_stage_pout_va == 0ull ||
+        rt->aged_stage_extra_va == 0ull || !rt->aged_stage_extra_cpu) {
+        return;
+    }
+    const uint32_t full_idx = vlayer / 6u;
+    const uint64_t layer_off = (uint64_t)full_idx * (uint64_t)GFX_SPARSE_KV_AGED_LAYER_BYTES;
+    const uint32_t packed_k = (GFX_SPARSE_KV_SLAB_TOKENS << 16) | (IK2_KV_HEADS << 8) | 0u;
+    const uint32_t packed_v = (GFX_SPARSE_KV_SLAB_TOKENS << 16) | (IK2_KV_HEADS << 8) | 1u;
+
+    if (M == 1u) {
+        uint32_t *ex_a = (uint32_t *)rt->aged_stage_extra_cpu;
+        ex_a[0] = GFX_SPARSE_KV_SLAB_TOKENS;
+        ex_a[1] = 0u;
+        ex_a[2] = GFX_SPARSE_KV_SLAB_TOKENS;
+        ex_a[3] = 1u;
+    } else {
+        ik2_attn_rel_extra_t *ex_a = (ik2_attn_rel_extra_t *)rt->aged_stage_extra_cpu;
+        memset(ex_a, 0, 64u);
+        ex_a->sink_ptr       = rt->sink_logits_va;
+        ex_a->seq_len        = GFX_SPARSE_KV_SLAB_TOKENS + M;
+        ex_a->window         = 0u;
+        ex_a->max_seq        = GFX_SPARSE_KV_SLAB_TOKENS;
+        ex_a->M              = M | 0x80000000u;
+        ex_a->tree_mask_ptr  = rt->aged_zero_mask_va;
+        ex_a->tree_depth_ptr = 0ull;
+        ((uint32_t *)rt->aged_stage_extra_cpu)[10] = 1u;
+    }
+
+    for (uint32_t s = 0u; s < rt->aged_prefix_slabs; ++s) {
+        uint64_t slab_va = rt->aged_slab_va[s];
+        if (slab_va == 0ull) continue;
+        uint64_t kc_va = slab_va + layer_off;
+        uint64_t ks_va = kc_va + GFX_SPARSE_KV_AGED_CODES_BYTES;
+        uint64_t vc_va = ks_va + GFX_SPARSE_KV_AGED_SCALE_BYTES;
+        uint64_t vs_va = vc_va + GFX_SPARSE_KV_AGED_CODES_BYTES;
+
+        uint32_t ud_dk[11] = {
+            (uint32_t)(kc_va & 0xFFFFFFFFu),               (uint32_t)(kc_va >> 32),
+            (uint32_t)(ks_va & 0xFFFFFFFFu),               (uint32_t)(ks_va >> 32),
+            (uint32_t)(rt->aged_stage_k_va & 0xFFFFFFFFu), (uint32_t)(rt->aged_stage_k_va >> 32),
+            (uint32_t)(rt->aged_stage_s_va & 0xFFFFFFFFu), (uint32_t)(rt->aged_stage_s_va >> 32),
+            0u, GFX_SPARSE_KV_SLAB_TOKENS, packed_k
+        };
+        uint32_t ud_dv[11] = {
+            (uint32_t)(vc_va & 0xFFFFFFFFu),               (uint32_t)(vc_va >> 32),
+            (uint32_t)(vs_va & 0xFFFFFFFFu),               (uint32_t)(vs_va >> 32),
+            (uint32_t)(rt->aged_stage_v_va & 0xFFFFFFFFu), (uint32_t)(rt->aged_stage_v_va >> 32),
+            (uint32_t)(rt->aged_stage_s_va & 0xFFFFFFFFu), (uint32_t)(rt->aged_stage_s_va >> 32),
+            0u, GFX_SPARSE_KV_SLAB_TOKENS, packed_v
+        };
+        pm4_dispatch_kernel_nobarrier(ib, &k->k_kv_dequant_aged_3bpe_fp8,
+                                      IK2_KV_HEADS, GFX_SPARSE_KV_SLAB_TOKENS, 1u, 32u, 1u, 1u, ud_dk, 11);
+        pm4_dispatch_kernel_vmem(ib, &k->k_kv_dequant_aged_3bpe_fp8,
+                                 IK2_KV_HEADS, GFX_SPARSE_KV_SLAB_TOKENS, 1u, 32u, 1u, 1u, ud_dv, 11);
+
+        uint32_t ud_sk[16] = {
+            (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),            (uint32_t)(rt->q_buf_va >> 32),
+            (uint32_t)(rt->aged_stage_k_va & 0xFFFFFFFFu),     (uint32_t)(rt->aged_stage_k_va >> 32),
+            (uint32_t)(rt->aged_stage_v_va & 0xFFFFFFFFu),     (uint32_t)(rt->aged_stage_v_va >> 32),
+            (uint32_t)(rt->aged_stage_s_va & 0xFFFFFFFFu),     (uint32_t)(rt->aged_stage_s_va >> 32),
+            0u, 0u,
+            (uint32_t)(rt->aged_stage_pout_va & 0xFFFFFFFFu),  (uint32_t)(rt->aged_stage_pout_va >> 32),
+            (uint32_t)(rt->aged_stage_pml_va & 0xFFFFFFFFu),   (uint32_t)(rt->aged_stage_pml_va >> 32),
+            (uint32_t)(rt->aged_stage_extra_va & 0xFFFFFFFFu), (uint32_t)(rt->aged_stage_extra_va >> 32)
+        };
+        if (M == 1u) {
+            pm4_dispatch_kernel_vmem(ib, &k->k_flash_attn_swa_gqa_rel_3q_splitk,
+                                     IK2_KV_HEADS, 1u, 1u, 32u, 1u, 1u, ud_sk, 16);
+        } else {
+            pm4_dispatch_kernel_vmem(ib, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk,
+                                     IK2_KV_HEADS, 1u, (M + 7u) / 8u, 256u, 1u, 1u, ud_sk, 16);
+        }
+
+        uint32_t ud_ac[11] = {
+            (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
+            (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
+            (uint32_t)(rt->aged_stage_pout_va & 0xFFFFFFFFu),  (uint32_t)(rt->aged_stage_pout_va >> 32),
+            (uint32_t)(rt->aged_stage_pml_va & 0xFFFFFFFFu),   (uint32_t)(rt->aged_stage_pml_va >> 32),
+            dst_splits, M, 0u
+        };
+        pm4_dispatch_kernel_vmem(ib, &k->k_flash_attn_partial_accum,
+                                 IK2_Q_HEADS, M, 1u, 32u, 1u, 1u, ud_ac, 11);
+    }
+}
+
 static void emit_gpu_copy_f32_ex(pm4_ib_t *ib, const ik2_kernels_t *k,
                                  uint64_t src_va, uint64_t dst_va, uint32_t n, bool barrier) {
     uint32_t ud[8] = {
@@ -1449,7 +1551,13 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
 
         uint64_t ex_va = rt->attn_rel_extra_va + (uint64_t)vlayer * 64ull;
         uint64_t rb_va = (lw->wr_fp8_va && lw->rel_logits_proj_va) ? rt->rel_bias_buf_va : 0ull;
-        bool use_rel_splitk = ((rec != NULL || logical_seq_len >= 256u) &&
+        uint32_t aged_toks = (lw->is_full_attn && rt->aged_prefix_slabs > 0u)
+                                 ? (rt->aged_prefix_slabs * GFX_SPARSE_KV_SLAB_TOKENS) : 0u;
+        bool has_aged_slabs = (aged_toks > 0u && logical_seq_len > aged_toks &&
+                               k->k_kv_dequant_aged_3bpe_fp8.code_bo.bo_handle != NULL &&
+                               k->k_flash_attn_partial_accum.code_bo.bo_handle != NULL &&
+                               rt->aged_stage_k_va != 0ull);
+        bool use_rel_splitk = ((rec != NULL || logical_seq_len >= 256u || has_aged_slabs) &&
                                k->k_flash_attn_swa_gqa_rel_3q_splitk.code_bo.bo_handle != NULL &&
                                k->k_flash_attn_rel_merge_splitk.code_bo.bo_handle != NULL &&
                                rt->attn_partial_out_va != 0ull && rt->attn_partial_ml_va != 0ull);
@@ -1457,7 +1565,9 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             const uint32_t S_splits = 16u;
             uint32_t *ex_sk = (uint32_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vlayer * 64u);
             ex_sk[0] = logical_seq_len;
-            ex_sk[1] = lw->is_full_attn ? 0u : IK2_SWA_WINDOW;
+            ex_sk[1] = lw->is_full_attn
+                           ? (has_aged_slabs ? (logical_seq_len - aged_toks) : 0u)
+                           : ik2_eff_swa_window(rt, logical_seq_len);
             ex_sk[2] = kv_cap;
             ex_sk[3] = S_splits;
             if (rec) {
@@ -1478,6 +1588,9 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             } else {
                 pm4_dispatch_kernel_vmem(ib, &k->k_flash_attn_swa_gqa_rel_splitk, IK2_Q_HEADS, S_splits, 1, 32, 1, 1, ud_sk, 16);
             }
+            if (has_aged_slabs) {
+                ik2_emit_aged_3bpe_slabs_accum(ib, k, rt, vlayer, 1u, S_splits);
+            }
             uint32_t ud_mg[11] = {
                 (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
                 (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
@@ -1491,7 +1604,7 @@ static int ik2_emit_layer_pre_moe_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
             ik2_attn_rel_extra_t *ex = (ik2_attn_rel_extra_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vlayer * 64u);
             ex->sink_ptr = rt->sink_logits_va;
             ex->seq_len  = logical_seq_len;
-            ex->window   = lw->is_full_attn ? 0u : IK2_SWA_WINDOW;
+            ex->window   = lw->is_full_attn ? 0u : ik2_eff_swa_window(rt, logical_seq_len);
             ex->max_seq  = kv_cap;
             ex->M        = 1u | 0x80000000u; /* direct FP16 output -> skips cast_f32_to_f16! */
             uint32_t ud_ar[16] = {
@@ -1829,14 +1942,22 @@ int ik2_emit_pre_moe_subbench(pm4_ib_t *ib, const ik2_kernels_t *k,
             uint32_t logical_seq_len = (lw->is_full_attn && seq_len > kv_cap) ? kv_cap : seq_len;
             uint64_t ex_va = rt->attn_rel_extra_va + (uint64_t)vl * 64ull;
             uint64_t rb_va = (lw->wr_fp8_va && lw->rel_logits_proj_va) ? rt->rel_bias_buf_va : 0ull;
-            if (logical_seq_len >= 256u &&
+            uint32_t aged_toks = (lw->is_full_attn && rt->aged_prefix_slabs > 0u)
+                                     ? (rt->aged_prefix_slabs * GFX_SPARSE_KV_SLAB_TOKENS) : 0u;
+            bool has_aged_slabs = (aged_toks > 0u && logical_seq_len > aged_toks &&
+                                   k->k_kv_dequant_aged_3bpe_fp8.code_bo.bo_handle != NULL &&
+                                   k->k_flash_attn_partial_accum.code_bo.bo_handle != NULL &&
+                                   rt->aged_stage_k_va != 0ull);
+            if ((logical_seq_len >= 256u || has_aged_slabs) &&
                 k->k_flash_attn_swa_gqa_rel_3q_splitk.code_bo.bo_handle &&
                 k->k_flash_attn_rel_merge_splitk.code_bo.bo_handle &&
                 rt->attn_partial_out_va && rt->attn_partial_ml_va) {
                 const uint32_t S_splits = 16u;
                 uint32_t *ex_sk = (uint32_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vl * 64u);
                 ex_sk[0] = logical_seq_len;
-                ex_sk[1] = lw->is_full_attn ? 0u : IK2_SWA_WINDOW;
+                ex_sk[1] = lw->is_full_attn
+                               ? (has_aged_slabs ? (logical_seq_len - aged_toks) : 0u)
+                               : ik2_eff_swa_window(rt, logical_seq_len);
                 ex_sk[2] = kv_cap;
                 ex_sk[3] = S_splits;
                 uint32_t ud_sk[16] = {
@@ -1854,6 +1975,9 @@ int ik2_emit_pre_moe_subbench(pm4_ib_t *ib, const ik2_kernels_t *k,
                 } else {
                     pm4_dispatch_kernel_vmem(ib, &k->k_flash_attn_swa_gqa_rel_splitk, IK2_Q_HEADS, S_splits, 1, 32, 1, 1, ud_sk, 16);
                 }
+                if (has_aged_slabs) {
+                    ik2_emit_aged_3bpe_slabs_accum(ib, k, rt, vl, 1u, S_splits);
+                }
                 uint32_t ud_mg[11] = {
                     (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),
                     (uint32_t)(rt->attn_partial_ml_va & 0xFFFFFFFFu),  (uint32_t)(rt->attn_partial_ml_va >> 32),
@@ -1866,7 +1990,7 @@ int ik2_emit_pre_moe_subbench(pm4_ib_t *ib, const ik2_kernels_t *k,
             } else {
                 ik2_attn_rel_extra_t *ex = (ik2_attn_rel_extra_t *)((uint8_t *)rt->attn_rel_extra_cpu + (size_t)vl * 64u);
                 ex->sink_ptr = rt->sink_logits_va; ex->seq_len = logical_seq_len;
-                ex->window = lw->is_full_attn ? 0u : IK2_SWA_WINDOW; ex->max_seq = kv_cap; ex->M = 1u | 0x80000000u;
+                ex->window = lw->is_full_attn ? 0u : ik2_eff_swa_window(rt, logical_seq_len); ex->max_seq = kv_cap; ex->M = 1u | 0x80000000u;
                 uint32_t ud_ar[16] = {
                     (uint32_t)(rt->q_buf_va & 0xFFFFFFFFu),        (uint32_t)(rt->q_buf_va >> 32),
                     (uint32_t)(vs->k_cache_va & 0xFFFFFFFFu),      (uint32_t)(vs->k_cache_va >> 32),
@@ -4894,13 +5018,29 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
     };
     uint32_t max_sk_m = (rt->tree_splitk_max_m >= 16u && rt->tree_splitk_max_m <= 64u)
                             ? rt->tree_splitk_max_m : 16u;
+    uint32_t aged_toks_m = (lw->is_full_attn && rt->aged_prefix_slabs > 0u)
+                               ? (rt->aged_prefix_slabs * GFX_SPARSE_KV_SLAB_TOKENS) : 0u;
+    bool has_aged_m = (aged_toks_m > 0u && (seq_pos + M) > aged_toks_m && M <= max_sk_m &&
+                       k->k_kv_dequant_aged_3bpe_fp8.code_bo.bo_handle != NULL &&
+                       k->k_flash_attn_partial_accum.code_bo.bo_handle != NULL &&
+                       rt->aged_stage_k_va != 0ull);
     uint8_t sk_mode = ik2_tree_splitk_mode(seq_pos, M);
-    bool use_tree_splitk = (M <= max_sk_m && sk_mode > 0u &&
+    bool use_tree_splitk = (M <= max_sk_m && (sk_mode > 0u || has_aged_m || rt->swa_valid_start_pos > 0u) &&
                             k->k_flash_attn_swa_gqa_rel_3q_tree_splitk.code_bo.bo_handle != NULL &&
                             k->k_flash_attn_rel_merge_splitk.code_bo.bo_handle != NULL &&
                             rt->attn_partial_out_va != 0ull && rt->attn_partial_ml_va != 0ull);
+    if (!lw->is_full_attn) {
+        if (use_tree_splitk && rt->swa_valid_start_pos > 0u && seq_pos >= rt->swa_valid_start_pos &&
+            (seq_pos + M - rt->swa_valid_start_pos) <= IK2_SWA_WINDOW) {
+            ex->window = rt->swa_valid_start_pos | 0x80000000u; /* exact SWA floor, 0 zero-slot reads! */
+        } else {
+            ex->window = ik2_eff_swa_window(rt, ex->seq_len);
+        }
+    } else if (has_aged_m && use_tree_splitk) {
+        ex->window = aged_toks_m | 0x80000000u; /* exact aged-KV floor, 0 unmapped reads! */
+    }
     if (use_tree_splitk) {
-        const uint32_t S_splits = ik2_tree_splitk_splits(sk_mode, lw->is_full_attn);
+        const uint32_t S_splits = (sk_mode > 0u) ? ik2_tree_splitk_splits(sk_mode, lw->is_full_attn) : 4u;
         uint32_t *ex_u32 = (uint32_t *)((uint8_t *)rt->attn_rel_extra_cpu + ex_byte_off);
         ex_u32[10] = S_splits; /* offset +40 in 64 B slot */
         uint32_t ud_tsk[16] = {
@@ -4915,6 +5055,9 @@ static int ik2_emit_tree_pre_moe_m_rec(pm4_ib_t *ib, const ik2_kernels_t *k,
         };
         pm4_dispatch_kernel_vmem(ib, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk,
                             IK2_KV_HEADS, S_splits, (M + 7u) / 8u, 256, 1, 1, ud_tsk, 16);
+        if (has_aged_m) {
+            ik2_emit_aged_3bpe_slabs_accum(ib, k, rt, vlayer, M, S_splits);
+        }
         /* Single batched merge across all M tree nodes (1 dispatch instead of M!) */
         uint32_t ud_mg[11] = {
             (uint32_t)(rt->attn_partial_out_va & 0xFFFFFFFFu), (uint32_t)(rt->attn_partial_out_va >> 32),

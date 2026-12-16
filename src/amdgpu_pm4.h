@@ -208,9 +208,15 @@ int  gfx_query_reset_state(gfx_device_t *dev, uint64_t *flags_out);
 #define GFX_BO_TIER_WARM_VRAM     (1u << 2) /* reserve >= 384 MiB so hotter kv/scratch win VRAM first */
 #define GFX_BO_TIER_NO_CPU_ACCESS (1u << 3) /* GPU-only BO: AMDGPU_GEM_CREATE_NO_CPU_ACCESS, no CPU mmap */
 
-/* P2 S7: Sparse GPUVM SlabTokens=1024 Full-Attn KV (16.5 MiB/slab across 8 full-attn layers) */
-#define GFX_SPARSE_KV_SLAB_TOKENS 1024u
-#define GFX_SPARSE_KV_MAX_SLABS   256u
+/* P2 S7 + Stage 5 (U22): Sparse GPUVM SlabTokens=1024 Full-Attn KV
+ * (16.5 MiB/slab FP8 or 6.25 MiB/slab 3.125-bpe aged across 8 full-attn layers) */
+#define GFX_SPARSE_KV_SLAB_TOKENS       1024u
+#define GFX_SPARSE_KV_MAX_SLABS         256u
+#define GFX_SPARSE_KV_AGED_CODES_BYTES  (GFX_SPARSE_KV_SLAB_TOKENS * 8u * 48u) /* 393,216 B per K or V */
+#define GFX_SPARSE_KV_AGED_SCALE_BYTES  (GFX_SPARSE_KV_SLAB_TOKENS * 8u * 2u)  /* 16,384 B per K or V */
+#define GFX_SPARSE_KV_AGED_LAYER_BYTES  (2u * (GFX_SPARSE_KV_AGED_CODES_BYTES + GFX_SPARSE_KV_AGED_SCALE_BYTES)) /* 819,200 B */
+#define GFX_SPARSE_KV_AGED_SLAB_BYTES   (8u * GFX_SPARSE_KV_AGED_LAYER_BYTES)  /* 6,553,600 B = 6.25 MiB */
+#define IK2_ERR_MEM_PRESSURE            (-10507)
 
 typedef struct gfx_sparse_kv_s {
     void     *dev_handle;
@@ -230,6 +236,14 @@ typedef struct gfx_sparse_kv_s {
     size_t    slab_bo_bytes;
     gfx_bo_t  slabs[GFX_SPARSE_KV_MAX_SLABS];
     void     *slab_cpus[GFX_SPARSE_KV_MAX_SLABS];
+    /* Stage 5 (U22): 3.125-bpe aged slab BOs (6.25 MiB/slab vs 16.5 MiB/slab FP8) */
+    size_t    aged_slab_bo_bytes;
+    gfx_bo_t  aged_slabs[GFX_SPARSE_KV_MAX_SLABS];
+    void     *aged_slab_cpus[GFX_SPARSE_KV_MAX_SLABS];
+    uint8_t   slab_is_aged[GFX_SPARSE_KV_MAX_SLABS];
+    uint32_t  num_aged_slabs;
+    size_t    gtt_safe_total_bytes;
+    bool      enforce_mem_gate;
 } gfx_sparse_kv_t;
 
 int  gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx_bo_t *out);
@@ -243,6 +257,11 @@ int  gfx_sparse_kv_init(gfx_device_t *dev, uint32_t num_full_layers,
                         uint32_t max_ctx, uint32_t initial_tokens,
                         gfx_sparse_kv_t *out);
 int  gfx_sparse_kv_ensure(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_tokens);
+int  gfx_sparse_kv_ensure_safe(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_tokens);
+int  gfx_sparse_kv_alloc_aged_slab(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t slab_idx);
+void gfx_sparse_kv_release_fp8_slab(gfx_sparse_kv_t *skv, uint32_t slab_idx);
+int  gfx_sparse_kv_ensure_fp8_slab(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t slab_idx);
+size_t gfx_sparse_kv_live_bytes(const gfx_sparse_kv_t *skv);
 void gfx_sparse_kv_free(gfx_sparse_kv_t *skv);
 
 int  pm4_profiler_init(gfx_device_t *dev, pm4_profiler_t *prof, uint32_t max_events);

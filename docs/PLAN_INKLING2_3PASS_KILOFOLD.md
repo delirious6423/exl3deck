@@ -24,13 +24,10 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ---
 
-## 2. Master Unimplemented Lever Inventory (`U22`–`U28` vs Stage 4)
+## 2. Master Unimplemented Lever Inventory (`U25`–`U28` vs Stage 5)
 
 | ID | Unimplemented / Unwired Lever | Verified Gap (`file:line`) | Stage |
 | :---: | :--- | :--- | :---: |
-| **`U22`** | **Wire `kv_{compress,dequant}_aged_3bpe` into live 32K–64K Full-Attn KV & OOM pressure compaction** | `inkling2_cli.c:3284`: P2 `3.125-bpe` kernels exist in VRAM with **`0` live prefill/decode/`gfx_sparse_kv_t` callers** | **S5** |
-| **`U23`** | Bounded NVMe cache quota (`--prefix-cache-max-mb`), `fsync`-before-`rename`, & `/tmp` `tmpfs` evacuation | `prefix_cache.c` lacks disk quota/`fsync`; `run_serial_deck_tests.sh:8` logs to `/tmp` (`tmpfs` stealing GTT RAM) | **S5** |
-| **`U24`** | **`IK2MODKV` Position-Decoupled Modular KV Slab Linker** (`40 SWA@1024 + 8 Full-Attn` pre-RoPE slabs) | `IK2PFX03` & `turn_ring` require exact `LCP`; reordered repo/RAG files pay `~204,000 ms` cold 32K prefill | **S5** |
 | **`U25`** | Non-blocking HTTP Slowloris guard, `Transfer-Encoding: chunked`, `Expect: 100-continue` & `include_usage` | `agent_server.c`: blocking single-socket `recv()` allows 30 s idle stall; lacks chunked request decoding | **S6** |
 | **`U26`** | Mid-stream speculative read-only SSE tool execution (`"x_readonly": true` overlap) | Idle tool runner waits for `<|end_message|>` instead of firing closed read-only tool calls mid-stream | **S6** |
 | **`U27`** | 1-Turn dependency-ordered `$ref` Multi-Tool DAG batching (`6–12` ReAct turns → `1–2` turns) | Sequential ReAct loops pay `6–12` round-trips for local inspect/grep/read chains | **S6** |
@@ -52,11 +49,6 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ## 4. Staged Engineering Spec, Expected Improvements & Required Gate Tests
 
-### Stage 5 (`U22`–`U24`) — Live `3.125-bpe` Aged KV, NVMe Cache Quota & `IK2MODKV` (`40 SWA + 8 Full-Attn`) Modular KV Linker
-- **Implementation**: Wire `kv_{compress,dequant}_aged_3bpe` into live `gfx_sparse_kv_t` + `flash_attn_swa_gqa_rel*` for Full-Attn slabs aged `> 2,048` tokens (`U22`); enforce `--prefix-cache-max-mb` (`4096 MiB` NVMe LRU), `fsync`-before-`rename`, and move `run_serial_deck_tests.sh` `LOG_DIR` off `/tmp` (`U23`); add `IK2MOD01` `1,024`-token `Wyhash64` 8-stripe pre-RoPE slabs (`6.19 MiB/1K-tok` `3.125-bpe` + `POSIX_FADV_DONTNEED`), zero-copy `AMDGPU_VA_OP_MAP` assembly, `rope_shift_fp8_slab` (`< 1.8 ms` across 8 Full-Attn visits), and Stage 3 `dp4a` `64`-token seam stitches (`U24`).
-- **Expected Gain (`-580 MiB` 64K RAM)**: Dynamic/reordered 32K repo/RAG TTFT `204,000 ms → 240–450 ms` (`450×–850×` TTFT); 64K resident RAM drops `10.72 → ~10.14 GiB` (unlocking `96K–128K` context under 12 GiB).
-- **Required Gate**: 5-permutation 32K `eval_niah.py` + seam (`tok 1020..1030`) recall (`100%`) + corrupt-slab fuzz (`0` BO dirtying); 6 GiB slab stream under `--prefix-cache-max-mb 2048 --allow-swap 0` (`<= 2048 MiB` disk, `<= 32 MiB` `MemAvailable` drift, `0` `/tmp`, `0` swap).
-
 ### Stage 6 (`U25`–`U28`) — Async HTTP, Streaming Read-Only Tool Overlap, 1-Turn `$ref` Tool DAGs & `L5`-Tapped `IK2MEMO2` Ledger
 - **Implementation**: Decouple non-blocking HTTP ingestion (`chunked`, `100-continue`, `include_usage`, Slowloris isolation) from GPU execution (`U25`); fire `"x_readonly": true` tools mid-SSE stream on JSON argument close (`U26`); execute dependency-ordered `{"dag":[...,"$s0.match"]}` batches in 1 turn (`U27`); add `<= 16 MiB` `MAP_PRIVATE` `IK2MEMO2` canonical `$SLOT_0..7` action ledger with Tier-1 (`0.45 ms` skeleton+Merkle hit) and Tier-2 (`3.8 ms` `exl3_k4_embed_lookup_m` + Entry `L0–5` `dflash_taps_va[0]` `cos >= 0.995` hit, **resuming straight from `L5` into `L6–17 (3×) + L18–23` with `0.00 ms` wasted GPU compute on any miss**, `U28`).
 - **Expected Gain (`+0 B` GPU BOs)**: Recurring parameterized `deckvox`/`deckglide`/`Paseo` intents `1,610 ms → 0.45–4.0 ms` (`400×–6,200×`); novel 10-op dynamic 32K repo episode `~215 s` cold (`~25 s` warm) → **`~0.19–0.40 s` (`535×–1,130×` end-to-end)**.
@@ -68,5 +60,4 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 | Stage | Levers | GPU BO Delta | Target Milestone (All 48 Virtual Visits Active) | Blocking Gate |
 | :---: | :---: | :---: | :--- | :--- |
-| **5** | `U22`–`U24` | `0` to `-580 MiB` | Reordered 32K TTFT `240–450 ms` (`450×–850×`); `96K–128K` ctx under 12 GiB | 5-perm 32K NIAH + seam `100%`; 6 GiB stream (`<= 2 GiB` quota, `0` `/tmp`, `0` swap) |
 | **6** | `U25`–`U28` | `+0 B` (`<= 16 MiB` mmap) | 10-op 32K episode `0.19–0.40 s` (`535×–1,130×`); recurring intents `0.45–4.0 ms` | 200-case adversarial (`0%` false hits) + 1,000-turn `--allow-swap 0` soak (`0` leaks) |

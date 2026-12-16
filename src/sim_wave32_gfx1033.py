@@ -173,7 +173,7 @@ def parse_reg_range(tok, prefix):
 
 def parse_imm_u32(tok):
     tok = tok.strip()
-    if tok in ("0.5", "-0.5", "1.0", "-1.0", "2.0", "-2.0", "4.0", "-4.0"):
+    if tok in ("0.5", "-0.5", "1.0", "-1.0", "2.0", "-2.0", "4.0", "-4.0", "0.15915494"):
         return int(u32_from_f32(np.float32(float(tok))))
     if tok.startswith("-0x") or tok.startswith("-0X"):
         return (-int(tok[3:], 16)) & 0xFFFFFFFF
@@ -1032,6 +1032,22 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
                 a = f32_from_u32(read_v(ws, ops[1]))
                 with np.errstate(over="ignore"):
                     write_v_masked(ws, dst, u32_from_f32(np.float32(np.exp2(a.astype(np.float64)))))
+            elif op == "v_log_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = f32_from_u32(read_v(ws, ops[1]))
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    write_v_masked(ws, dst, u32_from_f32(np.float32(np.log2(a.astype(np.float64)))))
+            elif op == "v_cos_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = f32_from_u32(read_v(ws, ops[1]))
+                write_v_masked(ws, dst, u32_from_f32(np.float32(np.cos(a.astype(np.float64) * (2.0 * np.pi)))))
+            elif op == "v_sin_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = f32_from_u32(read_v(ws, ops[1]))
+                write_v_masked(ws, dst, u32_from_f32(np.float32(np.sin(a.astype(np.float64) * (2.0 * np.pi)))))
+            elif op == "v_cvt_f32_i32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                write_v_masked(ws, dst, u32_from_f32(read_v(ws, ops[1]).astype(np.int32).astype(np.float32)))
             elif op == "v_cvt_f32_u32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 write_v_masked(ws, dst, u32_from_f32(read_v(ws, ops[1]).astype(np.float32)))

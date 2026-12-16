@@ -29,11 +29,17 @@ ik2_mem_plan_t ik2_plan_memory(uint32_t max_ctx, bool use_dflash2, bool use_visi
      * -> 40 SWA virtual layers, 8 full-attention virtual layers.
      * FP8 E4M3FN KV cache: K + V = 2 * 8 KV heads * 128 head_dim * 1 byte = 2048 B/tok/layer
      * + per-token (k_scale, v_scale) = 8 KV heads * 8 B = 64 B/tok/layer -> 2112 B/tok/layer.
+     * Stage 5 (U22): Full-Attn tokens aged > 2048 are compressed in-place to 3.125-bpe
+     * (50 B/head/tok * 2 * 8 heads = 800 B/tok/layer -> saves ~606 MiB at 64K ctx!).
      */
     uint32_t swa_toks = (max_ctx < IK2_SWA_WINDOW) ? max_ctx : IK2_SWA_WINDOW;
     size_t bytes_per_tok_layer = (size_t)(2u * IK2_KV_HEADS * IK2_HEAD_DIM + IK2_KV_HEADS * 8u);
+    uint32_t full_hot_toks  = (max_ctx < 2048u) ? max_ctx : 2048u;
+    uint32_t full_aged_toks = (max_ctx > 2048u) ? (max_ctx - 2048u) : 0u;
+    size_t aged_bytes_per_tok_layer = (size_t)(2u * IK2_KV_HEADS * 50u); /* 3.125-bpe: 800 B/tok/layer */
     p.kv_cache_bytes = (size_t)40u * (size_t)swa_toks * bytes_per_tok_layer +
-                       (size_t)8u  * (size_t)max_ctx  * bytes_per_tok_layer;
+                       (size_t)8u  * (size_t)full_hot_toks * bytes_per_tok_layer +
+                       (size_t)8u  * (size_t)full_aged_toks * aged_bytes_per_tok_layer;
 
     /* 8 full-attention virtual layers x 3-tap history x 2 (K,V) x 1024 FP32 + cross-pass residuals */
     p.conv_state_bytes = (size_t)8u * 3u * 2u * (IK2_KV_HEADS * IK2_HEAD_DIM) * sizeof(float) +

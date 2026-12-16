@@ -373,9 +373,12 @@ typedef struct {
     gfx_kernel_t k_block_fp8_gemm_dp4a_64x128;
     gfx_kernel_t k_nvfp4_gemm_tiled_m;
     gfx_kernel_t k_rmsnorm_bf16w_dual_i8_m;
-    /* P2 Step 4 (L7): Opt-in 3.125-bpe WHT128 Lloyd-Max aged KV compress/dequant */
+    /* P2 Step 4 (L7) + Stage 5 (U22/U24): Live 3.125-bpe aged KV, partial accum, & RoPE slab shift */
     gfx_kernel_t k_kv_compress_aged_3bpe;
     gfx_kernel_t k_kv_dequant_aged_3bpe;
+    gfx_kernel_t k_kv_dequant_aged_3bpe_fp8;
+    gfx_kernel_t k_flash_attn_partial_accum;
+    gfx_kernel_t k_rope_shift_fp8_slab;
     /* P3: Calibrated NVFP4 repack, Zero-LUT mul1 EXL3, QSA Sparse Attn, & On-Demand ViT */
     gfx_kernel_t k_fp8_to_nvfp4_repack_calib;
     gfx_kernel_t k_exl3_mul1_gemv_k;
@@ -531,7 +534,18 @@ typedef struct {
     bool                prefill_dp4a;        /* P2: use 64x128x64 v_dot4_i32_i8 dp4a prefill GEMM for big MoE groups */
     bool                decode_dp4a;         /* U09: opt-in M=1..8 dp4a EXL3 MoE decode/verify */
     bool                exact_lm_head;       /* U16: certified 2-stage 201K exact FP8 LM head */
-    bool                kv_aged_3bit;        /* P2 L7: opt-in 3.125-bpe WHT128 Lloyd-Max aged KV (default 0 = lossless FP8) */
+    bool                kv_aged_3bit;        /* Stage 5 (U22): live 3.125-bpe WHT128 Lloyd-Max aged KV */
+    uint32_t            aged_prefix_slabs;   /* Number of leading Full-Attn slabs [0..aged_prefix_slabs) in 3.125-bpe */
+    uint64_t            aged_slab_va[GFX_SPARSE_KV_MAX_SLABS]; /* GPU VA of 6.25 MiB aged_slabs[s] BOs */
+    uint64_t            aged_stage_k_va;     /* 1.00 MiB FP8 K staging slab inside scratch_bo (+0 B BOs) */
+    uint64_t            aged_stage_v_va;     /* 1.00 MiB FP8 V staging slab inside scratch_bo */
+    uint64_t            aged_stage_s_va;     /* 64 KiB FP32 scale staging slab inside scratch_bo */
+    uint64_t            aged_stage_pout_va;  /* Single-split partial_out staging inside scratch_bo */
+    uint64_t            aged_stage_pml_va;   /* Single-split partial_ml staging inside scratch_bo */
+    uint64_t            aged_stage_extra_va; /* 64 B extra descriptor for aged slab dispatch */
+    void               *aged_stage_extra_cpu;/* CPU pointer to aged_stage_extra_va */
+    uint64_t            aged_zero_mask_va;   /* 512 B all-zero tree_mask for M>1 aged slab attention */
+    uint32_t            swa_valid_start_pos; /* Stage 5 (U24): IK2MOD01 valid SWA start pos (0 = all valid) */
     uint64_t            embed_tok_ids_va;    /* P2: U32[512] token IDs buffer for batched exl3_k4_embed_lookup_m */
     uint32_t           *embed_tok_ids_cpu;   /* CPU pointer to embed_tok_ids_va */
 } ik2_runtime_t;

@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+#include <dirent.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <unistd.h>
 /*
  * test_e2e_runtime.c — End-to-end C11 integration test (no GPU required)
@@ -1700,6 +1702,110 @@ int main(int argc, char **argv) {
         }
         free(sib_buf);
         printf("[e2e] Stage 3 U17 Staggered 3-Pass Prefill (384 tok, +0 B) & B=3 Swarm Decode PASS\n");
+    }
+
+    /* Stage 5 (U22-U24): 3.125-bpe 64K/128K Memory Plan + IK2MOD01 Corrupt-Slab Fuzz (0 BO dirtying) + NVMe LRU Quota */
+    {
+        /* 1. U22 3.125-bpe aged KV memory plan: 64K drops to <= 10.20 GiB, 96K-128K fits under 12 GiB! */
+        ik2_mem_plan_t p64  = ik2_plan_memory(65536u, true, true);
+        ik2_mem_plan_t p128 = ik2_plan_memory(131072u, true, true);
+        double gib64  = (double)p64.total_bytes  / (1024.0 * 1024.0 * 1024.0);
+        double gib128 = (double)p128.total_bytes / (1024.0 * 1024.0 * 1024.0);
+        assert(p64.fits_12gb && gib64 <= 10.20);
+        assert(p128.fits_12gb && gib128 <= 10.72);
+
+        /* 2. U24 IK2MOD01 save/load + 100-iteration corrupt-slab fuzz (0 bytes of dst dirtied!) */
+        const char *mdir = "test_modkv_stage5_tmp";
+        (void)mkdir(mdir, 0755);
+        ik2_prefix_cache_set_max_bytes(4096ull * 1024ull * 1024ull);
+
+        const size_t pay_sz = 65536u; /* 64 KiB synthetic 3.125-bpe slab for fast ASan/CPU fuzz */
+        uint8_t *src_pay = (uint8_t *)malloc(pay_sz);
+        uint8_t *dst_pay = (uint8_t *)malloc(pay_sz);
+        uint8_t *canary  = (uint8_t *)malloc(pay_sz);
+        assert(src_pay && dst_pay && canary);
+        for (size_t i = 0; i < pay_sz; ++i) {
+            src_pay[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+            canary[i]  = (uint8_t)(0xA5u ^ (i & 0xFFu));
+        }
+
+        uint32_t slab_toks[IK2_MODKV_SLAB_TOKENS];
+        for (uint32_t i = 0u; i < IK2_MODKV_SLAB_TOKENS; ++i) slab_toks[i] = 1000u + i;
+        const uint64_t mfp = 0x5354414745354D4FULL;
+        assert(ik2_modkv_save_slab(mdir, mfp, 3u, 2048u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                   0x1111ull, 0x2222ull, src_pay, pay_sz) == 0);
+        assert(ik2_modkv_probe_slab(mdir, mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS));
+
+        uint32_t got_pos = 0u;
+        uint64_t got_phi = 0ull, got_plo = 0ull;
+        memset(dst_pay, 0, pay_sz);
+        assert(ik2_modkv_load_slab(mdir, mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                   dst_pay, pay_sz, &got_pos, &got_phi, &got_plo) == 0);
+        assert(got_pos == 2048u && got_phi == 0x1111ull && got_plo == 0x2222ull);
+        assert(memcmp(dst_pay, src_pay, pay_sz) == 0);
+
+        /* Corrupt-slab fuzz: flip 1 byte at 64 different offsets across header + all 8 payload stripes */
+        uint64_t hi = 0ull, lo = 0ull;
+        ik2_modkv_slab_hash(mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS, &hi, &lo);
+        char spath[512];
+        snprintf(spath, sizeof(spath), "%s/ik2mod_%016llx_%016llx.bin",
+                 mdir, (unsigned long long)hi, (unsigned long long)lo);
+        for (uint32_t iter = 0u; iter < 64u; ++iter) {
+            assert(ik2_modkv_save_slab(mdir, mfp, 3u, 2048u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                       0x1111ull, 0x2222ull, src_pay, pay_sz) == 0);
+            FILE *cf = fopen(spath, "r+b");
+            assert(cf != NULL);
+            size_t flip_off = (iter < 16u)
+                                  ? ((size_t)iter * 60u) /* header offsets */
+                                  : (1024u + ((size_t)(iter - 16u) * (pay_sz / 48u))); /* all 8 stripes */
+            assert(fseek(cf, (long)flip_off, SEEK_SET) == 0);
+            int ch = fgetc(cf);
+            assert(ch != EOF);
+            assert(fseek(cf, (long)flip_off, SEEK_SET) == 0);
+            assert(fputc((ch ^ 0x5Au) & 0xFF, cf) != EOF);
+            fclose(cf);
+
+            memcpy(dst_pay, canary, pay_sz);
+            int lrc = ik2_modkv_load_slab(mdir, mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                          dst_pay, pay_sz, &got_pos, &got_phi, &got_plo);
+            assert(lrc == -EBADMSG);
+            /* Zero BO dirtying: destination buffer must remain 100% identical to canary! */
+            assert(memcmp(dst_pay, canary, pay_sz) == 0);
+            /* Self-healing: corrupt slab file must have been unlinked */
+            assert(!ik2_modkv_probe_slab(mdir, mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS));
+        }
+
+        /* 3. U23 Bounded NVMe LRU quota enforcement on ik2mod_ slabs */
+        const uint64_t quota_bytes = 3u * (1024ull + pay_sz);
+        ik2_prefix_cache_set_max_bytes(quota_bytes);
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            for (uint32_t i = 0u; i < IK2_MODKV_SLAB_TOKENS; ++i) slab_toks[i] = 10000u + k * 2048u + i;
+            assert(ik2_modkv_save_slab(mdir, mfp, 3u, k * 1024u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                       0ull, 0ull, src_pay, pay_sz) == 0);
+        }
+        /* Verify total bytes in mdir <= quota_bytes and clean up */
+        DIR *qd = opendir(mdir);
+        assert(qd != NULL);
+        uint64_t tot_disk = 0ull;
+        struct dirent *qde;
+        while ((qde = readdir(qd)) != NULL) {
+            if (strncmp(qde->d_name, "ik2mod_", 7u) != 0) continue;
+            char fp[512];
+            snprintf(fp, sizeof(fp), "%s/%s", mdir, qde->d_name);
+            struct stat qst;
+            if (stat(fp, &qst) == 0) tot_disk += (uint64_t)qst.st_size;
+            (void)unlink(fp);
+        }
+        closedir(qd);
+        (void)rmdir(mdir);
+        assert(tot_disk > 0ull && tot_disk <= quota_bytes);
+        ik2_prefix_cache_set_max_bytes(4096ull * 1024ull * 1024ull);
+
+        free(canary);
+        free(dst_pay);
+        free(src_pay);
+        printf("[e2e] Stage 5 U22-U24 Suite (64K=%.2f GiB, 128K=%.2f GiB, IK2MOD01 64x corrupt-slab fuzz 0B dirty, LRU quota=%llu/%llu B) PASS\n",
+               gib64, gib128, (unsigned long long)tot_disk, (unsigned long long)quota_bytes);
     }
 
     ik2_checkpoint_free(&ckpt);

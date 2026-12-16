@@ -485,19 +485,67 @@ static void sparse_kv_unmap_slab_ranges(const gfx_sparse_kv_t *skv, amdgpu_bo_ha
     }
 }
 
-int gfx_sparse_kv_ensure(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_tokens) {
-    if (!skv || !dev || !dev->dev_handle || !skv->va_handle || skv->slab_tokens == 0u) {
+static size_t pm4_read_mem_available_bytes(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0u;
+    char line[256];
+    size_t avail = 0u;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "MemAvailable:", 13u) == 0) {
+            unsigned long long kb = 0ull;
+            if (sscanf(line + 13, "%llu", &kb) == 1) {
+                avail = (size_t)kb * 1024u;
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return avail;
+}
+
+static size_t pm4_read_gtt_used_bytes(void) {
+    static const char *paths[] = {
+        "/sys/class/drm/card0/device/mem_info_gtt_used",
+        "/sys/class/drm/card1/device/mem_info_gtt_used",
+        "/sys/class/drm/renderD128/device/mem_info_gtt_used"
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        unsigned long long b = 0ull;
+        int ok = (fscanf(f, "%llu", &b) == 1);
+        fclose(f);
+        if (ok) return (size_t)b;
+    }
+    return 0u;
+}
+
+static int sparse_kv_check_oom_gate(const gfx_sparse_kv_t *skv, size_t alloc_bytes) {
+    if (!skv || !skv->enforce_mem_gate) return 0;
+    const size_t min_avail = 1024ull * 1024ull * 1024ull; /* 1024 MiB hard OOM floor */
+    size_t avail = pm4_read_mem_available_bytes();
+    if (avail > 0u && avail < min_avail) {
+        return IK2_ERR_MEM_PRESSURE;
+    }
+    if (skv->gtt_safe_total_bytes > 0u) {
+        size_t gtt_used = pm4_read_gtt_used_bytes();
+        if (gtt_used > 0u && gtt_used + alloc_bytes > skv->gtt_safe_total_bytes) {
+            return IK2_ERR_MEM_PRESSURE;
+        }
+    }
+    return 0;
+}
+
+int gfx_sparse_kv_ensure_fp8_slab(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t s) {
+    if (!skv || !dev || !dev->dev_handle || !skv->va_handle || s >= skv->max_slabs) {
         return -EINVAL;
     }
-    uint32_t need_slabs = (req_tokens == 0u)
-                              ? 1u
-                              : ((req_tokens + skv->slab_tokens - 1u) / skv->slab_tokens);
-    if (need_slabs > skv->max_slabs) {
-        return -ENOSPC;
-    }
-    if (need_slabs <= skv->num_slabs) {
+    if (skv->slabs[s].bo_handle != NULL) {
+        if (s + 1u > skv->num_slabs) skv->num_slabs = s + 1u;
         return 0;
     }
+    int gate_rc = sparse_kv_check_oom_gate(skv, skv->slab_bo_bytes);
+    if (gate_rc != 0) return gate_rc;
 
     const size_t k_slice       = (size_t)skv->slab_tokens * (size_t)skv->head_dim;
     const size_t s_slice       = (size_t)skv->slab_tokens * 2u * sizeof(float);
@@ -508,97 +556,164 @@ int gfx_sparse_kv_ensure(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_t
     const size_t s_base_bo     = 2u * n_fh * k_slice;
     const uint64_t vm_flags    = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE;
 
-    for (uint32_t s = skv->num_slabs; s < need_slabs; ++s) {
-        /* P4 S7: Place hot 16.5 MiB sparse Full-Attn KV slabs in UMA VRAM when >= 128 MiB free! */
-        uint32_t slab_heap = AMDGPU_GEM_DOMAIN_GTT;
-        {
-            struct amdgpu_heap_info vi;
-            memset(&vi, 0, sizeof(vi));
-            if (amdgpu_query_heap_info((amdgpu_device_handle)dev->dev_handle,
-                                       AMDGPU_GEM_DOMAIN_VRAM,
-                                       AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, &vi) == 0) {
-                const uint64_t desktop_reserve = 128ull * 1024ull * 1024ull;
-                uint64_t vfree = (vi.heap_size > vi.heap_usage) ? (vi.heap_size - vi.heap_usage) : 0ull;
-                if (vfree >= (uint64_t)skv->slab_bo_bytes + desktop_reserve) {
-                    slab_heap = AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT;
-                }
+    /* P4 S7: Place hot 16.5 MiB sparse Full-Attn KV slabs in UMA VRAM when >= 128 MiB free! */
+    uint32_t slab_heap = AMDGPU_GEM_DOMAIN_GTT;
+    {
+        struct amdgpu_heap_info vi;
+        memset(&vi, 0, sizeof(vi));
+        if (amdgpu_query_heap_info((amdgpu_device_handle)dev->dev_handle,
+                                   AMDGPU_GEM_DOMAIN_VRAM,
+                                   AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, &vi) == 0) {
+            const uint64_t desktop_reserve = 128ull * 1024ull * 1024ull;
+            uint64_t vfree = (vi.heap_size > vi.heap_usage) ? (vi.heap_size - vi.heap_usage) : 0ull;
+            if (vfree >= (uint64_t)skv->slab_bo_bytes + desktop_reserve) {
+                slab_heap = AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT;
             }
         }
-        struct amdgpu_bo_alloc_request req;
-        memset(&req, 0, sizeof(req));
-        req.alloc_size     = skv->slab_bo_bytes;
-        req.phys_alignment = 4096u;
+    }
+    struct amdgpu_bo_alloc_request req;
+    memset(&req, 0, sizeof(req));
+    req.alloc_size     = skv->slab_bo_bytes;
+    req.phys_alignment = 4096u;
+    req.preferred_heap = slab_heap;
+    req.flags          = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+
+    amdgpu_bo_handle bo = NULL;
+    int r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+    if (r != 0 && slab_heap != AMDGPU_GEM_DOMAIN_GTT) {
+        slab_heap = AMDGPU_GEM_DOMAIN_GTT;
         req.preferred_heap = slab_heap;
-        req.flags          = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+        r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+    }
+    if (r != 0) {
+        fprintf(stderr, "[pm4] sparse_kv slab %u amdgpu_bo_alloc(%zu) failed: %d\n",
+                s, skv->slab_bo_bytes, r);
+        return r;
+    }
+    void *cpu = NULL;
+    r = amdgpu_bo_cpu_map(bo, &cpu);
+    if (r != 0) {
+        amdgpu_bo_free(bo);
+        return r;
+    }
+    memset(cpu, 0, skv->slab_bo_bytes);
 
-        amdgpu_bo_handle bo = NULL;
-        int r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
-        if (r != 0 && slab_heap != AMDGPU_GEM_DOMAIN_GTT) {
-            slab_heap = AMDGPU_GEM_DOMAIN_GTT;
-            req.preferred_heap = slab_heap;
-            r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
-        }
-        if (r != 0) {
-            fprintf(stderr, "[pm4] sparse_kv slab %u amdgpu_bo_alloc(%zu) failed: %d\n",
-                    s, skv->slab_bo_bytes, r);
-            return r;
-        }
-        void *cpu = NULL;
-        r = amdgpu_bo_cpu_map(bo, &cpu);
-        if (r != 0) {
-            amdgpu_bo_free(bo);
-            return r;
-        }
-        memset(cpu, 0, skv->slab_bo_bytes);
+    uint32_t mapped = 0u;
+    for (uint32_t f = 0u; f < skv->num_full_layers && r == 0; ++f) {
+        const uint64_t lbase = skv->base_va + (uint64_t)f * (uint64_t)skv->layer_va_stride;
+        for (uint32_t h = 0u; h < skv->num_kv_heads && r == 0; ++h) {
+            const size_t idx = (size_t)f * (size_t)skv->num_kv_heads + (size_t)h;
+            uint64_t va_k = lbase + (uint64_t)h * (uint64_t)k_head_stride + (uint64_t)s * (uint64_t)k_slice;
+            r = amdgpu_bo_va_op(bo, idx * k_slice, k_slice, va_k, vm_flags, AMDGPU_VA_OP_MAP);
+            if (r != 0) break;
+            mapped++;
 
-        uint32_t mapped = 0u;
-        for (uint32_t f = 0u; f < skv->num_full_layers && r == 0; ++f) {
-            const uint64_t lbase = skv->base_va + (uint64_t)f * (uint64_t)skv->layer_va_stride;
-            for (uint32_t h = 0u; h < skv->num_kv_heads && r == 0; ++h) {
-                const size_t idx = (size_t)f * (size_t)skv->num_kv_heads + (size_t)h;
-                uint64_t va_k = lbase + (uint64_t)h * (uint64_t)k_head_stride + (uint64_t)s * (uint64_t)k_slice;
-                r = amdgpu_bo_va_op(bo, idx * k_slice, k_slice, va_k, vm_flags, AMDGPU_VA_OP_MAP);
-                if (r != 0) break;
-                mapped++;
+            uint64_t va_v = lbase + (uint64_t)skv->k_layer_bytes + (uint64_t)h * (uint64_t)k_head_stride +
+                            (uint64_t)s * (uint64_t)k_slice;
+            r = amdgpu_bo_va_op(bo, v_base_bo + idx * k_slice, k_slice, va_v, vm_flags, AMDGPU_VA_OP_MAP);
+            if (r != 0) break;
+            mapped++;
 
-                uint64_t va_v = lbase + (uint64_t)skv->k_layer_bytes + (uint64_t)h * (uint64_t)k_head_stride +
-                                (uint64_t)s * (uint64_t)k_slice;
-                r = amdgpu_bo_va_op(bo, v_base_bo + idx * k_slice, k_slice, va_v, vm_flags, AMDGPU_VA_OP_MAP);
-                if (r != 0) break;
-                mapped++;
-
-                uint64_t va_s = lbase + 2ull * (uint64_t)skv->k_layer_bytes + (uint64_t)h * (uint64_t)s_head_stride +
-                                (uint64_t)s * (uint64_t)s_slice;
-                r = amdgpu_bo_va_op(bo, s_base_bo + idx * s_slice, s_slice, va_s, vm_flags, AMDGPU_VA_OP_MAP);
-                if (r != 0) break;
-                mapped++;
-            }
+            uint64_t va_s = lbase + 2ull * (uint64_t)skv->k_layer_bytes + (uint64_t)h * (uint64_t)s_head_stride +
+                            (uint64_t)s * (uint64_t)s_slice;
+            r = amdgpu_bo_va_op(bo, s_base_bo + idx * s_slice, s_slice, va_s, vm_flags, AMDGPU_VA_OP_MAP);
+            if (r != 0) break;
+            mapped++;
         }
-        if (r != 0) {
-            sparse_kv_unmap_slab_ranges(skv, bo, s, mapped);
-            amdgpu_bo_cpu_unmap(bo);
-            amdgpu_bo_free(bo);
-            fprintf(stderr, "[pm4] sparse_kv slab %u amdgpu_bo_va_op(MAP) failed: %d (mapped=%u)\n",
-                    s, r, mapped);
-            return r;
-        }
+    }
+    if (r != 0) {
+        sparse_kv_unmap_slab_ranges(skv, bo, s, mapped);
+        amdgpu_bo_cpu_unmap(bo);
+        amdgpu_bo_free(bo);
+        fprintf(stderr, "[pm4] sparse_kv slab %u amdgpu_bo_va_op(MAP) failed: %d (mapped=%u)\n",
+                s, r, mapped);
+        return r;
+    }
 
-        uint32_t kms_h = 0u;
-        (void)amdgpu_bo_export(bo, amdgpu_bo_handle_type_kms, &kms_h);
-        skv->slabs[s].bo_handle  = bo;
-        skv->slabs[s].va_handle  = NULL;
-        skv->slabs[s].gpu_va     = 0ull;
-        skv->slabs[s].cpu_ptr    = cpu;
-        skv->slabs[s].size       = skv->slab_bo_bytes;
-        skv->slabs[s].kms_handle = kms_h;
-        skv->slabs[s].drm_fd     = dev->drm_fd;
-        skv->slabs[s].is_userptr = false;
-        skv->slabs[s].in_vram    = (slab_heap != AMDGPU_GEM_DOMAIN_GTT);
-        skv->slab_cpus[s]        = cpu;
-        skv->num_slabs           = s + 1u;
-        __atomic_fetch_add(&g_bo_active_count, 1, __ATOMIC_RELAXED);
+    uint32_t kms_h = 0u;
+    (void)amdgpu_bo_export(bo, amdgpu_bo_handle_type_kms, &kms_h);
+    skv->slabs[s].bo_handle  = bo;
+    skv->slabs[s].va_handle  = NULL;
+    skv->slabs[s].gpu_va     = 0ull;
+    skv->slabs[s].cpu_ptr    = cpu;
+    skv->slabs[s].size       = skv->slab_bo_bytes;
+    skv->slabs[s].kms_handle = kms_h;
+    skv->slabs[s].drm_fd     = dev->drm_fd;
+    skv->slabs[s].is_userptr = false;
+    skv->slabs[s].in_vram    = (slab_heap != AMDGPU_GEM_DOMAIN_GTT);
+    skv->slab_cpus[s]        = cpu;
+    if (s + 1u > skv->num_slabs) skv->num_slabs = s + 1u;
+    __atomic_fetch_add(&g_bo_active_count, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int gfx_sparse_kv_alloc_aged_slab(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t s) {
+    if (!skv || !dev || !dev->dev_handle || s >= skv->max_slabs) {
+        return -EINVAL;
+    }
+    if (skv->aged_slabs[s].bo_handle != NULL) {
+        if (s + 1u > skv->num_slabs) skv->num_slabs = s + 1u;
+        return 0;
+    }
+    size_t sz = skv->aged_slab_bo_bytes ? skv->aged_slab_bo_bytes : GFX_SPARSE_KV_AGED_SLAB_BYTES;
+    int r = gfx_bo_alloc_tiered(dev, sz, GFX_BO_TIER_GTT, &skv->aged_slabs[s]);
+    if (r != 0) return r;
+    skv->aged_slab_cpus[s] = skv->aged_slabs[s].cpu_ptr;
+    if (s + 1u > skv->num_slabs) skv->num_slabs = s + 1u;
+    return 0;
+}
+
+void gfx_sparse_kv_release_fp8_slab(gfx_sparse_kv_t *skv, uint32_t s) {
+    if (!skv || s >= skv->max_slabs) return;
+    amdgpu_bo_handle bo = (amdgpu_bo_handle)skv->slabs[s].bo_handle;
+    if (bo) {
+        const uint32_t ranges_per_slab = skv->num_full_layers * skv->num_kv_heads * 3u;
+        __atomic_fetch_add(&g_bo_free_gen, 1, __ATOMIC_RELAXED);
+        sparse_kv_unmap_slab_ranges(skv, bo, s, ranges_per_slab);
+        amdgpu_bo_cpu_unmap(bo);
+        amdgpu_bo_free(bo);
+        __atomic_fetch_sub(&g_bo_active_count, 1, __ATOMIC_RELAXED);
+        memset(&skv->slabs[s], 0, sizeof(skv->slabs[s]));
+        skv->slab_cpus[s] = NULL;
+    }
+    if (!skv->slab_is_aged[s] && skv->aged_slabs[s].bo_handle != NULL) {
+        skv->slab_is_aged[s] = 1u;
+        skv->num_aged_slabs++;
+    }
+}
+
+size_t gfx_sparse_kv_live_bytes(const gfx_sparse_kv_t *skv) {
+    if (!skv) return 0u;
+    size_t tot = 0u;
+    for (uint32_t s = 0u; s < skv->num_slabs && s < GFX_SPARSE_KV_MAX_SLABS; ++s) {
+        if (skv->slabs[s].bo_handle) tot += skv->slabs[s].size;
+        if (skv->aged_slabs[s].bo_handle) tot += skv->aged_slabs[s].size;
+    }
+    return tot;
+}
+
+int gfx_sparse_kv_ensure_safe(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_tokens) {
+    if (!skv || !dev || !dev->dev_handle || !skv->va_handle || skv->slab_tokens == 0u) {
+        return -EINVAL;
+    }
+    uint32_t need_slabs = (req_tokens == 0u)
+                              ? 1u
+                              : ((req_tokens + skv->slab_tokens - 1u) / skv->slab_tokens);
+    if (need_slabs > skv->max_slabs) {
+        return -ENOSPC;
+    }
+    for (uint32_t s = 0u; s < need_slabs; ++s) {
+        /* If slab s is already resident as aged 3.125-bpe, do NOT re-allocate 16.5 MiB FP8! */
+        if (skv->slab_is_aged[s] && skv->aged_slabs[s].bo_handle != NULL) continue;
+        if (skv->slabs[s].bo_handle != NULL) continue;
+        int r = gfx_sparse_kv_ensure_fp8_slab(skv, dev, s);
+        if (r != 0) return r;
     }
     return 0;
+}
+
+int gfx_sparse_kv_ensure(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_tokens) {
+    return gfx_sparse_kv_ensure_safe(skv, dev, req_tokens);
 }
 
 int gfx_sparse_kv_init(gfx_device_t *dev, uint32_t num_full_layers,
@@ -658,8 +773,10 @@ int gfx_sparse_kv_init(gfx_device_t *dev, uint32_t num_full_layers,
     out->num_slabs       = 0u;
     out->k_layer_bytes   = k_layer_bytes;
     out->s_layer_bytes   = s_layer_bytes;
-    out->layer_va_stride = layer_va_stride;
-    out->slab_bo_bytes   = slab_bo_bytes;
+    out->layer_va_stride    = layer_va_stride;
+    out->slab_bo_bytes      = slab_bo_bytes;
+    out->aged_slab_bo_bytes = (size_t)num_full_layers * (size_t)num_kv_heads * (size_t)slab_tokens * 2u * 50u;
+    out->enforce_mem_gate   = true;
 
     uint32_t init_tok = initial_tokens;
     if (init_tok == 0u) init_tok = slab_tokens;
@@ -680,11 +797,15 @@ void gfx_sparse_kv_free(gfx_sparse_kv_t *skv) {
     }
     for (uint32_t s = 0u; s < skv->num_slabs; ++s) {
         amdgpu_bo_handle bo = (amdgpu_bo_handle)skv->slabs[s].bo_handle;
-        if (!bo) continue;
-        sparse_kv_unmap_slab_ranges(skv, bo, s, ranges_per_slab);
-        amdgpu_bo_cpu_unmap(bo);
-        amdgpu_bo_free(bo);
-        __atomic_fetch_sub(&g_bo_active_count, 1, __ATOMIC_RELAXED);
+        if (bo) {
+            sparse_kv_unmap_slab_ranges(skv, bo, s, ranges_per_slab);
+            amdgpu_bo_cpu_unmap(bo);
+            amdgpu_bo_free(bo);
+            __atomic_fetch_sub(&g_bo_active_count, 1, __ATOMIC_RELAXED);
+        }
+        if (skv->aged_slabs[s].bo_handle) {
+            gfx_bo_free(&skv->aged_slabs[s]);
+        }
     }
     if (skv->va_handle) {
         amdgpu_va_range_free((amdgpu_va_handle)skv->va_handle);
@@ -1565,8 +1686,9 @@ static int pm4_bo_list_get_or_create(gfx_device_t *dev,
                                      const gfx_sparse_kv_t *skv,
                                      amdgpu_bo_list_handle *bo_list_out) {
     size_t extra_prof_bo = prof_bo ? 1u : 0u;
-    size_t n_skv_bos = skv ? (size_t)skv->num_slabs : 0u;
-    size_t total_bos = num_resources + 1u + extra_prof_bo + n_skv_bos;
+    size_t n_skv_slabs = skv ? (size_t)skv->num_slabs : 0u;
+    size_t n_skv_bos   = n_skv_slabs * 2u;
+    size_t total_bos   = num_resources + 1u + extra_prof_bo + n_skv_bos;
     uint64_t cur_gen = __atomic_load_n(&g_bo_free_gen, __ATOMIC_RELAXED);
 
     uint32_t victim_slot = 0u;
@@ -1588,10 +1710,14 @@ static int pm4_bo_list_get_or_create(gfx_device_t *dev,
         if (match && prof_bo && e->bo_handles[num_resources + 1u] != prof_bo->bo_handle) {
             match = false;
         }
-        if (match && n_skv_bos > 0u) {
+        if (match && n_skv_slabs > 0u) {
             size_t skv_base = num_resources + 1u + extra_prof_bo;
-            for (size_t i = 0; i < n_skv_bos; ++i) {
-                if (e->bo_handles[skv_base + i] != skv->slabs[i].bo_handle) { match = false; break; }
+            for (size_t i = 0; i < n_skv_slabs; ++i) {
+                if (e->bo_handles[skv_base + 2u * i]      != skv->slabs[i].bo_handle ||
+                    e->bo_handles[skv_base + 2u * i + 1u] != skv->aged_slabs[i].bo_handle) {
+                    match = false;
+                    break;
+                }
             }
         }
         if (match) {
@@ -1637,11 +1763,16 @@ static int pm4_bo_list_get_or_create(gfx_device_t *dev,
             uniq_handles[n_uniq++] = bh;
         }
     }
-    for (size_t i = 0; i < n_skv_bos; ++i) {
+    for (size_t i = 0; i < n_skv_slabs; ++i) {
         amdgpu_bo_handle bh = (amdgpu_bo_handle)skv->slabs[i].bo_handle;
-        raw_handles[num_resources + 1u + extra_prof_bo + i] = bh;
+        raw_handles[num_resources + 1u + extra_prof_bo + 2u * i] = bh;
         if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
             uniq_handles[n_uniq++] = bh;
+        }
+        amdgpu_bo_handle abh = (amdgpu_bo_handle)skv->aged_slabs[i].bo_handle;
+        raw_handles[num_resources + 1u + extra_prof_bo + 2u * i + 1u] = abh;
+        if (abh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)abh)) {
+            uniq_handles[n_uniq++] = abh;
         }
     }
     if (ht != stack_ht) free(ht);

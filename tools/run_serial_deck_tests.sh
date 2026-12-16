@@ -5,7 +5,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL_DIR="${MODEL_DIR:-/home/deck/models/Inkling-2-Mini-EXL3}"
 LOCK_FILE="/tmp/exl3deck_gpu.lock"
-LOG_DIR="/tmp/exl3deck_serial_audit"
+LOG_DIR="${LOG_DIR:-$REPO_ROOT/eval/logs/serial_audit}"
 mkdir -p "$LOG_DIR"
 
 read_mem_avail_mib() {

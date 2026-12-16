@@ -1399,7 +1399,15 @@ static int pfx_quota_ent_cmp(const void *a, const void *b) {
     return strcmp(ea->path, eb->path);
 }
 
+static atomic_uint_fast64_t g_pfx_max_bytes_override = UINT64_MAX;
+
+void ik2_prefix_cache_set_max_bytes(uint64_t max_bytes) {
+    atomic_store_explicit(&g_pfx_max_bytes_override, max_bytes, memory_order_release);
+}
+
 static uint64_t pfx_quota_limit_bytes(void) {
+    uint64_t ov = atomic_load_explicit(&g_pfx_max_bytes_override, memory_order_acquire);
+    if (ov != UINT64_MAX) return ov;
     const char *env_b = getenv("IK2_PREFIX_CACHE_MAX_BYTES");
     if (env_b && env_b[0]) {
         char *ep = NULL;
@@ -1420,6 +1428,10 @@ static uint64_t pfx_quota_limit_bytes(void) {
     return 4096ULL * 1024ULL * 1024ULL;
 }
 
+uint64_t ik2_prefix_cache_get_max_bytes(void) {
+    return pfx_quota_limit_bytes();
+}
+
 static void pfx_enforce_disk_quota(const char *cache_dir, const char *keep_path) {
     uint64_t max_bytes = pfx_quota_limit_bytes();
     if (max_bytes == 0ULL || !cache_dir || !cache_dir[0]) return;
@@ -1438,7 +1450,9 @@ static void pfx_enforce_disk_quota(const char *cache_dir, const char *keep_path)
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         const char *name = de->d_name;
-        if (strncmp(name, "ik2pfx_", 7u) != 0 && strncmp(name, "ik2memo_", 8u) != 0) continue;
+        if (strncmp(name, "ik2pfx_", 7u) != 0 &&
+            strncmp(name, "ik2memo_", 8u) != 0 &&
+            strncmp(name, "ik2mod_", 7u) != 0) continue;
         size_t nlen = strlen(name);
         if (nlen < 12u || strcmp(name + nlen - 4u, ".bin") != 0) continue;
 
@@ -1476,6 +1490,10 @@ static void pfx_enforce_disk_quota(const char *cache_dir, const char *keep_path)
         }
     }
     free(ents);
+}
+
+void ik2_prefix_cache_enforce_quota(const char *cache_dir, const char *keep_path) {
+    pfx_enforce_disk_quota(cache_dir, keep_path);
 }
 
 int ik2_pfx_cache_save_v2(const char *cache_dir,
@@ -3731,6 +3749,7 @@ int ik2_prefix_memo_save(const char *cache_dir,
     };
     int rc = writev_all(fd, iov, 2u);
     if (rc == 0 && fsync(fd) != 0) rc = -errno;
+    if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     if (close(fd) != 0 && rc == 0) rc = -errno;
     if (rc != 0) {
         (void)unlink(tmp_path);
@@ -3819,5 +3838,238 @@ int ik2_prefix_memo_lookup(const char *cache_dir,
 
     if (n_restored_out) *n_restored_out = copy_n;
     if (hit_eos_out) *hit_eos_out = ((hdr.flags & IK2_MEMO_FLAG_EOS) != 0u && copy_n == hdr.n_gen);
+    return 0;
+}
+
+/* ============================================================================
+ * Stage 5 (U24): IK2MOD01 Position-Decoupled Modular KV Slab Linker
+ *   - 1,024-token Wyhash64 8-stripe 3.125-bpe slabs (6.25 MiB)
+ *   - Pre-commit 8-stripe verification BEFORE touching destination BO memory
+ *   - Atomic fsync + POSIX_FADV_DONTNEED + rename + bounded NVMe LRU quota
+ * ============================================================================ */
+
+typedef struct {
+    char     magic[8];          /* "IK2MOD01" */
+    uint32_t version;           /* 1 */
+    uint32_t flags;             /* reserved */
+    uint32_t slab_tokens;       /* 1024 */
+    uint32_t loop_passes;       /* 3 (or 2) */
+    uint32_t num_full_layers;   /* 8 */
+    uint32_t num_kv_heads;      /* 8 */
+    uint32_t head_dim;          /* 128 */
+    uint32_t orig_pos;          /* original start token position */
+    uint64_t model_fingerprint;
+    uint64_t content_hi;
+    uint64_t content_lo;
+    uint64_t prev_hi;
+    uint64_t prev_lo;
+    uint64_t payload_bytes;
+    uint64_t stripe_hash[IK2_MODKV_NUM_STRIPES];
+    uint8_t  reserved[1024u - 8u - 8u * 4u - 6u * 8u - IK2_MODKV_NUM_STRIPES * 8u - 8u];
+    uint64_t header_mac;
+} ik2_modkv_hdr_v1_t;
+
+_Static_assert(sizeof(ik2_modkv_hdr_v1_t) == 1024u, "IK2MOD01 header must be 1024 bytes");
+
+void ik2_modkv_slab_hash(uint64_t model_fp,
+                         uint32_t loop_passes,
+                         const uint32_t *slab_tokens,
+                         uint32_t n_tokens,
+                         uint64_t *hi_out,
+                         uint64_t *lo_out) {
+    uint64_t seed_hi = model_fp ^ ((uint64_t)loop_passes * 0x9E3779B97F4A7C15ULL) ^ 0x4D4F444B56484931ULL;
+    uint64_t seed_lo = (model_fp * 0xBF58476D1CE4E5B9ULL) ^ ((uint64_t)n_tokens << 32) ^ 0x4D4F444B564C4F31ULL;
+    size_t bytes = (size_t)n_tokens * sizeof(uint32_t);
+    uint64_t hi = (slab_tokens && bytes > 0u) ? ik2_hash64_span(slab_tokens, bytes, seed_hi) : seed_hi;
+    uint64_t lo = (slab_tokens && bytes > 0u) ? ik2_hash64_span(slab_tokens, bytes, seed_lo ^ hi) : seed_lo;
+    if (hi_out) *hi_out = hi;
+    if (lo_out) *lo_out = lo;
+}
+
+static int modkv_format_path(char *out, size_t out_sz, const char *cache_dir, uint64_t hi, uint64_t lo) {
+    int n = snprintf(out, out_sz, "%s/ik2mod_%016llx_%016llx.bin",
+                     cache_dir, (unsigned long long)hi, (unsigned long long)lo);
+    return (n > 0 && (size_t)n < out_sz) ? 0 : -ENAMETOOLONG;
+}
+
+static void modkv_compute_stripes(const uint8_t *payload, size_t payload_bytes,
+                                  uint64_t content_hi, uint64_t out_stripes[IK2_MODKV_NUM_STRIPES]) {
+    for (uint32_t s = 0u; s < IK2_MODKV_NUM_STRIPES; ++s) {
+        size_t beg = (payload_bytes * (size_t)s) / (size_t)IK2_MODKV_NUM_STRIPES;
+        size_t end = (payload_bytes * (size_t)(s + 1u)) / (size_t)IK2_MODKV_NUM_STRIPES;
+        uint64_t seed = content_hi ^ ((uint64_t)s * 0x9E3779B97F4A7C15ULL) ^ 0x4D4F445354524950ULL;
+        out_stripes[s] = ik2_hash64_span(payload + beg, end - beg, seed);
+    }
+}
+
+bool ik2_modkv_probe_slab(const char *cache_dir,
+                          uint64_t model_fp,
+                          uint32_t loop_passes,
+                          const uint32_t *slab_tokens,
+                          uint32_t n_tokens) {
+    if (!cache_dir || !cache_dir[0] || !slab_tokens || n_tokens == 0u) return false;
+    uint64_t hi = 0ull, lo = 0ull;
+    ik2_modkv_slab_hash(model_fp, loop_passes, slab_tokens, n_tokens, &hi, &lo);
+    char path[PATH_MAX];
+    if (modkv_format_path(path, sizeof(path), cache_dir, hi, lo) != 0) return false;
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size >= (off_t)(sizeof(ik2_modkv_hdr_v1_t) + 64u));
+}
+
+int ik2_modkv_save_slab(const char *cache_dir,
+                        uint64_t model_fp,
+                        uint32_t loop_passes,
+                        uint32_t orig_pos,
+                        const uint32_t *slab_tokens,
+                        uint32_t n_tokens,
+                        uint64_t prev_hi,
+                        uint64_t prev_lo,
+                        const void *payload_3bpe,
+                        size_t payload_bytes) {
+    if (!cache_dir || !cache_dir[0] || !slab_tokens || n_tokens == 0u ||
+        !payload_3bpe || payload_bytes == 0u) {
+        return -EINVAL;
+    }
+    if (mkdir(cache_dir, 0755) != 0 && errno != EEXIST) {
+        return -errno;
+    }
+
+    uint64_t hi = 0ull, lo = 0ull;
+    ik2_modkv_slab_hash(model_fp, loop_passes, slab_tokens, n_tokens, &hi, &lo);
+    char final_path[PATH_MAX];
+    int rc = modkv_format_path(final_path, sizeof(final_path), cache_dir, hi, lo);
+    if (rc != 0) return rc;
+
+    ik2_modkv_hdr_v1_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, IK2_MODKV_MAGIC, 8u);
+    hdr.version           = IK2_MODKV_VERSION;
+    hdr.flags             = 0u;
+    hdr.slab_tokens       = n_tokens;
+    hdr.loop_passes       = loop_passes;
+    hdr.num_full_layers   = 8u;
+    hdr.num_kv_heads      = IK2_KV_HEADS;
+    hdr.head_dim          = IK2_HEAD_DIM;
+    hdr.orig_pos          = orig_pos;
+    hdr.model_fingerprint = model_fp;
+    hdr.content_hi        = hi;
+    hdr.content_lo        = lo;
+    hdr.prev_hi           = prev_hi;
+    hdr.prev_lo           = prev_lo;
+    hdr.payload_bytes     = (uint64_t)payload_bytes;
+    modkv_compute_stripes((const uint8_t *)payload_3bpe, payload_bytes, hi, hdr.stripe_hash);
+    hdr.header_mac        = ik2_hash64_span(&hdr, offsetof(ik2_modkv_hdr_v1_t, header_mac), 0x4D4F444844524D41ULL);
+
+    char tmp_path[PATH_MAX];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/.ik2mod_tmp_%d_XXXXXX", cache_dir, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return -ENAMETOOLONG;
+
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return -errno;
+
+    struct iovec iov[2] = {
+        { .iov_base = &hdr,                 .iov_len = sizeof(hdr) },
+        { .iov_base = (void *)payload_3bpe, .iov_len = payload_bytes }
+    };
+    rc = writev_all(fd, iov, 2u);
+    if (rc == 0 && fsync(fd) != 0) rc = -errno;
+    if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    if (rc != 0) {
+        (void)unlink(tmp_path);
+        return rc;
+    }
+    if (rename(tmp_path, final_path) != 0) {
+        rc = -errno;
+        (void)unlink(tmp_path);
+        return rc;
+    }
+    pfx_enforce_disk_quota(cache_dir, final_path);
+    return 0;
+}
+
+int ik2_modkv_load_slab(const char *cache_dir,
+                        uint64_t model_fp,
+                        uint32_t loop_passes,
+                        const uint32_t *slab_tokens,
+                        uint32_t n_tokens,
+                        void *dst_payload_3bpe,
+                        size_t dst_cap_bytes,
+                        uint32_t *orig_pos_out,
+                        uint64_t *prev_hi_out,
+                        uint64_t *prev_lo_out) {
+    if (!cache_dir || !cache_dir[0] || !slab_tokens || n_tokens == 0u ||
+        !dst_payload_3bpe || dst_cap_bytes == 0u) {
+        return -EINVAL;
+    }
+    uint64_t hi = 0ull, lo = 0ull;
+    ik2_modkv_slab_hash(model_fp, loop_passes, slab_tokens, n_tokens, &hi, &lo);
+    char path[PATH_MAX];
+    int rc = modkv_format_path(path, sizeof(path), cache_dir, hi, lo);
+    if (rc != 0) return rc;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(ik2_modkv_hdr_v1_t)) {
+        close(fd);
+        (void)unlink(path);
+        return -EBADMSG;
+    }
+    size_t file_sz = (size_t)st.st_size;
+    void *map = mmap(NULL, file_sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+
+    /* Pre-commit header + 8-stripe Wyhash64 verification BEFORE touching dst_payload_3bpe! */
+    const ik2_modkv_hdr_v1_t *hdr = (const ik2_modkv_hdr_v1_t *)map;
+    uint64_t want_mac = ik2_hash64_span(hdr, offsetof(ik2_modkv_hdr_v1_t, header_mac), 0x4D4F444844524D41ULL);
+    bool ok = (memcmp(hdr->magic, IK2_MODKV_MAGIC, 8u) == 0 &&
+               hdr->version == IK2_MODKV_VERSION &&
+               hdr->header_mac == want_mac &&
+               hdr->model_fingerprint == model_fp &&
+               hdr->loop_passes == loop_passes &&
+               hdr->slab_tokens == n_tokens &&
+               hdr->content_hi == hi &&
+               hdr->content_lo == lo &&
+               hdr->payload_bytes > 0u &&
+               hdr->payload_bytes <= dst_cap_bytes &&
+               file_sz == sizeof(ik2_modkv_hdr_v1_t) + (size_t)hdr->payload_bytes);
+
+    const uint8_t *payload = (const uint8_t *)map + sizeof(ik2_modkv_hdr_v1_t);
+    if (ok) {
+        uint64_t got_stripes[IK2_MODKV_NUM_STRIPES];
+        modkv_compute_stripes(payload, (size_t)hdr->payload_bytes, hi, got_stripes);
+        for (uint32_t s = 0u; s < IK2_MODKV_NUM_STRIPES; ++s) {
+            if (got_stripes[s] != hdr->stripe_hash[s]) {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    if (!ok) {
+        (void)munmap(map, file_sz);
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+        (void)unlink(path); /* Self-healing corrupt slab removal; 0 B of dst dirtied! */
+        return -EBADMSG;
+    }
+
+    /* Verified! Commit into destination BO/buffer and release page cache */
+    memcpy(dst_payload_3bpe, payload, (size_t)hdr->payload_bytes);
+    if (orig_pos_out) *orig_pos_out = hdr->orig_pos;
+    if (prev_hi_out)  *prev_hi_out  = hdr->prev_hi;
+    if (prev_lo_out)  *prev_lo_out  = hdr->prev_lo;
+
+    (void)munmap(map, file_sz);
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+    (void)utimensat(AT_FDCWD, path, NULL, 0); /* Touch mtime for true LRU quota eviction */
     return 0;
 }

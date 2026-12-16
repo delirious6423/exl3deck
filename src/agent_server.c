@@ -2867,6 +2867,9 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
                         as_sb_append_cstr(&tail, "\n\ndata: [DONE]\n\n");
                         (void)as_send_all(cfd, tail.buf, tail.len);
                         free(tail.buf);
+                    } else if (irc == -10507) {
+                        const char *ej = "{\"error\":{\"message\":\"memory pressure: KV slab allocation refused\",\"type\":\"insufficient_storage\"}}";
+                        as_send_http_json(cfd, 507, "Insufficient Storage", ej, strlen(ej));
                     } else if (irc != 0) {
                         const char *ej = "{\"error\":{\"message\":\"inference execution failed\",\"type\":\"server_error\"}}";
                         as_send_http_json(cfd, 500, "Internal Server Error", ej, strlen(ej));

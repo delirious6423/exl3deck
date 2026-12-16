@@ -1935,6 +1935,139 @@ def test_stage2_swar_fp8_and_dp4a_top8():
     print(f"[PASS] Stage 2 U09/U10 SWAR FP8 (err={err_sw:.2e}, cyc={cyc_sw}) + dp4a_top8 M=4 (cos={cos:.6f}, cyc={cyc_dp}): clean!")
 
 
+def test_stage5_kv3bpe_fp8_accum_and_rope_shift():
+    """Verify Stage 5 (U22/U24): kv_dequant_aged_3bpe_fp8, flash_attn_partial_accum, and rope_shift_fp8_slab."""
+    elf = os.path.join(THIS_DIR, "inkling2_aux_ops.elf")
+    ins_c, map_c   = sim.parse_elf_function(elf, "kv_compress_aged_3bpe")
+    ins_df, map_df = sim.parse_elf_function(elf, "kv_dequant_aged_3bpe_fp8")
+    ins_ac, map_ac = sim.parse_elf_function(elf, "flash_attn_partial_accum")
+    ins_rp, map_rp = sim.parse_elf_function(elf, "rope_shift_fp8_slab")
+
+    rng = np.random.default_rng(5050)
+    H, M, kv_cap = 2, 2, 4
+    X = rng.normal(0.0, 1.5, size=(M, H, 128)).astype(np.float32)
+
+    bm = BumpMem()
+    a_src    = bm.alloc(X.tobytes())
+    a_codes  = bm.alloc(bytes(M * H * 48))
+    a_scales = bm.alloc(bytes(M * H * 2))
+    a_fp8    = bm.alloc(bytes(H * kv_cap * 128))
+    a_fsc    = bm.alloc(bytes(H * kv_cap * 8))
+
+    # 1. Compress FP32 -> 3.125-bpe -> Dequant directly to FP8 E4M3FN
+    packed = (M << 16) | (H << 8) | 0  # is_v = 0
+    ud_c = [
+        a_src & 0xFFFFFFFF, a_src >> 32,
+        0, 0,
+        a_codes & 0xFFFFFFFF, a_codes >> 32,
+        a_scales & 0xFFFFFFFF, a_scales >> 32,
+        0, kv_cap, packed,
+    ]
+    ud_df = [
+        a_codes & 0xFFFFFFFF, a_codes >> 32,
+        a_scales & 0xFFFFFFFF, a_scales >> 32,
+        a_fp8 & 0xFFFFFFFF, a_fp8 >> 32,
+        a_fsc & 0xFFFFFFFF, a_fsc >> 32,
+        1, kv_cap, packed,
+    ]
+    for m in range(M):
+        for h in range(H):
+            sim.run_workgroup(ins_c, map_c, bm.mem, ud_c, tgid_x=h, tgid_y=m, needs_tgid_y=True, block_x=32, lds_bytes=128)
+            sim.run_workgroup(ins_df, map_df, bm.mem, ud_df, tgid_x=h, tgid_y=m, needs_tgid_y=True, block_x=32, lds_bytes=128)
+
+    def decode_fp8_byte(b):
+        sgn = -1.0 if (b & 0x80) else 1.0
+        e = (b >> 3) & 0xF
+        man = b & 0x7
+        if e == 0:
+            return sgn * (man / 512.0)
+        return sgn * (1.0 + man / 8.0) * (2.0 ** (e - 7))
+
+    fp8_all = bm.read(a_fp8, H * kv_cap * 128)
+    fsc_all = np.frombuffer(bm.read(a_fsc, H * kv_cap * 8), dtype=np.float32)
+    min_cos = 1.0
+    for m in range(M):
+        slot = (1 + m) % kv_cap
+        for h in range(H):
+            off_h = h * kv_cap + slot
+            fb = fp8_all[off_h * 128 : (off_h + 1) * 128]
+            sc = fsc_all[off_h * 2]
+            rec = np.array([decode_fp8_byte(b) * sc for b in fb], dtype=np.float32)
+            assert np.all(np.isfinite(rec))
+            ref = X[m, h]
+            cos = float(np.dot(rec, ref) / (np.linalg.norm(rec) * np.linalg.norm(ref) + 1e-12))
+            min_cos = min(min_cos, cos)
+    assert min_cos > 0.975, f"kv_dequant_aged_3bpe_fp8 min_cos={min_cos:.4f}"
+
+    # 2. Verify rope_shift_fp8_slab (+17 shift vs exact NumPy half-split RoPE)
+    theta_bits = struct.unpack("<I", struct.pack("<f", 10000.0))[0]
+    ud_rp = [
+        a_fp8 & 0xFFFFFFFF, a_fp8 >> 32,
+        a_fsc & 0xFFFFFFFF, a_fsc >> 32,
+        1, kv_cap, 17 & 0xFFFFFFFF, theta_bits, H, M,
+    ]
+    for m in range(M):
+        slot = (1 + m) % kv_cap
+        for h in range(H):
+            off_h = h * kv_cap + slot
+            fp8_b = bm.read(a_fp8, H * kv_cap * 128)
+            fsc_b = np.frombuffer(bm.read(a_fsc, H * kv_cap * 8), dtype=np.float32)
+            fb = fp8_b[off_h * 128 : (off_h + 1) * 128]
+            sc = fsc_b[off_h * 2]
+            v0 = np.array([decode_fp8_byte(b) * sc for b in fb], dtype=np.float32)
+            sim.run_workgroup(ins_rp, map_rp, bm.mem, ud_rp, tgid_x=h, tgid_y=m, needs_tgid_y=True, block_x=32, lds_bytes=0)
+            fp8_a = bm.read(a_fp8, H * kv_cap * 128)
+            fsc_a = np.frombuffer(bm.read(a_fsc, H * kv_cap * 8), dtype=np.float32)
+            fb1 = fp8_a[off_h * 128 : (off_h + 1) * 128]
+            sc1 = fsc_a[off_h * 2]
+            rot_got = np.array([decode_fp8_byte(b) * sc1 for b in fb1], dtype=np.float32)
+            j = np.arange(64, dtype=np.float64)
+            ang = 17.0 * (10000.0 ** (-2.0 * j / 128.0))
+            c, s = np.cos(ang), np.sin(ang)
+            rot_ref = np.empty(128, dtype=np.float32)
+            rot_ref[:64] = v0[:64] * c - v0[64:] * s
+            rot_ref[64:] = v0[:64] * s + v0[64:] * c
+            cos_r = float(np.dot(rot_got, rot_ref) / (np.linalg.norm(rot_got) * np.linalg.norm(rot_ref) + 1e-12))
+            assert cos_r > 0.995, f"rope_shift_fp8_slab cos={cos_r:.5f}"
+
+    # 3. Verify flash_attn_partial_accum (online softmax merge)
+    dst_splits = 4
+    O_d = rng.normal(0.0, 1.0, size=(1, 24, dst_splits, 128)).astype(np.float32)
+    ml_d = np.zeros((1, 24, dst_splits, 2), dtype=np.float32)
+    ml_d[0, :, 0, 0] = 2.5
+    ml_d[0, :, 0, 1] = 3.0
+    O_s = rng.normal(0.0, 1.0, size=(1, 24, 1, 128)).astype(np.float32)
+    ml_s = np.zeros((1, 24, 1, 2), dtype=np.float32)
+    ml_s[0, :, 0, 0] = 3.2
+    ml_s[0, :, 0, 1] = 1.75
+    a_dpout = bm.alloc(O_d.tobytes())
+    a_dpml  = bm.alloc(ml_d.tobytes())
+    a_spout = bm.alloc(O_s.tobytes())
+    a_spml  = bm.alloc(ml_s.tobytes())
+    ud_ac = [
+        a_dpout & 0xFFFFFFFF, a_dpout >> 32,
+        a_dpml & 0xFFFFFFFF, a_dpml >> 32,
+        a_spout & 0xFFFFFFFF, a_spout >> 32,
+        a_spml & 0xFFFFFFFF, a_spml >> 32,
+        dst_splits, 1, 0,
+    ]
+    for qh in range(2):
+        sim.run_workgroup(ins_ac, map_ac, bm.mem, ud_ac, tgid_x=qh, tgid_y=0, needs_tgid_y=True, block_x=32, lds_bytes=0)
+    dpout_all = np.frombuffer(bm.read(a_dpout, O_d.nbytes), dtype=np.float32).reshape(1, 24, dst_splits, 128)
+    dpml_all  = np.frombuffer(bm.read(a_dpml, ml_d.nbytes), dtype=np.float32).reshape(1, 24, dst_splits, 2)
+    for qh in range(2):
+        got_o = dpout_all[0, qh, 0]
+        got_ml = dpml_all[0, qh, 0]
+        m_new = max(2.5, 3.2)
+        wd = np.exp(2.5 - m_new)
+        ws = np.exp(3.2 - m_new)
+        ref_o = O_d[0, qh, 0] * wd + O_s[0, qh, 0] * ws
+        ref_l = 3.0 * wd + 1.75 * ws
+        assert np.max(np.abs(got_o - ref_o)) < 1e-4, f"partial_accum O err={np.max(np.abs(got_o - ref_o))}"
+        assert abs(float(got_ml[0]) - m_new) < 1e-5 and abs(float(got_ml[1]) - ref_l) < 1e-4
+    print(f"[PASS] Stage 5 U22/U24 kernels: kv_dequant_aged_3bpe_fp8 (min_cos={min_cos:.4f}), rope_shift_fp8_slab (cos>0.995), flash_attn_partial_accum (err<1e-4)!")
+
+
 if __name__ == "__main__":
     test_spec_conf_gate_cond()
     test_sconv4_dynamic_kv_fp8_append_m()
@@ -1957,4 +2090,5 @@ if __name__ == "__main__":
     test_p4_block_fp8_gemm_dp4a_64x128()
     test_p4_exl3_trellis_gate_up_swiglu_top8()
     test_stage2_swar_fp8_and_dp4a_top8()
-    print("[PASS] ALL WAVE-5.5/7 + P0/P1/P2/P3/P4 + STAGE 2 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")
+    test_stage5_kv3bpe_fp8_accum_and_rope_shift()
+    print("[PASS] ALL WAVE-5.5/7 + P0/P1/P2/P3/P4 + STAGE 2/5 GFX1033 DELAYED-VMEM/LGKM MACHINE-CODE SIMULATIONS PASSED!")

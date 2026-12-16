@@ -367,6 +367,11 @@ int ik2_prefix_cache_restore_session(ik2_prefix_session_t *sess,
 
 void ik2_prefix_cache_shutdown_pool(void);
 
+/* Stage 5 (U23): Bounded NVMe cache quota (default 4096 MiB, 0 = disabled) */
+void     ik2_prefix_cache_set_max_bytes(uint64_t max_bytes);
+uint64_t ik2_prefix_cache_get_max_bytes(void);
+void     ik2_prefix_cache_enforce_quota(const char *cache_dir, const char *keep_path);
+
 /* ============================================================================
  * Wave-3: IK2MEMO1 MAC-Certified Deterministic Continuation Ledger
  * ============================================================================ */
@@ -395,6 +400,53 @@ int ik2_prefix_memo_lookup(const char *cache_dir,
                            uint32_t max_out_tokens,
                            uint32_t *n_restored_out,
                            bool *hit_eos_out);
+
+/* ============================================================================
+ * Stage 5 (U24): IK2MOD01 Position-Decoupled Modular KV Slab Linker
+ *   - 1,024-token Wyhash64 8-stripe pre-RoPE / NoPE 3.125-bpe slabs (6.25 MiB)
+ *   - Pre-commit 8-stripe verification (0 BO dirtying on corrupt slab)
+ *   - Atomic fsync + POSIX_FADV_DONTNEED + rename + bounded NVMe LRU quota
+ * ============================================================================ */
+#define IK2_MODKV_MAGIC            "IK2MOD01"
+#define IK2_MODKV_VERSION          1u
+#define IK2_MODKV_SLAB_TOKENS      1024u
+#define IK2_MODKV_NUM_STRIPES      8u
+#define IK2_MODKV_PAYLOAD_BYTES    (8u * 8u * IK2_MODKV_SLAB_TOKENS * 2u * 50u) /* 6,553,600 B */
+
+void ik2_modkv_slab_hash(uint64_t model_fp,
+                         uint32_t loop_passes,
+                         const uint32_t *slab_tokens,
+                         uint32_t n_tokens,
+                         uint64_t *hi_out,
+                         uint64_t *lo_out);
+
+bool ik2_modkv_probe_slab(const char *cache_dir,
+                          uint64_t model_fp,
+                          uint32_t loop_passes,
+                          const uint32_t *slab_tokens,
+                          uint32_t n_tokens);
+
+int ik2_modkv_save_slab(const char *cache_dir,
+                        uint64_t model_fp,
+                        uint32_t loop_passes,
+                        uint32_t orig_pos,
+                        const uint32_t *slab_tokens,
+                        uint32_t n_tokens,
+                        uint64_t prev_hi,
+                        uint64_t prev_lo,
+                        const void *payload_3bpe,
+                        size_t payload_bytes);
+
+int ik2_modkv_load_slab(const char *cache_dir,
+                        uint64_t model_fp,
+                        uint32_t loop_passes,
+                        const uint32_t *slab_tokens,
+                        uint32_t n_tokens,
+                        void *dst_payload_3bpe,
+                        size_t dst_cap_bytes,
+                        uint32_t *orig_pos_out,
+                        uint64_t *prev_hi_out,
+                        uint64_t *prev_lo_out);
 
 #ifdef __cplusplus
 }
