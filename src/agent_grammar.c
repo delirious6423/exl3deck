@@ -433,28 +433,202 @@ static int ag_skip_value(ag_jcur_t *c) {
     return -1;
 }
 
+/* ============================================================================
+ * 2b. U18 64 KiB Dynamic AST Arena & $defs/$ref Registry
+ * ============================================================================ */
+
+static int ag_arena_init(ik2_grammar_t *g) {
+    if (!g) return -EINVAL;
+    if (g->arena) return 0;
+    g->arena = (uint8_t *)calloc(1u, IK2_SCHEMA_ARENA_BYTES);
+    if (!g->arena) return -ENOMEM;
+    g->arena_cap = IK2_SCHEMA_ARENA_BYTES;
+    /* Reserve bytes 0..7 so offset 0 always means NULL */
+    uint32_t off = 8u;
+    g->nodes = (ik2_schema_node_t *)(g->arena + off);
+    off += (uint32_t)(IK2_SCHEMA_MAX_NODES * sizeof(ik2_schema_node_t));
+    off = (off + 7u) & ~7u;
+    g->tools = (ik2_schema_tool_t *)(g->arena + off);
+    off += (uint32_t)(IK2_SCHEMA_MAX_TOOLS * sizeof(ik2_schema_tool_t));
+    off = (off + 3u) & ~3u;
+    g->tool_sorted = (uint16_t *)(g->arena + off);
+    off += (uint32_t)(IK2_SCHEMA_MAX_TOOLS * sizeof(uint16_t));
+    off = (off + 7u) & ~7u;
+    g->arena_used = off;
+    return 0;
+}
+
+static uint32_t ag_arena_alloc(ik2_grammar_t *g, uint32_t bytes, uint32_t align) {
+    if (!g || !g->arena || bytes == 0u) return 0u;
+    if (align < 1u) align = 1u;
+    uint32_t off = (g->arena_used + (align - 1u)) & ~(align - 1u);
+    if (off + bytes > g->arena_cap) return 0u;
+    g->arena_used = off + bytes;
+    return off;
+}
+
+static uint32_t ag_arena_strdup(ik2_grammar_t *g, const char *s, uint16_t len) {
+    uint32_t off = ag_arena_alloc(g, (uint32_t)len + 1u, 1u);
+    if (!off) return 0u;
+    if (len > 0u && s) memcpy(g->arena + off, s, len);
+    g->arena[off + len] = '\0';
+    return off;
+}
+
+static void ag_build_tool_sorted(ik2_grammar_t *g) {
+    if (!g || !g->tool_sorted || g->num_tools == 0u) return;
+    for (uint16_t i = 0u; i < g->num_tools; ++i) g->tool_sorted[i] = i;
+    /* Insertion sort (N <= 128 -> < 2 us) */
+    for (uint16_t i = 1u; i < g->num_tools; ++i) {
+        uint16_t key_idx = g->tool_sorted[i];
+        const char *key_s = ik2_grammar_tool_name(g, &g->tools[key_idx]);
+        uint16_t j = i;
+        while (j > 0u) {
+            uint16_t prev_idx = g->tool_sorted[j - 1u];
+            const char *prev_s = ik2_grammar_tool_name(g, &g->tools[prev_idx]);
+            if (strcmp(prev_s, key_s) <= 0) break;
+            g->tool_sorted[j] = prev_idx;
+            j--;
+        }
+        g->tool_sorted[j] = key_idx;
+    }
+}
+
 static int ag_alloc_node(ik2_grammar_t *g, ik2_schema_type_t type) {
-    if (g->num_nodes >= IK2_SCHEMA_MAX_NODES) return -ENOSPC;
+    if (!g->nodes || g->num_nodes >= IK2_SCHEMA_MAX_NODES) return -ENOSPC;
     uint16_t id = g->num_nodes++;
     ik2_schema_node_t *n = &g->nodes[id];
     memset(n, 0, sizeof(*n));
-    n->type        = type;
+    n->type        = (uint8_t)type;
     n->max_str_len = 4096u;
     n->max_items   = 64u;
     return (int)id;
 }
 
-static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
-                                 char *err_buf, size_t err_cap) {
+#define AG_MAX_DEFS 64u
+typedef struct {
+    char        name[IK2_SCHEMA_KEY_CAP];
+    const char *raw_s;
+    const char *raw_end;
+    int16_t     compiled_node; /* -1 = uncompiled */
+} ag_def_entry_t;
+
+typedef struct {
+    ag_def_entry_t entries[AG_MAX_DEFS];
+    uint32_t       count;
+    uint32_t       depth;
+} ag_defs_ctx_t;
+
+static int ag_capture_raw_val(ag_jcur_t *c, const char **s_out, const char **end_out) {
     ag_skip_ws(c);
-    /* Support unwrap of {"name":..., "schema": {...}} (OpenAI response_format.json_schema) */
+    const char *start = c->s;
+    if (ag_skip_value(c) != 0) return -1;
+    if (s_out)   *s_out   = start;
+    if (end_out) *end_out = c->s;
+    return 0;
+}
+
+static void ag_register_defs_obj(ag_jcur_t *c, ag_defs_ctx_t *defs) {
+    if (!defs) { (void)ag_skip_value(c); return; }
+    ag_skip_ws(c);
+    if (c->s >= c->end || *c->s != '{') { (void)ag_skip_value(c); return; }
+    c->s++;
+    ag_skip_ws(c);
+    if (c->s < c->end && *c->s == '}') { c->s++; return; }
+    while (c->s < c->end) {
+        char dname[IK2_SCHEMA_KEY_CAP];
+        uint16_t dlen = 0u;
+        if (ag_parse_escaped_inner(c, dname, sizeof(dname), &dlen) != 0) break;
+        ag_skip_ws(c);
+        if (c->s >= c->end || *c->s != ':') break;
+        c->s++;
+        const char *vs = NULL, *ve = NULL;
+        if (ag_capture_raw_val(c, &vs, &ve) != 0) break;
+        /* Update existing or append new definition */
+        int found = -1;
+        for (uint32_t i = 0u; i < defs->count; ++i) {
+            if (strcmp(defs->entries[i].name, dname) == 0) { found = (int)i; break; }
+        }
+        if (found < 0 && defs->count < AG_MAX_DEFS) {
+            ag_def_entry_t *e = &defs->entries[defs->count++];
+            memcpy(e->name, dname, (size_t)dlen + 1u);
+            e->raw_s         = vs;
+            e->raw_end       = ve;
+            e->compiled_node = -1;
+        }
+        ag_skip_ws(c);
+        if (c->s < c->end && *c->s == ',') { c->s++; ag_skip_ws(c); continue; }
+        if (c->s < c->end && *c->s == '}') { c->s++; break; }
+        break;
+    }
+}
+
+static void ag_prescan_defs(ag_jcur_t obj_cur, ag_defs_ctx_t *defs) {
+    if (!defs) return;
+    ag_skip_ws(&obj_cur);
+    if (obj_cur.s >= obj_cur.end || *obj_cur.s != '{') return;
+    obj_cur.s++;
+    ag_skip_ws(&obj_cur);
+    if (obj_cur.s < obj_cur.end && *obj_cur.s == '}') return;
+    while (obj_cur.s < obj_cur.end) {
+        char key[64];
+        if (ag_parse_schema_kw(&obj_cur, key, sizeof(key)) != 0) return;
+        ag_skip_ws(&obj_cur);
+        if (obj_cur.s >= obj_cur.end || *obj_cur.s != ':') return;
+        obj_cur.s++;
+        ag_skip_ws(&obj_cur);
+        if (strcmp(key, "$defs") == 0 || strcmp(key, "definitions") == 0) {
+            ag_register_defs_obj(&obj_cur, defs);
+        } else {
+            if (ag_skip_value(&obj_cur) != 0) return;
+        }
+        ag_skip_ws(&obj_cur);
+        if (obj_cur.s < obj_cur.end && *obj_cur.s == ',') { obj_cur.s++; ag_skip_ws(&obj_cur); continue; }
+        break;
+    }
+}
+
+static int ag_parse_enum_literal(ag_jcur_t *c, char *out, size_t cap, uint16_t *len_out, uint8_t *is_raw_out) {
+    ag_skip_ws(c);
+    if (c->s >= c->end) return -EINVAL;
+    if (*c->s == '"') {
+        if (is_raw_out) *is_raw_out = 0u;
+        return ag_parse_escaped_inner(c, out, cap, len_out);
+    }
+    /* Raw JSON literal: number, boolean, or null */
+    const char *start = c->s;
+    if (ag_skip_value(c) != 0) return -EINVAL;
+    size_t n = (size_t)(c->s - start);
+    /* Trim trailing whitespace just in case */
+    while (n > 0u && (unsigned char)start[n - 1u] <= ' ') n--;
+    if (n == 0u || n >= cap) return -ENOSPC;
+    memcpy(out, start, n);
+    out[n] = '\0';
+    if (len_out) *len_out = (uint16_t)n;
+    if (is_raw_out) *is_raw_out = 1u;
+    return 0;
+}
+
+static int ag_compile_schema_obj_ctx(ik2_grammar_t *g, ag_jcur_t *c,
+                                     ag_defs_ctx_t *defs,
+                                     char *err_buf, size_t err_cap) {
+    ag_skip_ws(c);
     if (c->s >= c->end || *c->s != '{') {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "expected '{' in JSON schema");
         return -EINVAL;
     }
+    if (defs && defs->depth >= 24u) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "schema recursion depth exceeded");
+        return -EINVAL;
+    }
+    if (defs) defs->depth++;
+
+    /* Pre-scan $defs / definitions so forward $ref inside properties/anyOf resolves cleanly */
+    if (defs) ag_prescan_defs(*c, defs);
 
     int nid = ag_alloc_node(g, IK2_SCH_ANY);
     if (nid < 0) {
+        if (defs) defs->depth--;
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "schema exceeded %u AST nodes", IK2_SCHEMA_MAX_NODES);
         return nid;
     }
@@ -464,6 +638,16 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
     bool explicit_addl = false;
     bool addl_val = false;
     bool unwrapped_schema = false;
+    int  resolved_ref_nid = -1;
+
+    ik2_schema_prop_t tmp_props[IK2_SCHEMA_MAX_PROPS];
+    uint16_t tmp_n_props = 0u;
+    ik2_schema_enum_t tmp_enums[IK2_SCHEMA_MAX_ENUMS];
+    uint16_t tmp_n_enums = 0u;
+    uint8_t  tmp_enum_flags = 0u;
+
+    uint16_t tmp_branches[IK2_SCHEMA_MAX_BRANCHES];
+    uint16_t tmp_n_branches = 0u;
 
     char req_names[IK2_SCHEMA_MAX_PROPS][IK2_SCHEMA_KEY_CAP];
     uint16_t req_lens[IK2_SCHEMA_MAX_PROPS];
@@ -473,24 +657,60 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
     ag_skip_ws(c);
     if (c->s < c->end && *c->s == '}') {
         c->s++;
+        if (defs) defs->depth--;
         return nid;
     }
 
     for (;;) {
         char key[64];
         if (ag_parse_schema_kw(c, key, sizeof(key)) != 0) {
+            if (defs) defs->depth--;
             if (err_buf && err_cap) snprintf(err_buf, err_cap, "invalid property key in schema");
             return -EINVAL;
         }
         ag_skip_ws(c);
-        if (c->s >= c->end || *c->s != ':') return -EINVAL;
+        if (c->s >= c->end || *c->s != ':') { if (defs) defs->depth--; return -EINVAL; }
         c->s++;
         ag_skip_ws(c);
 
-        if (strcmp(key, "schema") == 0 && !saw_type && !saw_props && c->s < c->end && *c->s == '{') {
-            /* OpenAI json_schema wrapper {"name": "...", "strict": true, "schema": {...}} */
-            int inner = ag_compile_schema_obj(g, c, err_buf, err_cap);
-            if (inner < 0) return inner;
+        if (strcmp(key, "$ref") == 0) {
+            char ref_str[128];
+            uint16_t rlen = 0u;
+            if (ag_parse_escaped_inner(c, ref_str, sizeof(ref_str), &rlen) != 0) {
+                if (defs) defs->depth--;
+                return -EINVAL;
+            }
+            const char *target = ref_str;
+            if (strncmp(ref_str, "#/$defs/", 8u) == 0) target = ref_str + 8;
+            else if (strncmp(ref_str, "#/definitions/", 14u) == 0) target = ref_str + 14;
+            int found = -1;
+            if (defs) {
+                for (uint32_t di = 0u; di < defs->count; ++di) {
+                    if (strcmp(defs->entries[di].name, target) == 0) { found = (int)di; break; }
+                }
+            }
+            if (found < 0) {
+                if (defs) defs->depth--;
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "unresolved $ref '%s'", ref_str);
+                return -EINVAL;
+            }
+            if (defs->entries[found].compiled_node >= 0) {
+                resolved_ref_nid = defs->entries[found].compiled_node;
+            } else {
+                /* Pre-bind compiled_node = nid so direct/indirect recursive $ref terminates cleanly */
+                defs->entries[found].compiled_node = (int16_t)nid;
+                ag_jcur_t rc = { defs->entries[found].raw_s, defs->entries[found].raw_end };
+                int cn = ag_compile_schema_obj_ctx(g, &rc, defs, err_buf, err_cap);
+                if (cn < 0) { if (defs) defs->depth--; return cn; }
+                g->nodes[nid] = g->nodes[cn];
+                defs->entries[found].compiled_node = (int16_t)nid;
+                resolved_ref_nid = nid;
+            }
+        } else if (strcmp(key, "$defs") == 0 || strcmp(key, "definitions") == 0) {
+            if (ag_skip_value(c) != 0) { if (defs) defs->depth--; return -EINVAL; }
+        } else if (strcmp(key, "schema") == 0 && !saw_type && !saw_props && c->s < c->end && *c->s == '{') {
+            int inner = ag_compile_schema_obj_ctx(g, c, defs, err_buf, err_cap);
+            if (inner < 0) { if (defs) defs->depth--; return inner; }
             g->nodes[nid] = g->nodes[inner];
             saw_type = true;
             unwrapped_schema = true;
@@ -498,14 +718,13 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
             char tstr[32];
             uint16_t tlen = 0u;
             if (c->s < c->end && *c->s == '[') {
-                /* Union type like ["string", "null"] -> record nullable & pick primary type */
                 c->s++;
                 ag_skip_ws(c);
                 ik2_schema_type_t chosen = IK2_SCH_ANY;
                 bool saw_primary = false;
                 bool saw_null = false;
                 while (c->s < c->end && *c->s != ']') {
-                    if (ag_parse_escaped_inner(c, tstr, sizeof(tstr), &tlen) != 0) return -EINVAL;
+                    if (ag_parse_escaped_inner(c, tstr, sizeof(tstr), &tlen) != 0) { if (defs) defs->depth--; return -EINVAL; }
                     if (strcmp(tstr, "null") == 0) {
                         saw_null = true;
                     } else if (!saw_primary) {
@@ -519,32 +738,32 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
                     ag_skip_ws(c);
                     if (c->s < c->end && *c->s == ',') { c->s++; ag_skip_ws(c); }
                 }
-                if (c->s >= c->end || *c->s != ']') return -EINVAL;
+                if (c->s >= c->end || *c->s != ']') { if (defs) defs->depth--; return -EINVAL; }
                 c->s++;
                 if (!saw_primary && saw_null) {
-                    g->nodes[nid].type     = IK2_SCH_NULL;
-                    g->nodes[nid].nullable = false;
+                    g->nodes[nid].type     = (uint8_t)IK2_SCH_NULL;
+                    g->nodes[nid].nullable = 0u;
                 } else {
-                    g->nodes[nid].type     = saw_primary ? chosen : IK2_SCH_ANY;
-                    g->nodes[nid].nullable = saw_null;
+                    g->nodes[nid].type     = (uint8_t)(saw_primary ? chosen : IK2_SCH_ANY);
+                    g->nodes[nid].nullable = saw_null ? 1u : 0u;
                 }
             } else {
-                if (ag_parse_escaped_inner(c, tstr, sizeof(tstr), &tlen) != 0) return -EINVAL;
-                if (strcmp(tstr, "object") == 0)       g->nodes[nid].type = IK2_SCH_OBJECT;
-                else if (strcmp(tstr, "array") == 0)   g->nodes[nid].type = IK2_SCH_ARRAY;
-                else if (strcmp(tstr, "string") == 0)  g->nodes[nid].type = IK2_SCH_STRING;
-                else if (strcmp(tstr, "integer") == 0) g->nodes[nid].type = IK2_SCH_INTEGER;
-                else if (strcmp(tstr, "number") == 0)  g->nodes[nid].type = IK2_SCH_NUMBER;
-                else if (strcmp(tstr, "boolean") == 0) g->nodes[nid].type = IK2_SCH_BOOLEAN;
-                else if (strcmp(tstr, "null") == 0)    g->nodes[nid].type = IK2_SCH_NULL;
-                else                                   g->nodes[nid].type = IK2_SCH_ANY;
+                if (ag_parse_escaped_inner(c, tstr, sizeof(tstr), &tlen) != 0) { if (defs) defs->depth--; return -EINVAL; }
+                if (strcmp(tstr, "object") == 0)       g->nodes[nid].type = (uint8_t)IK2_SCH_OBJECT;
+                else if (strcmp(tstr, "array") == 0)   g->nodes[nid].type = (uint8_t)IK2_SCH_ARRAY;
+                else if (strcmp(tstr, "string") == 0)  g->nodes[nid].type = (uint8_t)IK2_SCH_STRING;
+                else if (strcmp(tstr, "integer") == 0) g->nodes[nid].type = (uint8_t)IK2_SCH_INTEGER;
+                else if (strcmp(tstr, "number") == 0)  g->nodes[nid].type = (uint8_t)IK2_SCH_NUMBER;
+                else if (strcmp(tstr, "boolean") == 0) g->nodes[nid].type = (uint8_t)IK2_SCH_BOOLEAN;
+                else if (strcmp(tstr, "null") == 0)    g->nodes[nid].type = (uint8_t)IK2_SCH_NULL;
+                else                                   g->nodes[nid].type = (uint8_t)IK2_SCH_ANY;
             }
             saw_type = true;
         } else if (strcmp(key, "properties") == 0) {
-            if (c->s >= c->end || *c->s != '{') return -EINVAL;
+            if (c->s >= c->end || *c->s != '{') { if (defs) defs->depth--; return -EINVAL; }
             c->s++;
             saw_props = true;
-            if (!saw_type) { g->nodes[nid].type = IK2_SCH_OBJECT; saw_type = true; }
+            if (!saw_type) { g->nodes[nid].type = (uint8_t)IK2_SCH_OBJECT; saw_type = true; }
             ag_skip_ws(c);
             if (c->s < c->end && *c->s == '}') {
                 c->s++;
@@ -552,26 +771,32 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
                 for (;;) {
                     char pkey[IK2_SCHEMA_KEY_CAP];
                     uint16_t pklen = 0u;
-                    if (ag_parse_escaped_inner(c, pkey, sizeof(pkey), &pklen) != 0) return -EINVAL;
+                    if (ag_parse_escaped_inner(c, pkey, sizeof(pkey), &pklen) != 0) { if (defs) defs->depth--; return -EINVAL; }
                     ag_skip_ws(c);
-                    if (c->s >= c->end || *c->s != ':') return -EINVAL;
+                    if (c->s >= c->end || *c->s != ':') { if (defs) defs->depth--; return -EINVAL; }
                     c->s++;
-                    int child = ag_compile_schema_obj(g, c, err_buf, err_cap);
-                    if (child < 0) return child;
-                    if (g->nodes[nid].n_props >= IK2_SCHEMA_MAX_PROPS) return -ENOSPC;
-                    uint16_t pidx = g->nodes[nid].n_props++;
-                    memcpy(g->nodes[nid].props[pidx].name, pkey, (size_t)pklen + 1u);
-                    g->nodes[nid].props[pidx].name_len   = pklen;
-                    g->nodes[nid].props[pidx].child_node = (uint16_t)child;
-                    g->nodes[nid].props[pidx].required   = false;
+                    int child = ag_compile_schema_obj_ctx(g, c, defs, err_buf, err_cap);
+                    if (child < 0) { if (defs) defs->depth--; return child; }
+                    if (tmp_n_props >= IK2_SCHEMA_MAX_PROPS) { if (defs) defs->depth--; return -ENOSPC; }
+                    uint32_t noff = ag_arena_strdup(g, pkey, pklen);
+                    if (!noff) { if (defs) defs->depth--; return -ENOSPC; }
+                    ik2_schema_prop_t *pr = &tmp_props[tmp_n_props++];
+                    memset(pr, 0, sizeof(*pr));
+                    pr->name_off      = noff;
+                    pr->name_len      = pklen;
+                    pr->orig_name_off = noff;
+                    pr->orig_name_len = pklen;
+                    pr->child_node    = (uint16_t)child;
+                    pr->required      = 0u;
                     ag_skip_ws(c);
                     if (c->s < c->end && *c->s == ',') { c->s++; continue; }
                     if (c->s < c->end && *c->s == '}') { c->s++; break; }
+                    if (defs) defs->depth--;
                     return -EINVAL;
                 }
             }
         } else if (strcmp(key, "required") == 0) {
-            if (c->s >= c->end || *c->s != '[') return -EINVAL;
+            if (c->s >= c->end || *c->s != '[') { if (defs) defs->depth--; return -EINVAL; }
             c->s++;
             ag_skip_ws(c);
             if (c->s < c->end && *c->s == ']') {
@@ -580,7 +805,7 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
                 for (;;) {
                     char rname[IK2_SCHEMA_KEY_CAP];
                     uint16_t rlen = 0u;
-                    if (ag_parse_escaped_inner(c, rname, sizeof(rname), &rlen) != 0) return -EINVAL;
+                    if (ag_parse_escaped_inner(c, rname, sizeof(rname), &rlen) != 0) { if (defs) defs->depth--; return -EINVAL; }
                     if (n_req < IK2_SCHEMA_MAX_PROPS) {
                         memcpy(req_names[n_req], rname, (size_t)rlen + 1u);
                         req_lens[n_req] = rlen;
@@ -589,38 +814,58 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
                     ag_skip_ws(c);
                     if (c->s < c->end && *c->s == ',') { c->s++; continue; }
                     if (c->s < c->end && *c->s == ']') { c->s++; break; }
+                    if (defs) defs->depth--;
                     return -EINVAL;
                 }
             }
         } else if (strcmp(key, "additionalProperties") == 0) {
             explicit_addl = true;
             if (c->s < c->end && *c->s == '{') {
-                if (ag_skip_value(c) != 0) return -EINVAL;
+                if (ag_skip_value(c) != 0) { if (defs) defs->depth--; return -EINVAL; }
                 addl_val = true;
             } else {
-                if (ag_parse_bool(c, &addl_val) != 0) return -EINVAL;
+                if (ag_parse_bool(c, &addl_val) != 0) { if (defs) defs->depth--; return -EINVAL; }
             }
         } else if (strcmp(key, "items") == 0) {
-            if (!saw_type) { g->nodes[nid].type = IK2_SCH_ARRAY; saw_type = true; }
-            int item_id = ag_compile_schema_obj(g, c, err_buf, err_cap);
-            if (item_id < 0) return item_id;
+            if (!saw_type) { g->nodes[nid].type = (uint8_t)IK2_SCH_ARRAY; saw_type = true; }
+            int item_id = ag_compile_schema_obj_ctx(g, c, defs, err_buf, err_cap);
+            if (item_id < 0) { if (defs) defs->depth--; return item_id; }
             g->nodes[nid].item_node = (uint16_t)item_id;
         } else if (strcmp(key, "minItems") == 0) {
             int v = 0;
-            if (ag_parse_int(c, &v) != 0) return -EINVAL;
+            if (ag_parse_int(c, &v) != 0) { if (defs) defs->depth--; return -EINVAL; }
             g->nodes[nid].min_items = (v > 0 && v <= 64) ? (uint16_t)v : 0u;
         } else if (strcmp(key, "maxItems") == 0) {
             int v = 0;
-            if (ag_parse_int(c, &v) != 0) return -EINVAL;
+            if (ag_parse_int(c, &v) != 0) { if (defs) defs->depth--; return -EINVAL; }
             g->nodes[nid].max_items = (v >= 0 && v <= 256) ? (uint16_t)v : 64u;
         } else if (strcmp(key, "maxLength") == 0) {
             int v = 0;
-            if (ag_parse_int(c, &v) != 0) return -EINVAL;
+            if (ag_parse_int(c, &v) != 0) { if (defs) defs->depth--; return -EINVAL; }
             g->nodes[nid].max_str_len = (v > 0 && v <= 32768) ? (uint16_t)v : 4096u;
+        } else if (strcmp(key, "const") == 0) {
+            char eval[IK2_SCHEMA_ENUM_CAP];
+            uint16_t elen = 0u;
+            uint8_t is_raw = 0u;
+            if (ag_parse_enum_literal(c, eval, sizeof(eval), &elen, &is_raw) != 0) {
+                if (defs) defs->depth--;
+                return -EINVAL;
+            }
+            uint32_t voff = ag_arena_strdup(g, eval, elen);
+            if (!voff) { if (defs) defs->depth--; return -ENOSPC; }
+            tmp_n_enums = 1u;
+            tmp_enums[0].val_off     = voff;
+            tmp_enums[0].len         = elen;
+            tmp_enums[0].is_raw_json = is_raw;
+            tmp_enums[0].pad         = 0u;
+            tmp_enum_flags           = is_raw ? 1u : 2u;
+            if (!saw_type) {
+                g->nodes[nid].type = is_raw ? (uint8_t)IK2_SCH_NUMBER : (uint8_t)IK2_SCH_STRING;
+                saw_type = true;
+            }
         } else if (strcmp(key, "enum") == 0) {
-            if (c->s >= c->end || *c->s != '[') return -EINVAL;
+            if (c->s >= c->end || *c->s != '[') { if (defs) defs->depth--; return -EINVAL; }
             c->s++;
-            if (!saw_type) { g->nodes[nid].type = IK2_SCH_STRING; saw_type = true; }
             ag_skip_ws(c);
             if (c->s < c->end && *c->s == ']') {
                 c->s++;
@@ -628,50 +873,214 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
                 for (;;) {
                     char eval[IK2_SCHEMA_ENUM_CAP];
                     uint16_t elen = 0u;
-                    if (ag_parse_escaped_inner(c, eval, sizeof(eval), &elen) != 0) return -EINVAL;
-                    if (g->nodes[nid].n_enums >= IK2_SCHEMA_MAX_ENUMS) return -ENOSPC;
-                    uint16_t eidx = g->nodes[nid].n_enums++;
-                    memcpy(g->nodes[nid].enums[eidx].val, eval, (size_t)elen + 1u);
-                    g->nodes[nid].enums[eidx].len = elen;
+                    uint8_t is_raw = 0u;
+                    if (ag_parse_enum_literal(c, eval, sizeof(eval), &elen, &is_raw) != 0) {
+                        if (defs) defs->depth--;
+                        return -EINVAL;
+                    }
+                    if (tmp_n_enums >= IK2_SCHEMA_MAX_ENUMS) { if (defs) defs->depth--; return -ENOSPC; }
+                    uint32_t voff = ag_arena_strdup(g, eval, elen);
+                    if (!voff) { if (defs) defs->depth--; return -ENOSPC; }
+                    ik2_schema_enum_t *en = &tmp_enums[tmp_n_enums++];
+                    en->val_off     = voff;
+                    en->len         = elen;
+                    en->is_raw_json = is_raw;
+                    en->pad         = 0u;
+                    tmp_enum_flags |= is_raw ? 1u : 2u;
                     ag_skip_ws(c);
                     if (c->s < c->end && *c->s == ',') { c->s++; continue; }
                     if (c->s < c->end && *c->s == ']') { c->s++; break; }
+                    if (defs) defs->depth--;
+                    return -EINVAL;
+                }
+            }
+            if (!saw_type) {
+                g->nodes[nid].type = (tmp_enum_flags == 1u) ? (uint8_t)IK2_SCH_NUMBER : (uint8_t)IK2_SCH_STRING;
+                saw_type = true;
+            }
+        } else if (strcmp(key, "anyOf") == 0 || strcmp(key, "oneOf") == 0) {
+            if (c->s >= c->end || *c->s != '[') { if (defs) defs->depth--; return -EINVAL; }
+            c->s++;
+            ag_skip_ws(c);
+            if (c->s < c->end && *c->s == ']') {
+                c->s++;
+            } else {
+                for (;;) {
+                    int bn = ag_compile_schema_obj_ctx(g, c, defs, err_buf, err_cap);
+                    if (bn < 0) { if (defs) defs->depth--; return bn; }
+                    if (tmp_n_branches < IK2_SCHEMA_MAX_BRANCHES) {
+                        tmp_branches[tmp_n_branches++] = (uint16_t)bn;
+                    }
+                    ag_skip_ws(c);
+                    if (c->s < c->end && *c->s == ',') { c->s++; continue; }
+                    if (c->s < c->end && *c->s == ']') { c->s++; break; }
+                    if (defs) defs->depth--;
                     return -EINVAL;
                 }
             }
         } else {
-            if (ag_skip_value(c) != 0) return -EINVAL;
+            if (ag_skip_value(c) != 0) { if (defs) defs->depth--; return -EINVAL; }
         }
 
         ag_skip_ws(c);
         if (c->s < c->end && *c->s == ',') { c->s++; continue; }
         if (c->s < c->end && *c->s == '}') { c->s++; break; }
+        if (defs) defs->depth--;
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "unexpected token in schema object");
         return -EINVAL;
     }
 
+    if (defs) defs->depth--;
+
+    if (resolved_ref_nid >= 0) {
+        return resolved_ref_nid;
+    }
     if (unwrapped_schema) {
         return nid;
     }
 
+    /* Finalize anyOf / oneOf union */
+    if (tmp_n_branches > 0u) {
+        /* 1. Fast collapse: [T, null] -> nullable T */
+        if (tmp_n_branches == 2u) {
+            const ik2_schema_node_t *b0 = &g->nodes[tmp_branches[0]];
+            const ik2_schema_node_t *b1 = &g->nodes[tmp_branches[1]];
+            if (b0->type == IK2_SCH_NULL && b1->type != IK2_SCH_NULL) {
+                g->nodes[nid] = *b1;
+                g->nodes[nid].nullable = 1u;
+                return nid;
+            }
+            if (b1->type == IK2_SCH_NULL && b0->type != IK2_SCH_NULL) {
+                g->nodes[nid] = *b0;
+                g->nodes[nid].nullable = 1u;
+                return nid;
+            }
+        }
+        /* 2. Fast collapse: all branches are enum/const nodes -> merge enums */
+        bool all_enums = true;
+        uint32_t tot_e = 0u;
+        for (uint16_t bi = 0u; bi < tmp_n_branches; ++bi) {
+            const ik2_schema_node_t *bn = &g->nodes[tmp_branches[bi]];
+            if (bn->n_enums == 0u) { all_enums = false; break; }
+            tot_e += bn->n_enums;
+        }
+        if (all_enums && tot_e > 0u && tot_e <= IK2_SCHEMA_MAX_ENUMS) {
+            uint32_t eoff = ag_arena_alloc(g, (uint32_t)(tot_e * sizeof(ik2_schema_enum_t)), 4u);
+            if (!eoff) return -ENOSPC;
+            ik2_schema_enum_t *dst = (ik2_schema_enum_t *)(g->arena + eoff);
+            uint16_t w = 0u;
+            uint8_t eflags = 0u;
+            for (uint16_t bi = 0u; bi < tmp_n_branches; ++bi) {
+                const ik2_schema_node_t *bn = &g->nodes[tmp_branches[bi]];
+                const ik2_schema_enum_t *src = ik2_grammar_enums(g, bn);
+                for (uint16_t ei = 0u; ei < bn->n_enums; ++ei) {
+                    dst[w++] = src[ei];
+                    eflags |= src[ei].is_raw_json ? 1u : 2u;
+                }
+            }
+            g->nodes[nid].type      = (eflags == 1u) ? (uint8_t)IK2_SCH_NUMBER : (uint8_t)IK2_SCH_STRING;
+            g->nodes[nid].n_enums   = w;
+            g->nodes[nid].enums_off = eoff;
+            g->nodes[nid].flags     = eflags;
+            return nid;
+        }
+        /* 3. Fast collapse: all branches are OBJECTs -> merged union object (props required iff required in all) */
+        bool all_objs = true;
+        for (uint16_t bi = 0u; bi < tmp_n_branches; ++bi) {
+            if (g->nodes[tmp_branches[bi]].type != IK2_SCH_OBJECT) { all_objs = false; break; }
+        }
+        if (all_objs && tmp_n_branches >= 2u) {
+            ik2_schema_prop_t merged[IK2_SCHEMA_MAX_PROPS];
+            uint16_t nm = 0u;
+            uint32_t req_counts[IK2_SCHEMA_MAX_PROPS];
+            memset(req_counts, 0, sizeof(req_counts));
+            bool any_addl = false;
+            for (uint16_t bi = 0u; bi < tmp_n_branches; ++bi) {
+                const ik2_schema_node_t *bn = &g->nodes[tmp_branches[bi]];
+                if (bn->additional_props) any_addl = true;
+                const ik2_schema_prop_t *bp = ik2_grammar_props(g, bn);
+                for (uint16_t pi = 0u; pi < bn->n_props; ++pi) {
+                    const char *pn = ik2_grammar_prop_name(g, &bp[pi]);
+                    int exist = -1;
+                    for (uint16_t mi = 0u; mi < nm; ++mi) {
+                        if (merged[mi].name_len == bp[pi].name_len &&
+                            memcmp(ik2_grammar_prop_name(g, &merged[mi]), pn, bp[pi].name_len) == 0) {
+                            exist = (int)mi;
+                            break;
+                        }
+                    }
+                    if (exist >= 0) {
+                        if (bp[pi].required) req_counts[exist]++;
+                    } else if (nm < IK2_SCHEMA_MAX_PROPS) {
+                        merged[nm] = bp[pi];
+                        merged[nm].required = 0u;
+                        if (bp[pi].required) req_counts[nm] = 1u;
+                        nm++;
+                    }
+                }
+            }
+            uint32_t poff = (nm > 0u) ? ag_arena_alloc(g, (uint32_t)(nm * sizeof(ik2_schema_prop_t)), 4u) : 0u;
+            if (nm > 0u && !poff) return -ENOSPC;
+            uint32_t rmask = 0u;
+            for (uint16_t mi = 0u; mi < nm; ++mi) {
+                if (req_counts[mi] == tmp_n_branches) {
+                    merged[mi].required = 1u;
+                    rmask |= (1u << mi);
+                }
+            }
+            if (nm > 0u) memcpy(g->arena + poff, merged, (size_t)nm * sizeof(ik2_schema_prop_t));
+            g->nodes[nid].type             = (uint8_t)IK2_SCH_OBJECT;
+            g->nodes[nid].n_props          = nm;
+            g->nodes[nid].props_off        = poff;
+            g->nodes[nid].req_mask         = rmask;
+            g->nodes[nid].additional_props = any_addl ? 1u : 0u;
+            return nid;
+        }
+        /* 4. General multi-type IK2_SCH_UNION */
+        uint32_t boff = ag_arena_alloc(g, (uint32_t)(tmp_n_branches * sizeof(uint16_t)), 2u);
+        if (!boff) return -ENOSPC;
+        memcpy(g->arena + boff, tmp_branches, (size_t)tmp_n_branches * sizeof(uint16_t));
+        g->nodes[nid].type      = (uint8_t)IK2_SCH_UNION;
+        g->nodes[nid].n_props   = tmp_n_branches;
+        g->nodes[nid].props_off = boff;
+        return nid;
+    }
+
+    /* Commit accumulated enums into 64 KiB arena */
+    if (tmp_n_enums > 0u) {
+        uint32_t eoff = ag_arena_alloc(g, (uint32_t)(tmp_n_enums * sizeof(ik2_schema_enum_t)), 4u);
+        if (!eoff) return -ENOSPC;
+        memcpy(g->arena + eoff, tmp_enums, (size_t)tmp_n_enums * sizeof(ik2_schema_enum_t));
+        g->nodes[nid].n_enums   = tmp_n_enums;
+        g->nodes[nid].enums_off = eoff;
+        g->nodes[nid].flags     = tmp_enum_flags;
+    }
+
     ik2_schema_node_t *fn = &g->nodes[nid];
     if (fn->type == IK2_SCH_OBJECT) {
-        if (explicit_addl) fn->additional_props = addl_val;
-        else               fn->additional_props = (fn->n_props == 0u);
+        if (explicit_addl) fn->additional_props = addl_val ? 1u : 0u;
+        else               fn->additional_props = (tmp_n_props == 0u) ? 1u : 0u;
         uint32_t rmask = 0u;
         for (uint16_t r = 0u; r < n_req; ++r) {
-            for (uint16_t p = 0u; p < fn->n_props; ++p) {
-                if (fn->props[p].name_len == req_lens[r] &&
-                    memcmp(fn->props[p].name, req_names[r], req_lens[r]) == 0) {
-                    fn->props[p].required = true;
+            for (uint16_t p = 0u; p < tmp_n_props; ++p) {
+                const char *pn = ik2_grammar_prop_name(g, &tmp_props[p]);
+                if (tmp_props[p].name_len == req_lens[r] &&
+                    memcmp(pn, req_names[r], req_lens[r]) == 0) {
+                    tmp_props[p].required = 1u;
                     rmask |= (1u << p);
                     break;
                 }
             }
         }
+        if (tmp_n_props > 0u) {
+            uint32_t poff = ag_arena_alloc(g, (uint32_t)(tmp_n_props * sizeof(ik2_schema_prop_t)), 4u);
+            if (!poff) return -ENOSPC;
+            memcpy(g->arena + poff, tmp_props, (size_t)tmp_n_props * sizeof(ik2_schema_prop_t));
+            fn->n_props   = tmp_n_props;
+            fn->props_off = poff;
+        }
         fn->req_mask = rmask;
     } else if (fn->type == IK2_SCH_ARRAY && fn->item_node == 0u && nid == 0) {
-        /* If array was root node 0 and had no `items`, allocate an ANY item node */
         int any_id = ag_alloc_node(g, IK2_SCH_ANY);
         if (any_id < 0) return any_id;
         g->nodes[nid].item_node = (uint16_t)any_id;
@@ -681,6 +1090,13 @@ static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
         g->nodes[nid].item_node = (uint16_t)any_id;
     }
     return nid;
+}
+
+static int ag_compile_schema_obj(ik2_grammar_t *g, ag_jcur_t *c,
+                                 char *err_buf, size_t err_cap) {
+    ag_defs_ctx_t defs;
+    memset(&defs, 0, sizeof(defs));
+    return ag_compile_schema_obj_ctx(g, c, &defs, err_buf, err_cap);
 }
 
 static int ag_parse_single_tool(ik2_grammar_t *g, ag_jcur_t *c,
@@ -757,8 +1173,10 @@ static int ag_parse_single_tool(ik2_grammar_t *g, ag_jcur_t *c,
         g->nodes[params_node].additional_props = false;
     }
     if (g->num_tools >= IK2_SCHEMA_MAX_TOOLS) return -ENOSPC;
+    uint32_t foff = ag_arena_strdup(g, fname, flen);
+    if (!foff) return -ENOSPC;
     uint16_t tid = g->num_tools++;
-    memcpy(g->tools[tid].name, fname, (size_t)flen + 1u);
+    g->tools[tid].name_off    = foff;
     g->tools[tid].name_len    = flen;
     g->tools[tid].params_node = (uint16_t)params_node;
     return 0;
@@ -788,6 +1206,7 @@ void ik2_grammar_init_none(ik2_grammar_t *g) {
 
 void ik2_grammar_free(ik2_grammar_t *g) {
     if (!g) return;
+    free(g->arena);
     free(g->bucket_cols);
     free(g->empty_cols);
     free(g->safe_str_bits);
@@ -796,15 +1215,29 @@ void ik2_grammar_free(ik2_grammar_t *g) {
     ik2_grammar_init_none(g);
 }
 
+void ik2_grammar_set_max_tools_per_turn(ik2_grammar_t *g, uint8_t max_tools) {
+    if (!g) return;
+    g->max_tools_per_turn = max_tools;
+    if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_MULTI_JSON && g->nodes && g->root_node < g->num_nodes) {
+        const ik2_schema_node_t *rn = &g->nodes[g->root_node];
+        const ik2_schema_prop_t *rp = ik2_grammar_props(g, rn);
+        if (rn->type == IK2_SCH_OBJECT && rn->n_props == 1u && rp && rp[0].child_node < g->num_nodes) {
+            g->nodes[rp[0].child_node].max_items = (max_tools > 0u) ? max_tools : 16u;
+        }
+    }
+}
+
 int ik2_grammar_init_json_object(ik2_grammar_t *g) {
     if (!g) return -EINVAL;
     ik2_grammar_init_none(g);
+    int rc = ag_arena_init(g);
+    if (rc != 0) return rc;
     g->mode = IK2_GRAMMAR_JSON_OBJECT;
     /* Always reserve node 0 as IK2_SCH_ANY so arbitrary property/array values resolve to 0u */
-    if (ag_alloc_node(g, IK2_SCH_ANY) < 0) return -ENOSPC;
+    if (ag_alloc_node(g, IK2_SCH_ANY) < 0) { ik2_grammar_free(g); return -ENOSPC; }
     int root = ag_alloc_node(g, IK2_SCH_OBJECT);
-    if (root < 0) return root;
-    g->nodes[root].additional_props = true;
+    if (root < 0) { ik2_grammar_free(g); return root; }
+    g->nodes[root].additional_props = 1u;
     g->root_node   = (uint16_t)root;
     g->schema_hash = 0x4A534F4E4F424A31ULL;
     return 0;
@@ -815,10 +1248,12 @@ int ik2_grammar_init_json_schema(ik2_grammar_t *g,
                                  char *err_buf, size_t err_cap) {
     if (!g || !schema_json || len == 0u) return -EINVAL;
     ik2_grammar_init_none(g);
+    int rc = ag_arena_init(g);
+    if (rc != 0) return rc;
     g->mode = IK2_GRAMMAR_SCHEMA;
 
     /* Reserve node 0 as generic SCH_ANY helper */
-    if (ag_alloc_node(g, IK2_SCH_ANY) < 0) return -ENOSPC;
+    if (ag_alloc_node(g, IK2_SCH_ANY) < 0) { ik2_grammar_free(g); return -ENOSPC; }
 
     ag_jcur_t cur = { schema_json, schema_json + len };
     int root = ag_compile_schema_obj(g, &cur, err_buf, err_cap);
@@ -847,8 +1282,10 @@ int ik2_grammar_init_openai_tools(ik2_grammar_t *g,
     g->is_tool_grammar = true;
     g->tool_choice     = choice;
     g->envelope        = env;
+    int arc = ag_arena_init(g);
+    if (arc != 0) return arc;
 
-    if (ag_alloc_node(g, IK2_SCH_ANY) < 0) return -ENOSPC;
+    if (ag_alloc_node(g, IK2_SCH_ANY) < 0) { ik2_grammar_free(g); return -ENOSPC; }
 
     ag_jcur_t cur = { tools_json, tools_json + len };
     ag_skip_ws(&cur);
@@ -895,10 +1332,12 @@ int ik2_grammar_init_openai_tools(ik2_grammar_t *g,
         return -EINVAL;
     }
 
+    ag_build_tool_sorted(g);
+
     if (choice == IK2_TOOL_CHOICE_SPECIFIC && specific_tool_name && specific_tool_name[0]) {
         int found = -1;
         for (uint16_t t = 0u; t < g->num_tools; ++t) {
-            if (strcmp(g->tools[t].name, specific_tool_name) == 0) {
+            if (strcmp(ik2_grammar_tool_name(g, &g->tools[t]), specific_tool_name) == 0) {
                 found = (int)t;
                 break;
             }
@@ -928,14 +1367,22 @@ int ik2_grammar_init_openai_tools(ik2_grammar_t *g,
         if (arr < 0 || obj < 0) { ik2_grammar_free(g); return -ENOSPC; }
         g->nodes[arr].item_node = (uint16_t)td;
         g->nodes[arr].min_items = (choice == IK2_TOOL_CHOICE_REQUIRED) ? 1u : 0u;
-        g->nodes[arr].max_items = 16u;
-        g->nodes[obj].n_props   = 1u;
-        g->nodes[obj].additional_props = false;
-        g->nodes[obj].req_mask  = 1u;
-        memcpy(g->nodes[obj].props[0].name, "tool_calls", 11u);
-        g->nodes[obj].props[0].name_len   = 10u;
-        g->nodes[obj].props[0].child_node = (uint16_t)arr;
-        g->nodes[obj].props[0].required   = true;
+        g->nodes[arr].max_items = (g->max_tools_per_turn > 0u) ? g->max_tools_per_turn : 16u;
+        uint32_t poff = ag_arena_alloc(g, (uint32_t)sizeof(ik2_schema_prop_t), 4u);
+        uint32_t noff = ag_arena_strdup(g, "tool_calls", 10u);
+        if (!poff || !noff) { ik2_grammar_free(g); return -ENOSPC; }
+        ik2_schema_prop_t *pr = (ik2_schema_prop_t *)(g->arena + poff);
+        memset(pr, 0, sizeof(*pr));
+        pr->name_off      = noff;
+        pr->name_len      = 10u;
+        pr->orig_name_off = noff;
+        pr->orig_name_len = 10u;
+        pr->child_node    = (uint16_t)arr;
+        pr->required      = 1u;
+        g->nodes[obj].n_props          = 1u;
+        g->nodes[obj].props_off        = poff;
+        g->nodes[obj].additional_props = 0u;
+        g->nodes[obj].req_mask         = 1u;
         g->root_node = (uint16_t)obj;
     } else if (env == IK2_TOOL_ENV_INKLING2) {
         g->ws_style           = IK2_WS_STYLE_COMPACT;
@@ -1176,7 +1623,8 @@ enum {
     PH_TD_ARGS_Q      = 37, /* Expecting '"' before arguments */
     PH_TD_ARGS_KEY    = 38, /* Matching "arguments" + '"' */
     PH_TD_ARGS_COLON  = 39, /* Expecting ':' -> pushes params_node! */
-    PH_TD_CLOSE       = 40  /* Expecting outer '}' */
+    PH_TD_CLOSE       = 40, /* Expecting outer '}' */
+    PH_RAW_ENUM       = 41  /* U18: Raw JSON literal enum/const (number/bool/null, unquoted) */
 };
 
 /* Inkling-2 Native Tool-Call & Content Framing Envelope Phases (`st->env_phase`) */
@@ -1206,10 +1654,50 @@ uint64_t ik2_grammar_fingerprint(const ik2_grammar_t *g) {
 }
 
 static uint32_t ag_init_tool_cand_mask(const ik2_grammar_t *g) {
+    /* Encodes contiguous range [lo, hi) in g->tool_sorted[] as (lo << 16) | hi (supports up to 128+ tools!) */
+    if (!g || g->num_tools == 0u) return 0u;
     if (g->forced_tool_idx >= 0) {
-        return (1u << (uint32_t)g->forced_tool_idx);
+        for (uint16_t pos = 0u; pos < g->num_tools; ++pos) {
+            if (g->tool_sorted[pos] == (uint16_t)g->forced_tool_idx) {
+                return ((uint32_t)pos << 16) | (uint32_t)(pos + 1u);
+            }
+        }
+        return 0u;
     }
-    return (g->num_tools >= 32u) ? 0xFFFFFFFFu : ((1u << g->num_tools) - 1u);
+    return (uint32_t)g->num_tools; /* lo=0, hi=num_tools */
+}
+
+static uint32_t ag_tool_range_narrow(const ik2_grammar_t *g, uint32_t range,
+                                     uint16_t match_pos, uint8_t b, int *exact_out) {
+    if (exact_out) *exact_out = -1;
+    uint32_t lo = (range >> 16) & 0xFFFFu;
+    uint32_t hi = range & 0xFFFFu;
+    if (hi > g->num_tools) hi = g->num_tools;
+    uint32_t new_lo = hi, new_hi = lo;
+    for (uint32_t pos = lo; pos < hi; ++pos) {
+        uint16_t t = g->tool_sorted[pos];
+        const ik2_schema_tool_t *tl = &g->tools[t];
+        const char *tn = ik2_grammar_tool_name(g, tl);
+        if (match_pos == tl->name_len) {
+            if (exact_out && *exact_out < 0) *exact_out = (int)t;
+        } else if (match_pos < tl->name_len && (uint8_t)tn[match_pos] == b) {
+            if (pos < new_lo) new_lo = pos;
+            new_hi = pos + 1u;
+        }
+    }
+    if (new_lo >= new_hi) return 0u;
+    return (new_lo << 16) | new_hi;
+}
+
+static int ag_tool_range_exact(const ik2_grammar_t *g, uint32_t range, uint16_t match_pos) {
+    uint32_t lo = (range >> 16) & 0xFFFFu;
+    uint32_t hi = range & 0xFFFFu;
+    if (hi > g->num_tools) hi = g->num_tools;
+    for (uint32_t pos = lo; pos < hi; ++pos) {
+        uint16_t t = g->tool_sorted[pos];
+        if (match_pos == g->tools[t].name_len) return (int)t;
+    }
+    return -1;
 }
 
 void ik2_grammar_reset_state(const ik2_grammar_t *g, ik2_grammar_state_t *st) {
@@ -1252,6 +1740,16 @@ bool ik2_grammar_is_complete(const ik2_grammar_t *g, const ik2_grammar_state_t *
         uint8_t ph = st->stack[0].phase;
         if (ph == PH_NUM_ZERO || ph == PH_NUM_INT || ph == PH_NUM_FRAC || ph == PH_NUM_EXP) {
             return true;
+        }
+        if (ph == PH_RAW_ENUM) {
+            const ik2_schema_node_t *rn = &g->nodes[st->stack[0].schema_node];
+            const ik2_schema_enum_t *en = ik2_grammar_enums(g, rn);
+            uint32_t m = st->stack[0].cand_mask;
+            while (m && en) {
+                uint32_t e = (uint32_t)__builtin_ctz(m);
+                m &= m - 1u;
+                if (e < rn->n_enums && st->stack[0].match_pos == en[e].len) return true;
+            }
         }
     }
     return false;
@@ -1354,18 +1852,9 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
         }
         if (st->env_phase == INK_ENV_HEAD_FN) {
             ik2_gframe_t *f0 = &st->stack[0];
-            uint32_t next_m = 0u;
-            uint32_t m = f0->cand_mask;
-            while (m) {
-                uint32_t t = (uint32_t)__builtin_ctz(m);
-                m &= m - 1u;
-                const ik2_schema_tool_t *tl = &g->tools[t];
-                if (f0->match_pos < tl->name_len && (uint8_t)tl->name[f0->match_pos] == b) {
-                    next_m |= (1u << t);
-                }
-            }
-            if (next_m == 0u) return false;
-            f0->cand_mask = next_m;
+            uint32_t next_r = ag_tool_range_narrow(g, f0->cand_mask, f0->match_pos, b, NULL);
+            if (next_r == 0u) return false;
+            f0->cand_mask = next_r;
             f0->match_pos++;
             return true;
         }
@@ -1472,12 +1961,50 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
                 return ag_advance_str_utf8(st, b);
             }
             st->ws_run = 0u;
+            if (node->type == IK2_SCH_UNION) {
+                const uint16_t *br = ik2_grammar_union_branches(g, node);
+                int chosen_br = -1;
+                int any_br    = -1;
+                for (uint16_t bi = 0u; br && bi < node->n_props; ++bi) {
+                    const ik2_schema_node_t *bn = &g->nodes[br[bi]];
+                    if (bn->type == IK2_SCH_ANY) { if (any_br < 0) any_br = (int)br[bi]; continue; }
+                    if (b == '{' && bn->type == IK2_SCH_OBJECT) { chosen_br = (int)br[bi]; break; }
+                    if (b == '[' && bn->type == IK2_SCH_ARRAY)  { chosen_br = (int)br[bi]; break; }
+                    if (b == '"' && (bn->type == IK2_SCH_STRING || (bn->flags & 2u))) { chosen_br = (int)br[bi]; break; }
+                    if ((b == 't' || b == 'f') && (bn->type == IK2_SCH_BOOLEAN || (bn->flags & 1u))) { chosen_br = (int)br[bi]; break; }
+                    if (b == 'n' && (bn->type == IK2_SCH_NULL || bn->nullable || (bn->flags & 1u))) { chosen_br = (int)br[bi]; break; }
+                    if ((b == '-' || (b >= '0' && b <= '9')) &&
+                        (bn->type == IK2_SCH_INTEGER || bn->type == IK2_SCH_NUMBER || (bn->flags & 1u))) {
+                        chosen_br = (int)br[bi]; break;
+                    }
+                }
+                if (chosen_br < 0) chosen_br = any_br;
+                if (chosen_br < 0) return false;
+                f->schema_node = (uint16_t)chosen_br;
+                continue;
+            }
             if (node->nullable && b == 'n') {
                 f->phase     = PH_LIT_NULL;
                 f->match_pos = 1u;
                 return true;
             }
-            ik2_schema_type_t tp = node->type;
+            /* U18: Raw JSON literal enum/const (numeric, boolean, null, or mixed) */
+            if (node->n_enums > 0u && (node->flags & 1u) && b != '"') {
+                const ik2_schema_enum_t *en = ik2_grammar_enums(g, node);
+                uint32_t rm = 0u;
+                for (uint16_t ei = 0u; en && ei < node->n_enums; ++ei) {
+                    if (en[ei].is_raw_json && en[ei].len > 0u &&
+                        (uint8_t)ik2_grammar_enum_val(g, &en[ei])[0] == b) {
+                        rm |= (1u << ei);
+                    }
+                }
+                if (rm == 0u) return false;
+                f->phase     = PH_RAW_ENUM;
+                f->cand_mask = rm;
+                f->match_pos = 1u;
+                return true;
+            }
+            ik2_schema_type_t tp = (ik2_schema_type_t)node->type;
             if (tp == IK2_SCH_TOOL_DISPATCH) {
                 if (b != '{') return false;
                 f->phase = PH_TD_NAME_Q;
@@ -1495,13 +2022,18 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
                 f->match_pos = 0u; /* item count */
                 return true;
             }
-            if (tp == IK2_SCH_STRING || (tp == IK2_SCH_ANY && b == '"')) {
+            if (tp == IK2_SCH_STRING || (node->n_enums > 0u && (node->flags & 2u) && b == '"') || (tp == IK2_SCH_ANY && b == '"')) {
                 if (b != '"') return false;
                 st->utf8_rem = 0u;
                 st->utf8_constraint = 0u;
-                if (tp == IK2_SCH_STRING && node->n_enums > 0u) {
+                if (node->n_enums > 0u && (node->flags & 2u)) {
+                    const ik2_schema_enum_t *en = ik2_grammar_enums(g, node);
+                    uint32_t sm = 0u;
+                    for (uint16_t ei = 0u; en && ei < node->n_enums; ++ei) {
+                        if (!en[ei].is_raw_json) sm |= (1u << ei);
+                    }
                     f->phase     = PH_ENUM_STR;
-                    f->cand_mask = (node->n_enums >= 32u) ? 0xFFFFFFFFu : ((1u << node->n_enums) - 1u);
+                    f->cand_mask = sm;
                     f->match_pos = 0u;
                 } else {
                     f->phase   = PH_STR_BODY;
@@ -1585,15 +2117,17 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             bool allow_any    = !is_typed_obj || node->additional_props;
 
             /* 1. Active multi-byte UTF-8 continuation byte inside key */
+            const ik2_schema_prop_t *nprops = ik2_grammar_props(g, node);
             if (st->utf8_rem > 0u) {
                 if (!ag_advance_str_utf8(st, b)) return false;
                 uint32_t next_mask = 0u;
                 uint32_t m = f->cand_mask;
-                while (m) {
+                while (m && nprops) {
                     uint32_t p = (uint32_t)__builtin_ctz(m);
                     m &= m - 1u;
-                    const ik2_schema_prop_t *pr = &node->props[p];
-                    if (f->match_pos < pr->name_len && (uint8_t)pr->name[f->match_pos] == b) {
+                    const ik2_schema_prop_t *pr = &nprops[p];
+                    const char *pn = ik2_grammar_prop_name(g, pr);
+                    if (f->match_pos < pr->name_len && (uint8_t)pn[f->match_pos] == b) {
                         next_mask |= (1u << p);
                     }
                 }
@@ -1607,10 +2141,10 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             if (b == '"') {
                 uint16_t exact_hit = 0xFFFFu;
                 uint32_t m = f->cand_mask;
-                while (m) {
+                while (m && nprops) {
                     uint32_t p = (uint32_t)__builtin_ctz(m);
                     m &= m - 1u;
-                    if (f->match_pos == node->props[p].name_len) {
+                    if (f->match_pos == nprops[p].name_len) {
                         exact_hit = (uint16_t)p;
                         break;
                     }
@@ -1633,11 +2167,12 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             if (b == '\\') {
                 uint32_t next_mask = 0u;
                 uint32_t m = f->cand_mask;
-                while (m) {
+                while (m && nprops) {
                     uint32_t p = (uint32_t)__builtin_ctz(m);
                     m &= m - 1u;
-                    const ik2_schema_prop_t *pr = &node->props[p];
-                    if (f->match_pos < pr->name_len && (uint8_t)pr->name[f->match_pos] == b) {
+                    const ik2_schema_prop_t *pr = &nprops[p];
+                    const char *pn = ik2_grammar_prop_name(g, pr);
+                    if (f->match_pos < pr->name_len && (uint8_t)pn[f->match_pos] == b) {
                         next_mask |= (1u << p);
                     }
                 }
@@ -1653,11 +2188,12 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             {
                 uint32_t next_mask = 0u;
                 uint32_t m = f->cand_mask;
-                while (m) {
+                while (m && nprops) {
                     uint32_t p = (uint32_t)__builtin_ctz(m);
                     m &= m - 1u;
-                    const ik2_schema_prop_t *pr = &node->props[p];
-                    if (f->match_pos < pr->name_len && (uint8_t)pr->name[f->match_pos] == b) {
+                    const ik2_schema_prop_t *pr = &nprops[p];
+                    const char *pn = ik2_grammar_prop_name(g, pr);
+                    if (f->match_pos < pr->name_len && (uint8_t)pn[f->match_pos] == b) {
                         next_mask |= (1u << p);
                     }
                 }
@@ -1675,13 +2211,15 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
                   b == 'f' || b == 'n'  || b == 'r' || b == 't' || b == 'u')) {
                 return false;
             }
+            const ik2_schema_prop_t *nprops = ik2_grammar_props(g, node);
             uint32_t next_mask = 0u;
             uint32_t m = f->cand_mask;
-            while (m) {
+            while (m && nprops) {
                 uint32_t p = (uint32_t)__builtin_ctz(m);
                 m &= m - 1u;
-                const ik2_schema_prop_t *pr = &node->props[p];
-                if (f->match_pos < pr->name_len && (uint8_t)pr->name[f->match_pos] == b) {
+                const ik2_schema_prop_t *pr = &nprops[p];
+                const char *pn = ik2_grammar_prop_name(g, pr);
+                if (f->match_pos < pr->name_len && (uint8_t)pn[f->match_pos] == b) {
                     next_mask |= (1u << p);
                 }
             }
@@ -1698,13 +2236,15 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             if (!ag_is_hex(b)) return false;
             bool is_typed_obj = (node->type == IK2_SCH_OBJECT);
             bool allow_any    = !is_typed_obj || node->additional_props;
+            const ik2_schema_prop_t *nprops = ik2_grammar_props(g, node);
             uint32_t next_mask = 0u;
             uint32_t m = f->cand_mask;
-            while (m) {
+            while (m && nprops) {
                 uint32_t p = (uint32_t)__builtin_ctz(m);
                 m &= m - 1u;
-                const ik2_schema_prop_t *pr = &node->props[p];
-                if (f->match_pos < pr->name_len && (uint8_t)pr->name[f->match_pos] == b) {
+                const ik2_schema_prop_t *pr = &nprops[p];
+                const char *pn = ik2_grammar_prop_name(g, pr);
+                if (f->match_pos < pr->name_len && (uint8_t)pn[f->match_pos] == b) {
                     next_mask |= (1u << p);
                 }
             }
@@ -1729,7 +2269,8 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             if (g->mode == IK2_GRAMMAR_JSON_OBJECT) {
                 child_schema = 0u; /* node 0 is IK2_SCH_ANY */
             } else if (node->type == IK2_SCH_OBJECT && f->str_len < node->n_props) {
-                child_schema = node->props[f->str_len].child_node;
+                const ik2_schema_prop_t *nprops = ik2_grammar_props(g, node);
+                child_schema = nprops ? nprops[f->str_len].child_node : 0u;
             } else {
                 child_schema = 0u; /* node 0 is always SCH_ANY in IK2_GRAMMAR_SCHEMA */
             }
@@ -1837,15 +2378,17 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
 
         case PH_ENUM_STR: {
             uint32_t next_m = 0u;
+            const ik2_schema_enum_t *nenums = ik2_grammar_enums(g, node);
             bool exact = false;
             uint32_t m = f->cand_mask;
-            while (m) {
+            while (m && nenums) {
                 uint32_t e = (uint32_t)__builtin_ctz(m);
                 m &= m - 1u;
-                const ik2_schema_enum_t *en = &node->enums[e];
+                const ik2_schema_enum_t *en = &nenums[e];
+                const char *ev = ik2_grammar_enum_val(g, en);
                 if (b == '"' && f->match_pos == en->len) {
                     exact = true;
-                } else if (f->match_pos < en->len && (uint8_t)en->val[f->match_pos] == b) {
+                } else if (f->match_pos < en->len && (uint8_t)ev[f->match_pos] == b) {
                     next_m |= (1u << e);
                 }
             }
@@ -1857,6 +2400,36 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             f->cand_mask = next_m;
             f->match_pos++;
             return true;
+        }
+
+        case PH_RAW_ENUM: {
+            const ik2_schema_enum_t *nenums = ik2_grammar_enums(g, node);
+            uint32_t next_m = 0u;
+            bool exact = false;
+            uint32_t m = f->cand_mask;
+            while (m && nenums) {
+                uint32_t e = (uint32_t)__builtin_ctz(m);
+                m &= m - 1u;
+                const ik2_schema_enum_t *en = &nenums[e];
+                const char *ev = ik2_grammar_enum_val(g, en);
+                if (f->match_pos == en->len) {
+                    exact = true;
+                } else if (f->match_pos < en->len && (uint8_t)ev[f->match_pos] == b) {
+                    next_m |= (1u << e);
+                }
+            }
+            if (next_m != 0u) {
+                f->cand_mask = next_m;
+                f->match_pos++;
+                return true;
+            }
+            if (exact) {
+                ag_pop_completed_value(g, st);
+                if (st->root_done) return ag_is_json_ws(b);
+                if (st->env_phase == 2u) return ik2_grammar_advance_byte(g, st, b);
+                continue;
+            }
+            return false;
         }
 
         /* ---------------- Number & Integer States ---------------- */
@@ -1993,35 +2566,29 @@ bool ik2_grammar_advance_byte(const ik2_grammar_t *g,
             f->phase     = PH_TD_FN_STR;
             f->match_pos = 0u;
             if (g->envelope == IK2_TOOL_ENV_INKLING2 && st->head_tool_idx < g->num_tools) {
-                f->cand_mask = (1u << (uint32_t)st->head_tool_idx);
-            } else if (g->forced_tool_idx >= 0) {
-                f->cand_mask = (1u << (uint32_t)g->forced_tool_idx);
+                uint32_t r = 0u;
+                for (uint16_t pos = 0u; pos < g->num_tools; ++pos) {
+                    if (g->tool_sorted[pos] == st->head_tool_idx) {
+                        r = ((uint32_t)pos << 16) | (uint32_t)(pos + 1u);
+                        break;
+                    }
+                }
+                f->cand_mask = r;
             } else {
-                f->cand_mask = (g->num_tools >= 32u) ? 0xFFFFFFFFu : ((1u << g->num_tools) - 1u);
+                f->cand_mask = ag_init_tool_cand_mask(g);
             }
             return true;
         }
         case PH_TD_FN_STR: {
-            uint32_t next_m = 0u;
             int exact_t = -1;
-            uint32_t m = f->cand_mask;
-            while (m) {
-                uint32_t t = (uint32_t)__builtin_ctz(m);
-                m &= m - 1u;
-                const ik2_schema_tool_t *tl = &g->tools[t];
-                if (b == '"' && f->match_pos == tl->name_len) {
-                    exact_t = (int)t;
-                } else if (f->match_pos < tl->name_len && (uint8_t)tl->name[f->match_pos] == b) {
-                    next_m |= (1u << t);
-                }
-            }
+            uint32_t next_r = ag_tool_range_narrow(g, f->cand_mask, f->match_pos, b, &exact_t);
             if (b == '"' && exact_t >= 0) {
                 f->str_len = (uint16_t)exact_t; /* Selected tool index! */
                 f->phase   = PH_TD_COMMA;
                 return true;
             }
-            if (next_m == 0u) return false;
-            f->cand_mask = next_m;
+            if (next_r == 0u) return false;
+            f->cand_mask = next_r;
             f->match_pos++;
             return true;
         }
@@ -2172,16 +2739,7 @@ bool ik2_grammar_accepts_token(const ik2_grammar_t *g,
         if (tok_id == g->tok_invoke_json_id) {
             if (g->is_tool_grammar && g->envelope == IK2_TOOL_ENV_INKLING2 &&
                 st->env_phase == INK_ENV_HEAD_FN) {
-                int exact_t = -1;
-                uint32_t m = st->stack[0].cand_mask;
-                while (m) {
-                    uint32_t t = (uint32_t)__builtin_ctz(m);
-                    m &= m - 1u;
-                    if (st->stack[0].match_pos == g->tools[t].name_len) {
-                        exact_t = (int)t;
-                        break;
-                    }
-                }
+                int exact_t = ag_tool_range_exact(g, st->stack[0].cand_mask, st->stack[0].match_pos);
                 if (exact_t >= 0) {
                     if (next_st_out) {
                         ik2_grammar_state_t tmp = *st;
@@ -2245,8 +2803,9 @@ bool ik2_grammar_accepts_token(const ik2_grammar_t *g,
                 /* Multi-tool chaining ONLY after a completed tool call (`INK_ENV_AFTER_CALL`);
                  * disallowing `INK_ENV_AFTER_TEXT -> <|message_model|>` prevents infinite prose loops
                  * and guarantees 100% Turn-2 `IK2_RING_HIT_LIVE_EXACT` parity! */
+                uint8_t max_tc = (g->max_tools_per_turn > 0u) ? g->max_tools_per_turn : 16u;
                 bool can_chain = (st->env_phase == INK_ENV_AFTER_CALL &&
-                                  st->n_calls_done < 16u &&
+                                  st->n_calls_done < max_tc &&
                                   g->tool_choice != IK2_TOOL_CHOICE_SPECIFIC);
                 if (can_chain) {
                     if (next_st_out) {
@@ -2858,9 +3417,11 @@ static size_t ag_extract_forced_bytes(const ik2_grammar_t *g,
             if (cur.env_phase == INK_ENV_HEAD_FN) {
                 bool can_invoke = (g->col_invoke_json < g->eff_vocab) &&
                                   ik2_grammar_accepts_token(g, &cur, g->tok_invoke_json_id, NULL);
-                uint32_t m = cur.stack[0].cand_mask;
-                if (can_invoke && m != 0u && (m & (m - 1u)) == 0u) {
-                    uint32_t t = (uint32_t)__builtin_ctz(m);
+                uint32_t r  = cur.stack[0].cand_mask;
+                uint32_t lo = (r >> 16) & 0xFFFFu;
+                uint32_t hi = r & 0xFFFFu;
+                if (can_invoke && hi == lo + 1u && lo < g->num_tools) {
+                    uint32_t t = g->tool_sorted[lo];
                     if (cur.stack[0].match_pos == g->tools[t].name_len) {
                         if (n + 28u > max_bytes) break;
                         ik2_grammar_state_t nxt;
@@ -2948,21 +3509,27 @@ static size_t ag_extract_forced_bytes(const ik2_grammar_t *g,
     return n;
 }
 
-uint32_t ik2_grammar_draft_forced(const ik2_grammar_t *g,
-                                  const ik2_grammar_state_t *st,
-                                  uint32_t max_draft,
-                                  uint32_t *out_tok_ids) {
-    if (!ik2_grammar_is_active(g) || !st || !out_tok_ids || max_draft == 0u || !g->tok) {
+uint32_t ik2_grammar_draft_forced_span(const ik2_grammar_t *g,
+                                       const ik2_grammar_state_t *st,
+                                       uint32_t max_tokens,
+                                       uint32_t *out_tok_ids,
+                                       ik2_grammar_state_t *end_st_out,
+                                       bool *hits_complete_out) {
+    if (hits_complete_out) *hits_complete_out = false;
+    if (end_st_out && st) *end_st_out = *st;
+    if (!ik2_grammar_is_active(g) || !st || !out_tok_ids || max_tokens == 0u || !g->tok) {
         return 0u;
     }
-    char forced[256];
+    if (max_tokens > IK2_FORCED_SPAN_MAX) max_tokens = IK2_FORCED_SPAN_MAX;
+
+    char forced[1024];
     bool hits_complete = false;
     size_t flen = ag_extract_forced_bytes(g, st, forced, sizeof(forced) - 1u, &hits_complete);
     if (flen < 2u) return 0u;
     forced[flen] = '\0';
 
-    uint32_t enc[128];
-    int n_enc = bpe_encode(g->tok, forced, enc, 128);
+    uint32_t enc[256];
+    int n_enc = bpe_encode(g->tok, forced, enc, 256);
     if (n_enc <= 0) return 0u;
 
     /*
@@ -2977,9 +3544,12 @@ uint32_t ik2_grammar_draft_forced(const ik2_grammar_t *g,
         if (keep <= 1u) return 0u;
         keep -= 1u;
     }
-    if (keep > max_draft) keep = max_draft;
+    if (keep > max_tokens) {
+        keep = max_tokens;
+        hits_complete = false;
+    }
 
-    /* Certify every drafted token is accepted by `st` (and mapped in shortlist if active) */
+    /* Certify every drafted token on a 248 B stack clone of `st` */
     ik2_grammar_state_t cur = *st;
     uint32_t valid_k = 0u;
     for (uint32_t i = 0u; i < keep; ++i) {
@@ -2989,14 +3559,23 @@ uint32_t ik2_grammar_draft_forced(const ik2_grammar_t *g,
             for (uint32_t s = 0u; s < g->shortlist_sz; ++s) {
                 if (g->shortlist_ids[s] == tid) { in_sl = true; break; }
             }
-            if (!in_sl) break;
+            if (!in_sl) { hits_complete = false; break; }
         }
         ik2_grammar_state_t nxt;
-        if (!ik2_grammar_accepts_token(g, &cur, tid, &nxt)) break;
+        if (!ik2_grammar_accepts_token(g, &cur, tid, &nxt)) { hits_complete = false; break; }
         out_tok_ids[valid_k++] = tid;
         cur = nxt;
     }
+    if (end_st_out) *end_st_out = cur;
+    if (hits_complete_out) *hits_complete_out = (hits_complete && valid_k == keep);
     return valid_k;
+}
+
+uint32_t ik2_grammar_draft_forced(const ik2_grammar_t *g,
+                                  const ik2_grammar_state_t *st,
+                                  uint32_t max_draft,
+                                  uint32_t *out_tok_ids) {
+    return ik2_grammar_draft_forced_span(g, st, max_draft, out_tok_ids, NULL, NULL);
 }
 
 void ik2_grammar_filter_top16(const ik2_grammar_t *g,
@@ -3213,4 +3792,359 @@ uint32_t ik2_grammar_splice_linear_chain(const ik2_grammar_t *g,
 
     if (spliced_extra_out) *spliced_extra_out = spliced;
     return out_k;
+}
+
+/* ============================================================================
+ * 7. U21 Bijective Schema-Indexed Compact Tool Wire Aliasing
+ * ============================================================================ */
+
+static int ag_compact_alias_subtree(ik2_grammar_t *g, uint16_t nid, uint64_t visited[8]) {
+    if (!g || nid >= g->num_nodes) return 0;
+    if ((visited[nid >> 6] >> (nid & 63u)) & 1ULL) return 0;
+    visited[nid >> 6] |= (1ULL << (nid & 63u));
+
+    ik2_schema_node_t *node = &g->nodes[nid];
+    if (node->type == IK2_SCH_OBJECT && node->n_props > 0u && node->props_off) {
+        ik2_schema_prop_t *props = (ik2_schema_prop_t *)(g->arena + node->props_off);
+        uint32_t next_k = 0u;
+        for (uint16_t p = 0u; p < node->n_props; ++p) {
+            if (props[p].orig_name_len > 2u) {
+                char alias[16];
+                uint16_t alen = 0u;
+                for (;;) {
+                    int n = snprintf(alias, sizeof(alias), "k%u", next_k++);
+                    alen = (n > 0) ? (uint16_t)n : 2u;
+                    bool clash = false;
+                    for (uint16_t q = 0u; q < node->n_props; ++q) {
+                        const char *qn = ik2_grammar_prop_orig_name(g, &props[q]);
+                        if (props[q].orig_name_len == alen && memcmp(qn, alias, alen) == 0) {
+                            clash = true;
+                            break;
+                        }
+                    }
+                    if (!clash) break;
+                }
+                uint32_t aoff = ag_arena_strdup(g, alias, alen);
+                if (!aoff) return -ENOSPC;
+                props[p].name_off = aoff;
+                props[p].name_len = alen;
+            }
+            int rc = ag_compact_alias_subtree(g, props[p].child_node, visited);
+            if (rc != 0) return rc;
+        }
+    } else if (node->type == IK2_SCH_ARRAY && node->item_node < g->num_nodes) {
+        return ag_compact_alias_subtree(g, node->item_node, visited);
+    } else if (node->type == IK2_SCH_UNION && node->n_props > 0u && node->props_off) {
+        const uint16_t *br = (const uint16_t *)(g->arena + node->props_off);
+        for (uint16_t bi = 0u; bi < node->n_props; ++bi) {
+            int rc = ag_compact_alias_subtree(g, br[bi], visited);
+            if (rc != 0) return rc;
+        }
+    }
+    return 0;
+}
+
+int ik2_grammar_enable_compact_tool_wire(ik2_grammar_t *g) {
+    if (!g || !g->is_tool_grammar || !g->arena) return -EINVAL;
+    if (g->compact_tool_wire) return 0;
+    uint64_t visited[8];
+    memset(visited, 0, sizeof(visited));
+    for (uint16_t t = 0u; t < g->num_tools; ++t) {
+        int rc = ag_compact_alias_subtree(g, g->tools[t].params_node, visited);
+        if (rc != 0) return rc;
+    }
+    g->compact_tool_wire = true;
+    g->schema_hash = ag_wyhash_mix(g->schema_hash ^ 0x43574952453231ULL, 0x9E3779B97F4A7C15ULL);
+    if (g->schema_hash == 0ULL) g->schema_hash = 3ULL;
+    return 0;
+}
+
+typedef struct {
+    char  *buf;
+    size_t cap;
+    size_t len;
+    bool   overflow;
+} ag_out_t;
+
+static void ag_out_n(ag_out_t *o, const char *s, size_t n) {
+    if (!o || o->overflow || n == 0u) return;
+    if (o->len + n >= o->cap) { o->overflow = true; return; }
+    memcpy(o->buf + o->len, s, n);
+    o->len += n;
+    o->buf[o->len] = '\0';
+}
+
+static int ag_dealias_val(const ik2_grammar_t *g, uint16_t nid, ag_jcur_t *c, ag_out_t *out, uint32_t depth) {
+    if (depth > 24u) return -EINVAL;
+    ag_skip_ws(c);
+    if (c->s >= c->end) return -EINVAL;
+    const ik2_schema_node_t *node = (nid < g->num_nodes) ? &g->nodes[nid] : NULL;
+
+    if (*c->s == '{') {
+        c->s++;
+        ag_out_n(out, "{", 1u);
+        ag_skip_ws(c);
+        bool first = true;
+        while (c->s < c->end && *c->s != '}') {
+            if (!first) {
+                if (*c->s != ',') return -EINVAL;
+                c->s++;
+                ag_skip_ws(c);
+                ag_out_n(out, ",", 1u);
+            }
+            first = false;
+            char kbuf[IK2_SCHEMA_KEY_CAP];
+            uint16_t klen = 0u;
+            const char *kraw_s = c->s;
+            if (ag_parse_escaped_inner(c, kbuf, sizeof(kbuf), &klen) != 0) return -EINVAL;
+            const char *kraw_e = c->s;
+
+            uint16_t child_nid = 0u;
+            const char *emit_k = NULL;
+            uint16_t emit_kl = 0u;
+            if (node && node->type == IK2_SCH_OBJECT && node->n_props > 0u) {
+                const ik2_schema_prop_t *props = ik2_grammar_props(g, node);
+                for (uint16_t p = 0u; props && p < node->n_props; ++p) {
+                    const char *wn = ik2_grammar_prop_name(g, &props[p]);
+                    if (props[p].name_len == klen && memcmp(wn, kbuf, klen) == 0) {
+                        emit_k    = ik2_grammar_prop_orig_name(g, &props[p]);
+                        emit_kl   = props[p].orig_name_len;
+                        child_nid = props[p].child_node;
+                        break;
+                    }
+                }
+            }
+            if (emit_k) {
+                ag_out_n(out, "\"", 1u);
+                ag_out_n(out, emit_k, emit_kl);
+                ag_out_n(out, "\"", 1u);
+            } else {
+                ag_out_n(out, kraw_s, (size_t)(kraw_e - kraw_s));
+            }
+
+            ag_skip_ws(c);
+            if (c->s >= c->end || *c->s != ':') return -EINVAL;
+            c->s++;
+            ag_out_n(out, ":", 1u);
+            int rc = ag_dealias_val(g, child_nid, c, out, depth + 1u);
+            if (rc != 0) return rc;
+            ag_skip_ws(c);
+        }
+        if (c->s >= c->end || *c->s != '}') return -EINVAL;
+        c->s++;
+        ag_out_n(out, "}", 1u);
+        return out->overflow ? -ENOSPC : 0;
+    }
+
+    if (*c->s == '[') {
+        c->s++;
+        ag_out_n(out, "[", 1u);
+        ag_skip_ws(c);
+        uint16_t item_nid = (node && node->type == IK2_SCH_ARRAY) ? node->item_node : 0u;
+        bool first = true;
+        while (c->s < c->end && *c->s != ']') {
+            if (!first) {
+                if (*c->s != ',') return -EINVAL;
+                c->s++;
+                ag_skip_ws(c);
+                ag_out_n(out, ",", 1u);
+            }
+            first = false;
+            int rc = ag_dealias_val(g, item_nid, c, out, depth + 1u);
+            if (rc != 0) return rc;
+            ag_skip_ws(c);
+        }
+        if (c->s >= c->end || *c->s != ']') return -EINVAL;
+        c->s++;
+        ag_out_n(out, "]", 1u);
+        return out->overflow ? -ENOSPC : 0;
+    }
+
+    /* Scalar value: copy verbatim */
+    const char *vs = c->s;
+    if (ag_skip_value(c) != 0) return -EINVAL;
+    ag_out_n(out, vs, (size_t)(c->s - vs));
+    return out->overflow ? -ENOSPC : 0;
+}
+
+int ik2_grammar_dealias_tool_args(const ik2_grammar_t *g,
+                                  const char *tool_name,
+                                  const char *wire_args_json, size_t wire_len,
+                                  char *out_buf, size_t out_cap,
+                                  size_t *out_len) {
+    if (!wire_args_json || !out_buf || out_cap == 0u) return -EINVAL;
+    if (!g || !g->compact_tool_wire || !tool_name || !g->arena) {
+        if (wire_len >= out_cap) return -ENOSPC;
+        memcpy(out_buf, wire_args_json, wire_len);
+        out_buf[wire_len] = '\0';
+        if (out_len) *out_len = wire_len;
+        return 0;
+    }
+    int tidx = -1;
+    for (uint16_t t = 0u; t < g->num_tools; ++t) {
+        if (strcmp(ik2_grammar_tool_name(g, &g->tools[t]), tool_name) == 0) {
+            tidx = (int)t;
+            break;
+        }
+    }
+    if (tidx < 0) {
+        if (wire_len >= out_cap) return -ENOSPC;
+        memcpy(out_buf, wire_args_json, wire_len);
+        out_buf[wire_len] = '\0';
+        if (out_len) *out_len = wire_len;
+        return 0;
+    }
+    ag_jcur_t cur = { wire_args_json, wire_args_json + wire_len };
+    ag_out_t out  = { out_buf, out_cap, 0u, false };
+    out_buf[0] = '\0';
+    int rc = ag_dealias_val(g, g->tools[tidx].params_node, &cur, &out, 0u);
+    if (rc != 0) return rc;
+    if (out_len) *out_len = out.len;
+    return 0;
+}
+
+static void ag_emit_aliased_schema_obj(const ik2_grammar_t *g, uint16_t nid, ag_out_t *out, uint32_t depth) {
+    if (depth > 14u || nid >= g->num_nodes || out->overflow) {
+        ag_out_n(out, "{}", 2u);
+        return;
+    }
+    const ik2_schema_node_t *n = &g->nodes[nid];
+    ag_out_n(out, "{", 1u);
+    const char *tname = "object";
+    switch (n->type) {
+        case IK2_SCH_OBJECT:  tname = "object"; break;
+        case IK2_SCH_ARRAY:   tname = "array"; break;
+        case IK2_SCH_STRING:  tname = "string"; break;
+        case IK2_SCH_INTEGER: tname = "integer"; break;
+        case IK2_SCH_NUMBER:  tname = "number"; break;
+        case IK2_SCH_BOOLEAN: tname = "boolean"; break;
+        case IK2_SCH_NULL:    tname = "null"; break;
+        default:              tname = NULL; break;
+    }
+    bool need_comma = false;
+    if (tname) {
+        ag_out_n(out, "\"type\":\"", 8u);
+        ag_out_n(out, tname, strlen(tname));
+        ag_out_n(out, "\"", 1u);
+        need_comma = true;
+    }
+    if (n->type == IK2_SCH_OBJECT && n->n_props > 0u) {
+        const ik2_schema_prop_t *props = ik2_grammar_props(g, n);
+        if (need_comma) ag_out_n(out, ",", 1u);
+        ag_out_n(out, "\"properties\":{", 14u);
+        for (uint16_t p = 0u; props && p < n->n_props; ++p) {
+            if (p > 0u) ag_out_n(out, ",", 1u);
+            const char *wn = ik2_grammar_prop_name(g, &props[p]);
+            const char *on = ik2_grammar_prop_orig_name(g, &props[p]);
+            ag_out_n(out, "\"", 1u);
+            ag_out_n(out, wn, props[p].name_len);
+            ag_out_n(out, "\":", 2u);
+            if (props[p].orig_name_off != props[p].name_off) {
+                /* Inject semantic original key name in description so model maps alias 100% accurately */
+                ag_out_n(out, "{\"description\":\"", 16u);
+                ag_out_n(out, on, props[p].orig_name_len);
+                ag_out_n(out, "\"", 1u);
+                const ik2_schema_node_t *cn = &g->nodes[props[p].child_node];
+                if (cn->type == IK2_SCH_OBJECT || cn->type == IK2_SCH_ARRAY) {
+                    ag_out_n(out, ",", 1u);
+                    /* Emit child properties/items inline */
+                    char tmp[2048];
+                    ag_out_t sub = { tmp, sizeof(tmp), 0u, false };
+                    ag_emit_aliased_schema_obj(g, props[p].child_node, &sub, depth + 1u);
+                    if (!sub.overflow && sub.len >= 2u) {
+                        ag_out_n(out, tmp + 1u, sub.len - 2u);
+                    }
+                } else {
+                    const char *ct = (cn->type == IK2_SCH_STRING) ? "string"
+                                   : (cn->type == IK2_SCH_INTEGER) ? "integer"
+                                   : (cn->type == IK2_SCH_NUMBER) ? "number"
+                                   : (cn->type == IK2_SCH_BOOLEAN) ? "boolean" : NULL;
+                    if (ct) {
+                        ag_out_n(out, ",\"type\":\"", 9u);
+                        ag_out_n(out, ct, strlen(ct));
+                        ag_out_n(out, "\"", 1u);
+                    }
+                    if (cn->n_enums > 0u) {
+                        const ik2_schema_enum_t *en = ik2_grammar_enums(g, cn);
+                        ag_out_n(out, ",\"enum\":[", 9u);
+                        for (uint16_t ei = 0u; en && ei < cn->n_enums; ++ei) {
+                            if (ei > 0u) ag_out_n(out, ",", 1u);
+                            const char *ev = ik2_grammar_enum_val(g, &en[ei]);
+                            if (!en[ei].is_raw_json) ag_out_n(out, "\"", 1u);
+                            ag_out_n(out, ev, en[ei].len);
+                            if (!en[ei].is_raw_json) ag_out_n(out, "\"", 1u);
+                        }
+                        ag_out_n(out, "]", 1u);
+                    }
+                }
+                ag_out_n(out, "}", 1u);
+            } else {
+                ag_emit_aliased_schema_obj(g, props[p].child_node, out, depth + 1u);
+            }
+        }
+        ag_out_n(out, "}", 1u);
+        if (n->req_mask != 0u) {
+            ag_out_n(out, ",\"required\":[", 13u);
+            bool rf = true;
+            for (uint16_t p = 0u; props && p < n->n_props; ++p) {
+                if (!props[p].required) continue;
+                if (!rf) ag_out_n(out, ",", 1u);
+                rf = false;
+                ag_out_n(out, "\"", 1u);
+                ag_out_n(out, ik2_grammar_prop_name(g, &props[p]), props[p].name_len);
+                ag_out_n(out, "\"", 1u);
+            }
+            ag_out_n(out, "]", 1u);
+        }
+        need_comma = true;
+    } else if (n->type == IK2_SCH_ARRAY) {
+        if (need_comma) ag_out_n(out, ",", 1u);
+        ag_out_n(out, "\"items\":", 8u);
+        ag_emit_aliased_schema_obj(g, n->item_node, out, depth + 1u);
+        need_comma = true;
+    } else if (n->n_enums > 0u) {
+        const ik2_schema_enum_t *en = ik2_grammar_enums(g, n);
+        if (need_comma) ag_out_n(out, ",", 1u);
+        ag_out_n(out, "\"enum\":[", 8u);
+        for (uint16_t ei = 0u; en && ei < n->n_enums; ++ei) {
+            if (ei > 0u) ag_out_n(out, ",", 1u);
+            const char *ev = ik2_grammar_enum_val(g, &en[ei]);
+            if (!en[ei].is_raw_json) ag_out_n(out, "\"", 1u);
+            ag_out_n(out, ev, en[ei].len);
+            if (!en[ei].is_raw_json) ag_out_n(out, "\"", 1u);
+        }
+        ag_out_n(out, "]", 1u);
+        need_comma = true;
+    }
+    ag_out_n(out, "}", 1u);
+}
+
+int ik2_grammar_alias_tools_json(const ik2_grammar_t *g,
+                                 const char *tools_json, size_t tools_len,
+                                 char *out_buf, size_t out_cap,
+                                 size_t *out_len) {
+    if (!out_buf || out_cap == 0u) return -EINVAL;
+    if (!g || !g->compact_tool_wire || !g->arena) {
+        if (!tools_json || tools_len >= out_cap) return -ENOSPC;
+        memcpy(out_buf, tools_json, tools_len);
+        out_buf[tools_len] = '\0';
+        if (out_len) *out_len = tools_len;
+        return 0;
+    }
+    ag_out_t out = { out_buf, out_cap, 0u, false };
+    out_buf[0] = '\0';
+    ag_out_n(&out, "[", 1u);
+    for (uint16_t t = 0u; t < g->num_tools; ++t) {
+        if (t > 0u) ag_out_n(&out, ",", 1u);
+        const char *tn = ik2_grammar_tool_name(g, &g->tools[t]);
+        ag_out_n(&out, "{\"type\":\"function\",\"function\":{\"name\":\"", 39u);
+        ag_out_n(&out, tn, g->tools[t].name_len);
+        ag_out_n(&out, "\",\"parameters\":", 15u);
+        ag_emit_aliased_schema_obj(g, g->tools[t].params_node, &out, 0u);
+        ag_out_n(&out, "}}", 2u);
+    }
+    ag_out_n(&out, "]", 1u);
+    if (out.overflow) return -ENOSPC;
+    if (out_len) *out_len = out.len;
+    return 0;
 }

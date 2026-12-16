@@ -4638,6 +4638,10 @@ typedef struct {
     bool                  want_batched_prefill;
     bool                  stagger_prefill;
     uint32_t              stagger_batch;
+    uint8_t               max_tools_per_turn;  /* U19: CLI default cap (0=16) */
+    bool                  promote_turn0_tools; /* U19: CLI default Turn-0 promotion */
+    bool                  compact_tool_wire;   /* U21: CLI default compact tool wire */
+    bool                  forced_span_dp4a;    /* U20: bulk-dp4a micro-prefill for K>=12 forced spans */
     uint32_t              M_alloc;
     uint32_t              tree_max_m;
 
@@ -5032,6 +5036,14 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
         }
         if (!gram.is_tool_grammar && areq->chat_fmt == IK2_CHAT_FMT_INKLING2) {
             gram.allow_ink2_end_msg = true;
+        }
+        uint8_t eff_max_tools = areq->max_tools_per_turn ? areq->max_tools_per_turn : eng->max_tools_per_turn;
+        if (gram.is_tool_grammar && eff_max_tools > 0u) {
+            ik2_grammar_set_max_tools_per_turn(&gram, eff_max_tools);
+        }
+        bool eff_compact = areq->compact_tool_wire || eng->compact_tool_wire;
+        if (gram.is_tool_grammar && eff_compact) {
+            (void)ik2_grammar_enable_compact_tool_wire(&gram);
         }
         if (ik2_grammar_bind_vocab(&gram, eng->tok,
                                    eng->ckpt->shortlist_ids_cpu, eng->ckpt->shortlist_size,
@@ -5665,22 +5677,181 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             uint32_t chosen_arm = 1u;
             float    chosen_e_hat = 1.0f;
 
-            /* Priority 0 (Wave-4 AgentCore): Zero-Cost Schema-Forced Speculative Burst Co-Drafter!
-             * Drafts 100% deterministic JSON-Schema / OpenAI tool keys & punctuation in < 3 us CPU
-             * without launching a single DFlash2 GPU draft pass! */
+            /* Priority 0 (Wave-4 + Stage 4 U20): Zero-Cost Schema-Forced Speculative Burst &
+             * Bulk-dp4a Forced-Span Fast-Forward (K = 12..64 entropy-0 tokens in 1 micro-prefill IB)! */
             if (ik2_grammar_is_active(&gram) && !gst.free_text) {
-                uint32_t max_fk = (eng->tree_max_m > 1u) ? (eng->tree_max_m - 1u) : 0u;
-                if (max_fk > 15u) max_fk = 15u;
-                if (gen_count + max_fk > req_max_tokens) max_fk = req_max_tokens - gen_count;
-                if (seq_pos + max_fk >= eng->cfg->max_ctx) {
-                    max_fk = (eng->cfg->max_ctx > seq_pos + 1u) ? (eng->cfg->max_ctx - seq_pos - 1u) : 0u;
+                uint32_t max_span_k = (eng->M_alloc > 1u) ? (eng->M_alloc - 1u) : 0u;
+                if (max_span_k > IK2_FORCED_SPAN_MAX) max_span_k = IK2_FORCED_SPAN_MAX;
+                if (gen_count + max_span_k > req_max_tokens) max_span_k = req_max_tokens - gen_count;
+                if (seq_pos + max_span_k >= eng->cfg->max_ctx) {
+                    max_span_k = (eng->cfg->max_ctx > seq_pos + 1u) ? (eng->cfg->max_ctx - seq_pos - 1u) : 0u;
                 }
-                uint32_t forced_toks[16];
+                uint32_t forced_toks[IK2_FORCED_SPAN_MAX];
                 uint32_t min_fk = (eng->spec_decode && eng->df_ckpt->w.loaded) ? 2u : 1u;
-                if (max_fk >= min_fk) {
+                if (max_span_k >= min_fk) {
                     double t_gf0 = wall_ms();
-                    uint32_t n_forced = ik2_grammar_draft_forced(&gram, &gst, max_fk, forced_toks);
+                    ik2_grammar_state_t span_end_st;
+                    bool span_complete = false;
+                    uint32_t n_forced = ik2_grammar_draft_forced_span(
+                        &gram, &gst, max_span_k, forced_toks, &span_end_st, &span_complete);
                     double t_gf = wall_ms() - t_gf0;
+
+                    /* U20 Mid-Span ik2_stop_stream_push Safety: truncate before GPU commit if stop triggers mid-span */
+                    if (n_forced > 0u && areq->stops.count > 0u) {
+                        ik2_stop_stream_t tmp_ss = sstream;
+                        bool tmp_think = live_thinking;
+                        for (uint32_t fi = 0u; fi < n_forced; ++fi) {
+                            char pc[256];
+                            size_t pl = bpe_decode_token(eng->tok, forced_toks[fi], pc, sizeof(pc));
+                            bool so = false;
+                            if (ik2_agent_filter_framing_piece(pc, pl, &areq->stops, &tmp_think, &so) && !so) {
+                                char em[512];
+                                size_t el = 0u;
+                                if (ik2_stop_stream_push(&tmp_ss, pc, pl, em, sizeof(em), &el)) {
+                                    n_forced = fi + 1u;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    /* U20 Bulk-dp4a Forced-Span Fast-Forward when K >= 12 (100%-GTT Single-IB only to prevent LRU ecache TDR):
+                     * commit [cur_tok, span[0..K-1]] in 1 micro-prefill IB! */
+                    if (eng->forced_span_dp4a && eng->ckpt->hybrid_resident &&
+                        n_forced >= IK2_FORCED_SPAN_DP4A_MIN && eng->M_alloc >= 1u + n_forced &&
+                        (1u + n_forced) <= eng->M_alloc) {
+                        decode_ms += t_gf;
+                        /* Flush any pending deferred branch commit before launching micro-prefill IB */
+                        if (pend_commit.valid) {
+                            pm4_ib_t cib;
+                            pm4_ib_init(&cib, (uint32_t *)eng->ib_bo->cpu_ptr, eng->ib_bo->size / 4);
+                            int cr = 0;
+                            if (!pend_commit.is_linear) {
+                                for (uint32_t i = 0; i < pend_commit.n_acc; ++i) bslots_gpu_cb[i] = pend_commit.branch_slots[i];
+                                cr = ik2_emit_kv_compact_branch(&cib, eng->kernels, eng->rt, tm_va_base + 416ull,
+                                                                pend_commit.prev_seq_pos, pend_commit.n_acc, eng->max_layers);
+                            }
+                            if (cr == 0 && eng->df_ckpt->w.loaded && eng->rt->dflash_kv_va) {
+                                cr = ik2_emit_dflash2_ctx_append_batch(&cib, eng->kernels, eng->rt, &eng->df_ckpt->w,
+                                                                       eng->sb + eng->off_df_scratch, pend_commit.prev_seq_pos,
+                                                                       pend_commit.branch_slots, pend_commit.n_acc, pend_commit.M_t);
+                            }
+                            if (cr == 0 && eng->kernels->k_sconv4_bulk_copy_vec4.code_bo.bo_handle) {
+                                cr = emit_sconv_branch_gpu(&cib, eng->kernels, eng->rt, eng->sb,
+                                                           eng->off_sconv_all, eng->sconv_vl_bytes,
+                                                           eng->off_sconv_save, eng->sconv_save_vl_bytes,
+                                                           eng->sconv_descs_cpu, eng->sb + eng->off_sconv_descs,
+                                                           pend_commit.M_t, pend_commit.branch_slots, pend_commit.n_acc, eng->max_layers);
+                            }
+                            if (cr == 0 && cib.count > 0) {
+                                double cms = 0.0;
+                                cr = gfx_submit_and_wait(eng->dev, eng->ib_bo, &cib, eng->resources, eng->n_res, &cms);
+                                spec_commit_ms += cms;
+                                decode_ms += cms;
+                            }
+                            pend_commit.valid = false;
+                            if (cr != 0) { r = cr; break; }
+                        }
+
+                        uint32_t ff_toks[IK2_FORCED_SPAN_MAX + 1u];
+                        ff_toks[0] = cur_tok;
+                        memcpy(ff_toks + 1u, forced_toks, (size_t)n_forced * sizeof(uint32_t));
+                        uint32_t M_ff = 1u + n_forced;
+                        double ff_ms = 0.0;
+                        bool saved_dp4a = eng->rt->prefill_dp4a;
+                        if (eng->forced_span_dp4a) eng->rt->prefill_dp4a = true;
+                        r = run_tree_verify_step(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ckpt, eng->ecache,
+                                                 eng->resources, eng->n_res, eng->router_idx_cpu,
+                                                 ff_toks, M_ff, seq_pos, eng->max_layers, eng->use_shortlist,
+                                                 (int32_t)(M_ff - 1u),
+                                                 0ull, 0ull, 0ull, NULL,
+                                                 0ull, 0u, &ff_ms);
+                        eng->rt->prefill_dp4a = saved_dp4a;
+                        if (r != 0) {
+                            fprintf(stderr, "\n[inkling2] U20 forced-span micro-prefill (M=%u) failed: %d\n", M_ff, r);
+                            break;
+                        }
+                        decode_ms += ff_ms;
+                        spec_verify_ms += ff_ms;
+
+                        if (eng->use_ngram_index) {
+                            for (uint32_t m = 0u; m < M_ff; ++m) ik2_ngram_append(eng->ngram, ff_toks[m]);
+                        }
+                        if (eng->spec_decode && eng->df_ckpt->w.loaded && eng->rt->dflash_kv_va) {
+                            uint32_t lin_slots[IK2_FORCED_SPAN_MAX + 1u];
+                            for (uint32_t m = 0u; m < M_ff; ++m) lin_slots[m] = m;
+                            pm4_ib_t cib;
+                            pm4_ib_init(&cib, (uint32_t *)eng->ib_bo->cpu_ptr, eng->ib_bo->size / 4);
+                            (void)ik2_emit_dflash2_ctx_append_batch(&cib, eng->kernels, eng->rt, &eng->df_ckpt->w,
+                                                                    eng->sb + eng->off_df_scratch, seq_pos,
+                                                                    lin_slots, M_ff, M_ff);
+                            if (cib.count > 0) {
+                                double cms = 0.0;
+                                (void)gfx_submit_and_wait(eng->dev, eng->ib_bo, &cib, eng->resources, eng->n_res, &cms);
+                                spec_commit_ms += cms;
+                                decode_ms += cms;
+                            }
+                        }
+
+                        seq_pos += M_ff;
+                        if (eng->turn_ring && eng->turn_ring->initialized) {
+                            if (eng->loop_passes == eng->prefill_passes) {
+                                uint32_t df_len = (eng->rt->dflash_kv_cap > 0u)
+                                                      ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
+                                ik2_turn_ring_record_live_append(eng->turn_ring, ff_toks, M_ff, df_len);
+                            } else {
+                                ik2_turn_ring_note_touch(eng->turn_ring, seq_pos);
+                                ik2_turn_ring_mark_live_dirty(eng->turn_ring);
+                            }
+                        }
+
+                        gram_forced_hits++;
+                        gram_forced_accepted += n_forced;
+                        spec_cycles++;
+                        spec_drafted  += n_forced;
+                        spec_accepted += n_forced;
+                        hist_m32++;
+
+                        bool span_stopped = false;
+                        for (uint32_t fi = 0u; fi < n_forced; ++fi) {
+                            uint32_t ft = forced_toks[fi];
+                            ik2_grammar_observe_token(&gram, &gst, ft, &gst);
+                            if (ik2_penalty_is_active(&pen)) {
+                                uint32_t pcol = live_tok_to_col(eng, ft);
+                                if (pcol < eng->eff_vocab) ik2_penalty_record_col(&pen, pcol);
+                            }
+                            bool hit_st = live_emit_token_out(eng, areq, &sstream, &rb, ft, print_tokens,
+                                                              &live_thinking, &stopped_by_seq, &client_aborted);
+                            if (memo_gen_buf && gen_count < req_max_tokens) memo_gen_buf[gen_count] = ft;
+                            gen_count++;
+                            if (hit_st || gen_count >= req_max_tokens || seq_pos >= eng->cfg->max_ctx) {
+                                span_stopped = true;
+                                break;
+                            }
+                        }
+                        if (span_stopped) break;
+
+                        /* Sample next token from row 0 of logits_cpu (computed for prefill_unembed_row = M_ff - 1) */
+                        const ik2_logits_stats_t *st_ff = has_gpu_target_stats ? &eng->logits_stats_cpu[0] : NULL;
+                        rng = philox4x32_10_u64(req_seed, (uint64_t)(seq_pos > 0u ? (seq_pos - 1u) : 0u));
+                        sampled = sample_token_agent_fast(eng->logits_cpu, eng->work_logits,
+                                                          eng->eff_vocab, st_ff,
+                                                          &gram, &gst, cpu_pen,
+                                                          req_temp, req_top_p, &rng, &logits_sane);
+                        if (!logits_sane) {
+                            fprintf(stderr, "\n[inkling2] ERROR: non-finite logit after U20 forced span\n");
+                            r = 2;
+                            break;
+                        }
+                        cur_tok = (eng->use_shortlist && eng->ckpt->shortlist_ids_cpu && sampled < eng->ckpt->shortlist_size)
+                                      ? eng->ckpt->shortlist_ids_cpu[sampled] : sampled;
+                        continue;
+                    }
+
+                    /* Short forced span (2..11 tokens): existing Priority-0 tree-verify path */
+                    uint32_t max_fk = (eng->tree_max_m > 1u) ? (eng->tree_max_m - 1u) : 0u;
+                    if (max_fk > 15u) max_fk = 15u;
+                    if (n_forced > max_fk) n_forced = max_fk;
                     if (n_forced >= min_fk) {
                         used_grammar_forced = true;
                         gram_forced_hits++;
@@ -7323,6 +7494,23 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     aresp->logits_sane           = logits_sane;
     aresp->num_tool_calls        = ik2_agent_extract_tool_calls(
         aresp->text, aresp->text_len, gram.num_tools, aresp->tool_calls);
+    if (gram.compact_tool_wire && aresp->num_tool_calls > 0u) {
+        for (uint32_t ti = 0u; ti < aresp->num_tool_calls; ++ti) {
+            const char *aj = aresp->tool_calls[ti].arguments_json;
+            if (!aj) continue;
+            size_t alen = strlen(aj);
+            size_t dcap = alen * 4u + 512u;
+            char *dbuf = (char *)malloc(dcap);
+            size_t dlen = 0u;
+            if (dbuf && ik2_grammar_dealias_tool_args(&gram, aresp->tool_calls[ti].name,
+                                                      aj, alen, dbuf, dcap, &dlen) == 0) {
+                free(aresp->tool_calls[ti].arguments_json);
+                aresp->tool_calls[ti].arguments_json = dbuf;
+            } else {
+                free(dbuf);
+            }
+        }
+    }
     ik2_agent_clean_response_text(aresp);
 
 req_cleanup:
@@ -7542,6 +7730,10 @@ int main(int argc, char **argv) {
     bool prefill_dp4a = (getenv("IK2_PREFILL_DP4A") != NULL && atoi(getenv("IK2_PREFILL_DP4A")) != 0);
     bool stagger_prefill = (getenv("IK2_STAGGER_PREFILL") != NULL && atoi(getenv("IK2_STAGGER_PREFILL")) != 0);
     uint32_t stagger_batch = 1u;
+    uint8_t max_tools_per_turn = 0u;
+    bool promote_turn0_tools = false;
+    bool compact_tool_wire   = false;
+    bool forced_span_dp4a    = true;
     bool decode_dp4a  = (getenv("IK2_DECODE_DP4A") != NULL && atoi(getenv("IK2_DECODE_DP4A")) != 0);
     bool exact_lm_head = (getenv("IK2_EXACT_LM_HEAD") != NULL && atoi(getenv("IK2_EXACT_LM_HEAD")) != 0);
     bool kv_aged_3bit = false;
@@ -7569,6 +7761,13 @@ int main(int argc, char **argv) {
             int sb_in = atoi(argv[++i]);
             stagger_batch = (sb_in >= 2 && sb_in <= 3) ? (uint32_t)sb_in : 1u;
         }
+        else if (strcmp(argv[i], "--max-tools-per-turn") == 0 && i + 1 < argc) {
+            int mt = atoi(argv[++i]);
+            max_tools_per_turn = (mt > 0 && mt <= 64) ? (uint8_t)mt : 0u;
+        }
+        else if (strcmp(argv[i], "--promote-turn0-tools") == 0 && i + 1 < argc) { promote_turn0_tools = atoi(argv[++i]) != 0; }
+        else if (strcmp(argv[i], "--compact-tool-wire") == 0 && i + 1 < argc) { compact_tool_wire = atoi(argv[++i]) != 0; }
+        else if (strcmp(argv[i], "--forced-span-dp4a") == 0 && i + 1 < argc) { forced_span_dp4a = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--decode-dp4a") == 0 && i + 1 < argc) { decode_dp4a = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--exact-lm-head") == 0 && i + 1 < argc) { exact_lm_head = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--kv-aged-3bit") == 0 && i + 1 < argc) { kv_aged_3bit = atoi(argv[++i]) != 0; }
@@ -7874,8 +8073,11 @@ int main(int argc, char **argv) {
                     .port                     = bport,
                     .model_name               = "grant-ai/Inkling-2-Mini-EXL3",
                     .chat_fmt                 = cfmt,
-                    .default_reasoning_effort = cli_reasoning_effort,
-                    .turn_ring                = &mring,
+                    .default_reasoning_effort    = cli_reasoning_effort,
+                    .default_max_tools_per_turn  = max_tools_per_turn,
+                    .default_promote_turn0_tools = promote_turn0_tools,
+                    .default_compact_tool_wire   = compact_tool_wire,
+                    .turn_ring                   = &mring,
                     .max_requests             = serve_max_requests,
                     .bound_port_out           = NULL
                 };
@@ -9850,6 +10052,10 @@ int main(int argc, char **argv) {
         .want_batched_prefill  = want_batched_prefill,
         .stagger_prefill       = stagger_prefill,
         .stagger_batch         = stagger_batch,
+        .max_tools_per_turn    = max_tools_per_turn,
+        .promote_turn0_tools   = promote_turn0_tools,
+        .compact_tool_wire     = compact_tool_wire,
+        .forced_span_dp4a      = forced_span_dp4a,
         .M_alloc               = M_alloc,
         .tree_max_m            = tree_max_m,
         .sb                    = sb,
@@ -9892,8 +10098,11 @@ int main(int argc, char **argv) {
                 .port                     = bport,
                 .model_name               = "grant-ai/Inkling-2-Mini-EXL3",
                 .chat_fmt                 = cfmt,
-                .default_reasoning_effort = cli_reasoning_effort,
-                .turn_ring                = &turn_ring,
+                .default_reasoning_effort    = cli_reasoning_effort,
+                .default_max_tools_per_turn  = max_tools_per_turn,
+                .default_promote_turn0_tools = promote_turn0_tools,
+                .default_compact_tool_wire   = compact_tool_wire,
+                .turn_ring                   = &turn_ring,
                 .max_requests             = serve_max_requests,
                 .bound_port_out           = NULL
             };

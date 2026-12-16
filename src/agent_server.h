@@ -153,6 +153,9 @@ typedef struct {
     ik2_tool_choice_t     tool_choice;
     char                  specific_tool[64];
     ik2_tool_envelope_t   tool_envelope;
+    uint8_t               max_tools_per_turn;  /* U19: 0 = default 16 */
+    bool                  promote_turn0_tools; /* U19: promote AUTO->REQUIRED on Turn-0 (no prior tool msgs) */
+    bool                  compact_tool_wire;   /* U21: bijective schema-indexed compact key aliasing */
 
     /* Stop sequences */
     ik2_stop_set_t        stops;
@@ -248,6 +251,9 @@ typedef struct {
     const char           *model_name;    /* Default "grant-ai/Inkling-2-Mini-EXL3" */
     ik2_chat_format_t     chat_fmt;
     float                 default_reasoning_effort; /* CLI `--reasoning-effort` default when omitted in JSON */
+    uint8_t               default_max_tools_per_turn;  /* U19: CLI `--max-tools-per-turn` default */
+    bool                  default_promote_turn0_tools; /* U19: CLI `--promote-turn0-tools` default */
+    bool                  default_compact_tool_wire;   /* U21: CLI `--compact-tool-wire` default */
     const ik2_turn_ring_t *turn_ring;    /* Optional pointer for /health telemetry */
     uint32_t              max_requests;  /* 0 = unlimited daemon; >0 exits cleanly after N requests */
     uint16_t             *bound_port_out;/* Optional output for ephemeral port tests */

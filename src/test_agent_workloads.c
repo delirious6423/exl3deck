@@ -2419,6 +2419,245 @@ static void test_p3_engram_vision_and_multimodal_serving(void) {
     printf("[test-agent] 11. P3 BF16 SSD Engram, Image Codec (PPM/Base64/Resize), & OpenAI image_url Parsing: PASS\n");
 }
 
+static void test_stage4_u18_u21(void) {
+    /* 1. U18: 72-tool MCP catalog (>64 tools) in single 64 KiB arena */
+    char *tools72 = (char *)malloc(65536u);
+    assert(tools72 != NULL);
+    size_t pos = 0u;
+    pos += (size_t)snprintf(tools72 + pos, 65536u - pos, "[");
+    for (uint32_t t = 0u; t < 72u; ++t) {
+        pos += (size_t)snprintf(tools72 + pos, 65536u - pos,
+            "%s{\"type\":\"function\",\"function\":{\"name\":\"mcp_tool_%02u\",\"parameters\":{"
+            "\"type\":\"object\",\"properties\":{\"target_path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},"
+            "\"required\":[\"target_path\"]}}}",
+            (t > 0u) ? "," : "", t);
+    }
+    pos += (size_t)snprintf(tools72 + pos, 65536u - pos, "]");
+
+    ik2_grammar_t g72;
+    char err[160] = {0};
+    assert(ik2_grammar_init_openai_tools(&g72, tools72, pos, IK2_TOOL_CHOICE_REQUIRED,
+                                         NULL, IK2_TOOL_ENV_PURE_JSON, err, sizeof(err)) == 0);
+    assert(g72.num_tools == 72u);
+    assert(g72.arena_used <= IK2_SCHEMA_ARENA_BYTES);
+    /* Verify tool #0, #35, #71 accepted, #72 rejected */
+    const char *good_calls[3] = {
+        "{\"name\":\"mcp_tool_00\",\"arguments\":{\"target_path\":\"/a\"}}",
+        "{\"name\":\"mcp_tool_35\",\"arguments\":{\"target_path\":\"/b\",\"limit\":5}}",
+        "{\"name\":\"mcp_tool_71\",\"arguments\":{\"target_path\":\"/c\"}}"
+    };
+    for (int i = 0; i < 3; ++i) {
+        ik2_grammar_state_t st;
+        ik2_grammar_reset_state(&g72, &st);
+        assert(ik2_grammar_advance_bytes(&g72, &st, good_calls[i], strlen(good_calls[i])));
+        assert(ik2_grammar_is_complete(&g72, &st));
+    }
+    {
+        ik2_grammar_state_t st;
+        ik2_grammar_reset_state(&g72, &st);
+        const char *bad_call = "{\"name\":\"mcp_tool_72\",\"arguments\":{\"target_path\":\"/x\"}}";
+        assert(!ik2_grammar_advance_bytes(&g72, &st, bad_call, strlen(bad_call)));
+    }
+    ik2_grammar_free(&g72);
+
+    /* 2. U18: $defs/$ref, anyOf/oneOf, const, numeric & mixed enum */
+    const char *adv_schema =
+        "{"
+        "\"$defs\":{"
+        "  \"Tag\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"enum\":[1,2,10,100]},\"label\":{\"type\":\"string\"}},\"required\":[\"id\",\"label\"]}"
+        "},"
+        "\"type\":\"object\","
+        "\"properties\":{"
+        "  \"version\":{\"const\":\"v2.1\"},"
+        "  \"magic\":{\"const\":42},"
+        "  \"priority\":{\"enum\":[1,2,10]},"
+        "  \"mode\":{\"anyOf\":[{\"const\":\"fast\"},{\"const\":\"exact\"}]},"
+        "  \"note\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},"
+        "  \"val\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]},"
+        "  \"tag\":{\"$ref\":\"#/$defs/Tag\"}"
+        "},"
+        "\"required\":[\"version\",\"magic\",\"priority\",\"mode\",\"note\",\"val\",\"tag\"]"
+        "}";
+    ik2_grammar_t gadv;
+    assert(ik2_grammar_init_json_schema(&gadv, adv_schema, strlen(adv_schema), err, sizeof(err)) == 0);
+    {
+        ik2_grammar_state_t st;
+        ik2_grammar_reset_state(&gadv, &st);
+        const char *ok1 = "{\"version\":\"v2.1\",\"magic\":42,\"priority\":10,\"mode\":\"fast\",\"note\":null,\"val\":123,\"tag\":{\"id\":100,\"label\":\"ok\"}}";
+        assert(ik2_grammar_advance_bytes(&gadv, &st, ok1, strlen(ok1)));
+        assert(ik2_grammar_is_complete(&gadv, &st));
+    }
+    {
+        ik2_grammar_state_t st;
+        ik2_grammar_reset_state(&gadv, &st);
+        const char *ok2 = "{\"version\":\"v2.1\",\"magic\":42,\"priority\":1,\"mode\":\"exact\",\"note\":\"hi\",\"val\":\"str\",\"tag\":{\"id\":1,\"label\":\"a\"}}";
+        assert(ik2_grammar_advance_bytes(&gadv, &st, ok2, strlen(ok2)));
+        assert(ik2_grammar_is_complete(&gadv, &st));
+    }
+    {
+        /* Reject wrong const or out-of-enum number (priority=3) */
+        ik2_grammar_state_t st;
+        ik2_grammar_reset_state(&gadv, &st);
+        const char *bad1 = "{\"version\":\"v2.0\",\"magic\":42,\"priority\":1,\"mode\":\"fast\",\"note\":null,\"val\":1,\"tag\":{\"id\":1,\"label\":\"a\"}}";
+        assert(!ik2_grammar_advance_bytes(&gadv, &st, bad1, strlen(bad1)));
+        ik2_grammar_reset_state(&gadv, &st);
+        const char *bad2 = "{\"version\":\"v2.1\",\"magic\":42,\"priority\":3,\"mode\":\"fast\",\"note\":null,\"val\":1,\"tag\":{\"id\":1,\"label\":\"a\"}}";
+        assert(!ik2_grammar_advance_bytes(&gadv, &st, bad2, strlen(bad2)));
+    }
+    ik2_grammar_free(&gadv);
+
+    /* 3. U19: --max-tools-per-turn cap & Turn-0 promotion */
+    bpe_tokenizer_t tok;
+    build_agent_bpe_tokenizer(&tok, 4096u);
+    {
+        const char *t0_req =
+            "{\"model\":\"inkling2\",\"messages\":[{\"role\":\"user\",\"content\":\"Find files\"}],"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search_files\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}}],"
+            "\"tool_choice\":\"auto\",\"x_promote_turn0_tools\":true,\"x_max_tools_per_turn\":1}";
+        ik2_agent_request_t req;
+        char *pbuf = NULL, *sbuf = NULL, *tbuf = NULL;
+        bool ws = false;
+        assert(ik2_agent_parse_openai_request(t0_req, strlen(t0_req), IK2_CHAT_FMT_INKLING2,
+                                              &req, &pbuf, &sbuf, &tbuf, &ws, err, sizeof(err)) == 0);
+        assert(req.tool_choice == IK2_TOOL_CHOICE_REQUIRED);
+        assert(req.max_tools_per_turn == 1u);
+        ik2_agent_request_free_images(&req);
+        free(pbuf); free(sbuf); free(tbuf);
+
+        const char *t1_req =
+            "{\"model\":\"inkling2\",\"messages\":["
+            "{\"role\":\"user\",\"content\":\"Find files\"},"
+            "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"search_files\",\"arguments\":\"{\\\"query\\\":\\\"a\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"found a.c\"}"
+            "],"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search_files\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}}],"
+            "\"tool_choice\":\"auto\",\"x_promote_turn0_tools\":true}";
+        assert(ik2_agent_parse_openai_request(t1_req, strlen(t1_req), IK2_CHAT_FMT_INKLING2,
+                                              &req, &pbuf, &sbuf, &tbuf, &ws, err, sizeof(err)) == 0);
+        assert(req.tool_choice == IK2_TOOL_CHOICE_AUTO); /* Turn-1+ stays AUTO! */
+        ik2_agent_request_free_images(&req);
+        free(pbuf); free(sbuf); free(tbuf);
+
+        /* Verify MULTI_JSON max_tools_per_turn=1 rejects 2nd tool call */
+        ik2_grammar_t gm1;
+        assert(ik2_grammar_init_openai_tools(&gm1, SIX_AGENT_TOOLS_JSON, strlen(SIX_AGENT_TOOLS_JSON),
+                                             IK2_TOOL_CHOICE_REQUIRED, NULL, IK2_TOOL_ENV_MULTI_JSON,
+                                             err, sizeof(err)) == 0);
+        ik2_grammar_set_max_tools_per_turn(&gm1, 1u);
+        ik2_grammar_state_t sm;
+        ik2_grammar_reset_state(&gm1, &sm);
+        const char *two_calls = "{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"NYC\"}},{\"name\":\"get_weather\",\"arguments\":{\"city\":\"LA\"}}]}";
+        assert(!ik2_grammar_advance_bytes(&gm1, &sm, two_calls, strlen(two_calls)));
+        ik2_grammar_free(&gm1);
+    }
+
+    /* 4. U20: Bulk-dp4a Forced-Span 0-drift vs M=1 across 50 schemas + mid-span stop safety */
+    uint32_t max_observed_span = 0u;
+    for (uint32_t s = 0u; s < 50u; ++s) {
+        char sch[1024];
+        /* Nested single-required-key + const envelope -> 100% entropy-0 span from byte 0 (K = 12..64)! */
+        snprintf(sch, sizeof(sch),
+            "{\"type\":\"object\",\"properties\":{"
+            "\"schema_envelope_version_header_%02u\":{\"type\":\"object\",\"properties\":{"
+            "\"protocol_revision_identifier_token\":{\"type\":\"object\",\"properties\":{"
+            "\"canonical_operation_kind_tag\":{\"const\":\"exl3deck_stage4_bulk_dp4a_schema_%02u_verified\"}"
+            "},\"required\":[\"canonical_operation_kind_tag\"]}"
+            "},\"required\":[\"protocol_revision_identifier_token\"]}"
+            "},\"required\":[\"schema_envelope_version_header_%02u\"]}",
+            s, s, s);
+        ik2_grammar_t gs;
+        assert(ik2_grammar_init_json_schema(&gs, sch, strlen(sch), err, sizeof(err)) == 0);
+        assert(ik2_grammar_bind_vocab(&gs, &tok, NULL, 0u, false) == 0);
+        ik2_grammar_state_t st0, end_st, step_st;
+        ik2_grammar_reset_state(&gs, &st0);
+        uint32_t span[IK2_FORCED_SPAN_MAX];
+        bool complete = false;
+        uint32_t nk = ik2_grammar_draft_forced_span(&gs, &st0, IK2_FORCED_SPAN_MAX, span, &end_st, &complete);
+        assert(nk >= IK2_FORCED_SPAN_DP4A_MIN && nk <= IK2_FORCED_SPAN_MAX);
+        if (nk > max_observed_span) max_observed_span = nk;
+        /* Exact 0-drift verification vs M=1 step-by-step */
+        step_st = st0;
+        for (uint32_t i = 0u; i < nk; ++i) {
+            assert(ik2_grammar_accepts_token(&gs, &step_st, span[i], &step_st));
+        }
+        assert(memcmp(&step_st, &end_st, sizeof(ik2_grammar_state_t)) == 0);
+        /* Mid-span ik2_stop_stream_push safety check */
+        if (s == 0u) {
+            ik2_stop_set_t sset;
+            ik2_stop_set_init(&sset);
+            ik2_stop_set_add(&sset, "protocol_revision", 17u);
+            ik2_stop_stream_t ss;
+            ik2_stop_stream_init(&ss, &sset);
+            uint32_t trunc_k = nk;
+            for (uint32_t i = 0u; i < nk; ++i) {
+                char pc[128], em[256];
+                size_t pl = bpe_decode_token(&tok, span[i], pc, sizeof(pc));
+                size_t el = 0u;
+                if (ik2_stop_stream_push(&ss, pc, pl, em, sizeof(em), &el)) {
+                    trunc_k = i + 1u;
+                    break;
+                }
+            }
+            assert(trunc_k < nk); /* Mid-span stop truncated cleanly before end of span! */
+        }
+        ik2_grammar_free(&gs);
+    }
+    assert(max_observed_span >= 20u);
+
+    /* 5. U21: Bijective Compact Tool Wire aliasing + de-aliasing */
+    {
+        const char *long_tools =
+            "[{\"type\":\"function\",\"function\":{\"name\":\"schedule_calendar_meeting\",\"parameters\":{"
+            "\"type\":\"object\",\"properties\":{"
+            "\"calendar_event_start_timestamp\":{\"type\":\"string\"},"
+            "\"recipient_primary_email_address\":{\"type\":\"string\"},"
+            "\"notification_delivery_settings\":{\"type\":\"object\",\"properties\":{"
+            "\"send_mobile_push_notification\":{\"type\":\"boolean\"},"
+            "\"reminder_lead_minutes_before\":{\"type\":\"integer\"}"
+            "},\"required\":[\"send_mobile_push_notification\",\"reminder_lead_minutes_before\"]}"
+            "},\"required\":[\"calendar_event_start_timestamp\",\"recipient_primary_email_address\",\"notification_delivery_settings\"]}}}]";
+        ik2_grammar_t gc;
+        assert(ik2_grammar_init_openai_tools(&gc, long_tools, strlen(long_tools),
+                                             IK2_TOOL_CHOICE_REQUIRED, NULL, IK2_TOOL_ENV_PURE_JSON,
+                                             err, sizeof(err)) == 0);
+        assert(ik2_grammar_enable_compact_tool_wire(&gc) == 0);
+        assert(gc.compact_tool_wire);
+
+        const char *wire_call =
+            "{\"name\":\"schedule_calendar_meeting\",\"arguments\":"
+            "{\"k0\":\"2026-05-01T10:00Z\",\"k1\":\"alice@example.com\",\"k2\":{\"k0\":true,\"k1\":15}}}";
+        ik2_grammar_state_t st;
+        ik2_grammar_reset_state(&gc, &st);
+        assert(ik2_grammar_advance_bytes(&gc, &st, wire_call, strlen(wire_call)));
+        assert(ik2_grammar_is_complete(&gc, &st));
+
+        const char *wire_args = "{\"k0\":\"2026-05-01T10:00Z\",\"k1\":\"alice@example.com\",\"k2\":{\"k0\":true,\"k1\":15}}";
+        char dealias[512];
+        size_t dlen = 0u;
+        assert(ik2_grammar_dealias_tool_args(&gc, "schedule_calendar_meeting",
+                                             wire_args, strlen(wire_args),
+                                             dealias, sizeof(dealias), &dlen) == 0);
+        const char *expect_args =
+            "{\"calendar_event_start_timestamp\":\"2026-05-01T10:00Z\","
+            "\"recipient_primary_email_address\":\"alice@example.com\","
+            "\"notification_delivery_settings\":{\"send_mobile_push_notification\":true,\"reminder_lead_minutes_before\":15}}";
+        assert(dlen == strlen(expect_args) && strcmp(dealias, expect_args) == 0);
+        assert((double)dlen / (double)strlen(wire_args) >= 1.80); /* >= 1.8x wire compression! */
+
+        char aliased_decl[2048];
+        size_t alen = 0u;
+        assert(ik2_grammar_alias_tools_json(&gc, long_tools, strlen(long_tools),
+                                            aliased_decl, sizeof(aliased_decl), &alen) == 0);
+        assert(strstr(aliased_decl, "\"k0\"") != NULL && strstr(aliased_decl, "calendar_event_start_timestamp") != NULL);
+        ik2_grammar_free(&gc);
+    }
+
+    bpe_free(&tok);
+    free(tools72);
+    printf("[test-agent] 12. Stage 4 (U18 64KiB AST/72-tool/$ref/anyOf, U19 Precision, U20 50-schema Span 0-drift, U21 Compact Wire): PASS (max_span=%u)\n",
+           max_observed_span);
+}
+
 int main(void) {
     printf("=== Wave-4.1 AgentCore C11 Verification & Silicon-Calibrated Agent Benchmarks ===\n");
     test_grammar_pda_and_tools();
@@ -2432,6 +2671,7 @@ int main(void) {
     test_p1_grammar_shortlist_fastpath();
     test_p1_turn_ring_pin_and_wring2048();
     test_p3_engram_vision_and_multimodal_serving();
+    test_stage4_u18_u21();
     test_steamdeck_agent_ab_benchmarks();
     printf("=== ALL WAVE-4 AGENTCORE C11 TESTS & BENCHMARKS PASSED ===\n");
     return 0;

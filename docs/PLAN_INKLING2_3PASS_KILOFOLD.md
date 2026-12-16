@@ -24,14 +24,10 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ---
 
-## 2. Master Unimplemented Lever Inventory (`U18`–`U28` vs Stage 3)
+## 2. Master Unimplemented Lever Inventory (`U22`–`U28` vs Stage 4)
 
 | ID | Unimplemented / Unwired Lever | Verified Gap (`file:line`) | Stage |
 | :---: | :--- | :--- | :---: |
-| **`U18`** | Grammar `64 KiB` dynamic AST arena (`$ref`/`$defs`, `anyOf`/`oneOf`, `const`, numeric `enum`, >64 tools) | `agent_grammar.h:91`: fixed `MAX_NODES=128`, `MAX_TOOLS=24`, string-only `enum` | **S4** |
-| **`U19`** | Tool-turn precision & ASR post-correction grounding (`--max-tools-per-turn`, `T2` Turn-0 promotion) | Prevents spurious multi-tool over-emission, Turn-0 prose hesitation (`tool_calls=[]`), and stale pre-correction number leakage (`-2..3×` retry turns) | **S4** |
-| **`U20`** | Bulk-`dp4a` forced-grammar span fast-forward (`K = 12..64` entropy-0 tokens in 1 micro-prefill IB) | `agent_grammar.c` steps `35%–48%` forced JSON/Inkling-2 envelope tokens through `M=4..8` decode instead of `300+ tok/s` `dp4a` micro-prefill | **S4** |
-| **`U21`** | Bijective schema-indexed compact tool wire aliasing (`--compact-tool-wire`) | Long JSON argument keys inflate emitted tool token counts `1.8×–2.5×` | **S4** |
 | **`U22`** | **Wire `kv_{compress,dequant}_aged_3bpe` into live 32K–64K Full-Attn KV & OOM pressure compaction** | `inkling2_cli.c:3284`: P2 `3.125-bpe` kernels exist in VRAM with **`0` live prefill/decode/`gfx_sparse_kv_t` callers** | **S5** |
 | **`U23`** | Bounded NVMe cache quota (`--prefix-cache-max-mb`), `fsync`-before-`rename`, & `/tmp` `tmpfs` evacuation | `prefix_cache.c` lacks disk quota/`fsync`; `run_serial_deck_tests.sh:8` logs to `/tmp` (`tmpfs` stealing GTT RAM) | **S5** |
 | **`U24`** | **`IK2MODKV` Position-Decoupled Modular KV Slab Linker** (`40 SWA@1024 + 8 Full-Attn` pre-RoPE slabs) | `IK2PFX03` & `turn_ring` require exact `LCP`; reordered repo/RAG files pay `~204,000 ms` cold 32K prefill | **S5** |
@@ -56,11 +52,6 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ## 4. Staged Engineering Spec, Expected Improvements & Required Gate Tests
 
-### Stage 4 (`U18`–`U21`) — `64 KiB` Grammar AST, Tool-Turn Precision, Bulk-`dp4a` Forced-Span Fast-Forward & Compact Wire
-- **Implementation**: Replace static `128`-node grammar tables with a `64 KiB` pre-allocated arena supporting `$ref`/`$defs`, `anyOf`/`oneOf`, `const`, numeric `enum`, and >64 MCP tools (`U18`); add `--max-tools-per-turn`, pending-tool Turn-0 auto-promotion, and post-correction numeric grounding framing (`U19`); roll `ik2_grammar_draft_forced_span` up to `K <= 64` entropy-0 tokens on a `248 B` stack clone and commit spans $K \ge 12$ in **one `M = K` `dp4a` micro-prefill IB (`300+ tok/s`)** with mid-span `ik2_stop_stream_push` safety (`U20`); add bijective `--compact-tool-wire` key aliasing (`U21`).
-- **Expected Gain (`+0 B` GPU BOs)**: Structured OpenAI tool calls `31.8 → 135–210 eff tok/s` (`4.2×–6.6×` cumulative) + `100%` `schema_validity_rate` (`-2..3×` wasted retry turns).
-- **Required Gate**: `test_agent_workloads.c` 64-tool `$ref`/`anyOf` fuzz + `K=64` `dp4a` span `0`-drift vs `M=1` across 50 schemas + Turn-Ring `LIVE_EXACT` check; live 36-task / 50-turn `agent_eval_suite.py` (`jsonl` + `http`, `100%` schema/injection/numeric-grounding).
-
 ### Stage 5 (`U22`–`U24`) — Live `3.125-bpe` Aged KV, NVMe Cache Quota & `IK2MODKV` (`40 SWA + 8 Full-Attn`) Modular KV Linker
 - **Implementation**: Wire `kv_{compress,dequant}_aged_3bpe` into live `gfx_sparse_kv_t` + `flash_attn_swa_gqa_rel*` for Full-Attn slabs aged `> 2,048` tokens (`U22`); enforce `--prefix-cache-max-mb` (`4096 MiB` NVMe LRU), `fsync`-before-`rename`, and move `run_serial_deck_tests.sh` `LOG_DIR` off `/tmp` (`U23`); add `IK2MOD01` `1,024`-token `Wyhash64` 8-stripe pre-RoPE slabs (`6.19 MiB/1K-tok` `3.125-bpe` + `POSIX_FADV_DONTNEED`), zero-copy `AMDGPU_VA_OP_MAP` assembly, `rope_shift_fp8_slab` (`< 1.8 ms` across 8 Full-Attn visits), and Stage 3 `dp4a` `64`-token seam stitches (`U24`).
 - **Expected Gain (`-580 MiB` 64K RAM)**: Dynamic/reordered 32K repo/RAG TTFT `204,000 ms → 240–450 ms` (`450×–850×` TTFT); 64K resident RAM drops `10.72 → ~10.14 GiB` (unlocking `96K–128K` context under 12 GiB).
@@ -77,6 +68,5 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 | Stage | Levers | GPU BO Delta | Target Milestone (All 48 Virtual Visits Active) | Blocking Gate |
 | :---: | :---: | :---: | :--- | :--- |
-| **4** | `U18`–`U21` | `+0 B` (`64 KiB` host) | Tool calls `135–210 eff tok/s` (`4.2×–6.6×`); `100%` schema (`-2..3×` retries) | 64-tool `$ref` fuzz + `K=64` `dp4a` span `0`-drift + 36-task `agent_eval_suite` |
 | **5** | `U22`–`U24` | `0` to `-580 MiB` | Reordered 32K TTFT `240–450 ms` (`450×–850×`); `96K–128K` ctx under 12 GiB | 5-perm 32K NIAH + seam `100%`; 6 GiB stream (`<= 2 GiB` quota, `0` `/tmp`, `0` swap) |
 | **6** | `U25`–`U28` | `+0 B` (`<= 16 MiB` mmap) | 10-op 32K episode `0.19–0.40 s` (`535×–1,130×`); recurring intents `0.45–4.0 ms` | 200-case adversarial (`0%` false hits) + 1,000-turn `--allow-swap 0` soak (`0` leaks) |
