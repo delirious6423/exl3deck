@@ -1,40 +1,32 @@
-# AGENTS.md — `exl3deck` Autonomous Agent & `agy` (Google Antigravity) Runbook
+# AGENTS.md — `exl3deck` Autonomous Agent & `agy` Runbook
 
 ## 1. Mission & Non-Negotiable Architecture Rules
-- **Target Hardware**: Valve Steam Deck OLED (AMD Van Gogh APU, RDNA 2 `gfx1033`, 8 CUs / 16 SIMD32s, Wave32, 64 KiB LDS/CU, ~1 MiB L2, 16 GiB LPDDR5-6400 unified RAM with 12 GiB GTT ceiling; `79.78–82.19 GB/s` sustained `slc` bandwidth; `3.171 TFLOPS` theoretical / `3.149 TFLOPS` measured `v_pk_fma_f16`).
-- **Target Model**: `grant-ai/Inkling-2-Mini-EXL3` (`10.08 GB` / `9.39 GiB` static; 26.4B total / 3.4B active / 5.4B effective across 24 physical layers / 48 virtual looped visits: entry `L0–5`, `3×` core `L6–17`, exit `L18–23`; 128 routed SwiGLU experts top-8, `hidden=2304`, `inter=1152`, `2.67 bpw` `mcg` EXL3; `5:1` SWA@1024 / Full-Attn, `24Q/8KV`, `head_dim=128`, 4-tap `sconv4`, rank-64 cross-pass gates; NVFP4 `DFlash2` r4 5-layer drafter + 32K shortlist).
-- **Primary Target Workload (Wave-4 AgentCore)**: Local AI agent execution on Steam Deck OLED — structured multi-schema OpenAI tool calling, multi-turn tool-execution feedback loops (`Pi`, `Paseo`, `agy`, `deckvox`, `deckglide`), prompt-injection & missing-parameter abstention, and zero-hallucination noisy bilingual (`en` + `zh-TW`) ASR call summarization.
-- **Zero-Dependency Mandate**: Pure C11 (`-O2 -Wall -Wextra -Werror -std=c11`), POSIX sockets/pthreads, raw `gfx1033` assembly (`llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1033` + `ld.lld`) submitted directly to `/dev/dri/renderD128` via `libdrm_amdgpu` PM4 packets, and Python 3.9+ stdlib-only evaluation tooling (`eval/agent_eval_suite.py`). **NEVER** introduce Vulkan, SPIR-V, ROCm/HIP, Mesa compute shaders, `llama.cpp`, or GGUF.
+- **Hardware**: Valve Steam Deck OLED (AMD Van Gogh `gfx1033`, RDNA 2, 8 CUs / 16 SIMD32s, Wave32, 64 KiB LDS/CU, ~1 MiB GL2, 16 GiB LPDDR5-6400 unified RAM / 12 GiB GTT cap; `79.78–82.19 GB/s` `slc` BW; `3.149 TFLOPS` `v_pk_fma_f16` / `6.34 TOPS` `v_dot4_i32_i8`).
+- **Frozen Target Model**: `grant-ai/Inkling-2-Mini-EXL3` (`10.08 GB` / `9.39 GiB` static; 26.4B total / 3.4B active / 5.4B effective across 24 physical layers / **48 virtual visits**: entry `L0–5`, `3×` core `L6–17`, exit `L18–23`; 128 SwiGLU experts top-8, `hidden=2304`, `inter=1152`, `2.67 bpw` `mcg` EXL3; `5:1` SWA@1024 / Full-Attn, `24Q/8KV`, `head_dim=128`, 4-tap `sconv4`, rank-64 cross-pass gates; NVFP4 `DFlash2` r4 5-layer drafter + 32K/49K shortlist; 23-layer NVFP4 ViT).
+- **Target Workload**: Local AI agents on Steam Deck OLED (`Pi`, `Paseo`, `agy`, `deckvox`, `deckglide`) — structured OpenAI tool calling, multi-turn feedback loops, prompt-injection/missing-param abstention, and bilingual (`en` + `zh-TW`) ASR call summarization.
+- **Zero-Dependency Stack**: Pure C11 (`-O2 -Wall -Wextra -Werror -std=c11`), POSIX sockets/pthreads, raw `gfx1033` assembly (`llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1033` + `ld.lld`), `libdrm_amdgpu` PM4 packets on `/dev/dri/renderD128`, and Python 3.9+ stdlib-only `eval/` & `tools/`. **NEVER** introduce Vulkan, SPIR-V, ROCm/HIP, Mesa compute, `llama.cpp`, or GGUF.
 - **Hard Kernel Gates (`python3 verify_kernels.py`)**:
-  - `0` scratch/VGPR spills (`SCRATCH_EN=0` everywhere).
-  - Decode/aux kernels `<= 64` VGPRs (`>= 16` Wave32/SIMD occupancy); roof/ultra/pk16 GEMM kernels `<= 128` VGPRs.
-  - `<= 106` SGPRs (`sgpr_count + 2*(VCC_USED) <= 106` on GFX10).
-  - `0` 32-bank LDS bank conflicts.
-  - Every `s_waitcnt vmcnt(N)` and `lgkmcnt(N)` software pipeline **MUST** pass `python3 sim_wave32_gfx1033.py` (`0xBAD0BEEF` delayed-VMEM + `0xDEAD1D50` delayed-LGKM poison queues) and `python3 test_wave5_sim.py` with `0-ULP` parity.
-- **Memory Ceiling**: Total resident memory (`./inkling2_cli --dry-run --max-ctx 65536 --dflash2 1 --vision 1`) must remain `<= 10.72 GiB` (leaving `>= 1.28 GiB` OS/DRM headroom inside 12 GiB GTT), and exit check `gfx_bo_active_count()` must report `0` leaked BOs.
+  - `0` scratch spills (`SCRATCH_EN=0`); `0` 32-bank disassembled-ELF LDS conflicts; `<= 106` effective SGPRs (`sgprs + 2*vcc_used`).
+  - Decode/aux kernels `<= 64` VGPRs; compute-roof/GEMM/`dp4a`/FA kernels `<= 128` VGPRs.
+  - Every `vmcnt(N)` / `lgkmcnt(N)` pipeline **MUST** pass `sim_wave32_gfx1033.py` (`0xBAD0BEEF` VMEM + `0xDEAD1D50` LGKM poison queues) and `test_wave5_sim.py` (`0-ULP`).
+- **Zero-OOM Stack Ceiling**: `./inkling2_cli --dry-run --max-ctx 65536 --dflash2 1 --vision 1` **MUST** remain `<= 10.72 GiB`, `gfx_bo_active_count() == 0` at exit, `MemAvailable >= 1536 MiB` at runtime, and **NEVER** write logs/caches to `/tmp` (SteamOS mounts `/tmp` as an in-RAM `tmpfs` stealing GTT pages).
 
-## 2. Mandatory Verification Sequence Before & After Any Code Change
-Run from `src/` (on SteamOS/Arch ensure `llvm`, `lld`, `gcc`, `libdrm`, `pkgconf`, `python-numpy` are installed). **On Steam Deck OLED (16 GiB RAM / 12 GiB GTT cap), build with `make -j1` and run live GPU workloads strictly sequentially (at most ONE `inkling2_cli` process at a time, waiting for `GTT_Used <= 2048 MiB` between runs):**
+## 2. Mandatory Verification Sequence (Strictly Sequential `make -j1`)
+On Steam Deck OLED (16 GiB RAM / 12 GiB GTT), build with `make -j1` and run **at most ONE `inkling2_cli` GPU process at a time** (wait for `GTT_Used <= 2048 MiB` between GPU runs):
 ```bash
-cd src
-make clean
+cd src && make clean
 make -j1 CFLAGS="-O2 -Wall -Wextra -Werror -std=c11 $(pkg-config --cflags libdrm libdrm_amdgpu)" all verify-kernels test-cpu
-python3 sim_wave32_gfx1033.py
-python3 test_wave5_sim.py
+python3 sim_wave32_gfx1033.py && python3 test_wave5_sim.py
 cd .. && python3 tools/test_compaction_and_serve.py
 ```
-`make -j1 verify-kernels` audits all **149/149 CLI kernels** (169 total ELF symbols across 19 `.s` modules, fatal disassembled-ELF 32-bank LDS audit, CFG trampoline target following, and ABI `user_sgprs`/`lds_bytes` checks), and `make -j1 test-cpu` automatically runs all C11 unit/E2E/hardware-regression tests, `test_agent_workloads` (all 11 AgentCore + adversarial + P0/P1/P3 suites), `--dry-run` (`10.72 GiB <= 12 GiB`), AND the 36-task / 50-turn `eval/agent_eval_suite.py --selftest` across HTTP SSE, JSONL Pipe (`--fast`), and One-Shot CLI (`--turbo`).
-
-Run AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer on any C runtime modification (strictly `make -j1` on 16 GiB Steam Deck):
+On any C11 modification, run ASan + UBSan + LSan (`make -j1`):
 ```bash
-cd src
-make clean
+cd src && make clean
 ASAN_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -std=c11 $(pkg-config --cflags libdrm libdrm_amdgpu)"
 make -j1 CFLAGS="$ASAN_FLAGS" LDFLAGS="-fsanitize=address,undefined -ldrm -ldrm_amdgpu -lm -pthread" test_loader test_e2e_runtime test_deck_hw_regressions test_agent_workloads inkling2_cli
 ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" make -j1 CFLAGS="$ASAN_FLAGS" LDFLAGS="-fsanitize=address,undefined -ldrm -ldrm_amdgpu -lm -pthread" test-cpu
 ```
-
-On live Steam Deck OLED hardware (`/dev/dri/renderD128` + `grant-ai/Inkling-2-Mini-EXL3`), run GPU kernel verification (`18/18` checks), live ViT smoke test, and the target-guided `Q-Delta` agent preset sweep:
+Live silicon gates (`/dev/dri/renderD128`, sequential):
 ```bash
 cd src && make -j1 test-gpu && ./inkling2_cli --kernel-dir . --test-spec-kernels
 ./inkling2_cli --model-dir /path/to/Inkling-2-Mini-EXL3 --kernel-dir . --test-vision /path/to/image.ppm
@@ -42,13 +34,16 @@ cd .. && python3 eval/agent_eval_suite.py --sweep-presets --model-dir /path/to/I
 ```
 
 ## 3. Confirmed Hardware & Runtime Invariants (DO NOT BREAK)
-1. **No Persistent 8-CU Megakernel / `/dev/kfd` AQL Queue**: Van Gogh lacks `/dev/kfd` HSA queues by default on SteamOS, and global spin-barriers across 8 CUs risk GFX ring TDR timeouts (`amdgpu.lockup_timeout`). Keep 1-submit Single-IB / Retained-Tree-IB PM4 execution on MEC.
-2. **No 128 KiB L2 MCG Lookup Table**: Van Gogh L2 is only ~1 MiB shared; a 128 KiB LUT thrashes EXL3 trellis tile locality and loses to the 3-instruction ALU MCG unpack (`0x00010410 * idx`) + 1 KiB LDS Gaussian LUT.
-3. **No Dynamic Mid-Sequence `loop_passes` Early Exit**: Dropping from 3 to 2 core passes mid-generation desynchronizes the 48-visit `sconv4` and KV caches on future tokens. Keep `loop_passes` fixed per decode phase (`3` lossless default, `2` opt-in `--turbo`).
-4. **No Untested `PKT3_DISPATCH_INDIRECT` + `SET_BASE` on Van Gogh Compute Ring**: Use verified `PKT3_COND_EXEC` (`0x22`) over 64B-aligned `GL2_WB`-flushed condition dwords instead.
-5. **Coupled State Synchronization Across `turn_ring` and `IK2PFX03`**: Always flush deferred speculative `pend_commit` branches on `hit_eos`, stop-sequence match, or `max_tokens` exit before snapshotting `turn_ring`; track physical speculative write high-water marks via `ik2_turn_ring_note_touch`; and invalidate `ik2_prefix_session_t` whenever decode or `turn_ring` mutates live GPU BOs.
-6. **Keep `--prefill-passes 3` in Fast/Turbo Presets & 32-Byte Bulk-Copy Descriptors**: Dropping `--prefill-passes` below `3` corrupts initial KV/sconv states and causes repetition collapse; `--turbo` must keep `--prefill-passes 3` alongside `--loop-passes 2`. Any caller of `sconv4_bulk_copy_vec4` must keep descriptor structs strictly 32-byte aligned (`_Static_assert(sizeof(...) == 32u)`).
-7. **Wave-7 & P0–P3 Silicon Roofline Facts**: `exl3_trellis_gemv_top8_v3` is VALU-bound (`27.5–32.2 ms` floor across `11.94M` tiles on 16 SIMD32s), and all `201,024` rows of `model.llm.unembed.weight` are unit-normalized (`||W_v||_2 = 1.000 ± 0.008`), so opt-in `--fast-dense-nvfp4 1` (optionally paired with 3-loop joint Hessian `IK2LH01` calibration via `--nvfp4-calib`) repacks QKVG+O, 24 `Wr`, and the 201K LM head in-place (`+0 B` RAM) while keeping lossless `--fast-dense-nvfp4 0` 100% exact FP8. Keep all 40 SWA rings fixed at power-of-2 `W_ring = 2048` (`pos & 2047`), keep `PIN_SLOTS = 2` in `ik2_turn_ring_t`, and keep ViT / long-context prefill sliced across sub-IBs (`--layers-per-submit`) to prevent 2,000 ms AMDGPU TDR lockouts.
+1. **No Persistent 8-CU Megakernel / `/dev/kfd` AQL Queue**: Van Gogh lacks `/dev/kfd` HSA queues on stock SteamOS, and 8-CU spin-barriers risk `amdgpu.lockup_timeout` TDR resets. Keep Single-IB / Retained-IB / sub-IB PM4 on MEC.
+2. **No 128 KiB L2 MCG LUT**: ~1 MiB shared GL2 thrashes under a 128 KiB LUT; keep 3-op ALU MCG unpack + 1 KiB LDS LUT.
+3. **No Dynamic Mid-Sequence `loop_passes` Early Exit**: Dropping 3→2 passes mid-sequence desynchronizes 48-visit `sconv4` and KV states. Keep `loop_passes` fixed per decode phase (`3` default, `2` opt-in `--turbo`).
+4. **No `PKT3_DISPATCH_INDIRECT` + `SET_BASE` on Van Gogh MEC**: Use verified `PKT3_COND_EXEC` (`0x22`) over 64B-aligned `GL2_WB`-flushed condition dwords.
+5. **Coupled `turn_ring` & `IK2PFX03` Sync**: Always flush `pend_commit` on EOS/stop/`max_tokens` before snapshotting `turn_ring`, track speculative writes via `ik2_turn_ring_note_touch`, and call `ik2_prefix_session_invalidate` when live GPU BOs mutate.
+6. **Keep `--prefill-passes 3` & 32B Descriptors**: `< 3` prefill passes cause repetition collapse; `sconv4_bulk_copy_vec4` descriptors must keep `_Static_assert(sizeof(...) == 32u)`.
+7. **Silicon Roofline & Layout Constants**: `exl3_trellis_gemv_top8_v3` is VALU-bound (`27.5–32.2 ms` across `11.94M` tiles); `unembed.weight` rows are unit-normalized (`||W_v||_2 = 1.000 ± 0.008`); `--fast-dense-nvfp4 1` (+ `IK2LH01` `--nvfp4-calib`) repacks QKVG+O, 24 `Wr`, and 201K `lm_head` in-place (`+0 B` RAM). Keep 40 SWA rings at `W_ring = 2048` (`pos & 2047`), `PIN_SLOTS = 2` in `ik2_turn_ring_t`, and ViT / long-context prefill sliced via `--layers-per-submit`.
 
-## 4. Detailed Findings & Handover Documentation
-Read [docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md](docs/PLAN_WAVE7_LOSSLESS_ROOFLINE.md) (Wave-7 roofline plan & live Steam Deck OLED report), [docs/KERNELS.md](docs/KERNELS.md) (`149/149` CLI kernel reference across 19 `.s` modules), [CHANGELOG.md](CHANGELOG.md) (P0–P4 merged changes & live benchmarks), [HANDOVER_Wave4_AgentCore_SteamDeck_OLED_AGY.md](HANDOVER_Wave4_AgentCore_SteamDeck_OLED_AGY.md), and [HANDOVER_Wave3_Kilofold_SteamDeck_OLED_AGY.md](HANDOVER_Wave3_Kilofold_SteamDeck_OLED_AGY.md) for complete architecture, bug-fix, and benchmark details.
+## 4. Token-Efficient Documentation Routing (DO NOT Bulk-Read)
+- **Active Spec & Unimplemented Backlog (`U01`–`U28`)**: Read [docs/PLAN_INKLING2_3PASS_KILOFOLD.md](docs/PLAN_INKLING2_3PASS_KILOFOLD.md) **ONLY** when planning or implementing optimizations. Delete completed stages from it as they merge.
+- **Assembly / Register / LDS Reference**: Read [docs/KERNELS.md](docs/KERNELS.md) **ONLY** when modifying `.s` modules or `load_all_kernels()`.
+- **Current Baseline Benchmarks**: Read [CHANGELOG.md](CHANGELOG.md) **ONLY** when comparing throughput/latency numbers.
+- **Historical Handovers (Wave 2–7 & Initial Spec)**: Archived out of the working tree in git tag `history/wave7-docs` (`git show history/wave7-docs:<path>`). Never read historical tag docs unless explicitly asked for root-cause archaeology.
