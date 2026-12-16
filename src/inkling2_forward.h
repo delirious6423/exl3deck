@@ -58,6 +58,12 @@ typedef struct {
     ik2_nvfp4_lin_t     selector_hidden_proj; /* 37th NVFP4 module: [256, 2304] */
     uint64_t            hidden_norm_va;
     uint64_t            final_norm_va;
+    uint64_t            pred_cb_q_va;         /* S1 U02: GPU VA of pred_cb_q (0 if CPU fallback) */
+    uint64_t            pred_cb_sc_va;
+    uint64_t            succ_cb_q_va;
+    uint64_t            succ_cb_sc_va;
+    uint32_t            selector_vocab;
+    uint32_t            selector_sc2_comb_bits;
     ik2_dflash2_layer_t layers[IK2_DFLASH2_LAYERS];
     bool                loaded;
 } ik2_dflash2_weights_t;
@@ -232,6 +238,8 @@ typedef struct {
     /* Phase 6/7 M-batched register-reused speculative verification + 4-row NVFP4 kernels */
     gfx_kernel_t k_nvfp4_gemv_4row;
     gfx_kernel_t k_nvfp4_gemm_m;
+    gfx_kernel_t k_nvfp4_shortlist_4row_m;
+    gfx_kernel_t k_df2_selector_top16_m;
     gfx_kernel_t k_exl3_trellis_gemm_top8_m;
     gfx_kernel_t k_block_fp8_gemm_lut_m;
     gfx_kernel_t k_block_fp8_shortlist_lut_m;
@@ -360,12 +368,17 @@ typedef struct {
     /* P2 Step 2: Dual-rate INT8 dp4a 64x128 prefill GEMM (+S2 H128*svh), tiled NVFP4 prefill, S1 Dual-Plane INT8 */
     gfx_kernel_t k_exl3_trellis_gemm_dp4a_64x128;
     gfx_kernel_t k_exl3_trellis_gemm_dp4a_h128_64x128;
+    gfx_kernel_t k_exl3_trellis_gate_up_dp4a_top8;
+    gfx_kernel_t k_exl3_trellis_down_dp4a_top8;
     gfx_kernel_t k_block_fp8_gemm_dp4a_64x128;
     gfx_kernel_t k_nvfp4_gemm_tiled_m;
     gfx_kernel_t k_rmsnorm_bf16w_dual_i8_m;
-    /* P2 Step 4 (L7): Opt-in 3.125-bpe WHT128 Lloyd-Max aged KV compress/dequant */
+    /* P2 Step 4 (L7) + Stage 5 (U22/U24): Live 3.125-bpe aged KV, partial accum, & RoPE slab shift */
     gfx_kernel_t k_kv_compress_aged_3bpe;
     gfx_kernel_t k_kv_dequant_aged_3bpe;
+    gfx_kernel_t k_kv_dequant_aged_3bpe_fp8;
+    gfx_kernel_t k_flash_attn_partial_accum;
+    gfx_kernel_t k_rope_shift_fp8_slab;
     /* P3: Calibrated NVFP4 repack, Zero-LUT mul1 EXL3, QSA Sparse Attn, & On-Demand ViT */
     gfx_kernel_t k_fp8_to_nvfp4_repack_calib;
     gfx_kernel_t k_exl3_mul1_gemv_k;
@@ -519,7 +532,20 @@ typedef struct {
     uint32_t            tree_qkvg_bank_cap;  /* # of 48*128 B QKVG banks available for chunked M=9..32 (0 = M<=8) */
     uint32_t            tree_splitk_max_m;   /* max M supported by attn_partial_out/ml for tree_splitk (0 -> 16) */
     bool                prefill_dp4a;        /* P2: use 64x128x64 v_dot4_i32_i8 dp4a prefill GEMM for big MoE groups */
-    bool                kv_aged_3bit;        /* P2 L7: opt-in 3.125-bpe WHT128 Lloyd-Max aged KV (default 0 = lossless FP8) */
+    bool                decode_dp4a;         /* U09: opt-in M=1..8 dp4a EXL3 MoE decode/verify */
+    bool                exact_lm_head;       /* U16: certified 2-stage 201K exact FP8 LM head */
+    bool                kv_aged_3bit;        /* Stage 5 (U22): live 3.125-bpe WHT128 Lloyd-Max aged KV */
+    uint32_t            aged_prefix_slabs;   /* Number of leading Full-Attn slabs [0..aged_prefix_slabs) in 3.125-bpe */
+    uint64_t            aged_slab_va[GFX_SPARSE_KV_MAX_SLABS]; /* GPU VA of 6.25 MiB aged_slabs[s] BOs */
+    uint64_t            aged_stage_k_va;     /* 1.00 MiB FP8 K staging slab inside scratch_bo (+0 B BOs) */
+    uint64_t            aged_stage_v_va;     /* 1.00 MiB FP8 V staging slab inside scratch_bo */
+    uint64_t            aged_stage_s_va;     /* 64 KiB FP32 scale staging slab inside scratch_bo */
+    uint64_t            aged_stage_pout_va;  /* Single-split partial_out staging inside scratch_bo */
+    uint64_t            aged_stage_pml_va;   /* Single-split partial_ml staging inside scratch_bo */
+    uint64_t            aged_stage_extra_va; /* 64 B extra descriptor for aged slab dispatch */
+    void               *aged_stage_extra_cpu;/* CPU pointer to aged_stage_extra_va */
+    uint64_t            aged_zero_mask_va;   /* 512 B all-zero tree_mask for M>1 aged slab attention */
+    uint32_t            swa_valid_start_pos; /* Stage 5 (U24): IK2MOD01 valid SWA start pos (0 = all valid) */
     uint64_t            embed_tok_ids_va;    /* P2: U32[512] token IDs buffer for batched exl3_k4_embed_lookup_m */
     uint32_t           *embed_tok_ids_cpu;   /* CPU pointer to embed_tok_ids_va */
 } ik2_runtime_t;
@@ -591,8 +617,30 @@ int  ik2_emit_dflash2_block(pm4_ib_t *ib, const ik2_kernels_t *k,
 #define IK2_DF2_OFF_UP_F32   0xCA000ull
 #define IK2_DF2_OFF_INTER16  0x100000ull
 #define IK2_DF2_OFF_SEL_H    0x120000ull /* FP32[8, 256] = 8 KiB candidate_selector hidden_proj */
-#define IK2_DF2_OFF_MASK_EMB 0x124000ull /* FP32[2304] = 9 KiB precomputed MASK_TOK embedding */
-#define IK2_DF2_OFF_MASK_DSC 0x127000ull /* ik2_sconv_copy_desc_t[8] = 256 B mask broadcast descs */
+#define IK2_DF2_OFF_MASK_EMB  0x124000ull /* FP32[2304] = 9 KiB precomputed MASK_TOK embedding */
+#define IK2_DF2_OFF_MASK_DSC  0x127000ull /* ik2_sconv_copy_desc_t[8] = 256 B mask broadcast descs */
+#define IK2_DF2_OFF_SEL_OUT   0x128000ull /* S1 U02: 8 x (uint32[16] + float[16]) = 1024 B */
+#define IK2_DF2_OFF_SEL_PEAKS 0x128400ull /* S1 U02/U03: float[8] top-1 confidence vector (+1024 from SEL_OUT) */
+#define IK2_DF2_OFF_COND_DW   0x128440ull /* S1 U03: 64B-aligned PKT3_COND_EXEC condition dword */
+#define IK2_DF2_OFF_CHAIN_TOK 0x128480ull /* S1 U02/U03: uint32[8] GPU chained top-1 tokens (+1152 from SEL_OUT) */
+#define IK2_DF2_OFF_SEL_DESC  0x128500ull /* S1 U02: 64B ik2_df2_sel_desc_t */
+
+typedef struct {
+    uint64_t pred_cb_q_va;
+    uint64_t pred_cb_sc_va;
+    uint64_t succ_cb_q_va;
+    uint64_t succ_cb_sc_va;
+    uint64_t sel_h_va;
+    uint64_t stats_va;
+    uint64_t logits_va;
+    uint64_t shortlist_ids_va;
+} ik2_df2_sel_desc_t;
+
+void ik2_emit_df2_selector_top16_m(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t desc_va, uint64_t out_va, uint32_t init_prev_tok,
+    uint32_t m_cnt, uint32_t scan_vocab, uint32_t selector_vocab,
+    uint32_t sc2_comb_bits, uint32_t flags, bool barrier);
 
 int  ik2_emit_dflash2_cache_mask_emb(pm4_ib_t *ib, const ik2_kernels_t *k,
                                      const ik2_runtime_t *rt, uint64_t df_scratch_va);
@@ -732,6 +780,7 @@ typedef struct {
     uint64_t qkvg_k_dst[IK2_NUM_VIRT_LAYERS];
     uint64_t qkvg_v_dst[IK2_NUM_VIRT_LAYERS];
     bool     used_fused_kv;
+    bool     used_fused_rel;
     bool     has_nv4_qkvg;
     bool     used_batched_embed;
 } ik2_retained_tree_ib_t;
@@ -788,8 +837,7 @@ typedef struct {
     uint64_t kv_scale_ptr;
     uint32_t side_flags; /* bit0=is_full, bit1=is_v, bit4=is_dynamic */
     uint32_t clip_bits;  /* K: FP32 clip bits (0=off), V: non-zero=RMSNorm */
-    uint32_t pad0;
-    uint32_t pad1;
+    uint64_t tree_parent_ptr; /* S1 U04: int32_t[M] parent indices (0 = linear FIR) */
 } ik2_sconv_dual_side_t;
 
 void ik2_emit_sconv4_kv_dual_fp8_append_m(
@@ -815,6 +863,35 @@ void ik2_emit_spec_conf_gate_cond(
     pm4_ib_t *ib, const ik2_kernels_t *k,
     uint64_t peaks_va, uint64_t cond_out_va,
     uint32_t step, float threshold, bool adaptive_enable);
+
+/* Stage 3 (U17): 3-Pass Causal Staggered Loop Pipeline (phys_layers[6..17] 3x weight reuse)
+ * and Multi-Branch Swarm Decode (B=2..3) emitters (zero extra GPU BOs in prefill). */
+#define IK2_STAGGER_MAX_SLOTS 3u
+#define IK2_STAGGER_CHUNK_M   128u
+
+typedef struct {
+    uint32_t state_slot;                 /* 0..2: persistent bank in attn_res/pre_loop/prev_pass/dflash_taps */
+    uint32_t vlayer;                     /* virtual layer 0..47 (e.g. pl+24, pl+12, pl) */
+    uint32_t seq_pos;                    /* starting sequence position for this slot */
+    uint32_t M;                          /* tokens in this slot (1..slot_cap) */
+    const ik2_virt_state_t *vs_override; /* NULL = &rt->virt_state[vlayer]; non-NULL = isolated branch virt_state */
+} ik2_stagger_slot_t;
+
+/* Build a shallow runtime view pointing attn_res/pre_loop/prev_pass/dflash_taps at state_slot (0..2). */
+ik2_runtime_t ik2_stagger_slot_rt(const ik2_runtime_t *rt, uint32_t state_slot, uint32_t slot_cap);
+
+/* Emit one physical layer pl (0..23) across n_slots (1..3) sharing phys_layers[pl] weights once:
+ * 1x dense QKVG/R/Sink/O + 1x grouped MoE over sum(M_i), with per-slot causal sconv4/KV/FA/AttnRes/MessageGate. */
+int ik2_emit_staggered_layer_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                               const ik2_runtime_t *rt, uint32_t pl,
+                               const ik2_stagger_slot_t *slots, uint32_t n_slots,
+                               uint32_t slot_cap);
+
+/* Emit per-slot final AttnRes mix followed by 1x batched LM-head unembed across n_slots (B=2..3 swarm). */
+int ik2_emit_staggered_unembed_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                 const ik2_runtime_t *rt,
+                                 const ik2_stagger_slot_t *slots, uint32_t n_slots,
+                                 uint32_t slot_cap, bool use_shortlist);
 
 #ifdef __cplusplus
 }

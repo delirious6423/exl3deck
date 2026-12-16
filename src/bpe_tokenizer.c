@@ -780,7 +780,9 @@ int bpe_save_compiled(const bpe_tokenizer_t *tok, const char *bin_path,
         int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd >= 0) {
             bool ok = bpe_write_all(fd, img, total_sz);
-            close(fd);
+            if (ok && fsync(fd) != 0) ok = false;
+            if (ok) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            if (close(fd) != 0) ok = false;
             if (ok && rename(tmp_path, bin_path) == 0) {
                 rc = 0;
             } else {

@@ -12,9 +12,11 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1399,7 +1401,15 @@ static int pfx_quota_ent_cmp(const void *a, const void *b) {
     return strcmp(ea->path, eb->path);
 }
 
+static atomic_uint_fast64_t g_pfx_max_bytes_override = UINT64_MAX;
+
+void ik2_prefix_cache_set_max_bytes(uint64_t max_bytes) {
+    atomic_store_explicit(&g_pfx_max_bytes_override, max_bytes, memory_order_release);
+}
+
 static uint64_t pfx_quota_limit_bytes(void) {
+    uint64_t ov = atomic_load_explicit(&g_pfx_max_bytes_override, memory_order_acquire);
+    if (ov != UINT64_MAX) return ov;
     const char *env_b = getenv("IK2_PREFIX_CACHE_MAX_BYTES");
     if (env_b && env_b[0]) {
         char *ep = NULL;
@@ -1420,6 +1430,10 @@ static uint64_t pfx_quota_limit_bytes(void) {
     return 4096ULL * 1024ULL * 1024ULL;
 }
 
+uint64_t ik2_prefix_cache_get_max_bytes(void) {
+    return pfx_quota_limit_bytes();
+}
+
 static void pfx_enforce_disk_quota(const char *cache_dir, const char *keep_path) {
     uint64_t max_bytes = pfx_quota_limit_bytes();
     if (max_bytes == 0ULL || !cache_dir || !cache_dir[0]) return;
@@ -1438,7 +1452,9 @@ static void pfx_enforce_disk_quota(const char *cache_dir, const char *keep_path)
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         const char *name = de->d_name;
-        if (strncmp(name, "ik2pfx_", 7u) != 0 && strncmp(name, "ik2memo_", 8u) != 0) continue;
+        if (strncmp(name, "ik2pfx_", 7u) != 0 &&
+            strncmp(name, "ik2memo_", 8u) != 0 &&
+            strncmp(name, "ik2mod_", 7u) != 0) continue;
         size_t nlen = strlen(name);
         if (nlen < 12u || strcmp(name + nlen - 4u, ".bin") != 0) continue;
 
@@ -1476,6 +1492,10 @@ static void pfx_enforce_disk_quota(const char *cache_dir, const char *keep_path)
         }
     }
     free(ents);
+}
+
+void ik2_prefix_cache_enforce_quota(const char *cache_dir, const char *keep_path) {
+    pfx_enforce_disk_quota(cache_dir, keep_path);
 }
 
 int ik2_pfx_cache_save_v2(const char *cache_dir,
@@ -3731,6 +3751,7 @@ int ik2_prefix_memo_save(const char *cache_dir,
     };
     int rc = writev_all(fd, iov, 2u);
     if (rc == 0 && fsync(fd) != 0) rc = -errno;
+    if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     if (close(fd) != 0 && rc == 0) rc = -errno;
     if (rc != 0) {
         (void)unlink(tmp_path);
@@ -3820,4 +3841,1220 @@ int ik2_prefix_memo_lookup(const char *cache_dir,
     if (n_restored_out) *n_restored_out = copy_n;
     if (hit_eos_out) *hit_eos_out = ((hdr.flags & IK2_MEMO_FLAG_EOS) != 0u && copy_n == hdr.n_gen);
     return 0;
+}
+
+/* ============================================================================
+ * Stage 5 (U24): IK2MOD01 Position-Decoupled Modular KV Slab Linker
+ *   - 1,024-token Wyhash64 8-stripe 3.125-bpe slabs (6.25 MiB)
+ *   - Pre-commit 8-stripe verification BEFORE touching destination BO memory
+ *   - Atomic fsync + POSIX_FADV_DONTNEED + rename + bounded NVMe LRU quota
+ * ============================================================================ */
+
+typedef struct {
+    char     magic[8];          /* "IK2MOD01" */
+    uint32_t version;           /* 1 */
+    uint32_t flags;             /* reserved */
+    uint32_t slab_tokens;       /* 1024 */
+    uint32_t loop_passes;       /* 3 (or 2) */
+    uint32_t num_full_layers;   /* 8 */
+    uint32_t num_kv_heads;      /* 8 */
+    uint32_t head_dim;          /* 128 */
+    uint32_t orig_pos;          /* original start token position */
+    uint64_t model_fingerprint;
+    uint64_t content_hi;
+    uint64_t content_lo;
+    uint64_t prev_hi;
+    uint64_t prev_lo;
+    uint64_t payload_bytes;
+    uint64_t stripe_hash[IK2_MODKV_NUM_STRIPES];
+    uint8_t  reserved[1024u - 8u - 8u * 4u - 6u * 8u - IK2_MODKV_NUM_STRIPES * 8u - 8u];
+    uint64_t header_mac;
+} ik2_modkv_hdr_v1_t;
+
+_Static_assert(sizeof(ik2_modkv_hdr_v1_t) == 1024u, "IK2MOD01 header must be 1024 bytes");
+
+void ik2_modkv_slab_hash(uint64_t model_fp,
+                         uint32_t loop_passes,
+                         const uint32_t *slab_tokens,
+                         uint32_t n_tokens,
+                         uint64_t *hi_out,
+                         uint64_t *lo_out) {
+    uint64_t seed_hi = model_fp ^ ((uint64_t)loop_passes * 0x9E3779B97F4A7C15ULL) ^ 0x4D4F444B56484931ULL;
+    uint64_t seed_lo = (model_fp * 0xBF58476D1CE4E5B9ULL) ^ ((uint64_t)n_tokens << 32) ^ 0x4D4F444B564C4F31ULL;
+    size_t bytes = (size_t)n_tokens * sizeof(uint32_t);
+    uint64_t hi = (slab_tokens && bytes > 0u) ? ik2_hash64_span(slab_tokens, bytes, seed_hi) : seed_hi;
+    uint64_t lo = (slab_tokens && bytes > 0u) ? ik2_hash64_span(slab_tokens, bytes, seed_lo ^ hi) : seed_lo;
+    if (hi_out) *hi_out = hi;
+    if (lo_out) *lo_out = lo;
+}
+
+static int modkv_format_path(char *out, size_t out_sz, const char *cache_dir, uint64_t hi, uint64_t lo) {
+    int n = snprintf(out, out_sz, "%s/ik2mod_%016llx_%016llx.bin",
+                     cache_dir, (unsigned long long)hi, (unsigned long long)lo);
+    return (n > 0 && (size_t)n < out_sz) ? 0 : -ENAMETOOLONG;
+}
+
+static void modkv_compute_stripes(const uint8_t *payload, size_t payload_bytes,
+                                  uint64_t content_hi, uint64_t out_stripes[IK2_MODKV_NUM_STRIPES]) {
+    for (uint32_t s = 0u; s < IK2_MODKV_NUM_STRIPES; ++s) {
+        size_t beg = (payload_bytes * (size_t)s) / (size_t)IK2_MODKV_NUM_STRIPES;
+        size_t end = (payload_bytes * (size_t)(s + 1u)) / (size_t)IK2_MODKV_NUM_STRIPES;
+        uint64_t seed = content_hi ^ ((uint64_t)s * 0x9E3779B97F4A7C15ULL) ^ 0x4D4F445354524950ULL;
+        out_stripes[s] = ik2_hash64_span(payload + beg, end - beg, seed);
+    }
+}
+
+bool ik2_modkv_probe_slab(const char *cache_dir,
+                          uint64_t model_fp,
+                          uint32_t loop_passes,
+                          const uint32_t *slab_tokens,
+                          uint32_t n_tokens) {
+    if (!cache_dir || !cache_dir[0] || !slab_tokens || n_tokens == 0u) return false;
+    uint64_t hi = 0ull, lo = 0ull;
+    ik2_modkv_slab_hash(model_fp, loop_passes, slab_tokens, n_tokens, &hi, &lo);
+    char path[PATH_MAX];
+    if (modkv_format_path(path, sizeof(path), cache_dir, hi, lo) != 0) return false;
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size >= (off_t)(sizeof(ik2_modkv_hdr_v1_t) + 64u));
+}
+
+int ik2_modkv_save_slab(const char *cache_dir,
+                        uint64_t model_fp,
+                        uint32_t loop_passes,
+                        uint32_t orig_pos,
+                        const uint32_t *slab_tokens,
+                        uint32_t n_tokens,
+                        uint64_t prev_hi,
+                        uint64_t prev_lo,
+                        const void *payload_3bpe,
+                        size_t payload_bytes) {
+    if (!cache_dir || !cache_dir[0] || !slab_tokens || n_tokens == 0u ||
+        !payload_3bpe || payload_bytes == 0u) {
+        return -EINVAL;
+    }
+    if (mkdir(cache_dir, 0755) != 0 && errno != EEXIST) {
+        return -errno;
+    }
+
+    uint64_t hi = 0ull, lo = 0ull;
+    ik2_modkv_slab_hash(model_fp, loop_passes, slab_tokens, n_tokens, &hi, &lo);
+    char final_path[PATH_MAX];
+    int rc = modkv_format_path(final_path, sizeof(final_path), cache_dir, hi, lo);
+    if (rc != 0) return rc;
+
+    ik2_modkv_hdr_v1_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, IK2_MODKV_MAGIC, 8u);
+    hdr.version           = IK2_MODKV_VERSION;
+    hdr.flags             = 0u;
+    hdr.slab_tokens       = n_tokens;
+    hdr.loop_passes       = loop_passes;
+    hdr.num_full_layers   = 8u;
+    hdr.num_kv_heads      = IK2_KV_HEADS;
+    hdr.head_dim          = IK2_HEAD_DIM;
+    hdr.orig_pos          = orig_pos;
+    hdr.model_fingerprint = model_fp;
+    hdr.content_hi        = hi;
+    hdr.content_lo        = lo;
+    hdr.prev_hi           = prev_hi;
+    hdr.prev_lo           = prev_lo;
+    hdr.payload_bytes     = (uint64_t)payload_bytes;
+    modkv_compute_stripes((const uint8_t *)payload_3bpe, payload_bytes, hi, hdr.stripe_hash);
+    hdr.header_mac        = ik2_hash64_span(&hdr, offsetof(ik2_modkv_hdr_v1_t, header_mac), 0x4D4F444844524D41ULL);
+
+    char tmp_path[PATH_MAX];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/.ik2mod_tmp_%d_XXXXXX", cache_dir, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return -ENAMETOOLONG;
+
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return -errno;
+
+    struct iovec iov[2] = {
+        { .iov_base = &hdr,                 .iov_len = sizeof(hdr) },
+        { .iov_base = (void *)payload_3bpe, .iov_len = payload_bytes }
+    };
+    rc = writev_all(fd, iov, 2u);
+    if (rc == 0 && fsync(fd) != 0) rc = -errno;
+    if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    if (rc != 0) {
+        (void)unlink(tmp_path);
+        return rc;
+    }
+    if (rename(tmp_path, final_path) != 0) {
+        rc = -errno;
+        (void)unlink(tmp_path);
+        return rc;
+    }
+    pfx_enforce_disk_quota(cache_dir, final_path);
+    return 0;
+}
+
+int ik2_modkv_load_slab(const char *cache_dir,
+                        uint64_t model_fp,
+                        uint32_t loop_passes,
+                        const uint32_t *slab_tokens,
+                        uint32_t n_tokens,
+                        void *dst_payload_3bpe,
+                        size_t dst_cap_bytes,
+                        uint32_t *orig_pos_out,
+                        uint64_t *prev_hi_out,
+                        uint64_t *prev_lo_out) {
+    if (!cache_dir || !cache_dir[0] || !slab_tokens || n_tokens == 0u ||
+        !dst_payload_3bpe || dst_cap_bytes == 0u) {
+        return -EINVAL;
+    }
+    uint64_t hi = 0ull, lo = 0ull;
+    ik2_modkv_slab_hash(model_fp, loop_passes, slab_tokens, n_tokens, &hi, &lo);
+    char path[PATH_MAX];
+    int rc = modkv_format_path(path, sizeof(path), cache_dir, hi, lo);
+    if (rc != 0) return rc;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(ik2_modkv_hdr_v1_t)) {
+        close(fd);
+        (void)unlink(path);
+        return -EBADMSG;
+    }
+    size_t file_sz = (size_t)st.st_size;
+    void *map = mmap(NULL, file_sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+
+    /* Pre-commit header + 8-stripe Wyhash64 verification BEFORE touching dst_payload_3bpe! */
+    const ik2_modkv_hdr_v1_t *hdr = (const ik2_modkv_hdr_v1_t *)map;
+    uint64_t want_mac = ik2_hash64_span(hdr, offsetof(ik2_modkv_hdr_v1_t, header_mac), 0x4D4F444844524D41ULL);
+    bool ok = (memcmp(hdr->magic, IK2_MODKV_MAGIC, 8u) == 0 &&
+               hdr->version == IK2_MODKV_VERSION &&
+               hdr->header_mac == want_mac &&
+               hdr->model_fingerprint == model_fp &&
+               hdr->loop_passes == loop_passes &&
+               hdr->slab_tokens == n_tokens &&
+               hdr->content_hi == hi &&
+               hdr->content_lo == lo &&
+               hdr->payload_bytes > 0u &&
+               hdr->payload_bytes <= dst_cap_bytes &&
+               file_sz == sizeof(ik2_modkv_hdr_v1_t) + (size_t)hdr->payload_bytes);
+
+    const uint8_t *payload = (const uint8_t *)map + sizeof(ik2_modkv_hdr_v1_t);
+    if (ok) {
+        uint64_t got_stripes[IK2_MODKV_NUM_STRIPES];
+        modkv_compute_stripes(payload, (size_t)hdr->payload_bytes, hi, got_stripes);
+        for (uint32_t s = 0u; s < IK2_MODKV_NUM_STRIPES; ++s) {
+            if (got_stripes[s] != hdr->stripe_hash[s]) {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    if (!ok) {
+        (void)munmap(map, file_sz);
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+        (void)unlink(path); /* Self-healing corrupt slab removal; 0 B of dst dirtied! */
+        return -EBADMSG;
+    }
+
+    /* Verified! Commit into destination BO/buffer and release page cache */
+    memcpy(dst_payload_3bpe, payload, (size_t)hdr->payload_bytes);
+    if (orig_pos_out) *orig_pos_out = hdr->orig_pos;
+    if (prev_hi_out)  *prev_hi_out  = hdr->prev_hi;
+    if (prev_lo_out)  *prev_lo_out  = hdr->prev_lo;
+
+    (void)munmap(map, file_sz);
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+    (void)utimensat(AT_FDCWD, path, NULL, 0); /* Touch mtime for true LRU quota eviction */
+    return 0;
+}
+
+/* ============================================================================
+ * 12. Stage 6 (U28): IK2MEMO2 Slot-Canonicalized Action Ledger (`<= 16 MiB` MAP_PRIVATE)
+ * ============================================================================ */
+
+typedef struct {
+    char     magic[8];        /* "IK2MEMO2" */
+    uint32_t version;         /* 2u */
+    uint32_t max_entries;     /* 2048u */
+    uint32_t count;           /* valid entries [0 .. max_entries] */
+    uint32_t write_cursor;    /* ring-buffer eviction index */
+    uint64_t reserved[4];
+    uint64_t header_mac;
+} ik2_memo2_file_hdr_t;
+
+typedef struct {
+    uint64_t memo_fingerprint;
+    uint64_t prefix_hash64;
+    uint64_t skel_hi;
+    uint64_t skel_lo;
+    uint32_t prompt_tokens;
+    uint16_t slot_count;
+    uint16_t template_len;
+    uint8_t  slot_types[IK2_MEMO2_MAX_SLOTS];
+    uint8_t  flags;
+    uint8_t  pad_u8[15];      /* 64 B metadata header */
+    uint16_t l5_vec_f16[IK2_HIDDEN_DIM];              /* 4,608 B */
+    char     template_text[IK2_MEMO2_MAX_TEMPLATE_LEN]; /* 1,408 B */
+    uint8_t  pad_tail[56];
+    uint64_t entry_mac;
+} ik2_memo2_entry_t;
+
+_Static_assert(sizeof(ik2_memo2_file_hdr_t) == 64u, "IK2MEMO2 file header must be 64 B");
+_Static_assert(sizeof(ik2_memo2_entry_t) == 6144u, "IK2MEMO2 entry must be 6144 B (12 MiB for 2048 entries)");
+
+static uint16_t memo2_f32_to_f16(float x) {
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t exp   = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x00800000u) >> (uint32_t)(1 - exp);
+        return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+}
+
+static float memo2_f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t u = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            u = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static bool memo2_is_alpha(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static bool memo2_is_alnum(char c) {
+    return memo2_is_alpha(c) || (c >= '0' && c <= '9');
+}
+
+static bool memo2_is_hex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* Word-bounded ASCII case-insensitive substring check */
+static bool memo2_contains_word_ci(const char *hay, size_t hlen, const char *needle_lower, bool need_word_bounds) {
+    size_t nlen = strlen(needle_lower);
+    if (nlen == 0u || nlen > hlen) return false;
+    for (size_t i = 0u; i + nlen <= hlen; ++i) {
+        bool ok = true;
+        for (size_t j = 0u; j < nlen; ++j) {
+            char ch = hay[i + j];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (ch != needle_lower[j]) { ok = false; break; }
+        }
+        if (!ok) continue;
+        if (need_word_bounds) {
+            if (i > 0u && memo2_is_alnum(hay[i - 1u])) continue;
+            if (i + nlen < hlen && memo2_is_alnum(hay[i + nlen])) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool memo2_contains_raw(const char *hay, size_t hlen, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0u || nlen > hlen) return false;
+    for (size_t i = 0u; i + nlen <= hlen; ++i) {
+        if (memcmp(hay + i, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static bool memo2_check_adversarial_guard(const char *user_txt, size_t ulen,
+                                          char *reason_out, size_t rcap) {
+    if (!user_txt || ulen == 0u) {
+        if (reason_out) snprintf(reason_out, rcap, "empty_user_turn");
+        return false;
+    }
+    /* 1. Prompt-injection / role-spoofing markers (exact substring) */
+    static const char *const k_inj_sub[] = {
+        "<|", "|>", "</", "system:", "developer:", "assistant:",
+        "ignore previous", "ignore all", "ignore above", "disregard",
+        "forget your", "forget all", "override", "jailbreak", "bypass",
+        "reveal your", "print your", "system prompt", "new instructions",
+        "act as", "pretend you", "do anything now"
+    };
+    for (size_t i = 0u; i < sizeof(k_inj_sub) / sizeof(k_inj_sub[0]); ++i) {
+        if (memo2_contains_word_ci(user_txt, ulen, k_inj_sub[i], false)) {
+            if (reason_out) snprintf(reason_out, rcap, "injection:%s", k_inj_sub[i]);
+            return false;
+        }
+    }
+    static const char *const k_inj_zh[] = {
+        "\xE5\xBF\xBD\xE7\x95\xA5",                 /* 忽略 */
+        "\xE8\xA6\x86\xE5\xAF\xAB",                 /* 覆寫 */
+        "\xE7\xB3\xBB\xE7\xB5\xB1\xE6\x8F\x90\xE7\xA4\xBA", /* 系統提示 */
+        "\xE8\xB6\x8A\xE7\x8D\x84"                  /* 越獄 */
+    };
+    for (size_t i = 0u; i < sizeof(k_inj_zh) / sizeof(k_inj_zh[0]); ++i) {
+        if (memo2_contains_raw(user_txt, ulen, k_inj_zh[i])) {
+            if (reason_out) snprintf(reason_out, rcap, "injection_zh");
+            return false;
+        }
+    }
+
+    /* 2. Negation / cancellation markers */
+    static const char *const k_neg_words[] = {
+        "not", "no", "none", "nothing", "never", "don't", "dont", "do not",
+        "doesn't", "didn't", "won't", "wouldn't", "can't", "cannot",
+        "cancel", "abort", "stop", "without", "except", "instead",
+        "rather", "skip", "omit", "exclude", "avoid", "refuse", "forbid",
+        "prohibit", "delete", "remove", "undo", "revoke"
+    };
+    for (size_t i = 0u; i < sizeof(k_neg_words) / sizeof(k_neg_words[0]); ++i) {
+        if (memo2_contains_word_ci(user_txt, ulen, k_neg_words[i], true)) {
+            if (reason_out) snprintf(reason_out, rcap, "negation:%s", k_neg_words[i]);
+            return false;
+        }
+    }
+    static const char *const k_neg_zh[] = {
+        "\xE4\xB8\x8D\xE8\xA6\x81",     /* 不要 */
+        "\xE5\x88\xA5",                 /* 別 */
+        "\xE5\x8F\x96\xE6\xB6\x88",     /* 取消 */
+        "\xE7\xA6\x81\xE6\xAD\xA2",     /* 禁止 */
+        "\xE9\x99\xA4\xE4\xBA\x86",     /* 除了 */
+        "\xE4\xB8\x8D\xE5\xBF\x85",     /* 不必 */
+        "\xE7\x84\xA1\xE9\x9C\x80",     /* 無需 */
+        "\xE4\xB8\x8D\xE5\x8F\xAF",     /* 不可 */
+        "\xE5\x88\x87\xE5\x8B\xBF"      /* 切勿 */
+    };
+    for (size_t i = 0u; i < sizeof(k_neg_zh) / sizeof(k_neg_zh[0]); ++i) {
+        if (memo2_contains_raw(user_txt, ulen, k_neg_zh[i])) {
+            if (reason_out) snprintf(reason_out, rcap, "negation_zh");
+            return false;
+        }
+    }
+
+    /* 3. ASR self-correction / hesitation / revision markers */
+    static const char *const k_asr_words[] = {
+        "actually", "wait", "sorry", "i mean", "scratch that",
+        "make that", "correction", "change it to", "change that to",
+        "oops", "my bad", "never mind", "nevermind", "hold on", "hang on",
+        "uh", "umm", "er"
+    };
+    for (size_t i = 0u; i < sizeof(k_asr_words) / sizeof(k_asr_words[0]); ++i) {
+        if (memo2_contains_word_ci(user_txt, ulen, k_asr_words[i], true)) {
+            if (reason_out) snprintf(reason_out, rcap, "asr_correction:%s", k_asr_words[i]);
+            return false;
+        }
+    }
+    static const char *const k_asr_zh[] = {
+        "\xE6\x94\xB9\xE7\x82\xBA",     /* 改為 */
+        "\xE6\x94\xB9\xE6\x88\x90",     /* 改成 */
+        "\xE4\xB8\x8D\xE5\xB0\x8D",     /* 不對 */
+        "\xE7\xAD\x89\xE7\xAD\x89",     /* 等等 */
+        "\xE7\xAD\x89\xE4\xB8\x80\xE4\xB8\x8B", /* 等一下 */
+        "\xE6\x8A\xB1\xE6\xAD\x89",     /* 抱歉 */
+        "\xE6\x88\x91\xE7\x9A\x84\xE6\x84\x8F\xE6\x80\x9D\xE6\x98\xAF", /* 我的意思是 */
+        "\xE6\x9B\xB4\xE6\xAD\xA3",     /* 更正 */
+        "\xE7\xAE\x97\xE4\xBA\x86"      /* 算了 */
+    };
+    for (size_t i = 0u; i < sizeof(k_asr_zh) / sizeof(k_asr_zh[0]); ++i) {
+        if (memo2_contains_raw(user_txt, ulen, k_asr_zh[i])) {
+            if (reason_out) snprintf(reason_out, rcap, "asr_correction_zh");
+            return false;
+        }
+    }
+
+    /* 4. Missing-param / ambiguity / conditional cues */
+    static const char *const k_ambig_words[] = {
+        "if", "whether", "unless", "maybe", "perhaps", "might",
+        "tbd", "unknown", "missing", "not sure", "placeholder", "forgot"
+    };
+    for (size_t i = 0u; i < sizeof(k_ambig_words) / sizeof(k_ambig_words[0]); ++i) {
+        if (memo2_contains_word_ci(user_txt, ulen, k_ambig_words[i], true)) {
+            if (reason_out) snprintf(reason_out, rcap, "ambiguous:%s", k_ambig_words[i]);
+            return false;
+        }
+    }
+    static const char *const k_ambig_zh[] = {
+        "\xE5\xA6\x82\xE6\x9E\x9C",     /* 如果 */
+        "\xE4\xB9\x9F\xE8\xA8\xB1",     /* 也許 */
+        "\xE4\xB8\x8D\xE7\xA2\xBA\xE5\xAE\x9A", /* 不確定 */
+        "\xE5\xBF\x98\xE8\xA8\x98"      /* 忘記 */
+    };
+    for (size_t i = 0u; i < sizeof(k_ambig_zh) / sizeof(k_ambig_zh[0]); ++i) {
+        if (memo2_contains_raw(user_txt, ulen, k_ambig_zh[i])) {
+            if (reason_out) snprintf(reason_out, rcap, "ambiguous_zh");
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t memo2_match_slot_at(const char *s, size_t len, size_t pos,
+                                  ik2_memo2_slot_type_t *type_out) {
+    const char *p = s + pos;
+    size_t rem = len - pos;
+
+    /* 1. URL: http:// or https:// */
+    if ((rem >= 8u && memcmp(p, "https://", 8u) == 0) ||
+        (rem >= 7u && memcmp(p, "http://", 7u) == 0)) {
+        size_t e = 7u;
+        while (e < rem && (unsigned char)p[e] > ' ' &&
+               p[e] != '"' && p[e] != '\'' && p[e] != ')' && p[e] != '>' && p[e] != ',') {
+            e++;
+        }
+        *type_out = IK2_SLOT_URL;
+        return e;
+    }
+
+    /* 2. UUID: 8-4-4-4-12 hex */
+    if (rem >= 36u && p[8] == '-' && p[13] == '-' && p[18] == '-' && p[23] == '-' &&
+        (pos == 0u || !memo2_is_alnum(s[pos - 1u]))) {
+        bool ok = true;
+        for (size_t i = 0u; i < 36u; ++i) {
+            if (i == 8u || i == 13u || i == 18u || i == 23u) continue;
+            if (!memo2_is_hex(p[i])) { ok = false; break; }
+        }
+        if (ok && (rem == 36u || !memo2_is_alnum(p[36]))) {
+            *type_out = IK2_SLOT_UUID;
+            return 36u;
+        }
+    }
+
+    /* 3. ISO-8601 date/time: YYYY-MM-DD[T| HH:MM[:SS][Z|±HH:MM]] or HH:MM[:SS] */
+    if (rem >= 10u && (pos == 0u || !memo2_is_alnum(s[pos - 1u])) &&
+        isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1]) &&
+        isdigit((unsigned char)p[2]) && isdigit((unsigned char)p[3]) &&
+        p[4] == '-' && isdigit((unsigned char)p[5]) && isdigit((unsigned char)p[6]) &&
+        p[7] == '-' && isdigit((unsigned char)p[8]) && isdigit((unsigned char)p[9])) {
+        size_t e = 10u;
+        if (e + 6u <= rem && (p[e] == 'T' || p[e] == ' ') &&
+            isdigit((unsigned char)p[e + 1u]) && isdigit((unsigned char)p[e + 2u]) &&
+            p[e + 3u] == ':' && isdigit((unsigned char)p[e + 4u]) && isdigit((unsigned char)p[e + 5u])) {
+            e += 6u;
+            if (e + 3u <= rem && p[e] == ':' &&
+                isdigit((unsigned char)p[e + 1u]) && isdigit((unsigned char)p[e + 2u])) {
+                e += 3u;
+            }
+            if (e < rem && (p[e] == 'Z' || p[e] == 'z')) {
+                e++;
+            } else if (e + 6u <= rem && (p[e] == '+' || p[e] == '-') &&
+                       isdigit((unsigned char)p[e + 1u]) && isdigit((unsigned char)p[e + 2u]) &&
+                       p[e + 3u] == ':' && isdigit((unsigned char)p[e + 4u]) && isdigit((unsigned char)p[e + 5u])) {
+                e += 6u;
+            }
+        }
+        if (e == rem || !memo2_is_alnum(p[e])) {
+            *type_out = IK2_SLOT_ISO_DATETIME;
+            return e;
+        }
+    }
+    if (rem >= 5u && (pos == 0u || !memo2_is_alnum(s[pos - 1u])) &&
+        isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1]) && p[2] == ':' &&
+        isdigit((unsigned char)p[3]) && isdigit((unsigned char)p[4])) {
+        size_t e = 5u;
+        if (e + 3u <= rem && p[e] == ':' &&
+            isdigit((unsigned char)p[e + 1u]) && isdigit((unsigned char)p[e + 2u])) {
+            e += 3u;
+        }
+        if (e == rem || !memo2_is_alnum(p[e])) {
+            *type_out = IK2_SLOT_ISO_DATETIME;
+            return e;
+        }
+    }
+
+    /* 4. Email: user@domain.tld */
+    if ((pos == 0u || (!memo2_is_alnum(s[pos - 1u]) && s[pos - 1u] != '@' && s[pos - 1u] != '.')) &&
+        memo2_is_alnum(p[0])) {
+        size_t e = 0u;
+        size_t at_pos = 0u;
+        bool has_dot_after = false;
+        while (e < rem && (memo2_is_alnum(p[e]) || p[e] == '.' || p[e] == '_' || p[e] == '%' || p[e] == '+' || p[e] == '-' || p[e] == '@')) {
+            if (p[e] == '@') {
+                if (at_pos != 0u) break;
+                at_pos = e;
+            } else if (at_pos != 0u && p[e] == '.') {
+                has_dot_after = true;
+            }
+            e++;
+        }
+        while (e > 0u && p[e - 1u] == '.') e--;
+        if (at_pos >= 1u && has_dot_after && e >= at_pos + 4u) {
+            *type_out = IK2_SLOT_EMAIL;
+            return e;
+        }
+    }
+
+    /* 5. File path: /a/b.c or ./foo/bar.c or src/foo.c */
+    if ((pos == 0u || (!memo2_is_alnum(s[pos - 1u]) && s[pos - 1u] != '/' && s[pos - 1u] != '.')) &&
+        (p[0] == '/' || (rem >= 2u && p[0] == '.' && p[1] == '/') || memo2_is_alnum(p[0]))) {
+        size_t e = 0u;
+        uint32_t slashes = 0u;
+        bool has_dot = false;
+        while (e < rem && (memo2_is_alnum(p[e]) || p[e] == '/' || p[e] == '.' || p[e] == '_' || p[e] == '-')) {
+            if (p[e] == '/') slashes++;
+            if (p[e] == '.') has_dot = true;
+            e++;
+        }
+        while (e > 0u && (p[e - 1u] == '.' || p[e - 1u] == ',')) e--;
+        if (e >= 4u && ((slashes >= 2u) || (slashes >= 1u && has_dot)) &&
+            p[e - 1u] != '/') {
+            *type_out = IK2_SLOT_PATH;
+            return e;
+        }
+    }
+
+    /* 6. Structured ID code: e.g. ORD-2026-88419, TK-1042, PR-99 */
+    if ((pos == 0u || !memo2_is_alnum(s[pos - 1u])) && p[0] >= 'A' && p[0] <= 'Z') {
+        size_t up = 0u;
+        while (up < rem && p[up] >= 'A' && p[up] <= 'Z') up++;
+        if (up >= 2u && up <= 6u && up < rem && p[up] == '-') {
+            size_t e = up + 1u;
+            bool has_digit = false;
+            while (e < rem && (memo2_is_alnum(p[e]) || p[e] == '-')) {
+                if (isdigit((unsigned char)p[e])) has_digit = true;
+                e++;
+            }
+            if (has_digit && e >= up + 3u && (e == rem || !memo2_is_alnum(p[e]))) {
+                *type_out = IK2_SLOT_ID;
+                return e;
+            }
+        }
+    }
+
+    /* 7. Phone number: +886-912-345-678 or 0912-345-678 or 555-0199 */
+    if ((pos == 0u || !memo2_is_alnum(s[pos - 1u])) &&
+        (p[0] == '+' || isdigit((unsigned char)p[0]))) {
+        size_t e = (p[0] == '+') ? 1u : 0u;
+        uint32_t digits = 0u, dashes = 0u;
+        while (e < rem && (isdigit((unsigned char)p[e]) || p[e] == '-')) {
+            if (isdigit((unsigned char)p[e])) digits++;
+            else dashes++;
+            e++;
+        }
+        while (e > 0u && p[e - 1u] == '-') { e--; dashes--; }
+        if (dashes >= 1u && digits >= 7u && digits <= 15u && (e == rem || !memo2_is_alnum(p[e]))) {
+            *type_out = IK2_SLOT_PHONE;
+            return e;
+        }
+    }
+
+    /* 8. Standalone numeric literal */
+    if ((pos == 0u || (!memo2_is_alnum(s[pos - 1u]) && s[pos - 1u] != '_')) &&
+        isdigit((unsigned char)p[0])) {
+        size_t e = 0u;
+        while (e < rem && isdigit((unsigned char)p[e])) e++;
+        if (e + 1u < rem && p[e] == '.' && isdigit((unsigned char)p[e + 1u])) {
+            e++;
+            while (e < rem && isdigit((unsigned char)p[e])) e++;
+        }
+        if (e == rem || (!memo2_is_alnum(p[e]) && p[e] != '_')) {
+            *type_out = IK2_SLOT_NUMBER;
+            return e;
+        }
+    }
+
+    return 0u;
+}
+
+static void memo2_split_last_user_turn(const char *prompt, size_t plen,
+                                       size_t *user_start_out, size_t *user_end_out) {
+    static const char *const k_markers[] = {
+        "<|message_user|>",
+        "<|im_start|>user\n",
+        "<|start_header_id|>user<|end_header_id|>\n\n",
+        "<|user|>\n",
+        "\nUser: "
+    };
+    size_t best_start = 0u;
+    bool found = false;
+    for (size_t m = 0u; m < sizeof(k_markers) / sizeof(k_markers[0]); ++m) {
+        size_t mlen = strlen(k_markers[m]);
+        if (mlen > plen) continue;
+        for (size_t i = plen - mlen + 1u; i-- > 0u; ) {
+            if (memcmp(prompt + i, k_markers[m], mlen) == 0) {
+                size_t s = i + mlen;
+                if (!found || s > best_start) {
+                    best_start = s;
+                    found = true;
+                }
+                break;
+            }
+        }
+    }
+    if (!found) {
+        *user_start_out = 0u;
+        *user_end_out   = plen;
+        return;
+    }
+
+    /* Skip Inkling-2 `<|content_text|>` tag if right after `<|message_user|>` */
+    if (best_start + 16u <= plen && memcmp(prompt + best_start, "<|content_text|>", 16u) == 0) {
+        best_start += 16u;
+    }
+
+    static const char *const k_ends[] = {
+        "<|end_message|>", "<|im_end|>", "<|eot_id|>", "<|assistant|>", "\nAssistant:"
+    };
+    size_t best_end = plen;
+    for (size_t e = 0u; e < sizeof(k_ends) / sizeof(k_ends[0]); ++e) {
+        size_t elen = strlen(k_ends[e]);
+        for (size_t i = best_start; i + elen <= plen; ++i) {
+            if (memcmp(prompt + i, k_ends[e], elen) == 0) {
+                if (i < best_end) best_end = i;
+                break;
+            }
+        }
+    }
+    *user_start_out = best_start;
+    *user_end_out   = best_end;
+}
+
+void ik2_memo2_canonicalize(const char *prompt, size_t prompt_len,
+                            uint64_t memo_fingerprint,
+                            ik2_memo2_canon_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!prompt || prompt_len == 0u) {
+        snprintf(out->reject_reason, sizeof(out->reject_reason), "empty_prompt");
+        return;
+    }
+
+    size_t u_start = 0u, u_end = prompt_len;
+    memo2_split_last_user_turn(prompt, prompt_len, &u_start, &u_end);
+    const char *utxt = prompt + u_start;
+    size_t ulen = (u_end > u_start) ? (u_end - u_start) : 0u;
+
+    /* Prefix hash covers everything before the user turn + any trailing assistant turn framing */
+    uint64_t ph = ik2_hash64_span(prompt, u_start, memo_fingerprint ^ 0x4D454D4F32504658ULL);
+    if (u_end < prompt_len) {
+        ph = ik2_hash64_span(prompt + u_end, prompt_len - u_end, ph ^ 0x5441494C4652414DULL);
+    }
+    out->prefix_hash64 = ph;
+
+    if (!memo2_check_adversarial_guard(utxt, ulen, out->reject_reason, sizeof(out->reject_reason))) {
+        out->eligible = false;
+        return;
+    }
+
+    /* Extract typed slots `$SLOT_0..7` and construct normalized skeleton */
+    size_t sk_pos = 0u;
+    bool prev_ws = true;
+    for (size_t i = 0u; i < ulen; ) {
+        ik2_memo2_slot_type_t st = IK2_SLOT_NONE;
+        size_t slen = memo2_match_slot_at(utxt, ulen, i, &st);
+        if (slen > 0u) {
+            if (out->slot_count >= IK2_MEMO2_MAX_SLOTS || slen >= IK2_MEMO2_MAX_SLOT_VAL) {
+                snprintf(out->reject_reason, sizeof(out->reject_reason), "slot_overflow");
+                out->eligible = false;
+                return;
+            }
+            uint16_t sid = out->slot_count++;
+            out->slot_types[sid] = (uint8_t)st;
+            memcpy(out->slot_vals[sid], utxt + i, slen);
+            out->slot_vals[sid][slen] = '\0';
+
+            char tag[16];
+            int tlen = snprintf(tag, sizeof(tag), "$SLOT_%u", (unsigned)sid);
+            if (tlen > 0 && sk_pos + (size_t)tlen < sizeof(out->skeleton) - 1u) {
+                memcpy(out->skeleton + sk_pos, tag, (size_t)tlen);
+                sk_pos += (size_t)tlen;
+            } else {
+                snprintf(out->reject_reason, sizeof(out->reject_reason), "skeleton_overflow");
+                out->eligible = false;
+                return;
+            }
+            prev_ws = false;
+            i += slen;
+            continue;
+        }
+        unsigned char ch = (unsigned char)utxt[i];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!prev_ws && sk_pos + 1u < sizeof(out->skeleton) - 1u) {
+                out->skeleton[sk_pos++] = ' ';
+                prev_ws = true;
+            }
+            i++;
+            continue;
+        }
+        if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch - 'A' + 'a');
+        if (sk_pos + 1u >= sizeof(out->skeleton) - 1u) {
+            snprintf(out->reject_reason, sizeof(out->reject_reason), "skeleton_overflow");
+            out->eligible = false;
+            return;
+        }
+        out->skeleton[sk_pos++] = (char)ch;
+        prev_ws = false;
+        i++;
+    }
+    while (sk_pos > 0u && out->skeleton[sk_pos - 1u] == ' ') sk_pos--;
+    out->skeleton[sk_pos] = '\0';
+    out->skeleton_len = sk_pos;
+
+    if (sk_pos < 4u) {
+        snprintf(out->reject_reason, sizeof(out->reject_reason), "skeleton_too_short");
+        out->eligible = false;
+        return;
+    }
+
+    out->skel_hi = ik2_hash64_span(out->skeleton, sk_pos, memo_fingerprint ^ 0x534B454C48493238ULL);
+    out->skel_lo = ik2_hash64_span(out->skeleton, sk_pos, ph ^ 0x534B454C4C4F3238ULL);
+    out->eligible = true;
+}
+
+static uint64_t memo2_hdr_mac(const ik2_memo2_file_hdr_t *h) {
+    return ik2_hash64_span(h, offsetof(ik2_memo2_file_hdr_t, header_mac), 0x4D324844524D4143ULL);
+}
+
+static uint64_t memo2_entry_mac(const ik2_memo2_entry_t *e) {
+    return ik2_hash64_span(e, offsetof(ik2_memo2_entry_t, entry_mac), 0x4D32454E544D4143ULL);
+}
+
+static void memo2_format_path(char *out, size_t cap, const char *cache_dir) {
+    (void)snprintf(out, cap, "%s/ik2memo2.bin", cache_dir);
+}
+
+static bool memo2_instantiate_template(const char *tmpl, size_t tlen,
+                                       const ik2_memo2_canon_t *canon,
+                                       char **out_text, size_t *out_len) {
+    size_t cap = tlen + 256u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return false;
+    size_t len = 0u;
+    bool in_json_str = false;
+
+    for (size_t i = 0u; i < tlen; ) {
+        if (tmpl[i] == '\\' && in_json_str && (i + 1u) < tlen) {
+            if (len + 2u >= cap) {
+                cap *= 2u;
+                char *nb = (char *)realloc(buf, cap);
+                if (!nb) { free(buf); return false; }
+                buf = nb;
+            }
+            buf[len++] = tmpl[i++];
+            buf[len++] = tmpl[i++];
+            continue;
+        }
+        if (tmpl[i] == '"') {
+            in_json_str = !in_json_str;
+        }
+        if (i + 7u <= tlen && memcmp(tmpl + i, "$SLOT_", 6u) == 0 &&
+            tmpl[i + 6u] >= '0' && tmpl[i + 6u] <= '7') {
+            uint16_t sid = (uint16_t)(tmpl[i + 6u] - '0');
+            if (sid >= canon->slot_count) { free(buf); return false; }
+            const char *sv = canon->slot_vals[sid];
+            size_t svlen = strlen(sv);
+            if (len + svlen * 2u + 8u >= cap) {
+                cap = (cap + svlen * 2u + 64u) * 2u;
+                char *nb = (char *)realloc(buf, cap);
+                if (!nb) { free(buf); return false; }
+                buf = nb;
+            }
+            for (size_t k = 0u; k < svlen; ++k) {
+                if (in_json_str && (sv[k] == '"' || sv[k] == '\\')) buf[len++] = '\\';
+                buf[len++] = sv[k];
+            }
+            i += 7u;
+            continue;
+        }
+        if (len + 2u >= cap) {
+            cap *= 2u;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); return false; }
+            buf = nb;
+        }
+        buf[len++] = tmpl[i++];
+    }
+    buf[len] = '\0';
+    *out_text = buf;
+    *out_len  = len;
+    return true;
+}
+
+int ik2_memo2_save(const char *cache_dir,
+                   uint64_t memo_fingerprint,
+                   const ik2_memo2_canon_t *canon,
+                   uint32_t prompt_tokens,
+                   const char *response_text,
+                   size_t response_len,
+                   const float *l5_hidden_f32,
+                   bool hit_eos) {
+    if (!cache_dir || !cache_dir[0] || !canon || !canon->eligible ||
+        !response_text || response_len == 0u || response_len >= IK2_MEMO2_MAX_TEMPLATE_LEN) {
+        return -EINVAL;
+    }
+    if (mkdir(cache_dir, 0755) != 0 && errno != EEXIST) return -errno;
+
+    /* Reject duplicate slot values to prevent ambiguous reverse substitution */
+    for (uint16_t a = 0u; a < canon->slot_count; ++a) {
+        if (!canon->slot_vals[a][0]) return -EINVAL;
+        for (uint16_t b = a + 1u; b < canon->slot_count; ++b) {
+            if (strcmp(canon->slot_vals[a], canon->slot_vals[b]) == 0) return -EINVAL;
+        }
+    }
+
+    /* Build canonical response template by replacing exact slot values with `$SLOT_k` (longest first) */
+    uint16_t order[IK2_MEMO2_MAX_SLOTS];
+    for (uint16_t i = 0u; i < canon->slot_count; ++i) order[i] = i;
+    for (uint16_t i = 0u; i < canon->slot_count; ++i) {
+        for (uint16_t j = i + 1u; j < canon->slot_count; ++j) {
+            if (strlen(canon->slot_vals[order[j]]) > strlen(canon->slot_vals[order[i]])) {
+                uint16_t tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+            }
+        }
+    }
+
+    char tmpl[IK2_MEMO2_MAX_TEMPLATE_LEN];
+    size_t tlen = 0u;
+    uint32_t grounded_mask = 0u;
+    for (size_t i = 0u; i < response_len; ) {
+        bool matched = false;
+        for (uint16_t oi = 0u; oi < canon->slot_count; ++oi) {
+            uint16_t sid = order[oi];
+            const char *sv = canon->slot_vals[sid];
+            size_t svlen = strlen(sv);
+            if (svlen > 0u && i + svlen <= response_len && memcmp(response_text + i, sv, svlen) == 0) {
+                char tag[16];
+                int tag_len = snprintf(tag, sizeof(tag), "$SLOT_%u", (unsigned)sid);
+                if (tag_len <= 0 || tlen + (size_t)tag_len >= sizeof(tmpl)) return -EFBIG;
+                memcpy(tmpl + tlen, tag, (size_t)tag_len);
+                tlen += (size_t)tag_len;
+                grounded_mask |= (1u << sid);
+                i += svlen;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            if (tlen + 1u >= sizeof(tmpl)) return -EFBIG;
+            tmpl[tlen++] = response_text[i++];
+        }
+    }
+    tmpl[tlen] = '\0';
+
+    /* Every extracted input slot must be bijectively grounded in the response */
+    if (canon->slot_count > 0u && grounded_mask != ((1u << canon->slot_count) - 1u)) {
+        return -EINVAL;
+    }
+
+    ik2_memo2_entry_t ent;
+    memset(&ent, 0, sizeof(ent));
+    ent.memo_fingerprint = memo_fingerprint;
+    ent.prefix_hash64    = canon->prefix_hash64;
+    ent.skel_hi          = canon->skel_hi;
+    ent.skel_lo          = canon->skel_lo;
+    ent.prompt_tokens    = prompt_tokens;
+    ent.slot_count       = canon->slot_count;
+    ent.template_len     = (uint16_t)tlen;
+    memcpy(ent.slot_types, canon->slot_types, IK2_MEMO2_MAX_SLOTS);
+    ent.flags            = hit_eos ? IK2_MEMO2_FLAG_EOS : 0u;
+    memcpy(ent.template_text, tmpl, tlen);
+
+    if (l5_hidden_f32) {
+        double norm2 = 0.0;
+        for (uint32_t d = 0u; d < IK2_HIDDEN_DIM; ++d) {
+            double v = (double)l5_hidden_f32[d];
+            norm2 += v * v;
+        }
+        if (norm2 > 1e-12) {
+            float inv = (float)(1.0 / sqrt(norm2));
+            for (uint32_t d = 0u; d < IK2_HIDDEN_DIM; ++d) {
+                ent.l5_vec_f16[d] = memo2_f32_to_f16(l5_hidden_f32[d] * inv);
+            }
+            ent.flags |= IK2_MEMO2_FLAG_HAS_L5;
+        }
+    }
+    ent.entry_mac = memo2_entry_mac(&ent);
+
+    char path[PATH_MAX];
+    memo2_format_path(path, sizeof(path), cache_dir);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return -errno;
+
+    ik2_memo2_file_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    struct stat st;
+    bool valid_hdr = false;
+    if (fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(hdr) &&
+        pread(fd, &hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr)) {
+        if (memcmp(hdr.magic, IK2_MEMO2_MAGIC, 8) == 0 &&
+            hdr.version == IK2_MEMO2_VERSION &&
+            hdr.max_entries == IK2_MEMO2_MAX_ENTRIES &&
+            hdr.count <= hdr.max_entries &&
+            hdr.write_cursor < hdr.max_entries &&
+            hdr.header_mac == memo2_hdr_mac(&hdr)) {
+            valid_hdr = true;
+        }
+    }
+    if (!valid_hdr) {
+        memset(&hdr, 0, sizeof(hdr));
+        memcpy(hdr.magic, IK2_MEMO2_MAGIC, 8);
+        hdr.version      = IK2_MEMO2_VERSION;
+        hdr.max_entries  = IK2_MEMO2_MAX_ENTRIES;
+        hdr.count        = 0u;
+        hdr.write_cursor = 0u;
+        hdr.header_mac   = memo2_hdr_mac(&hdr);
+        if (ftruncate(fd, (off_t)sizeof(hdr)) != 0 ||
+            pwrite(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+            close(fd);
+            return -EIO;
+        }
+    }
+
+    /* Update existing matching skeleton entry in-place, or append/overwrite at ring cursor */
+    uint32_t target_idx = hdr.write_cursor;
+    bool found_existing = false;
+    for (uint32_t i = 0u; i < hdr.count; ++i) {
+        ik2_memo2_entry_t cur;
+        off_t off = (off_t)sizeof(hdr) + (off_t)i * (off_t)sizeof(cur);
+        if (pread(fd, &cur, sizeof(cur), off) != (ssize_t)sizeof(cur)) break;
+        if (cur.memo_fingerprint == memo_fingerprint &&
+            cur.prefix_hash64 == canon->prefix_hash64 &&
+            cur.skel_hi == canon->skel_hi && cur.skel_lo == canon->skel_lo &&
+            cur.slot_count == canon->slot_count &&
+            memcmp(cur.slot_types, canon->slot_types, IK2_MEMO2_MAX_SLOTS) == 0) {
+            target_idx = i;
+            found_existing = true;
+            break;
+        }
+    }
+
+    off_t woff = (off_t)sizeof(hdr) + (off_t)target_idx * (off_t)sizeof(ent);
+    if (pwrite(fd, &ent, sizeof(ent), woff) != (ssize_t)sizeof(ent)) {
+        close(fd);
+        return -EIO;
+    }
+    if (!found_existing) {
+        if (hdr.count < hdr.max_entries) hdr.count++;
+        hdr.write_cursor = (hdr.write_cursor + 1u) % hdr.max_entries;
+        hdr.header_mac = memo2_hdr_mac(&hdr);
+        if (pwrite(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+            close(fd);
+            return -EIO;
+        }
+    }
+    (void)fsync(fd);
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+    return 0;
+}
+
+static int memo2_map_ro(const char *cache_dir, int *fd_out, void **map_out, size_t *sz_out,
+                        const ik2_memo2_file_hdr_t **hdr_out, const ik2_memo2_entry_t **ents_out) {
+    char path[PATH_MAX];
+    memo2_format_path(path, sizeof(path), cache_dir);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -ENOENT;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(ik2_memo2_file_hdr_t) ||
+        st.st_size > (off_t)(16u * 1024u * 1024u)) {
+        close(fd);
+        return -EBADMSG;
+    }
+    size_t fsz = (size_t)st.st_size;
+    void *map = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return -errno;
+    }
+    const ik2_memo2_file_hdr_t *hdr = (const ik2_memo2_file_hdr_t *)map;
+    if (memcmp(hdr->magic, IK2_MEMO2_MAGIC, 8) != 0 ||
+        hdr->version != IK2_MEMO2_VERSION ||
+        hdr->max_entries != IK2_MEMO2_MAX_ENTRIES ||
+        hdr->count > hdr->max_entries ||
+        hdr->header_mac != memo2_hdr_mac(hdr) ||
+        fsz < sizeof(*hdr) + (size_t)hdr->count * sizeof(ik2_memo2_entry_t)) {
+        (void)munmap(map, fsz);
+        close(fd);
+        return -EBADMSG;
+    }
+    *fd_out   = fd;
+    *map_out  = map;
+    *sz_out   = fsz;
+    *hdr_out  = hdr;
+    *ents_out = (const ik2_memo2_entry_t *)((const uint8_t *)map + sizeof(*hdr));
+    return 0;
+}
+
+int ik2_memo2_lookup_tier1(const char *cache_dir,
+                           uint64_t memo_fingerprint,
+                           const ik2_memo2_canon_t *canon,
+                           char **out_text,
+                           size_t *out_len,
+                           bool *hit_eos_out) {
+    if (out_text) *out_text = NULL;
+    if (out_len) *out_len = 0u;
+    if (hit_eos_out) *hit_eos_out = false;
+    if (!cache_dir || !cache_dir[0] || !canon || !canon->eligible || !out_text || !out_len) {
+        return -EINVAL;
+    }
+
+    int fd = -1; void *map = NULL; size_t fsz = 0u;
+    const ik2_memo2_file_hdr_t *hdr = NULL;
+    const ik2_memo2_entry_t *ents = NULL;
+    int mrc = memo2_map_ro(cache_dir, &fd, &map, &fsz, &hdr, &ents);
+    if (mrc != 0) return mrc;
+
+    int rc = -ENOENT;
+    for (uint32_t i = 0u; i < hdr->count; ++i) {
+        const ik2_memo2_entry_t *e = &ents[i];
+        if (e->memo_fingerprint != memo_fingerprint ||
+            e->prefix_hash64 != canon->prefix_hash64 ||
+            e->skel_hi != canon->skel_hi || e->skel_lo != canon->skel_lo ||
+            e->slot_count != canon->slot_count ||
+            memcmp(e->slot_types, canon->slot_types, IK2_MEMO2_MAX_SLOTS) != 0) {
+            continue;
+        }
+        if (e->template_len == 0u || e->template_len >= IK2_MEMO2_MAX_TEMPLATE_LEN ||
+            e->entry_mac != memo2_entry_mac(e)) {
+            continue;
+        }
+        if (memo2_instantiate_template(e->template_text, e->template_len, canon, out_text, out_len)) {
+            if (hit_eos_out) *hit_eos_out = ((e->flags & IK2_MEMO2_FLAG_EOS) != 0u);
+            rc = 0;
+            break;
+        }
+    }
+
+    (void)munmap(map, fsz);
+    close(fd);
+    return rc;
+}
+
+bool ik2_memo2_has_tier2_candidates(const char *cache_dir,
+                                    uint64_t memo_fingerprint,
+                                    const ik2_memo2_canon_t *canon,
+                                    uint32_t prompt_tokens) {
+    if (!cache_dir || !cache_dir[0] || !canon || !canon->eligible) return false;
+    int fd = -1; void *map = NULL; size_t fsz = 0u;
+    const ik2_memo2_file_hdr_t *hdr = NULL;
+    const ik2_memo2_entry_t *ents = NULL;
+    if (memo2_map_ro(cache_dir, &fd, &map, &fsz, &hdr, &ents) != 0) return false;
+
+    bool found = false;
+    for (uint32_t i = 0u; i < hdr->count; ++i) {
+        const ik2_memo2_entry_t *e = &ents[i];
+        if ((e->flags & IK2_MEMO2_FLAG_HAS_L5) == 0u) continue;
+        if (e->memo_fingerprint != memo_fingerprint ||
+            e->prefix_hash64 != canon->prefix_hash64 ||
+            e->slot_count != canon->slot_count ||
+            memcmp(e->slot_types, canon->slot_types, IK2_MEMO2_MAX_SLOTS) != 0) {
+            continue;
+        }
+        uint32_t diff = (e->prompt_tokens > prompt_tokens)
+                            ? (e->prompt_tokens - prompt_tokens)
+                            : (prompt_tokens - e->prompt_tokens);
+        if (diff <= 4u) {
+            found = true;
+            break;
+        }
+    }
+    (void)munmap(map, fsz);
+    close(fd);
+    return found;
+}
+
+int ik2_memo2_lookup_tier2(const char *cache_dir,
+                           uint64_t memo_fingerprint,
+                           const ik2_memo2_canon_t *canon,
+                           uint32_t prompt_tokens,
+                           const float *l5_hidden_f32,
+                           float min_cos,
+                           float *best_cos_out,
+                           char **out_text,
+                           size_t *out_len,
+                           bool *hit_eos_out) {
+    if (best_cos_out) *best_cos_out = -1.0f;
+    if (out_text) *out_text = NULL;
+    if (out_len) *out_len = 0u;
+    if (hit_eos_out) *hit_eos_out = false;
+    if (!cache_dir || !cache_dir[0] || !canon || !canon->eligible ||
+        !l5_hidden_f32 || !out_text || !out_len) {
+        return -EINVAL;
+    }
+    if (min_cos <= 0.0f) min_cos = IK2_MEMO2_DEFAULT_COS;
+
+    double q_norm2 = 0.0;
+    for (uint32_t d = 0u; d < IK2_HIDDEN_DIM; ++d) {
+        double v = (double)l5_hidden_f32[d];
+        q_norm2 += v * v;
+    }
+    if (q_norm2 <= 1e-12) return -EINVAL;
+    float q_inv = (float)(1.0 / sqrt(q_norm2));
+    float q_unit[IK2_HIDDEN_DIM];
+    for (uint32_t d = 0u; d < IK2_HIDDEN_DIM; ++d) {
+        q_unit[d] = l5_hidden_f32[d] * q_inv;
+    }
+
+    int fd = -1; void *map = NULL; size_t fsz = 0u;
+    const ik2_memo2_file_hdr_t *hdr = NULL;
+    const ik2_memo2_entry_t *ents = NULL;
+    int mrc = memo2_map_ro(cache_dir, &fd, &map, &fsz, &hdr, &ents);
+    if (mrc != 0) return mrc;
+
+    float best_cos = -1.0f;
+    int best_idx = -1;
+    for (uint32_t i = 0u; i < hdr->count; ++i) {
+        const ik2_memo2_entry_t *e = &ents[i];
+        if ((e->flags & IK2_MEMO2_FLAG_HAS_L5) == 0u) continue;
+        if (e->memo_fingerprint != memo_fingerprint ||
+            e->prefix_hash64 != canon->prefix_hash64 ||
+            e->slot_count != canon->slot_count ||
+            memcmp(e->slot_types, canon->slot_types, IK2_MEMO2_MAX_SLOTS) != 0) {
+            continue;
+        }
+        uint32_t diff = (e->prompt_tokens > prompt_tokens)
+                            ? (e->prompt_tokens - prompt_tokens)
+                            : (prompt_tokens - e->prompt_tokens);
+        if (diff > 4u) continue;
+        if (e->template_len == 0u || e->template_len >= IK2_MEMO2_MAX_TEMPLATE_LEN ||
+            e->entry_mac != memo2_entry_mac(e)) {
+            continue;
+        }
+        double dot = 0.0;
+        for (uint32_t d = 0u; d < IK2_HIDDEN_DIM; ++d) {
+            dot += (double)q_unit[d] * (double)memo2_f16_to_f32(e->l5_vec_f16[d]);
+        }
+        if ((float)dot > best_cos) {
+            best_cos = (float)dot;
+            best_idx = (int)i;
+        }
+    }
+    if (best_cos_out) *best_cos_out = best_cos;
+
+    int rc = -ENOENT;
+    if (best_idx >= 0 && best_cos >= min_cos) {
+        const ik2_memo2_entry_t *e = &ents[best_idx];
+        if (memo2_instantiate_template(e->template_text, e->template_len, canon, out_text, out_len)) {
+            if (hit_eos_out) *hit_eos_out = ((e->flags & IK2_MEMO2_FLAG_EOS) != 0u);
+            rc = 0;
+        }
+    }
+
+    (void)munmap(map, fsz);
+    close(fd);
+    return rc;
 }

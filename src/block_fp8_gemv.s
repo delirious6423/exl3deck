@@ -532,54 +532,53 @@ block_fp8_gemv_shortlist:
     v_add_f32       \r3, \r3, \t3
 .endm
 
-; Issue 4 LDS FP8->FP16 LUT reads for one packed u32 into d0..d3 (clobbers v28)
-.macro LUT_ISSUE_ROW w_u32, d0, d1, d2, d3
-    v_and_b32       v28, 0xFF, \w_u32
-    v_lshlrev_b32   v28, 2, v28
-    ds_read_b32     \d0, v28
-    v_bfe_u32       v28, \w_u32, 8, 8
-    v_lshlrev_b32   v28, 2, v28
-    ds_read_b32     \d1, v28
-    v_bfe_u32       v28, \w_u32, 16, 8
-    v_lshlrev_b32   v28, 2, v28
-    ds_read_b32     \d2, v28
-    v_bfe_u32       v28, \w_u32, 24, 8
-    v_lshlrev_b32   v28, 2, v28
-    ds_read_b32     \d3, v28
+; Zero-LDS SWAR + v_perm_b32 OCP FP8 E4M3FN -> f16vec2 unpack (bit-exact for all 254 non-NaN codes!)
+; Constants in SGPRs:
+;   s_slo = 0x1E1C1800, s_shi = 0x23222120 (subnormal FP16 hi bytes for m=0..7)
+;   s_2k  = 0x20002000, s_c0c = 0x000C000C, s_s80 = 0x80008000
+;   s_sel = 0x0C010C00 (bytes 0,1) or 0x0C030C02 (bytes 2,3)
+; Clobbers t0..t4 (5 scratch VGPRs). 0 LDS, 0 s_barrier, 0 lgkmcnt waits!
+.macro SWAR_FP8_PAIR_TO_F16X2 dst, w_u32, s_sel, s_slo, s_shi, s_2k, s_c0c, s_s80, t0, t1, t2, t3, t4
+    v_perm_b32      \t0, 0, \w_u32, \s_sel
+    v_and_b32       \t1, 0x007F007F, \t0
+    v_lshl_add_u32  \t2, \t1, 7, \s_2k
+    v_add_nc_u32    \t3, 0x00780078, \t1
+    v_and_b32       \t3, 0x00800080, \t3
+    v_lshlrev_b32   \t4, 8, \t3
+    v_lshrrev_b32   \t3, 7, \t3
+    v_sub_nc_u32    \t3, \t4, \t3
+    v_and_b32       \t4, 0x00070007, \t1
+    v_lshl_or_b32   \t4, \t4, 8, \s_c0c
+    v_perm_b32      \t4, \s_shi, \s_slo, \t4
+    v_bfi_b32       \t2, \t3, \t2, \t4
+    v_lshlrev_b32   \t0, 8, \t0
+    v_and_or_b32    \dst, \s_s80, \t0, \t2
 .endm
 
-; Overlapped 4-row LUT dot product (ping-pongs v[20:23] and v[24:27], 1 full stall instead of 4!)
-.macro DOT4_LUT_4ROW w0, w1, w2, w3, x_lo, x_hi, sc0, sc1, sc2, sc3
-    LUT_ISSUE_ROW   \w0, v20, v21, v22, v23
-    LUT_ISSUE_ROW   \w1, v24, v25, v26, v27
-    s_waitcnt       lgkmcnt(4)
-    v_pack_b32_f16  v20, v20, v21
-    v_pack_b32_f16  v22, v22, v23
+; Zero-LDS 4-row SWAR FP8 dot product (0 ds_read, 0 lgkmcnt waits, 0 LDS bank conflicts!)
+.macro DOT4_SWAR_4ROW w0, w1, w2, w3, x_lo, x_hi, sc0, sc1, sc2, sc3, s_slo, s_shi, s_sel0, s_sel1, s_2k, s_c0c, s_s80
+    SWAR_FP8_PAIR_TO_F16X2 v20, \w0, \s_sel0, \s_slo, \s_shi, \s_2k, \s_c0c, \s_s80, v22, v23, v24, v25, v26
+    SWAR_FP8_PAIR_TO_F16X2 v21, \w0, \s_sel1, \s_slo, \s_shi, \s_2k, \s_c0c, \s_s80, v22, v23, v24, v25, v26
     v_dot2_f32_f16  v29, v20, \x_lo, 0
-    v_dot2_f32_f16  v29, v22, \x_hi, v29
+    v_dot2_f32_f16  v29, v21, \x_hi, v29
     v_fma_f32       v16, v29, \sc0, v16
 
-    LUT_ISSUE_ROW   \w2, v20, v21, v22, v23
-    s_waitcnt       lgkmcnt(4)
-    v_pack_b32_f16  v24, v24, v25
-    v_pack_b32_f16  v26, v26, v27
-    v_dot2_f32_f16  v29, v24, \x_lo, 0
-    v_dot2_f32_f16  v29, v26, \x_hi, v29
+    SWAR_FP8_PAIR_TO_F16X2 v20, \w1, \s_sel0, \s_slo, \s_shi, \s_2k, \s_c0c, \s_s80, v22, v23, v24, v25, v26
+    SWAR_FP8_PAIR_TO_F16X2 v21, \w1, \s_sel1, \s_slo, \s_shi, \s_2k, \s_c0c, \s_s80, v22, v23, v24, v25, v26
+    v_dot2_f32_f16  v29, v20, \x_lo, 0
+    v_dot2_f32_f16  v29, v21, \x_hi, v29
     v_fma_f32       v17, v29, \sc1, v17
 
-    LUT_ISSUE_ROW   \w3, v24, v25, v26, v27
-    s_waitcnt       lgkmcnt(4)
-    v_pack_b32_f16  v20, v20, v21
-    v_pack_b32_f16  v22, v22, v23
+    SWAR_FP8_PAIR_TO_F16X2 v20, \w2, \s_sel0, \s_slo, \s_shi, \s_2k, \s_c0c, \s_s80, v22, v23, v24, v25, v26
+    SWAR_FP8_PAIR_TO_F16X2 v21, \w2, \s_sel1, \s_slo, \s_shi, \s_2k, \s_c0c, \s_s80, v22, v23, v24, v25, v26
     v_dot2_f32_f16  v29, v20, \x_lo, 0
-    v_dot2_f32_f16  v29, v22, \x_hi, v29
+    v_dot2_f32_f16  v29, v21, \x_hi, v29
     v_fma_f32       v18, v29, \sc2, v18
 
-    s_waitcnt       lgkmcnt(0)
-    v_pack_b32_f16  v24, v24, v25
-    v_pack_b32_f16  v26, v26, v27
-    v_dot2_f32_f16  v29, v24, \x_lo, 0
-    v_dot2_f32_f16  v29, v26, \x_hi, v29
+    SWAR_FP8_PAIR_TO_F16X2 v20, \w3, \s_sel0, \s_slo, \s_shi, \s_2k, \s_c0c, \s_s80, v22, v23, v24, v25, v26
+    SWAR_FP8_PAIR_TO_F16X2 v21, \w3, \s_sel1, \s_slo, \s_shi, \s_2k, \s_c0c, \s_s80, v22, v23, v24, v25, v26
+    v_dot2_f32_f16  v29, v20, \x_lo, 0
+    v_dot2_f32_f16  v29, v21, \x_hi, v29
     v_fma_f32       v19, v29, \sc3, v19
 .endm
 
@@ -593,19 +592,14 @@ block_fp8_gemv_lut:
     s_cmp_eq_u32    s9, 0
     s_cbranch_scc1  .Lfp8_lut_exit
 
-    ; Build 256-entry OCP FP8 E4M3FN -> FP16 LUT in 1 KB LDS (128 threads x 2 iters!)
-    s_mov_b32       s12, 0
-.Lfp8_lut_init:
-    v_add_nc_u32    v20, s12, v0            ; code in 0..255
-    DECODE_FP8_E4M3 v21, v20, v22, v23, v24
-    v_cvt_f16_f32   v21, v21                ; low 16 bits = exact FP16 value
-    v_lshlrev_b32   v22, 2, v20             ; code * 4 B
-    ds_write_b32    v22, v21
-    s_add_u32       s12, s12, 128
-    s_cmp_lt_u32    s12, 256
-    s_cbranch_scc1  .Lfp8_lut_init
-    s_waitcnt       lgkmcnt(0)
-    s_barrier
+    ; Zero-LDS SWAR+v_perm_b32 constants in s[30:36] (0 LDS, 0 s_barrier!)
+    s_mov_b32       s30, 0x1E1C1800         ; subnormal FP16 hi bytes (m=0..3)
+    s_mov_b32       s31, 0x23222120         ; subnormal FP16 hi bytes (m=4..7)
+    s_mov_b32       s32, 0x0C010C00         ; v_perm_b32 bytes (0, 1)
+    s_mov_b32       s33, 0x0C030C02         ; v_perm_b32 bytes (2, 3)
+    s_mov_b32       s34, 0x20002000         ; FP8->FP16 exp bias offset
+    s_mov_b32       s35, 0x000C000C         ; zero lo-byte perm mask
+    s_mov_b32       s36, 0x80008000         ; FP16 sign mask
 
     ; Extract wave_id (s11 = v0 >> 5) and lane_id (v0 = v0 & 31)
     v_lshrrev_b32   v20, 5, v0
@@ -688,7 +682,7 @@ block_fp8_gemv_lut:
     buffer_load_dwordx2 v[14:15], v2, s[20:23], s28 offen
 
     s_waitcnt       vmcnt(5) lgkmcnt(0)
-    DOT4_LUT_4ROW   v4, v5, v6, v7, v8, v9, s24, s24, s24, s24
+    DOT4_SWAR_4ROW  v4, v5, v6, v7, v8, v9, s24, s24, s24, s24, s30, s31, s32, s33, s34, s35, s36
 
     s_add_u32       s26, s26, 1
     s_cmp_lt_u32    s26, s8
@@ -709,7 +703,7 @@ block_fp8_gemv_lut:
     buffer_load_dwordx2 v[8:9], v2, s[20:23], s28 offen
 
     s_waitcnt       vmcnt(5) lgkmcnt(0)
-    DOT4_LUT_4ROW   v10, v11, v12, v13, v14, v15, s25, s25, s25, s25
+    DOT4_SWAR_4ROW  v10, v11, v12, v13, v14, v15, s25, s25, s25, s25, s30, s31, s32, s33, s34, s35, s36
 
     s_add_u32       s26, s26, 1
     s_cmp_lt_u32    s26, s8
@@ -718,13 +712,13 @@ block_fp8_gemv_lut:
 .Lfp8_lut_tail_A:
     s_setprio       0
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    DOT4_LUT_4ROW   v4, v5, v6, v7, v8, v9, s24, s24, s24, s24
+    DOT4_SWAR_4ROW  v4, v5, v6, v7, v8, v9, s24, s24, s24, s24, s30, s31, s32, s33, s34, s35, s36
     s_branch        .Lfp8_lut_reduce
 
 .Lfp8_lut_tail_B:
     s_setprio       0
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    DOT4_LUT_4ROW   v10, v11, v12, v13, v14, v15, s25, s25, s25, s25
+    DOT4_SWAR_4ROW  v10, v11, v12, v13, v14, v15, s25, s25, s25, s25, s30, s31, s32, s33, s34, s35, s36
 
 .Lfp8_lut_reduce:
     FP8_WAVE32_REDUCE4 v16, v17, v18, v19, v24, v25, v26, v27
@@ -767,19 +761,14 @@ block_fp8_gemv_shortlist_lut:
     s_cmp_eq_u32    s11, 0
     s_cbranch_scc1  .Lsllut_exit
 
-    ; Build 256-entry FP8->FP16 LUT in 1 KB LDS (128 threads x 2 iters = 100% occupancy!)
-    s_mov_b32       s14, 0
-.Lsllut_init:
-    v_add_nc_u32    v20, s14, v0
-    DECODE_FP8_E4M3 v21, v20, v22, v23, v24
-    v_cvt_f16_f32   v21, v21
-    v_lshlrev_b32   v22, 2, v20
-    ds_write_b32    v22, v21
-    s_add_u32       s14, s14, 128
-    s_cmp_lt_u32    s14, 256
-    s_cbranch_scc1  .Lsllut_init
-    s_waitcnt       lgkmcnt(0)
-    s_barrier
+    ; Zero-LDS SWAR+v_perm_b32 constants in s[44:50] (0 LDS, 0 s_barrier!)
+    s_mov_b32       s44, 0x1E1C1800
+    s_mov_b32       s45, 0x23222120
+    s_mov_b32       s46, 0x0C010C00
+    s_mov_b32       s47, 0x0C030C02
+    s_mov_b32       s48, 0x20002000
+    s_mov_b32       s49, 0x000C000C
+    s_mov_b32       s50, 0x80008000
 
     ; Extract wave_id (s13 = v0 >> 5) and lane_id (v0 = v0 & 31)
     v_lshrrev_b32   v20, 5, v0
@@ -885,7 +874,7 @@ block_fp8_gemv_shortlist_lut:
     global_load_dwordx2 v[14:15], v2, s[4:5]
 
     s_waitcnt       vmcnt(5) lgkmcnt(0)
-    DOT4_LUT_4ROW   v4, v5, v6, v7, v8, v9, s36, s38, s40, s42
+    DOT4_SWAR_4ROW  v4, v5, v6, v7, v8, v9, s36, s38, s40, s42, s44, s45, s46, s47, s48, s49, s50
 
     s_add_u32       s26, s26, 1
     s_cmp_lt_u32    s26, s10
@@ -915,7 +904,7 @@ block_fp8_gemv_shortlist_lut:
 
     ; Process Buf B (no SMEM loads in flight -> 0 SMEM stall!)
     s_waitcnt       vmcnt(5)
-    DOT4_LUT_4ROW   v10, v11, v12, v13, v14, v15, s37, s39, s41, s43
+    DOT4_SWAR_4ROW  v10, v11, v12, v13, v14, v15, s37, s39, s41, s43, s44, s45, s46, s47, s48, s49, s50
 
     ; Prefetch next pair of scales now that s[36:43] are free
     s_add_u32       s26, s26, 1
@@ -938,13 +927,13 @@ block_fp8_gemv_shortlist_lut:
 .Lsllut_tail_A:
     s_setprio       0
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    DOT4_LUT_4ROW   v4, v5, v6, v7, v8, v9, s36, s38, s40, s42
+    DOT4_SWAR_4ROW  v4, v5, v6, v7, v8, v9, s36, s38, s40, s42, s44, s45, s46, s47, s48, s49, s50
     s_branch        .Lsllut_reduce
 
 .Lsllut_tail_B:
     s_setprio       0
     s_waitcnt       vmcnt(0) lgkmcnt(0)
-    DOT4_LUT_4ROW   v10, v11, v12, v13, v14, v15, s37, s39, s41, s43
+    DOT4_SWAR_4ROW  v10, v11, v12, v13, v14, v15, s37, s39, s41, s43, s44, s45, s46, s47, s48, s49, s50
 
 .Lsllut_reduce:
     FP8_WAVE32_REDUCE4 v16, v17, v18, v19, v24, v25, v26, v27

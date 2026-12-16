@@ -95,16 +95,24 @@ typedef struct {
     gfx_bo_t  bo;
     gfx_bo_t  phase_bo[3]; /* Hybrid-resident per-phase pinned GTT BOs: [0]=L0..5, [1]=L6..17, [2]=L18..23 */
     uint32_t  num_slots;
-    int32_t  *slot_tag;   /* (pl << 8) | e, or -1 if empty */
-    uint64_t *slot_lru;   /* monotonic tick for LRU eviction */
+    uint32_t  lfu_slots;    /* [0 .. lfu_slots-1]: LFU + age-tiebreak resident slots */
+    uint32_t  bypass_slots; /* [lfu_slots .. num_slots-1]: first-touch bypass ring */
+    int32_t  *slot_tag;     /* (pl << 8) | e, or -1 if empty */
+    uint64_t *slot_lru;     /* monotonic tick for age-tiebreak / bypass LRU */
+    uint32_t *slot_freq;    /* access frequency for LFU eviction */
+    uint32_t  touch_count[IK2_NUM_PHYS_LAYERS][IK2_NUM_EXPERTS];
     uint64_t  tick;
     uint64_t  hits;
     uint64_t  misses;
+    uint64_t  bypass_stages;
     ik2_expert_weights_t *slot_vas;
 } ik2_expert_cache_t;
 
 int  ik2_expert_cache_init(ik2_expert_cache_t *c, gfx_device_t *dev, uint32_t num_slots);
 void ik2_expert_cache_free(ik2_expert_cache_t *c);
+/* Pure-CPU lookup/victim selection (U08 LFU + age-tiebreak + first-touch bypass; testable with dev==NULL) */
+int32_t ik2_expert_cache_select_slot(ik2_expert_cache_t *c, uint32_t pl, uint32_t e,
+                                     uint64_t pinned_tick, bool *is_hit_out);
 
 /* Stage/lookup the 8 router-selected experts for physical layer `pl` via the GPU cache */
 int  ik2_checkpoint_stage_top8_cached(const ik2_checkpoint_t *ckpt, ik2_runtime_t *rt,
@@ -143,6 +151,8 @@ typedef struct {
     const uint8_t        *succ_cb_q;   /* [vocab, 128] U8 packed FP4 E2M1 (mmap'd, 0 GTT) */
     const uint8_t        *succ_cb_sc;  /* [vocab, 16]  FP8 E4M3 */
     float                 succ_cb_sc2;
+    gfx_bo_t              selector_userptr_bo;    /* S1 U02: zero-copy USERPTR for GPU df2_selector_top16_m */
+    bool                  selector_userptr_valid;
 } ik2_dflash2_ckpt_t;
 
 int  ik2_dflash2_load(ik2_dflash2_ckpt_t *df, gfx_device_t *dev, const char *model_dir);

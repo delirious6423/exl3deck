@@ -1613,11 +1613,11 @@ rmsnorm_bf16w_dual_i8_m:
     v_cndmask_b32   v14, 0, v14, vcc_lo
     v_cndmask_b32   v15, 0, v15, vcc_lo
 
+    s_mov_b32       s29, 0xC2FE0000             ; -127.0f for v_med3_f32
     .irp k, 0,1,2,3
         v_mul_f32       v[16+\k], v[4+\k], v15
         v_rndne_f32     v[16+\k], v[16+\k]
-        v_min_f32       v[16+\k], 0x42FE0000, v[16+\k]
-        v_max_f32       v[16+\k], 0xC2FE0000, v[16+\k]
+        v_med3_f32      v[16+\k], s29, s24, v[16+\k]
         v_cvt_i32_f32   v[20+\k], v[16+\k]
         ; Residual: r[k] = y[k] - q1[k] * a1 (exact in FP32!)
         v_mul_f32       v[16+\k], v[16+\k], v14
@@ -1649,8 +1649,7 @@ rmsnorm_bf16w_dual_i8_m:
     .irp k, 0,1,2,3
         v_mul_f32       v[16+\k], v[4+\k], v26
         v_rndne_f32     v[16+\k], v[16+\k]
-        v_min_f32       v[16+\k], 0x42FE0000, v[16+\k]
-        v_max_f32       v[16+\k], 0xC2FE0000, v[16+\k]
+        v_med3_f32      v[16+\k], s29, s24, v[16+\k]
         v_cvt_i32_f32   v[20+\k], v[16+\k]
     .endr
     v_perm_b32      v24, v21, v20, s25

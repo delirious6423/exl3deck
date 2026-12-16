@@ -19,6 +19,7 @@ src/test_agent_workloads
 src/test_shard.safetensors
 src/test_tokenizer.json
 eval/results/
+eval/logs/
 
 # Python
 __pycache__/

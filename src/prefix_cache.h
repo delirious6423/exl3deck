@@ -367,6 +367,11 @@ int ik2_prefix_cache_restore_session(ik2_prefix_session_t *sess,
 
 void ik2_prefix_cache_shutdown_pool(void);
 
+/* Stage 5 (U23): Bounded NVMe cache quota (default 4096 MiB, 0 = disabled) */
+void     ik2_prefix_cache_set_max_bytes(uint64_t max_bytes);
+uint64_t ik2_prefix_cache_get_max_bytes(void);
+void     ik2_prefix_cache_enforce_quota(const char *cache_dir, const char *keep_path);
+
 /* ============================================================================
  * Wave-3: IK2MEMO1 MAC-Certified Deterministic Continuation Ledger
  * ============================================================================ */
@@ -395,6 +400,137 @@ int ik2_prefix_memo_lookup(const char *cache_dir,
                            uint32_t max_out_tokens,
                            uint32_t *n_restored_out,
                            bool *hit_eos_out);
+
+/* ============================================================================
+ * Stage 5 (U24): IK2MOD01 Position-Decoupled Modular KV Slab Linker
+ *   - 1,024-token Wyhash64 8-stripe pre-RoPE / NoPE 3.125-bpe slabs (6.25 MiB)
+ *   - Pre-commit 8-stripe verification (0 BO dirtying on corrupt slab)
+ *   - Atomic fsync + POSIX_FADV_DONTNEED + rename + bounded NVMe LRU quota
+ * ============================================================================ */
+#define IK2_MODKV_MAGIC            "IK2MOD01"
+#define IK2_MODKV_VERSION          1u
+#define IK2_MODKV_SLAB_TOKENS      1024u
+#define IK2_MODKV_NUM_STRIPES      8u
+#define IK2_MODKV_PAYLOAD_BYTES    (8u * 8u * IK2_MODKV_SLAB_TOKENS * 2u * 50u) /* 6,553,600 B */
+
+void ik2_modkv_slab_hash(uint64_t model_fp,
+                         uint32_t loop_passes,
+                         const uint32_t *slab_tokens,
+                         uint32_t n_tokens,
+                         uint64_t *hi_out,
+                         uint64_t *lo_out);
+
+bool ik2_modkv_probe_slab(const char *cache_dir,
+                          uint64_t model_fp,
+                          uint32_t loop_passes,
+                          const uint32_t *slab_tokens,
+                          uint32_t n_tokens);
+
+int ik2_modkv_save_slab(const char *cache_dir,
+                        uint64_t model_fp,
+                        uint32_t loop_passes,
+                        uint32_t orig_pos,
+                        const uint32_t *slab_tokens,
+                        uint32_t n_tokens,
+                        uint64_t prev_hi,
+                        uint64_t prev_lo,
+                        const void *payload_3bpe,
+                        size_t payload_bytes);
+
+int ik2_modkv_load_slab(const char *cache_dir,
+                        uint64_t model_fp,
+                        uint32_t loop_passes,
+                        const uint32_t *slab_tokens,
+                        uint32_t n_tokens,
+                        void *dst_payload_3bpe,
+                        size_t dst_cap_bytes,
+                        uint32_t *orig_pos_out,
+                        uint64_t *prev_hi_out,
+                        uint64_t *prev_lo_out);
+
+/* ============================================================================
+ * Stage 6 (U28): IK2MEMO2 Slot-Canonicalized Action Ledger (`<= 16 MiB` MAP_PRIVATE)
+ *   - Tier-1 (`0.45 ms`): exact skeleton + Merkle + slot-type match -> `$SLOT_0..7` replay
+ *   - Tier-2 (`3.8 ms`): `exl3_k4_embed_lookup_m` + Entry `L0–5` `dflash_taps[0]`
+ *     (`cos >= 0.995`) -> replay or resume straight from `L5` into `L6–17 (3x) + L18–23`
+ *   - Adversarial guard: 0.00% false hits on negation, missing-param, injection,
+ *     and ASR self-correction turns.
+ * ============================================================================ */
+#define IK2_MEMO2_MAGIC             "IK2MEMO2"
+#define IK2_MEMO2_VERSION           2u
+#define IK2_MEMO2_MAX_SLOTS         8u
+#define IK2_MEMO2_MAX_SLOT_VAL      160u
+#define IK2_MEMO2_MAX_TEMPLATE_LEN  1408u
+#define IK2_MEMO2_MAX_ENTRIES       2048u /* 64 + 2048 * 6144 B = 12.00 MiB (<= 16 MiB MAP_PRIVATE cap) */
+#define IK2_MEMO2_FLAG_EOS          (1u << 0)
+#define IK2_MEMO2_FLAG_HAS_L5       (1u << 1)
+#define IK2_MEMO2_DEFAULT_COS       0.995f
+
+typedef enum {
+    IK2_SLOT_NONE         = 0,
+    IK2_SLOT_URL          = 1,
+    IK2_SLOT_UUID         = 2,
+    IK2_SLOT_ISO_DATETIME = 3,
+    IK2_SLOT_EMAIL        = 4,
+    IK2_SLOT_PATH         = 5,
+    IK2_SLOT_ID           = 6,
+    IK2_SLOT_PHONE        = 7,
+    IK2_SLOT_NUMBER       = 8
+} ik2_memo2_slot_type_t;
+
+typedef struct {
+    bool     eligible;        /* False if adversarial guard triggered (negation/injection/ASR-correction/etc.) */
+    char     reject_reason[32];
+    uint64_t prefix_hash64;   /* Hash of system+tools+prior turns before the last user turn */
+    uint64_t skel_hi;         /* 128-bit hash of canonicalized user skeleton */
+    uint64_t skel_lo;
+    uint16_t slot_count;
+    uint8_t  slot_types[IK2_MEMO2_MAX_SLOTS];
+    char     slot_vals[IK2_MEMO2_MAX_SLOTS][IK2_MEMO2_MAX_SLOT_VAL];
+    char     skeleton[2048];
+    size_t   skeleton_len;
+} ik2_memo2_canon_t;
+
+/* Canonicalize prompt into typed `$SLOT_0..7` skeleton + adversarial safety guard */
+void ik2_memo2_canonicalize(const char *prompt, size_t prompt_len,
+                            uint64_t memo_fingerprint,
+                            ik2_memo2_canon_t *out);
+
+/* Save a canonicalized response template (with optional 2304-dim FP32 L5 tap vector) */
+int  ik2_memo2_save(const char *cache_dir,
+                    uint64_t memo_fingerprint,
+                    const ik2_memo2_canon_t *canon,
+                    uint32_t prompt_tokens,
+                    const char *response_text,
+                    size_t response_len,
+                    const float *l5_hidden_f32, /* Optional FP32[2304] L5 tap */
+                    bool hit_eos);
+
+/* Tier-1 lookup: exact skeleton + slot-type match (`<= 16 MiB` MAP_PRIVATE) */
+int  ik2_memo2_lookup_tier1(const char *cache_dir,
+                            uint64_t memo_fingerprint,
+                            const ik2_memo2_canon_t *canon,
+                            char **out_text,
+                            size_t *out_len,
+                            bool *hit_eos_out);
+
+/* Fast check: does ledger contain any Tier-2 L5 candidate matching fingerprint/prefix/slot_types? */
+bool ik2_memo2_has_tier2_candidates(const char *cache_dir,
+                                    uint64_t memo_fingerprint,
+                                    const ik2_memo2_canon_t *canon,
+                                    uint32_t prompt_tokens);
+
+/* Tier-2 lookup: Entry `L0–5` `dflash_taps[0]` cosine >= `min_cos` (default 0.995) */
+int  ik2_memo2_lookup_tier2(const char *cache_dir,
+                            uint64_t memo_fingerprint,
+                            const ik2_memo2_canon_t *canon,
+                            uint32_t prompt_tokens,
+                            const float *l5_hidden_f32, /* FP32[2304] L5 tap */
+                            float min_cos,
+                            float *best_cos_out,
+                            char **out_text,
+                            size_t *out_len,
+                            bool *hit_eos_out);
 
 #ifdef __cplusplus
 }

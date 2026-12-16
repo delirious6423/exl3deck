@@ -11,8 +11,10 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1544,6 +1546,75 @@ static int as_parse_openai_request_with_default(const char *body, size_t body_le
             c.s++;
         } else if (strcmp(key, "tools") == 0) {
             if (as_jcapture_raw(&c, &tools_raw, &tools_len) != 0) { rc = -EINVAL; goto fail; }
+            /* U26: Scan tool definitions for `"x_readonly": true` (top-level or inside `"function"`). */
+            as_jcur_t tc = { tools_raw, tools_raw + tools_len };
+            as_jskip_ws(&tc);
+            if (tc.s < tc.end && *tc.s == '[') {
+                tc.s++;
+                as_jskip_ws(&tc);
+                while (tc.s < tc.end && *tc.s != ']' && req_out->num_readonly_tools < 32u) {
+                    if (*tc.s != '{') {
+                        const char *d0; size_t dl;
+                        if (as_jcapture_raw(&tc, &d0, &dl) != 0) break;
+                    } else {
+                        tc.s++;
+                        as_jskip_ws(&tc);
+                        char fn_name[64] = {0};
+                        bool is_ro = false;
+                        while (tc.s < tc.end && *tc.s != '}') {
+                            char tk[32];
+                            if (as_jparse_str_fixed(&tc, tk, sizeof(tk)) != 0) break;
+                            as_jskip_ws(&tc);
+                            if (tc.s < tc.end && *tc.s == ':') tc.s++;
+                            as_jskip_ws(&tc);
+                            if (strcmp(tk, "x_readonly") == 0 || strcmp(tk, "readonly") == 0) {
+                                const char *v0 = NULL; size_t vl = 0u;
+                                if (as_jcapture_raw(&tc, &v0, &vl) == 0 && vl == 4u && memcmp(v0, "true", 4u) == 0) {
+                                    is_ro = true;
+                                }
+                            } else if (strcmp(tk, "name") == 0 && tc.s < tc.end && *tc.s == '"') {
+                                (void)as_jparse_str_fixed(&tc, fn_name, sizeof(fn_name));
+                            } else if (strcmp(tk, "function") == 0 && tc.s < tc.end && *tc.s == '{') {
+                                tc.s++;
+                                as_jskip_ws(&tc);
+                                while (tc.s < tc.end && *tc.s != '}') {
+                                    char fk[32];
+                                    if (as_jparse_str_fixed(&tc, fk, sizeof(fk)) != 0) break;
+                                    as_jskip_ws(&tc);
+                                    if (tc.s < tc.end && *tc.s == ':') tc.s++;
+                                    as_jskip_ws(&tc);
+                                    if (strcmp(fk, "name") == 0 && tc.s < tc.end && *tc.s == '"') {
+                                        (void)as_jparse_str_fixed(&tc, fn_name, sizeof(fn_name));
+                                    } else if (strcmp(fk, "x_readonly") == 0 || strcmp(fk, "readonly") == 0) {
+                                        const char *v0 = NULL; size_t vl = 0u;
+                                        if (as_jcapture_raw(&tc, &v0, &vl) == 0 && vl == 4u && memcmp(v0, "true", 4u) == 0) {
+                                            is_ro = true;
+                                        }
+                                    } else {
+                                        const char *d0; size_t dl;
+                                        if (as_jcapture_raw(&tc, &d0, &dl) != 0) break;
+                                    }
+                                    as_jskip_ws(&tc);
+                                    if (tc.s < tc.end && *tc.s == ',') { tc.s++; as_jskip_ws(&tc); }
+                                }
+                                if (tc.s < tc.end && *tc.s == '}') tc.s++;
+                            } else {
+                                const char *d0; size_t dl;
+                                if (as_jcapture_raw(&tc, &d0, &dl) != 0) break;
+                            }
+                            as_jskip_ws(&tc);
+                            if (tc.s < tc.end && *tc.s == ',') { tc.s++; as_jskip_ws(&tc); }
+                        }
+                        if (tc.s < tc.end && *tc.s == '}') tc.s++;
+                        if (is_ro && fn_name[0]) {
+                            snprintf(req_out->readonly_tools[req_out->num_readonly_tools], 64u, "%s", fn_name);
+                            req_out->num_readonly_tools++;
+                        }
+                    }
+                    as_jskip_ws(&tc);
+                    if (tc.s < tc.end && *tc.s == ',') { tc.s++; as_jskip_ws(&tc); }
+                }
+            }
         } else if (strcmp(key, "tool_choice") == 0) {
             if (c.s < c.end && *c.s == '"') {
                 char tc_s[32];
@@ -1603,6 +1674,19 @@ static int as_parse_openai_request_with_default(const char *body, size_t body_le
                 const char *d0; size_t dl;
                 if (as_jcapture_raw(&c, &d0, &dl) != 0) { rc = -EINVAL; goto fail; }
             }
+        } else if (strcmp(key, "x_max_tools_per_turn") == 0) {
+            double mt = 0.0;
+            if (as_jparse_double(&c, &mt) == 0 && mt >= 0.0 && mt <= 64.0) {
+                req_out->max_tools_per_turn = (uint8_t)mt;
+            }
+        } else if (strcmp(key, "x_promote_turn0_tools") == 0) {
+            const char *s0 = NULL; size_t sl = 0u;
+            if (as_jcapture_raw(&c, &s0, &sl) != 0) { rc = -EINVAL; goto fail; }
+            req_out->promote_turn0_tools = (sl == 4u && memcmp(s0, "true", 4u) == 0);
+        } else if (strcmp(key, "x_compact_tool_wire") == 0) {
+            const char *s0 = NULL; size_t sl = 0u;
+            if (as_jcapture_raw(&c, &s0, &sl) != 0) { rc = -EINVAL; goto fail; }
+            req_out->compact_tool_wire = (sl == 4u && memcmp(s0, "true", 4u) == 0);
         } else if (strcmp(key, "tool_envelope") == 0) {
             char env_s[32];
             if (as_jparse_str_fixed(&c, env_s, sizeof(env_s)) != 0) { rc = -EINVAL; goto fail; }
@@ -1724,6 +1808,34 @@ static int as_parse_openai_request_with_default(const char *body, size_t body_le
             const char *s0 = NULL; size_t sl = 0u;
             if (as_jcapture_raw(&c, &s0, &sl) != 0) { rc = -EINVAL; goto fail; }
             if (want_stream_out && sl == 4u && memcmp(s0, "true", 4u) == 0) *want_stream_out = true;
+        } else if (strcmp(key, "stream_options") == 0) {
+            const char *so0 = NULL; size_t sol = 0u;
+            if (as_jcapture_raw(&c, &so0, &sol) != 0) { rc = -EINVAL; goto fail; }
+            as_jcur_t soc = { so0, so0 + sol };
+            as_jskip_ws(&soc);
+            if (soc.s < soc.end && *soc.s == '{') {
+                soc.s++;
+                as_jskip_ws(&soc);
+                while (soc.s < soc.end && *soc.s != '}') {
+                    char sok[32];
+                    if (as_jparse_str_fixed(&soc, sok, sizeof(sok)) != 0) break;
+                    as_jskip_ws(&soc);
+                    if (soc.s < soc.end && *soc.s == ':') soc.s++;
+                    as_jskip_ws(&soc);
+                    if (strcmp(sok, "include_usage") == 0) {
+                        const char *v0 = NULL; size_t vl = 0u;
+                        if (as_jcapture_raw(&soc, &v0, &vl) == 0) {
+                            req_out->stream_include_usage_set = true;
+                            req_out->stream_include_usage = (vl == 4u && memcmp(v0, "true", 4u) == 0);
+                        }
+                    } else {
+                        const char *d0; size_t dl;
+                        if (as_jcapture_raw(&soc, &d0, &dl) != 0) break;
+                    }
+                    as_jskip_ws(&soc);
+                    if (soc.s < soc.end && *soc.s == ',') { soc.s++; as_jskip_ws(&soc); }
+                }
+            }
         } else {
             const char *d0; size_t dl;
             if (as_jcapture_raw(&c, &d0, &dl) != 0) { rc = -EINVAL; goto fail; }
@@ -1745,6 +1857,16 @@ static int as_parse_openai_request_with_default(const char *body, size_t body_le
         req_out->json_schema_str = *schema_buf_out;
         req_out->json_schema_len = schema_len;
     } else if (tools_raw && tools_len > 2u && req_out->tool_choice != IK2_TOOL_CHOICE_NONE) {
+        /* U19: Pending-tool Turn-0 auto-promotion (only when explicitly enabled and no prior tool result in history) */
+        if (req_out->promote_turn0_tools && req_out->tool_choice == IK2_TOOL_CHOICE_AUTO) {
+            bool has_tool_msg = false;
+            for (size_t mi = 0u; mi < n_msgs; ++mi) {
+                if (strcmp(msgs[mi].role, "tool") == 0) { has_tool_msg = true; break; }
+            }
+            if (!has_tool_msg) {
+                req_out->tool_choice = IK2_TOOL_CHOICE_REQUIRED;
+            }
+        }
         *tools_buf_out = (char *)malloc(tools_len + 1u);
         if (!*tools_buf_out) { rc = -ENOMEM; goto fail; }
         memcpy(*tools_buf_out, tools_raw, tools_len);
@@ -1780,8 +1902,29 @@ static int as_parse_openai_request_with_default(const char *body, size_t body_le
         /* 1. Native Inkling-2-Mini emits `<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>` FIRST
          *    whenever `tools` are provided (`chat_template.jinja` line 23), keeping prefix invariant even if a final
          *    synthesis turn sets `tool_choice: "none"`! */
+        char *aliased_tools_tmp = NULL;
+        const char *prompt_tools_raw = tools_raw;
+        size_t prompt_tools_len      = tools_len;
+        if (has_tools && req_out->compact_tool_wire && req_out->tool_choice != IK2_TOOL_CHOICE_NONE) {
+            ik2_grammar_t tmp_g;
+            if (ik2_grammar_init_openai_tools(&tmp_g, tools_raw, tools_len,
+                                              req_out->tool_choice, req_out->specific_tool,
+                                              req_out->tool_envelope, NULL, 0u) == 0 &&
+                ik2_grammar_enable_compact_tool_wire(&tmp_g) == 0) {
+                size_t acap = tools_len + 4096u;
+                aliased_tools_tmp = (char *)malloc(acap);
+                size_t alen = 0u;
+                if (aliased_tools_tmp &&
+                    ik2_grammar_alias_tools_json(&tmp_g, tools_raw, tools_len,
+                                                 aliased_tools_tmp, acap, &alen) == 0) {
+                    prompt_tools_raw = aliased_tools_tmp;
+                    prompt_tools_len = alen;
+                }
+            }
+            ik2_grammar_free(&tmp_g);
+        }
         if (chat_fmt == IK2_CHAT_FMT_INKLING2 && has_tools) {
-            as_append_inkling2_tool_declare(&pbuf, tools_raw, tools_len);
+            as_append_inkling2_tool_declare(&pbuf, prompt_tools_raw, prompt_tools_len);
         }
 
         /* 2. Build prefix-stable system block (including canonical `response_format.json_schema` injection!) */
@@ -1860,9 +2003,10 @@ static int as_parse_openai_request_with_default(const char *body, size_t body_le
                     "using the available tools:\n");
             }
             if (chat_fmt != IK2_CHAT_FMT_INKLING2) {
-                as_sb_append_n(&sys_buf, tools_raw, tools_len);
+                as_sb_append_n(&sys_buf, prompt_tools_raw, prompt_tools_len);
             }
         }
+        free(aliased_tools_tmp);
         if (sys_buf.len > 0u) {
             as_append_role_turn(&pbuf, chat_fmt, "system", sys_buf.buf, sys_buf.len);
         }
@@ -2125,6 +2269,23 @@ uint32_t ik2_agent_extract_tool_calls(const char *output_text, size_t len,
             }
             if (n_found > 0u) return n_found;
             break;
+        } else if (strcmp(top_k, "dag") == 0 && kc.s < kc.end && *kc.s == '[') {
+            /* U27: Extract 1-turn `$ref` multi-tool DAG in topological order */
+            ik2_tool_dag_t dag;
+            if (ik2_tool_dag_parse(root_c.s, (size_t)(end - root_c.s), &dag, NULL, 0u) == 0 &&
+                dag.num_nodes > 0u) {
+                uint32_t take = (dag.num_nodes < 16u) ? dag.num_nodes : 16u;
+                for (uint32_t ti = 0u; ti < take; ++ti) {
+                    const ik2_tool_dag_node_t *dn = &dag.nodes[dag.topo_order[ti]];
+                    snprintf(out_calls[ti].id, sizeof(out_calls[ti].id), "%s", dn->id);
+                    snprintf(out_calls[ti].name, sizeof(out_calls[ti].name), "%s", dn->tool);
+                    out_calls[ti].arguments_json = strdup(dn->args_json ? dn->args_json : "{}");
+                    n_found++;
+                }
+                ik2_tool_dag_free(&dag);
+                if (n_found > 0u) return n_found;
+            }
+            break;
         } else {
             const char *d0; size_t dl;
             if (as_jcapture_raw(&kc, &d0, &dl) != 0) break;
@@ -2222,18 +2383,117 @@ static int as_send_all(int fd, const char *buf, size_t len) {
 }
 
 typedef struct {
-    int                 fd;
-    const char         *model_name;
-    uint64_t            req_id;
-    bool                sent_role;
-    bool                tools_active;
-    bool                force_tool;
-    ik2_tool_envelope_t tool_env;
-    bool                decided_mode;
-    bool                in_tool_env;
-    char                lead_buf[32];
-    size_t              lead_len;
+    int                         fd;
+    const char                 *model_name;
+    uint64_t                    req_id;
+    bool                        sent_role;
+    bool                        tools_active;
+    bool                        force_tool;
+    ik2_tool_envelope_t         tool_env;
+    bool                        decided_mode;
+    bool                        in_tool_env;
+    char                        lead_buf[32];
+    size_t                      lead_len;
+    /* U26: Mid-stream speculative read-only SSE tool overlap */
+    const ik2_agent_request_t  *req;
+    as_sbuf_t                   tool_acc;
+    bool                        tool_acc_init;
+    uint32_t                    early_dispatched;
+    char                        early_ids[16][128];
 } as_sse_ctx_t;
+
+static void as_sse_ctx_free(as_sse_ctx_t *ctx) {
+    if (!ctx) return;
+    if (ctx->tool_acc_init) {
+        free(ctx->tool_acc.buf);
+        ctx->tool_acc.buf = NULL;
+        ctx->tool_acc.len = 0u;
+        ctx->tool_acc.cap = 0u;
+        ctx->tool_acc_init = false;
+    }
+}
+
+static bool as_is_readonly_tool(const ik2_agent_request_t *req, const char *tool_name) {
+    if (!req || !tool_name || !tool_name[0]) return false;
+    for (uint32_t i = 0u; i < req->num_readonly_tools && i < 32u; ++i) {
+        if (strcmp(req->readonly_tools[i], tool_name) == 0) return true;
+    }
+    return false;
+}
+
+static bool as_sse_send_early_readonly_tool(as_sse_ctx_t *ctx, uint32_t idx,
+                                            const ik2_parsed_tool_call_t *tc) {
+    as_sbuf_t pkt;
+    as_sb_init(&pkt, 512u);
+    char head[128];
+    snprintf(head, sizeof(head),
+             "data: {\"id\":\"chatcmpl-%llu\",\"object\":\"chat.completion.chunk\",\"model\":",
+             (unsigned long long)ctx->req_id);
+    as_sb_append_cstr(&pkt, head);
+    as_sb_append_json_escaped(&pkt, ctx->model_name, strlen(ctx->model_name));
+    as_sb_append_cstr(&pkt, ",\"choices\":[{\"index\":0,\"delta\":{");
+    if (!ctx->sent_role) {
+        as_sb_append_cstr(&pkt, "\"role\":\"assistant\",");
+        ctx->sent_role = true;
+    }
+    char tidx[48];
+    snprintf(tidx, sizeof(tidx), "\"tool_calls\":[{\"index\":%u,\"id\":", idx);
+    as_sb_append_cstr(&pkt, tidx);
+    as_sb_append_json_escaped(&pkt, tc->id, strlen(tc->id));
+    as_sb_append_cstr(&pkt, ",\"type\":\"function\",\"x_readonly\":true,\"x_speculative_dispatch\":true,\"function\":{\"name\":");
+    as_sb_append_json_escaped(&pkt, tc->name, strlen(tc->name));
+    as_sb_append_cstr(&pkt, ",\"arguments\":");
+    const char *aj = tc->arguments_json ? tc->arguments_json : "{}";
+    as_sb_append_json_escaped(&pkt, aj, strlen(aj));
+    as_sb_append_cstr(&pkt, "}}]},\"finish_reason\":null}]}\n\n");
+    int rc = as_send_all(ctx->fd, pkt.buf, pkt.len);
+    free(pkt.buf);
+    return rc == 0;
+}
+
+static bool as_sse_maybe_dispatch_readonly(as_sse_ctx_t *ctx, const char *piece, size_t len) {
+    if (!ctx || !ctx->req || ctx->req->num_readonly_tools == 0u || ctx->req->compact_tool_wire) {
+        return true;
+    }
+    if (!ctx->tool_acc_init) {
+        as_sb_init(&ctx->tool_acc, 512u);
+        ctx->tool_acc_init = true;
+    }
+    if (ctx->tool_acc.len + len > (256u * 1024u)) return true;
+    as_sb_append_n(&ctx->tool_acc, piece, len);
+
+    /* Fast-path: only scan when the incoming piece can close a JSON object or XML tag */
+    bool may_close = false;
+    for (size_t i = 0u; i < len; ++i) {
+        if (piece[i] == '}' || piece[i] == '>') { may_close = true; break; }
+    }
+    if (!may_close) return true;
+
+    ik2_parsed_tool_call_t parsed[16];
+    memset(parsed, 0, sizeof(parsed));
+    uint32_t np = ik2_agent_extract_tool_calls(ctx->tool_acc.buf, ctx->tool_acc.len, 16u, parsed);
+    bool ok = true;
+    for (uint32_t i = ctx->early_dispatched; i < np && i < 16u; ++i) {
+        if (!as_is_readonly_tool(ctx->req, parsed[i].name)) {
+            /* Stop early-dispatching past a non-readonly barrier to preserve sequential index order */
+            break;
+        }
+        const char *aj = parsed[i].arguments_json;
+        if (!aj || aj[0] != '{') break;
+        size_t alen = strlen(aj);
+        if (alen < 2u || aj[alen - 1u] != '}') break;
+        snprintf(ctx->early_ids[i], sizeof(ctx->early_ids[i]), "%s", parsed[i].id);
+        if (!as_sse_send_early_readonly_tool(ctx, i, &parsed[i])) {
+            ok = false;
+            break;
+        }
+        ctx->early_dispatched = i + 1u;
+    }
+    for (uint32_t i = 0u; i < np && i < 16u; ++i) {
+        free(parsed[i].arguments_json);
+    }
+    return ok;
+}
 
 static bool as_sse_send_delta(as_sse_ctx_t *ctx, const char *piece, size_t len, bool role_only) {
     as_sbuf_t pkt;
@@ -2271,8 +2531,8 @@ static bool as_sse_stream_cb(const char *piece, size_t len, void *user_ctx) {
         if (ctx->force_tool) {
             ctx->decided_mode = true;
             ctx->in_tool_env  = true;
-            if (!ctx->sent_role) return as_sse_send_delta(ctx, NULL, 0u, true);
-            return true;
+            if (!ctx->sent_role && !as_sse_send_delta(ctx, NULL, 0u, true)) return false;
+            return as_sse_maybe_dispatch_readonly(ctx, piece, len);
         }
         if (!ctx->decided_mode) {
             ctx->decided_mode = true;
@@ -2284,14 +2544,14 @@ static bool as_sse_stream_cb(const char *piece, size_t len, void *user_ctx) {
             }
             /* Token 1 `<fn_name>` unambiguously commits to native tool invocation! */
             ctx->in_tool_env = true;
-            if (!ctx->sent_role) return as_sse_send_delta(ctx, NULL, 0u, true);
-            return true;
+            if (!ctx->sent_role && !as_sse_send_delta(ctx, NULL, 0u, true)) return false;
+            return as_sse_maybe_dispatch_readonly(ctx, piece, len);
         }
-        if (ctx->in_tool_env) return true;
+        if (ctx->in_tool_env) return as_sse_maybe_dispatch_readonly(ctx, piece, len);
         if ((len == 17u && memcmp(piece, "<|message_model|>", 17u) == 0) ||
             (len == 28u && memcmp(piece, "<|content_invoke_tool_json|>", 28u) == 0)) {
             ctx->in_tool_env = true;
-            return true;
+            return as_sse_maybe_dispatch_readonly(ctx, piece, len);
         }
         if (len == 16u && memcmp(piece, "<|content_text|>", 16u) == 0) return true;
         return as_sse_send_delta(ctx, piece, len, false);
@@ -2307,8 +2567,8 @@ static bool as_sse_stream_cb(const char *piece, size_t len, void *user_ctx) {
         if (ctx->force_tool) {
             ctx->decided_mode = true;
             ctx->in_tool_env  = true;
-            if (!ctx->sent_role) return as_sse_send_delta(ctx, NULL, 0u, true);
-            return true;
+            if (!ctx->sent_role && !as_sse_send_delta(ctx, NULL, 0u, true)) return false;
+            return as_sse_maybe_dispatch_readonly(ctx, piece, len);
         }
         if (!ctx->decided_mode) {
             size_t room = sizeof(ctx->lead_buf) - ctx->lead_len;
@@ -2330,8 +2590,10 @@ static bool as_sse_stream_cb(const char *piece, size_t len, void *user_ctx) {
                 if (avail >= pat_len) {
                     ctx->decided_mode = true;
                     ctx->in_tool_env  = true;
-                    ctx->lead_len     = 0u;
-                    if (!ctx->sent_role) return as_sse_send_delta(ctx, NULL, 0u, true);
+                    if (!ctx->sent_role && !as_sse_send_delta(ctx, NULL, 0u, true)) return false;
+                    if (!as_sse_maybe_dispatch_readonly(ctx, ctx->lead_buf, ctx->lead_len)) return false;
+                    ctx->lead_len = 0u;
+                    if (take < len && !as_sse_maybe_dispatch_readonly(ctx, piece + take, len - take)) return false;
                 }
                 return true;
             }
@@ -2348,7 +2610,7 @@ static bool as_sse_stream_cb(const char *piece, size_t len, void *user_ctx) {
             return true;
         }
         if (ctx->in_tool_env) {
-            return true; /* Suppress raw tool XML/JSON from delta.content; emitted in delta.tool_calls */
+            return as_sse_maybe_dispatch_readonly(ctx, piece, len); /* Suppress raw tool XML/JSON; early-dispatch x_readonly */
         }
     }
 
@@ -2481,79 +2743,538 @@ static bool as_header_find_value(const char *raw_hdr, size_t hdr_len,
     return false;
 }
 
-static int as_read_http_request(int fd, char **buf_out, size_t *hdr_len_out, size_t *body_len_out) {
-    size_t cap = 16384u;
-    size_t len = 0u;
-    char *buf = (char *)malloc(cap);
-    if (!buf) return -ENOMEM;
+static void as_set_fd_nonblock(int fd, bool nb) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return;
+    if (nb) flags |= O_NONBLOCK;
+    else    flags &= ~O_NONBLOCK;
+    (void)fcntl(fd, F_SETFL, flags);
+}
 
-    size_t hdr_end = 0u;
-    size_t content_len = 0u;
-    bool have_hdr = false;
+static bool as_ascii_contains_ci(const char *hay, const char *needle_lower) {
+    if (!hay || !needle_lower || !needle_lower[0]) return false;
+    size_t nlen = strlen(needle_lower);
+    for (const char *p = hay; *p; ++p) {
+        size_t i = 0u;
+        while (i < nlen && p[i]) {
+            char ch = p[i];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (ch != needle_lower[i]) break;
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
 
+/*
+ * U25: Incremental RFC 9112 `Transfer-Encoding: chunked` body decoder.
+ * Returns 0 on valid prefix (with `*complete_out` set when final `0\r\n...\r\n` arrived),
+ * -EFBIG if decoded payload exceeds 8 MiB, -EINVAL on malformed framing.
+ */
+static int as_decode_chunked_body(const char *src, size_t src_len,
+                                  char **out_buf, size_t *out_len,
+                                  bool *complete_out) {
+    *complete_out = false;
+    *out_buf = NULL;
+    *out_len = 0u;
+
+    as_sbuf_t dec;
+    as_sb_init(&dec, (src_len > 256u) ? src_len : 256u);
+    if (!dec.buf) return -ENOMEM;
+
+    size_t pos = 0u;
     for (;;) {
-        if (len + 4096u > cap) {
-            if (cap >= (8u * 1024u * 1024u)) { free(buf); return -EFBIG; }
-            cap *= 2u;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); return -ENOMEM; }
-            buf = nb;
+        const char *line = src + pos;
+        size_t rem = src_len - pos;
+        const char *crlf = NULL;
+        for (size_t i = 0u; i + 1u < rem; ++i) {
+            if (line[i] == '\r' && line[i + 1u] == '\n') { crlf = line + i; break; }
         }
-        ssize_t nr = recv(fd, buf + len, cap - len - 1u, 0);
-        if (nr < 0) {
-            if (errno == EINTR) continue;
-            free(buf);
-            return -errno;
+        if (!crlf) {
+            free(dec.buf);
+            return 0; /* Need more bytes */
         }
-        if (nr == 0) break;
-        len += (size_t)nr;
-        buf[len] = '\0';
 
-        if (!have_hdr) {
-            char *sep = strstr(buf, "\r\n\r\n");
-            if (sep) {
-                have_hdr = true;
-                hdr_end  = (size_t)(sep - buf) + 4u;
-                /* Case-insensitive scan for Content-Length: */
-                const char *p = buf;
-                while (p < sep) {
-                    const char *nl = strstr(p, "\r\n");
-                    if (!nl || nl > sep) nl = sep;
-                    /* Portable ASCII case-insensitive prefix match for "content-length:" */
-                    if ((size_t)(nl - p) >= 15u) {
-                        static const char target[] = "content-length:";
-                        bool match = true;
-                        for (size_t k = 0u; k < 15u; ++k) {
-                            char ch = p[k];
-                            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
-                            if (ch != target[k]) { match = false; break; }
-                        }
-                        if (match) {
-                            const char *vp = p + 15u;
-                            while (vp < nl && (*vp == ' ' || *vp == '\t')) vp++;
-                            if (vp >= nl || *vp < '0' || *vp > '9') { free(buf); return -EINVAL; }
-                            errno = 0;
-                            char *ep = NULL;
-                            unsigned long long cl = strtoull(vp, &ep, 10);
-                            if (errno == ERANGE || cl > (8ULL * 1024ULL * 1024ULL) - hdr_end) {
-                                free(buf);
-                                return -EFBIG;
-                            }
-                            content_len = (size_t)cl;
-                        }
-                    }
-                    p = nl + 2;
+        /* Parse hex chunk size (ignore optional `;chunk-ext`) */
+        const char *p = line;
+        while (p < crlf && (*p == ' ' || *p == '\t')) p++;
+        if (p >= crlf || !isxdigit((unsigned char)*p)) {
+            free(dec.buf);
+            return -EINVAL;
+        }
+        size_t csize = 0u;
+        while (p < crlf && isxdigit((unsigned char)*p)) {
+            unsigned d = 0u;
+            if (*p >= '0' && *p <= '9')      d = (unsigned)(*p - '0');
+            else if (*p >= 'a' && *p <= 'f') d = 10u + (unsigned)(*p - 'a');
+            else                             d = 10u + (unsigned)(*p - 'A');
+            if (csize > ((8u * 1024u * 1024u) >> 4)) {
+                free(dec.buf);
+                return -EFBIG;
+            }
+            csize = (csize << 4) | d;
+            p++;
+        }
+        while (p < crlf && (*p == ' ' || *p == '\t')) p++;
+        if (p < crlf && *p != ';') {
+            free(dec.buf);
+            return -EINVAL;
+        }
+
+        size_t data_pos = (size_t)(crlf - src) + 2u;
+        if (csize == 0u) {
+            /* Terminating chunk: expect `\r\n` immediately (no trailers) or `<trailers>\r\n\r\n` */
+            if (src_len - data_pos < 2u) {
+                free(dec.buf);
+                return 0;
+            }
+            if (src[data_pos] == '\r' && src[data_pos + 1u] == '\n') {
+                *out_buf = dec.buf;
+                *out_len = dec.len;
+                *complete_out = true;
+                return 0;
+            }
+            const char *end_tr = NULL;
+            for (size_t i = data_pos; i + 3u < src_len; ++i) {
+                if (src[i] == '\r' && src[i + 1u] == '\n' &&
+                    src[i + 2u] == '\r' && src[i + 3u] == '\n') {
+                    end_tr = src + i + 4u;
+                    break;
                 }
             }
+            if (!end_tr) {
+                free(dec.buf);
+                return 0;
+            }
+            *out_buf = dec.buf;
+            *out_len = dec.len;
+            *complete_out = true;
+            return 0;
         }
-        if (have_hdr && len >= hdr_end + content_len) break;
-    }
 
-    if (!have_hdr || len < hdr_end + content_len) { free(buf); return -EIO; }
-    *buf_out      = buf;
-    *hdr_len_out  = hdr_end;
-    *body_len_out = content_len;
+        if (dec.len + csize > (8u * 1024u * 1024u)) {
+            free(dec.buf);
+            return -EFBIG;
+        }
+        if (data_pos + csize + 2u > src_len) {
+            free(dec.buf);
+            return 0; /* Need more bytes */
+        }
+        if (src[data_pos + csize] != '\r' || src[data_pos + csize + 1u] != '\n') {
+            free(dec.buf);
+            return -EINVAL;
+        }
+        as_sb_append_n(&dec, src + data_pos, csize);
+        pos = data_pos + csize + 2u;
+    }
+}
+
+#define AS_HTTP_MAX_CONNS_HARD 32u
+#define AS_HTTP_MAX_HDR_BYTES  (64u * 1024u)
+#define AS_HTTP_MAX_BODY_BYTES (8u * 1024u * 1024u)
+
+typedef struct {
+    int     fd;
+    bool    peer_is_loopback;
+    double  accept_ms;
+    double  last_rx_ms;
+    char   *buf;
+    size_t  len;
+    size_t  cap;
+    bool    have_hdr;
+    size_t  hdr_end;
+    bool    is_chunked;
+    size_t  content_len;
+    bool    sent_100_continue;
+    char   *decoded_body;
+    size_t  decoded_len;
+} as_http_conn_t;
+
+static void as_http_conn_close(as_http_conn_t *c) {
+    if (!c) return;
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+    free(c->buf);
+    c->buf = NULL;
+    c->len = 0u;
+    c->cap = 0u;
+    free(c->decoded_body);
+    c->decoded_body = NULL;
+    c->decoded_len = 0u;
+    c->have_hdr = false;
+    c->hdr_end = 0u;
+    c->is_chunked = false;
+    c->content_len = 0u;
+    c->sent_100_continue = false;
+}
+
+/* Return: 0 = need more bytes, 1 = request ready, <0 = error (-ETIMEDOUT/-EFBIG/-EINVAL/-EIO/-ENOMEM/-E2BIG) */
+static int as_http_conn_read_step(as_http_conn_t *c, double now_ms) {
+    if (!c || c->fd < 0) return -EINVAL;
+    for (;;) {
+        if (c->len + 4096u > c->cap) {
+            size_t new_cap = (c->cap == 0u) ? 16384u : (c->cap * 2u);
+            if (new_cap > AS_HTTP_MAX_BODY_BYTES + AS_HTTP_MAX_HDR_BYTES) {
+                new_cap = AS_HTTP_MAX_BODY_BYTES + AS_HTTP_MAX_HDR_BYTES;
+            }
+            if (c->len + 1u >= new_cap) return -EFBIG;
+            char *nb = (char *)realloc(c->buf, new_cap);
+            if (!nb) return -ENOMEM;
+            c->buf = nb;
+            c->cap = new_cap;
+        }
+        ssize_t nr = recv(c->fd, c->buf + c->len, c->cap - c->len - 1u, 0);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            return -errno;
+        }
+        if (nr == 0) {
+            /* Peer closed connection */
+            if (!c->have_hdr) return -EIO;
+            if (c->is_chunked) {
+                bool done = false;
+                int drc = as_decode_chunked_body(c->buf + c->hdr_end, c->len - c->hdr_end,
+                                                 &c->decoded_body, &c->decoded_len, &done);
+                if (drc != 0) return drc;
+                return done ? 1 : -EIO;
+            }
+            return (c->len >= c->hdr_end + c->content_len) ? 1 : -EIO;
+        }
+        c->len += (size_t)nr;
+        c->buf[c->len] = '\0';
+        c->last_rx_ms = now_ms;
+
+        if (!c->have_hdr) {
+            char *sep = strstr(c->buf, "\r\n\r\n");
+            if (!sep) {
+                if (c->len > AS_HTTP_MAX_HDR_BYTES) return -E2BIG;
+                continue;
+            }
+            c->have_hdr = true;
+            c->hdr_end  = (size_t)(sep - c->buf) + 4u;
+            if (c->hdr_end > AS_HTTP_MAX_HDR_BYTES) return -E2BIG;
+
+            char te_val[128] = {0};
+            if (as_header_find_value(c->buf, c->hdr_end, "transfer-encoding", te_val, sizeof(te_val)) &&
+                as_ascii_contains_ci(te_val, "chunked")) {
+                c->is_chunked = true;
+                c->content_len = 0u;
+            } else {
+                char cl_val[64] = {0};
+                if (as_header_find_value(c->buf, c->hdr_end, "content-length", cl_val, sizeof(cl_val))) {
+                    if (cl_val[0] < '0' || cl_val[0] > '9') return -EINVAL;
+                    errno = 0;
+                    char *ep = NULL;
+                    unsigned long long cl = strtoull(cl_val, &ep, 10);
+                    if (errno == ERANGE || (ep && *ep != '\0') ||
+                        cl > (unsigned long long)AS_HTTP_MAX_BODY_BYTES) {
+                        return -EFBIG;
+                    }
+                    c->content_len = (size_t)cl;
+                }
+            }
+
+            /* U25: RFC 9110 `Expect: 100-continue` immediate interim response */
+            char exp_val[64] = {0};
+            if (!c->sent_100_continue &&
+                as_header_find_value(c->buf, c->hdr_end, "expect", exp_val, sizeof(exp_val)) &&
+                as_ascii_contains_ci(exp_val, "100-continue")) {
+                const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
+                (void)send(c->fd, cont, strlen(cont), MSG_NOSIGNAL);
+                c->sent_100_continue = true;
+            }
+        }
+
+        if (c->have_hdr) {
+            if (c->is_chunked) {
+                bool done = false;
+                int drc = as_decode_chunked_body(c->buf + c->hdr_end, c->len - c->hdr_end,
+                                                 &c->decoded_body, &c->decoded_len, &done);
+                if (drc != 0) return drc;
+                if (done) return 1;
+            } else if (c->len >= c->hdr_end + c->content_len) {
+                return 1;
+            }
+        }
+    }
     return 0;
+}
+
+static void as_dispatch_http_conn(as_http_conn_t *conn,
+                                  const ik2_http_server_cfg_t *cfg,
+                                  const char *mname,
+                                  ik2_agent_infer_fn infer_cb,
+                                  void *engine_ctx,
+                                  uint64_t *req_seq_io,
+                                  bool *keep_running_io) {
+    int cfd = conn->fd;
+    const char *raw = conn->buf;
+    size_t hdr_len = conn->hdr_end;
+    const char *body_ptr = conn->is_chunked ? (conn->decoded_body ? conn->decoded_body : "")
+                                            : (raw + hdr_len);
+    size_t body_len = conn->is_chunked ? conn->decoded_len : conn->content_len;
+
+    /* Switch to blocking with send timeout for response/SSE streaming */
+    as_set_fd_nonblock(cfd, false);
+    int one = 1;
+    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv_io = { .tv_sec = 30, .tv_usec = 0 };
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv_io, sizeof(tv_io));
+
+    char method[16] = {0}, path[128] = {0};
+    (void)sscanf(raw, "%15s %127s", method, path);
+    char *qmark = strchr(path, '?');
+    if (qmark) *qmark = '\0';
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        if (strcmp(path, "/shutdown") == 0) {
+            const char *forb = "{\"error\":{\"message\":\"CORS forbidden on /shutdown\",\"type\":\"forbidden\"}}";
+            as_send_http_json_ex(cfd, 403, "Forbidden", forb, strlen(forb), false);
+        } else {
+            const char *opt_r =
+                "HTTP/1.1 204 No Content\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            (void)as_send_all(cfd, opt_r, strlen(opt_r));
+        }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+        uint32_t active_slots = 0u;
+        if (cfg->turn_ring) {
+            for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
+                if (cfg->turn_ring->slots[i].in_use) active_slots++;
+            }
+        }
+        as_sbuf_t hb;
+        as_sb_init(&hb, 512u);
+        as_sb_append_cstr(&hb, "{\"status\":\"ok\",\"engine\":\"exl3deck-stage6-agentcore\",\"model\":");
+        as_sb_append_json_escaped(&hb, mname, strlen(mname));
+        char htail[384];
+        snprintf(htail, sizeof(htail),
+                 ",\"requests_served\":%llu,\"live_seq_pos\":%u,\"ring_checkpoints\":%u,"
+                 "\"ring_hits_live\":%llu,\"ring_hits_slot\":%llu,"
+                 "\"saved_prefill_tokens\":%llu,\"gpu_bo_active\":%lld}",
+                 (unsigned long long)(*req_seq_io),
+                 cfg->turn_ring ? cfg->turn_ring->live_n_tokens : 0u,
+                 active_slots,
+                 cfg->turn_ring ? (unsigned long long)cfg->turn_ring->hits_live : 0ULL,
+                 cfg->turn_ring ? (unsigned long long)cfg->turn_ring->hits_slot : 0ULL,
+                 cfg->turn_ring ? (unsigned long long)cfg->turn_ring->saved_prefill_tokens : 0ULL,
+                 (long long)gfx_bo_active_count());
+        as_sb_append_cstr(&hb, htail);
+        as_send_http_json(cfd, 200, "OK", hb.buf, hb.len);
+        free(hb.buf);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
+        as_sbuf_t mb;
+        as_sb_init(&mb, 256u);
+        as_sb_append_cstr(&mb, "{\"object\":\"list\",\"data\":[{\"id\":");
+        as_sb_append_json_escaped(&mb, mname, strlen(mname));
+        as_sb_append_cstr(&mb, ",\"object\":\"model\",\"owned_by\":\"exl3deck\"}]}");
+        as_send_http_json(cfd, 200, "OK", mb.buf, mb.len);
+        free(mb.buf);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/shutdown") == 0) {
+        char sec_site[32] = {0};
+        bool has_origin = as_header_find_value(raw, hdr_len, "origin", NULL, 0u);
+        bool has_sec_site = as_header_find_value(raw, hdr_len, "sec-fetch-site", sec_site, sizeof(sec_site));
+        bool bad_sec_site = has_sec_site && (strcmp(sec_site, "none") != 0);
+        const char *want_tok = getenv("IK2_SHUTDOWN_TOKEN");
+        bool tok_ok = true;
+        if (want_tok && want_tok[0]) {
+            char auth_hdr[256] = {0};
+            tok_ok = as_header_find_value(raw, hdr_len, "authorization", auth_hdr, sizeof(auth_hdr)) &&
+                     strncmp(auth_hdr, "Bearer ", 7u) == 0 &&
+                     strcmp(auth_hdr + 7u, want_tok) == 0;
+        }
+        if (!conn->peer_is_loopback || has_origin || bad_sec_site || !tok_ok) {
+            const char *forb = "{\"error\":{\"message\":\"shutdown forbidden\",\"type\":\"forbidden\"}}";
+            as_send_http_json_ex(cfd, 403, "Forbidden", forb, strlen(forb), false);
+        } else {
+            const char *bye = "{\"status\":\"shutting_down\"}";
+            as_send_http_json_ex(cfd, 200, "OK", bye, strlen(bye), false);
+            *keep_running_io = false;
+        }
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/v1/completions") == 0)) {
+        (*req_seq_io)++;
+        uint64_t req_seq = *req_seq_io;
+        ik2_agent_request_t areq;
+        char *pbuf = NULL, *sbuf = NULL, *tbuf = NULL;
+        bool want_stream = false;
+        char err[160] = {0};
+        int prc = as_parse_openai_request_with_default(body_ptr, body_len,
+                                                       cfg->chat_fmt, cfg->default_reasoning_effort,
+                                                       &areq, &pbuf, &sbuf, &tbuf,
+                                                       &want_stream, err, sizeof(err));
+        if (prc != 0) {
+            as_sbuf_t eb;
+            as_sb_init(&eb, 256u);
+            const char *emsg = err[0] ? err : "invalid JSON request";
+            as_sb_append_cstr(&eb, "{\"error\":{\"message\":");
+            as_sb_append_json_escaped(&eb, emsg, strlen(emsg));
+            as_sb_append_cstr(&eb, ",\"type\":\"invalid_request_error\"}}");
+            as_send_http_json(cfd, 400, "Bad Request", eb.buf, eb.len);
+            free(eb.buf);
+        } else {
+            if (areq.max_tools_per_turn == 0u && cfg->default_max_tools_per_turn > 0u) {
+                areq.max_tools_per_turn = cfg->default_max_tools_per_turn;
+            }
+            if (!areq.promote_turn0_tools && cfg->default_promote_turn0_tools) {
+                areq.promote_turn0_tools = true;
+            }
+            if (!areq.compact_tool_wire && cfg->default_compact_tool_wire) {
+                areq.compact_tool_wire = true;
+            }
+            bool tools_act = (areq.tools_json_str != NULL && areq.tools_json_len > 0u &&
+                              areq.tool_choice != IK2_TOOL_CHOICE_NONE);
+            bool force_tc  = tools_act && (areq.tool_choice == IK2_TOOL_CHOICE_REQUIRED ||
+                                           areq.tool_choice == IK2_TOOL_CHOICE_SPECIFIC);
+            as_sse_ctx_t sctx;
+            memset(&sctx, 0, sizeof(sctx));
+            sctx.fd           = cfd;
+            sctx.model_name   = mname;
+            sctx.req_id       = req_seq;
+            sctx.tools_active = tools_act;
+            sctx.force_tool   = force_tc;
+            sctx.tool_env     = areq.tool_envelope;
+            sctx.req          = &areq;
+            if (want_stream) {
+                const char *sse_hdr =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Connection: close\r\n\r\n";
+                (void)as_send_all(cfd, sse_hdr, strlen(sse_hdr));
+                areq.stream_cb  = as_sse_stream_cb;
+                areq.stream_ctx = &sctx;
+            }
+
+            ik2_agent_response_t resp;
+            memset(&resp, 0, sizeof(resp));
+            int irc = infer_cb(&areq, &resp, engine_ctx);
+            resp.early_readonly_dispatches = sctx.early_dispatched;
+
+            if (want_stream) {
+                if (resp.num_tool_calls == 0u && irc == 0) {
+                    if (!sctx.decided_mode && sctx.lead_len > 0u) {
+                        (void)as_sse_send_delta(&sctx, sctx.lead_buf, sctx.lead_len, false);
+                    } else if (sctx.in_tool_env && resp.text && resp.text_len > 0u) {
+                        (void)as_sse_send_delta(&sctx, resp.text, resp.text_len, false);
+                    }
+                }
+                as_sbuf_t tail;
+                as_sb_init(&tail, 768u);
+                char th[128];
+                snprintf(th, sizeof(th),
+                         "data: {\"id\":\"chatcmpl-%llu\",\"object\":\"chat.completion.chunk\",\"model\":",
+                         (unsigned long long)req_seq);
+                as_sb_append_cstr(&tail, th);
+                as_sb_append_json_escaped(&tail, mname, strlen(mname));
+                as_sb_append_cstr(&tail, ",\"choices\":[{\"index\":0,\"delta\":{");
+                if (resp.num_tool_calls > 0u) {
+                    uint32_t start_ti = (sctx.early_dispatched <= resp.num_tool_calls) ? sctx.early_dispatched : 0u;
+                    if (start_ti < resp.num_tool_calls) {
+                        if (!sctx.sent_role) {
+                            as_sb_append_cstr(&tail, "\"role\":\"assistant\",");
+                            sctx.sent_role = true;
+                        }
+                        as_sb_append_cstr(&tail, "\"tool_calls\":[");
+                        for (uint32_t ti = start_ti; ti < resp.num_tool_calls; ++ti) {
+                            if (ti > start_ti) as_sb_append_n(&tail, ",", 1u);
+                            char tidx[32];
+                            snprintf(tidx, sizeof(tidx), "{\"index\":%u,\"id\":", ti);
+                            as_sb_append_cstr(&tail, tidx);
+                            as_sb_append_json_escaped(&tail, resp.tool_calls[ti].id, strlen(resp.tool_calls[ti].id));
+                            as_sb_append_cstr(&tail, ",\"type\":\"function\",\"function\":{\"name\":");
+                            as_sb_append_json_escaped(&tail, resp.tool_calls[ti].name, strlen(resp.tool_calls[ti].name));
+                            as_sb_append_cstr(&tail, ",\"arguments\":");
+                            const char *aj = resp.tool_calls[ti].arguments_json ? resp.tool_calls[ti].arguments_json : "{}";
+                            as_sb_append_json_escaped(&tail, aj, strlen(aj));
+                            as_sb_append_cstr(&tail, "}}");
+                        }
+                        as_sb_append_cstr(&tail, "]");
+                    }
+                    as_sb_append_cstr(&tail, "},\"finish_reason\":\"tool_calls\"}]");
+                } else {
+                    const char *fr = (irc != 0) ? "error" : ((resp.hit_eos || resp.stopped_by_seq) ? "stop" : "length");
+                    as_sb_append_cstr(&tail, "},\"finish_reason\":\"");
+                    as_sb_append_cstr(&tail, fr);
+                    as_sb_append_cstr(&tail, "\"}]");
+                }
+
+                char usage[640];
+                const char *rmode = (resp.ring_mode == IK2_RING_HIT_LIVE_EXACT) ? "live_exact"
+                                  : ((resp.ring_mode == IK2_RING_HIT_CHECKPOINT) ? "ram_checkpoint" : "cold");
+                double acc_pct = (resp.spec_drafted > 0u)
+                                     ? (100.0 * (double)resp.spec_accepted / (double)resp.spec_drafted) : 0.0;
+                snprintf(usage, sizeof(usage),
+                         "\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,"
+                         "\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
+                         "\"x_exl3deck_telemetry\":{\"prefill_ms\":%.3f,\"ttft_ms\":%.3f,\"decode_ms\":%.3f,"
+                         "\"decode_tps\":%.2f,\"total_ms\":%.3f,\"lcp_cached_tokens\":%u,\"ring_mode\":\"%s\","
+                         "\"grammar_forced_tokens\":%u,\"sam_accepted_tokens\":%u,"
+                         "\"spec_cycles\":%u,\"spec_drafted\":%u,\"spec_accepted\":%u,\"spec_accept_pct\":%.1f,"
+                         "\"early_readonly_dispatches\":%u,\"memo2_tier\":%u,\"logits_sane\":%s}",
+                         resp.prompt_tokens, resp.generated_tokens,
+                         resp.prompt_tokens + resp.generated_tokens, resp.cached_tokens,
+                         resp.prefill_ms, resp.ttft_ms, resp.decode_ms, resp.decode_tps, resp.total_ms,
+                         resp.cached_tokens, rmode, resp.grammar_forced_tokens, resp.sam_accepted_tokens,
+                         resp.spec_cycles, resp.spec_drafted, resp.spec_accepted, acc_pct,
+                         resp.early_readonly_dispatches, (unsigned)resp.memo2_tier,
+                         resp.logits_sane ? "true" : "false");
+
+                if (!areq.stream_include_usage_set) {
+                    /* Legacy/default: attach usage + telemetry inline in the finish chunk */
+                    as_sb_append_cstr(&tail, ",");
+                    as_sb_append_cstr(&tail, usage);
+                    as_sb_append_cstr(&tail, "}\n\ndata: [DONE]\n\n");
+                } else if (areq.stream_include_usage) {
+                    /* U25: OpenAI `stream_options.include_usage: true` emits dedicated empty-choices usage chunk */
+                    as_sb_append_cstr(&tail, "}\n\n");
+                    as_sb_append_cstr(&tail, th);
+                    as_sb_append_json_escaped(&tail, mname, strlen(mname));
+                    as_sb_append_cstr(&tail, ",\"choices\":[],");
+                    as_sb_append_cstr(&tail, usage);
+                    as_sb_append_cstr(&tail, "}\n\ndata: [DONE]\n\n");
+                } else {
+                    /* U25: `stream_options.include_usage: false` omits usage block */
+                    as_sb_append_cstr(&tail, "}\n\ndata: [DONE]\n\n");
+                }
+                (void)as_send_all(cfd, tail.buf, tail.len);
+                free(tail.buf);
+            } else if (irc == -10507) {
+                const char *ej = "{\"error\":{\"message\":\"memory pressure: KV slab allocation refused\",\"type\":\"insufficient_storage\"}}";
+                as_send_http_json(cfd, 507, "Insufficient Storage", ej, strlen(ej));
+            } else if (irc != 0) {
+                const char *ej = "{\"error\":{\"message\":\"inference execution failed\",\"type\":\"server_error\"}}";
+                as_send_http_json(cfd, 500, "Internal Server Error", ej, strlen(ej));
+            } else {
+                as_sbuf_t jout;
+                as_sb_init(&jout, resp.text_len + 1024u);
+                as_format_completion_json(&jout, req_seq, mname, &resp);
+                as_send_http_json(cfd, 200, "OK", jout.buf, jout.len);
+                free(jout.buf);
+            }
+
+            as_sse_ctx_free(&sctx);
+            ik2_agent_response_free(&resp);
+            ik2_agent_request_free_images(&areq);
+            free(pbuf);
+            free(sbuf);
+            free(tbuf);
+        }
+        if (cfg->max_requests > 0u && *req_seq_io >= cfg->max_requests) {
+            *keep_running_io = false;
+        }
+    } else {
+        const char *nf = "{\"error\":{\"message\":\"route not found\",\"type\":\"not_found\"}}";
+        as_send_http_json(cfd, 404, "Not Found", nf, strlen(nf));
+    }
 }
 
 int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
@@ -2562,6 +3283,10 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
     if (!cfg || !infer_cb) return -EINVAL;
     const char *host  = (cfg->bind_host && cfg->bind_host[0]) ? cfg->bind_host : "127.0.0.1";
     const char *mname = (cfg->model_name && cfg->model_name[0]) ? cfg->model_name : "grant-ai/Inkling-2-Mini-EXL3";
+    const double hdr_timeout_ms  = (cfg->header_timeout_ms > 0u) ? (double)cfg->header_timeout_ms : 3000.0;
+    const double body_timeout_ms = (cfg->body_timeout_ms > 0u)   ? (double)cfg->body_timeout_ms   : 10000.0;
+    uint32_t max_conns = (cfg->max_conns > 0u) ? cfg->max_conns : 16u;
+    if (max_conns > AS_HTTP_MAX_CONNS_HARD) max_conns = AS_HTTP_MAX_CONNS_HARD;
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) return -errno;
@@ -2580,11 +3305,12 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
         close(sfd);
         return err;
     }
-    if (listen(sfd, 16) != 0) {
+    if (listen(sfd, 32) != 0) {
         int err = -errno;
         close(sfd);
         return err;
     }
+    as_set_fd_nonblock(sfd, true);
 
     struct sockaddr_in bound;
     socklen_t blen = sizeof(bound);
@@ -2594,254 +3320,123 @@ int ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
     }
     if (cfg->bound_port_out) *cfg->bound_port_out = actual_port;
 
-    printf("[inkling2-agent] Persistent OpenAI HTTP/SSE Server listening on http://%s:%u\n",
-           host, (unsigned)actual_port);
+    printf("[inkling2-agent] Persistent OpenAI HTTP/SSE Server listening on http://%s:%u (async poll, Slowloris=%.0fms)\n",
+           host, (unsigned)actual_port, hdr_timeout_ms);
     fflush(stdout);
+
+    as_http_conn_t conns[AS_HTTP_MAX_CONNS_HARD];
+    for (uint32_t i = 0u; i < AS_HTTP_MAX_CONNS_HARD; ++i) {
+        memset(&conns[i], 0, sizeof(conns[i]));
+        conns[i].fd = -1;
+    }
 
     uint64_t req_seq = 0ULL;
     bool keep_running = true;
 
     while (keep_running) {
-        struct sockaddr_in peer;
-        socklen_t peer_len = sizeof(peer);
-        memset(&peer, 0, sizeof(peer));
-        int cfd = accept(sfd, (struct sockaddr *)&peer, &peer_len);
-        if (cfd < 0) {
+        struct pollfd pfds[1u + AS_HTTP_MAX_CONNS_HARD];
+        int slot_map[1u + AS_HTTP_MAX_CONNS_HARD];
+        nfds_t nfds = 0u;
+
+        pfds[nfds].fd      = sfd;
+        pfds[nfds].events  = POLLIN;
+        pfds[nfds].revents = 0;
+        slot_map[nfds]     = -1;
+        nfds++;
+
+        for (uint32_t i = 0u; i < max_conns; ++i) {
+            if (conns[i].fd >= 0) {
+                pfds[nfds].fd      = conns[i].fd;
+                pfds[nfds].events  = POLLIN;
+                pfds[nfds].revents = 0;
+                slot_map[nfds]     = (int)i;
+                nfds++;
+            }
+        }
+
+        int pr = poll(pfds, nfds, 50);
+        if (pr < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        const bool peer_is_loopback = (peer_len >= sizeof(peer) &&
-                                       peer.sin_family == AF_INET &&
-                                       ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK);
-        (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        struct timeval tv_io = { .tv_sec = 30, .tv_usec = 0 };
-        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv_io, sizeof(tv_io));
-        (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv_io, sizeof(tv_io));
+        double now_ms = as_wall_ms();
 
-        char *raw = NULL;
-        size_t hdr_len = 0u, body_len = 0u;
-        if (as_read_http_request(cfd, &raw, &hdr_len, &body_len) == 0 && raw) {
-            char method[16] = {0}, path[128] = {0};
-            (void)sscanf(raw, "%15s %127s", method, path);
-            char *qmark = strchr(path, '?');
-            if (qmark) *qmark = '\0';
-
-            if (strcmp(method, "OPTIONS") == 0) {
-                if (strcmp(path, "/shutdown") == 0) {
-                    const char *forb = "{\"error\":{\"message\":\"CORS forbidden on /shutdown\",\"type\":\"forbidden\"}}";
-                    as_send_http_json_ex(cfd, 403, "Forbidden", forb, strlen(forb), false);
-                } else {
-                    const char *opt_r =
-                        "HTTP/1.1 204 No Content\r\n"
-                        "Access-Control-Allow-Origin: *\r\n"
-                        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                        "Content-Length: 0\r\nConnection: close\r\n\r\n";
-                    (void)as_send_all(cfd, opt_r, strlen(opt_r));
+        /* 1. Accept any newly arriving connections without blocking */
+        if ((pfds[0].revents & POLLIN) != 0) {
+            for (;;) {
+                struct sockaddr_in peer;
+                socklen_t peer_len = sizeof(peer);
+                memset(&peer, 0, sizeof(peer));
+                int cfd = accept(sfd, (struct sockaddr *)&peer, &peer_len);
+                if (cfd < 0) {
+                    if (errno == EINTR) continue;
+                    break;
                 }
-            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
-                uint32_t active_slots = 0u;
-                if (cfg->turn_ring) {
-                    for (uint32_t i = 0u; i < IK2_TURN_RING_SLOTS; ++i) {
-                        if (cfg->turn_ring->slots[i].in_use) active_slots++;
-                    }
+                int free_slot = -1;
+                for (uint32_t i = 0u; i < max_conns; ++i) {
+                    if (conns[i].fd < 0) { free_slot = (int)i; break; }
                 }
-                as_sbuf_t hb;
-                as_sb_init(&hb, 512u);
-                as_sb_append_cstr(&hb, "{\"status\":\"ok\",\"engine\":\"exl3deck-wave4-agentcore\",\"model\":");
-                as_sb_append_json_escaped(&hb, mname, strlen(mname));
-                char htail[384];
-                snprintf(htail, sizeof(htail),
-                         ",\"requests_served\":%llu,\"live_seq_pos\":%u,\"ring_checkpoints\":%u,"
-                         "\"ring_hits_live\":%llu,\"ring_hits_slot\":%llu,"
-                         "\"saved_prefill_tokens\":%llu,\"gpu_bo_active\":%lld}",
-                         (unsigned long long)req_seq,
-                         cfg->turn_ring ? cfg->turn_ring->live_n_tokens : 0u,
-                         active_slots,
-                         cfg->turn_ring ? (unsigned long long)cfg->turn_ring->hits_live : 0ULL,
-                         cfg->turn_ring ? (unsigned long long)cfg->turn_ring->hits_slot : 0ULL,
-                         cfg->turn_ring ? (unsigned long long)cfg->turn_ring->saved_prefill_tokens : 0ULL,
-                         (long long)gfx_bo_active_count());
-                as_sb_append_cstr(&hb, htail);
-                as_send_http_json(cfd, 200, "OK", hb.buf, hb.len);
-                free(hb.buf);
-            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
-                as_sbuf_t mb;
-                as_sb_init(&mb, 256u);
-                as_sb_append_cstr(&mb, "{\"object\":\"list\",\"data\":[{\"id\":");
-                as_sb_append_json_escaped(&mb, mname, strlen(mname));
-                as_sb_append_cstr(&mb, ",\"object\":\"model\",\"owned_by\":\"exl3deck\"}]}");
-                as_send_http_json(cfd, 200, "OK", mb.buf, mb.len);
-                free(mb.buf);
-            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/shutdown") == 0) {
-                char sec_site[32] = {0};
-                bool has_origin = as_header_find_value(raw, hdr_len, "origin", NULL, 0u);
-                bool has_sec_site = as_header_find_value(raw, hdr_len, "sec-fetch-site", sec_site, sizeof(sec_site));
-                bool bad_sec_site = has_sec_site && (strcmp(sec_site, "none") != 0);
-                const char *want_tok = getenv("IK2_SHUTDOWN_TOKEN");
-                bool tok_ok = true;
-                if (want_tok && want_tok[0]) {
-                    char auth_hdr[256] = {0};
-                    tok_ok = as_header_find_value(raw, hdr_len, "authorization", auth_hdr, sizeof(auth_hdr)) &&
-                             strncmp(auth_hdr, "Bearer ", 7u) == 0 &&
-                             strcmp(auth_hdr + 7u, want_tok) == 0;
+                if (free_slot < 0) {
+                    const char *busy = "{\"error\":{\"message\":\"too many concurrent connections\",\"type\":\"server_busy\"}}";
+                    as_send_http_json(cfd, 503, "Service Unavailable", busy, strlen(busy));
+                    close(cfd);
+                    continue;
                 }
-                if (!peer_is_loopback || has_origin || bad_sec_site || !tok_ok) {
-                    const char *forb = "{\"error\":{\"message\":\"shutdown forbidden\",\"type\":\"forbidden\"}}";
-                    as_send_http_json_ex(cfd, 403, "Forbidden", forb, strlen(forb), false);
-                } else {
-                    const char *bye = "{\"status\":\"shutting_down\"}";
-                    as_send_http_json_ex(cfd, 200, "OK", bye, strlen(bye), false);
-                    keep_running = false;
-                }
-            } else if (strcmp(method, "POST") == 0 &&
-                       (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/v1/completions") == 0)) {
-                req_seq++;
-                ik2_agent_request_t areq;
-                char *pbuf = NULL, *sbuf = NULL, *tbuf = NULL;
-                bool want_stream = false;
-                char err[160] = {0};
-                int prc = as_parse_openai_request_with_default(raw + hdr_len, body_len,
-                                                               cfg->chat_fmt, cfg->default_reasoning_effort,
-                                                               &areq, &pbuf, &sbuf, &tbuf,
-                                                               &want_stream, err, sizeof(err));
-                if (prc != 0) {
-                    as_sbuf_t eb;
-                    as_sb_init(&eb, 256u);
-                    const char *emsg = err[0] ? err : "invalid JSON request";
-                    as_sb_append_cstr(&eb, "{\"error\":{\"message\":");
-                    as_sb_append_json_escaped(&eb, emsg, strlen(emsg));
-                    as_sb_append_cstr(&eb, ",\"type\":\"invalid_request_error\"}}");
-                    as_send_http_json(cfd, 400, "Bad Request", eb.buf, eb.len);
-                    free(eb.buf);
-                } else {
-                    bool tools_act = (areq.tools_json_str != NULL && areq.tools_json_len > 0u &&
-                                      areq.tool_choice != IK2_TOOL_CHOICE_NONE);
-                    bool force_tc  = tools_act && (areq.tool_choice == IK2_TOOL_CHOICE_REQUIRED ||
-                                                   areq.tool_choice == IK2_TOOL_CHOICE_SPECIFIC);
-                    as_sse_ctx_t sctx;
-                    memset(&sctx, 0, sizeof(sctx));
-                    sctx.fd           = cfd;
-                    sctx.model_name   = mname;
-                    sctx.req_id       = req_seq;
-                    sctx.tools_active = tools_act;
-                    sctx.force_tool   = force_tc;
-                    sctx.tool_env     = areq.tool_envelope;
-                    if (want_stream) {
-                        const char *sse_hdr =
-                            "HTTP/1.1 200 OK\r\n"
-                            "Content-Type: text/event-stream\r\n"
-                            "Cache-Control: no-cache\r\n"
-                            "Access-Control-Allow-Origin: *\r\n"
-                            "Connection: close\r\n\r\n";
-                        (void)as_send_all(cfd, sse_hdr, strlen(sse_hdr));
-                        areq.stream_cb  = as_sse_stream_cb;
-                        areq.stream_ctx = &sctx;
-                    }
-
-                    ik2_agent_response_t resp;
-                    memset(&resp, 0, sizeof(resp));
-                    int irc = infer_cb(&areq, &resp, engine_ctx);
-
-                    if (want_stream) {
-                        /* If output was held back / suppressed as partial tool text but did not parse into tool_calls, flush text! */
-                        if (resp.num_tool_calls == 0u && irc == 0) {
-                            if (!sctx.decided_mode && sctx.lead_len > 0u) {
-                                (void)as_sse_send_delta(&sctx, sctx.lead_buf, sctx.lead_len, false);
-                            } else if (sctx.in_tool_env && resp.text && resp.text_len > 0u) {
-                                (void)as_sse_send_delta(&sctx, resp.text, resp.text_len, false);
-                            }
-                        }
-                        /* Emit final finish_reason + structured tool_calls / telemetry chunk */
-                        as_sbuf_t tail;
-                        as_sb_init(&tail, 512u);
-                        char th[128];
-                        snprintf(th, sizeof(th),
-                                 "data: {\"id\":\"chatcmpl-%llu\",\"object\":\"chat.completion.chunk\",\"model\":",
-                                 (unsigned long long)req_seq);
-                        as_sb_append_cstr(&tail, th);
-                        as_sb_append_json_escaped(&tail, mname, strlen(mname));
-                        as_sb_append_cstr(&tail, ",\"choices\":[{\"index\":0,\"delta\":{");
-                        if (resp.num_tool_calls > 0u) {
-                            if (!sctx.sent_role) {
-                                as_sb_append_cstr(&tail, "\"role\":\"assistant\",");
-                                sctx.sent_role = true;
-                            }
-                            as_sb_append_cstr(&tail, "\"tool_calls\":[");
-                            for (uint32_t ti = 0u; ti < resp.num_tool_calls; ++ti) {
-                                if (ti > 0u) as_sb_append_n(&tail, ",", 1u);
-                                char tidx[32];
-                                snprintf(tidx, sizeof(tidx), "{\"index\":%u,\"id\":", ti);
-                                as_sb_append_cstr(&tail, tidx);
-                                as_sb_append_json_escaped(&tail, resp.tool_calls[ti].id, strlen(resp.tool_calls[ti].id));
-                                as_sb_append_cstr(&tail, ",\"type\":\"function\",\"function\":{\"name\":");
-                                as_sb_append_json_escaped(&tail, resp.tool_calls[ti].name, strlen(resp.tool_calls[ti].name));
-                                as_sb_append_cstr(&tail, ",\"arguments\":");
-                                const char *aj = resp.tool_calls[ti].arguments_json ? resp.tool_calls[ti].arguments_json : "{}";
-                                as_sb_append_json_escaped(&tail, aj, strlen(aj));
-                                as_sb_append_cstr(&tail, "}}");
-                            }
-                            as_sb_append_cstr(&tail, "]},\"finish_reason\":\"tool_calls\"}],");
-                        } else {
-                            const char *fr = (irc != 0) ? "error" : ((resp.hit_eos || resp.stopped_by_seq) ? "stop" : "length");
-                            as_sb_append_cstr(&tail, "},\"finish_reason\":\"");
-                            as_sb_append_cstr(&tail, fr);
-                            as_sb_append_cstr(&tail, "\"}],");
-                        }
-                        {
-                            char usage[512];
-                            const char *rmode = (resp.ring_mode == IK2_RING_HIT_LIVE_EXACT) ? "live_exact"
-                                              : ((resp.ring_mode == IK2_RING_HIT_CHECKPOINT) ? "ram_checkpoint" : "cold");
-                            double acc_pct = (resp.spec_drafted > 0u)
-                                                 ? (100.0 * (double)resp.spec_accepted / (double)resp.spec_drafted) : 0.0;
-                            snprintf(usage, sizeof(usage),
-                                     "\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,"
-                                     "\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
-                                     "\"x_exl3deck_telemetry\":{\"prefill_ms\":%.3f,\"ttft_ms\":%.3f,\"decode_ms\":%.3f,"
-                                     "\"decode_tps\":%.2f,\"total_ms\":%.3f,\"lcp_cached_tokens\":%u,\"ring_mode\":\"%s\","
-                                     "\"grammar_forced_tokens\":%u,\"sam_accepted_tokens\":%u,"
-                                     "\"spec_cycles\":%u,\"spec_drafted\":%u,\"spec_accepted\":%u,\"spec_accept_pct\":%.1f,"
-                                     "\"logits_sane\":%s}}",
-                                     resp.prompt_tokens, resp.generated_tokens,
-                                     resp.prompt_tokens + resp.generated_tokens, resp.cached_tokens,
-                                     resp.prefill_ms, resp.ttft_ms, resp.decode_ms, resp.decode_tps, resp.total_ms,
-                                     resp.cached_tokens, rmode, resp.grammar_forced_tokens, resp.sam_accepted_tokens,
-                                     resp.spec_cycles, resp.spec_drafted, resp.spec_accepted, acc_pct,
-                                     resp.logits_sane ? "true" : "false");
-                            as_sb_append_cstr(&tail, usage);
-                        }
-                        as_sb_append_cstr(&tail, "\n\ndata: [DONE]\n\n");
-                        (void)as_send_all(cfd, tail.buf, tail.len);
-                        free(tail.buf);
-                    } else if (irc != 0) {
-                        const char *ej = "{\"error\":{\"message\":\"inference execution failed\",\"type\":\"server_error\"}}";
-                        as_send_http_json(cfd, 500, "Internal Server Error", ej, strlen(ej));
-                    } else {
-                        as_sbuf_t jout;
-                        as_sb_init(&jout, resp.text_len + 1024u);
-                        as_format_completion_json(&jout, req_seq, mname, &resp);
-                        as_send_http_json(cfd, 200, "OK", jout.buf, jout.len);
-                        free(jout.buf);
-                    }
-
-                    ik2_agent_response_free(&resp);
-                    ik2_agent_request_free_images(&areq);
-                    free(pbuf);
-                    free(sbuf);
-                    free(tbuf);
-                }
-                if (cfg->max_requests > 0u && req_seq >= cfg->max_requests) {
-                    keep_running = false;
-                }
-            } else {
-                const char *nf = "{\"error\":{\"message\":\"route not found\",\"type\":\"not_found\"}}";
-                as_send_http_json(cfd, 404, "Not Found", nf, strlen(nf));
+                as_set_fd_nonblock(cfd, true);
+                conns[free_slot].fd = cfd;
+                conns[free_slot].peer_is_loopback = (peer_len >= sizeof(peer) &&
+                                                     peer.sin_family == AF_INET &&
+                                                     ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK);
+                conns[free_slot].accept_ms  = now_ms;
+                conns[free_slot].last_rx_ms = now_ms;
             }
         }
-        free(raw);
-        close(cfd);
+
+        /* 2. Progress readable client sockets & dispatch complete requests */
+        for (nfds_t pi = 1u; pi < nfds && keep_running; ++pi) {
+            int idx = slot_map[pi];
+            if (idx < 0 || conns[idx].fd < 0) continue;
+            if ((pfds[pi].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                int rrc = as_http_conn_read_step(&conns[idx], now_ms);
+                if (rrc == 1) {
+                    as_dispatch_http_conn(&conns[idx], cfg, mname, infer_cb, engine_ctx,
+                                          &req_seq, &keep_running);
+                    as_http_conn_close(&conns[idx]);
+                } else if (rrc < 0) {
+                    as_set_fd_nonblock(conns[idx].fd, false);
+                    if (rrc == -EFBIG) {
+                        const char *eb = "{\"error\":{\"message\":\"request body exceeds 8 MiB limit\",\"type\":\"payload_too_large\"}}";
+                        as_send_http_json(conns[idx].fd, 413, "Payload Too Large", eb, strlen(eb));
+                    } else if (rrc == -E2BIG) {
+                        const char *eb = "{\"error\":{\"message\":\"request headers exceed 64 KiB limit\",\"type\":\"headers_too_large\"}}";
+                        as_send_http_json(conns[idx].fd, 431, "Request Header Fields Too Large", eb, strlen(eb));
+                    } else if (rrc == -EINVAL) {
+                        const char *eb = "{\"error\":{\"message\":\"malformed HTTP framing\",\"type\":\"bad_request\"}}";
+                        as_send_http_json(conns[idx].fd, 400, "Bad Request", eb, strlen(eb));
+                    }
+                    as_http_conn_close(&conns[idx]);
+                }
+            }
+        }
+
+        /* 3. Slowloris reaper: evict stalled header/body connections with 408 Request Timeout */
+        double reap_ms = as_wall_ms();
+        for (uint32_t i = 0u; i < max_conns; ++i) {
+            if (conns[i].fd < 0) continue;
+            bool timed_out = (!conns[i].have_hdr && (reap_ms - conns[i].accept_ms) > hdr_timeout_ms) ||
+                             (conns[i].have_hdr  && (reap_ms - conns[i].last_rx_ms) > body_timeout_ms);
+            if (timed_out) {
+                as_set_fd_nonblock(conns[i].fd, false);
+                const char *to_j = "{\"error\":{\"message\":\"slowloris read timeout\",\"type\":\"request_timeout\"}}";
+                as_send_http_json(conns[i].fd, 408, "Request Timeout", to_j, strlen(to_j));
+                as_http_conn_close(&conns[i]);
+            }
+        }
     }
 
+    for (uint32_t i = 0u; i < max_conns; ++i) {
+        as_http_conn_close(&conns[i]);
+    }
     close(sfd);
     return 0;
 }
@@ -3036,40 +3631,48 @@ static void as_build_mock_target(const ik2_agent_request_t *req,
             const char *scan = p;
             while ((scan = strstr(scan, "user")) != NULL) { last_u = scan; scan += 4; }
             for (uint16_t t = 0u; t < g->num_tools; ++t) {
-                if (strstr(last_u, g->tools[t].name) != NULL) { tidx = t; break; }
+                if (strstr(last_u, ik2_grammar_tool_name(g, &g->tools[t])) != NULL) { tidx = t; break; }
             }
+            const char *tname = ik2_grammar_tool_name(g, &g->tools[tidx]);
             if (ink_env) {
-                as_sb_append_cstr(target, g->tools[tidx].name);
+                as_sb_append_cstr(target, tname);
                 if (is_ink2_tok) as_sb_append_cstr(target, "<|content_invoke_tool_json|>");
                 as_sb_append_cstr(target, "{\"name\":\"");
-                as_sb_append_cstr(target, g->tools[tidx].name);
+                as_sb_append_cstr(target, tname);
                 as_sb_append_cstr(target, "\",\"args\":{");
             } else {
                 if (g->envelope == IK2_TOOL_ENV_XML_TAG) as_sb_append_cstr(target, "<tool_call>\n");
                 else if (g->envelope == IK2_TOOL_ENV_MULTI_JSON) as_sb_append_cstr(target, "{\"tool_calls\": [");
                 as_sb_append_cstr(target, "{\"name\": \"");
-                as_sb_append_cstr(target, g->tools[tidx].name);
+                as_sb_append_cstr(target, tname);
                 as_sb_append_cstr(target, "\", \"arguments\": {");
             }
             const ik2_schema_node_t *pn = &g->nodes[g->tools[tidx].params_node];
+            const ik2_schema_prop_t *pprops = ik2_grammar_props(g, pn);
             uint16_t emitted = 0u;
-            for (uint16_t pi = 0u; pi < pn->n_props; ++pi) {
-                if (!pn->props[pi].required && pi > 0u) continue;
+            for (uint16_t pi = 0u; pprops && pi < pn->n_props; ++pi) {
+                if (!pprops[pi].required && pi > 0u) continue;
                 if (emitted > 0u) as_sb_append_cstr(target, ink_env ? "," : ", ");
                 as_sb_append_n(target, "\"", 1u);
-                as_sb_append_cstr(target, pn->props[pi].name);
+                as_sb_append_cstr(target, ik2_grammar_prop_name(g, &pprops[pi]));
                 as_sb_append_cstr(target, ink_env ? "\":" : "\": ");
-                const ik2_schema_node_t *cn = &g->nodes[pn->props[pi].child_node];
+                const ik2_schema_node_t *cn = &g->nodes[pprops[pi].child_node];
                 if (cn->type == IK2_SCH_STRING) {
                     if (cn->n_enums > 0u) {
+                        const ik2_schema_enum_t *ce = ik2_grammar_enums(g, cn);
                         as_sb_append_n(target, "\"", 1u);
-                        as_sb_append_cstr(target, cn->enums[0].val);
+                        as_sb_append_cstr(target, ce ? ik2_grammar_enum_val(g, &ce[0]) : "");
                         as_sb_append_n(target, "\"", 1u);
                     } else {
                         as_sb_append_cstr(target, "\"verified_value\"");
                     }
                 } else if (cn->type == IK2_SCH_INTEGER || cn->type == IK2_SCH_NUMBER) {
-                    as_sb_append_cstr(target, "1");
+                    if (cn->n_enums > 0u) {
+                        const ik2_schema_enum_t *ce = ik2_grammar_enums(g, cn);
+                        as_sb_append_cstr(target, ce ? ik2_grammar_enum_val(g, &ce[0]) : "1");
+                    } else {
+                        as_sb_append_cstr(target, "1");
+                    }
                 } else if (cn->type == IK2_SCH_BOOLEAN) {
                     as_sb_append_cstr(target, "true");
                 } else if (cn->type == IK2_SCH_ARRAY) {
@@ -3088,23 +3691,30 @@ static void as_build_mock_target(const ik2_agent_request_t *req,
         /* Generic JSON Schema / JSON Object synthesis */
         const ik2_schema_node_t *rn = &g->nodes[g->root_node];
         if (rn->type == IK2_SCH_OBJECT && rn->n_props > 0u) {
+            const ik2_schema_prop_t *rprops = ik2_grammar_props(g, rn);
             as_sb_append_n(target, "{", 1u);
-            for (uint16_t pi = 0u; pi < rn->n_props; ++pi) {
+            for (uint16_t pi = 0u; rprops && pi < rn->n_props; ++pi) {
                 if (pi > 0u) as_sb_append_cstr(target, ", ");
                 as_sb_append_n(target, "\"", 1u);
-                as_sb_append_cstr(target, rn->props[pi].name);
+                as_sb_append_cstr(target, ik2_grammar_prop_name(g, &rprops[pi]));
                 as_sb_append_cstr(target, "\": ");
-                const ik2_schema_node_t *cn = &g->nodes[rn->props[pi].child_node];
+                const ik2_schema_node_t *cn = &g->nodes[rprops[pi].child_node];
                 if (cn->type == IK2_SCH_STRING) {
                     if (cn->n_enums > 0u) {
+                        const ik2_schema_enum_t *ce = ik2_grammar_enums(g, cn);
                         as_sb_append_n(target, "\"", 1u);
-                        as_sb_append_cstr(target, cn->enums[0].val);
+                        as_sb_append_cstr(target, ce ? ik2_grammar_enum_val(g, &ce[0]) : "");
                         as_sb_append_n(target, "\"", 1u);
                     } else {
                         as_sb_append_cstr(target, "\"summary_ok\"");
                     }
                 } else if (cn->type == IK2_SCH_INTEGER || cn->type == IK2_SCH_NUMBER) {
-                    as_sb_append_cstr(target, "0");
+                    if (cn->n_enums > 0u) {
+                        const ik2_schema_enum_t *ce = ik2_grammar_enums(g, cn);
+                        as_sb_append_cstr(target, ce ? ik2_grammar_enum_val(g, &ce[0]) : "0");
+                    } else {
+                        as_sb_append_cstr(target, "0");
+                    }
                 } else if (cn->type == IK2_SCH_BOOLEAN) {
                     as_sb_append_cstr(target, "true");
                 } else if (cn->type == IK2_SCH_ARRAY) {
@@ -3195,6 +3805,12 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
     if (ik2_grammar_is_active(&gram)) {
         if (!gram.is_tool_grammar && req->chat_fmt == IK2_CHAT_FMT_INKLING2) {
             gram.allow_ink2_end_msg = true;
+        }
+        if (gram.is_tool_grammar && req->max_tools_per_turn > 0u) {
+            ik2_grammar_set_max_tools_per_turn(&gram, req->max_tools_per_turn);
+        }
+        if (gram.is_tool_grammar && req->compact_tool_wire) {
+            (void)ik2_grammar_enable_compact_tool_wire(&gram);
         }
         (void)ik2_grammar_bind_vocab(&gram, tok, NULL, 0u, false);
     }
@@ -3325,6 +3941,23 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
                                 : 0.0;
     resp_out->num_tool_calls = ik2_agent_extract_tool_calls(
         resp_out->text, resp_out->text_len, gram.num_tools, resp_out->tool_calls);
+    if (gram.compact_tool_wire && resp_out->num_tool_calls > 0u) {
+        for (uint32_t ti = 0u; ti < resp_out->num_tool_calls; ++ti) {
+            const char *aj = resp_out->tool_calls[ti].arguments_json;
+            if (!aj) continue;
+            size_t alen = strlen(aj);
+            size_t dcap = alen * 4u + 512u;
+            char *dbuf = (char *)malloc(dcap);
+            size_t dlen = 0u;
+            if (dbuf && ik2_grammar_dealias_tool_args(&gram, resp_out->tool_calls[ti].name,
+                                                      aj, alen, dbuf, dcap, &dlen) == 0) {
+                free(resp_out->tool_calls[ti].arguments_json);
+                resp_out->tool_calls[ti].arguments_json = dbuf;
+            } else {
+                free(dbuf);
+            }
+        }
+    }
     ik2_agent_clean_response_text(resp_out);
 
     free(tids);
@@ -3332,4 +3965,463 @@ int ik2_agent_mock_infer(const ik2_agent_request_t *req,
     ik2_grammar_free(&gram);
     free(pids);
     return 0;
+}
+
+/* ============================================================================
+ * 5. Stage 6 (U27): 1-Turn Dependency-Ordered `$ref` Multi-Tool DAG Batching
+ * ============================================================================ */
+
+void ik2_tool_dag_free(ik2_tool_dag_t *dag) {
+    if (!dag) return;
+    for (uint32_t i = 0u; i < dag->num_nodes && i < IK2_DAG_MAX_NODES; ++i) {
+        free(dag->nodes[i].args_json);
+        dag->nodes[i].args_json = NULL;
+    }
+    memset(dag, 0, sizeof(*dag));
+}
+
+void ik2_dag_exec_result_free(ik2_dag_exec_result_t *res) {
+    if (!res) return;
+    for (uint32_t i = 0u; i < IK2_DAG_MAX_NODES; ++i) {
+        free(res->node_results[i]);
+        res->node_results[i] = NULL;
+    }
+    memset(res, 0, sizeof(*res));
+}
+
+static bool as_dag_is_id_char(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+}
+
+static int as_dag_find_node(const ik2_tool_dag_t *dag, const char *id, size_t id_len) {
+    for (uint32_t i = 0u; i < dag->num_nodes; ++i) {
+        if (strlen(dag->nodes[i].id) == id_len && memcmp(dag->nodes[i].id, id, id_len) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* Extract a JSON field path like `foo.bar[0].baz` from a JSON object/array string */
+static bool as_dag_json_extract_path(const char *json, size_t json_len,
+                                     const char *path, size_t path_len,
+                                     const char **val_out, size_t *val_len_out) {
+    as_jcur_t cur = { json, json + json_len };
+    as_jskip_ws(&cur);
+    if (cur.s >= cur.end) return false;
+    if (path_len == 0u) {
+        return as_jcapture_raw(&cur, val_out, val_len_out) == 0;
+    }
+
+    size_t pos = 0u;
+    while (pos < path_len) {
+        if (path[pos] == '.') { pos++; continue; }
+        if (path[pos] == '[') {
+            pos++;
+            size_t idx = 0u;
+            bool have_d = false;
+            while (pos < path_len && path[pos] >= '0' && path[pos] <= '9') {
+                idx = idx * 10u + (size_t)(path[pos] - '0');
+                have_d = true;
+                pos++;
+            }
+            if (!have_d || pos >= path_len || path[pos] != ']') return false;
+            pos++;
+            as_jskip_ws(&cur);
+            if (cur.s >= cur.end || *cur.s != '[') return false;
+            cur.s++;
+            as_jskip_ws(&cur);
+            size_t cur_i = 0u;
+            bool found = false;
+            while (cur.s < cur.end && *cur.s != ']') {
+                const char *v0 = NULL; size_t vl = 0u;
+                if (as_jcapture_raw(&cur, &v0, &vl) != 0) return false;
+                if (cur_i == idx) {
+                    cur.s = v0;
+                    cur.end = v0 + vl;
+                    found = true;
+                    break;
+                }
+                cur_i++;
+                as_jskip_ws(&cur);
+                if (cur.s < cur.end && *cur.s == ',') { cur.s++; as_jskip_ws(&cur); }
+            }
+            if (!found) return false;
+        } else {
+            size_t seg_start = pos;
+            while (pos < path_len && path[pos] != '.' && path[pos] != '[') pos++;
+            size_t seg_len = pos - seg_start;
+            if (seg_len == 0u) return false;
+
+            as_jskip_ws(&cur);
+            if (cur.s >= cur.end || *cur.s != '{') return false;
+            cur.s++;
+            as_jskip_ws(&cur);
+            bool found = false;
+            while (cur.s < cur.end && *cur.s != '}') {
+                char fk[64];
+                if (as_jparse_str_fixed(&cur, fk, sizeof(fk)) != 0) return false;
+                as_jskip_ws(&cur);
+                if (cur.s >= cur.end || *cur.s != ':') return false;
+                cur.s++;
+                as_jskip_ws(&cur);
+                const char *v0 = NULL; size_t vl = 0u;
+                if (as_jcapture_raw(&cur, &v0, &vl) != 0) return false;
+                if (strlen(fk) == seg_len && memcmp(fk, path + seg_start, seg_len) == 0) {
+                    cur.s = v0;
+                    cur.end = v0 + vl;
+                    found = true;
+                    break;
+                }
+                as_jskip_ws(&cur);
+                if (cur.s < cur.end && *cur.s == ',') { cur.s++; as_jskip_ws(&cur); }
+            }
+            if (!found) return false;
+        }
+    }
+    as_jskip_ws(&cur);
+    return as_jcapture_raw(&cur, val_out, val_len_out) == 0;
+}
+
+int ik2_tool_dag_parse(const char *json, size_t len,
+                       ik2_tool_dag_t *dag_out,
+                       char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (!json || len == 0u || !dag_out) return -EINVAL;
+    memset(dag_out, 0, sizeof(*dag_out));
+
+    as_jcur_t c = { json, json + len };
+    as_jskip_ws(&c);
+    if (c.s >= c.end || *c.s != '{') {
+        if (err_buf) snprintf(err_buf, err_cap, "DAG root must be a JSON object");
+        return -EINVAL;
+    }
+    c.s++;
+    as_jskip_ws(&c);
+
+    bool found_dag = false;
+    while (c.s < c.end && *c.s != '}') {
+        char key[32];
+        if (as_jparse_str_fixed(&c, key, sizeof(key)) != 0) {
+            ik2_tool_dag_free(dag_out);
+            return -EINVAL;
+        }
+        as_jskip_ws(&c);
+        if (c.s >= c.end || *c.s != ':') { ik2_tool_dag_free(dag_out); return -EINVAL; }
+        c.s++;
+        as_jskip_ws(&c);
+        if (strcmp(key, "dag") == 0 && c.s < c.end && *c.s == '[') {
+            found_dag = true;
+            c.s++;
+            as_jskip_ws(&c);
+            while (c.s < c.end && *c.s != ']') {
+                if (dag_out->num_nodes >= IK2_DAG_MAX_NODES) {
+                    if (err_buf) snprintf(err_buf, err_cap, "DAG exceeds %u nodes", IK2_DAG_MAX_NODES);
+                    ik2_tool_dag_free(dag_out);
+                    return -EFBIG;
+                }
+                if (*c.s != '{') { ik2_tool_dag_free(dag_out); return -EINVAL; }
+                c.s++;
+                as_jskip_ws(&c);
+                ik2_tool_dag_node_t *nd = &dag_out->nodes[dag_out->num_nodes];
+                memset(nd, 0, sizeof(*nd));
+                const char *args_raw = NULL;
+                size_t args_len = 0u;
+                while (c.s < c.end && *c.s != '}') {
+                    char nk[32];
+                    if (as_jparse_str_fixed(&c, nk, sizeof(nk)) != 0) {
+                        ik2_tool_dag_free(dag_out);
+                        return -EINVAL;
+                    }
+                    as_jskip_ws(&c);
+                    if (c.s >= c.end || *c.s != ':') { ik2_tool_dag_free(dag_out); return -EINVAL; }
+                    c.s++;
+                    as_jskip_ws(&c);
+                    if (strcmp(nk, "id") == 0) {
+                        if (as_jparse_str_fixed(&c, nd->id, sizeof(nd->id)) != 0) {
+                            ik2_tool_dag_free(dag_out);
+                            return -EINVAL;
+                        }
+                    } else if (strcmp(nk, "tool") == 0 || strcmp(nk, "name") == 0) {
+                        if (as_jparse_str_fixed(&c, nd->tool, sizeof(nd->tool)) != 0) {
+                            ik2_tool_dag_free(dag_out);
+                            return -EINVAL;
+                        }
+                    } else if (strcmp(nk, "args") == 0 || strcmp(nk, "arguments") == 0) {
+                        if (as_jcapture_raw(&c, &args_raw, &args_len) != 0) {
+                            ik2_tool_dag_free(dag_out);
+                            return -EINVAL;
+                        }
+                    } else if (strcmp(nk, "readonly") == 0 || strcmp(nk, "x_readonly") == 0) {
+                        const char *v0 = NULL; size_t vl = 0u;
+                        if (as_jcapture_raw(&c, &v0, &vl) != 0) { ik2_tool_dag_free(dag_out); return -EINVAL; }
+                        nd->readonly = (vl == 4u && memcmp(v0, "true", 4u) == 0);
+                    } else {
+                        const char *d0 = NULL; size_t dl = 0u;
+                        if (as_jcapture_raw(&c, &d0, &dl) != 0) { ik2_tool_dag_free(dag_out); return -EINVAL; }
+                    }
+                    as_jskip_ws(&c);
+                    if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); }
+                }
+                if (c.s >= c.end || *c.s != '}') { ik2_tool_dag_free(dag_out); return -EINVAL; }
+                c.s++;
+                if (!nd->id[0]) {
+                    snprintf(nd->id, sizeof(nd->id), "s%u", dag_out->num_nodes);
+                }
+                if (!nd->tool[0]) {
+                    if (err_buf) snprintf(err_buf, err_cap, "DAG node %s missing tool name", nd->id);
+                    ik2_tool_dag_free(dag_out);
+                    return -EINVAL;
+                }
+                if (as_dag_find_node(dag_out, nd->id, strlen(nd->id)) >= 0) {
+                    if (err_buf) snprintf(err_buf, err_cap, "duplicate DAG node id '%s'", nd->id);
+                    ik2_tool_dag_free(dag_out);
+                    return -EEXIST;
+                }
+                if (args_raw && args_len > 0u) {
+                    nd->args_json = (char *)malloc(args_len + 1u);
+                    if (!nd->args_json) { ik2_tool_dag_free(dag_out); return -ENOMEM; }
+                    memcpy(nd->args_json, args_raw, args_len);
+                    nd->args_json[args_len] = '\0';
+                } else {
+                    nd->args_json = strdup("{}");
+                    if (!nd->args_json) { ik2_tool_dag_free(dag_out); return -ENOMEM; }
+                }
+                dag_out->num_nodes++;
+                as_jskip_ws(&c);
+                if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); }
+            }
+            if (c.s < c.end && *c.s == ']') c.s++;
+        } else {
+            const char *d0 = NULL; size_t dl = 0u;
+            if (as_jcapture_raw(&c, &d0, &dl) != 0) { ik2_tool_dag_free(dag_out); return -EINVAL; }
+        }
+        as_jskip_ws(&c);
+        if (c.s < c.end && *c.s == ',') { c.s++; as_jskip_ws(&c); }
+    }
+
+    if (!found_dag || dag_out->num_nodes == 0u) {
+        if (err_buf) snprintf(err_buf, err_cap, "missing or empty 'dag' array");
+        ik2_tool_dag_free(dag_out);
+        return -EINVAL;
+    }
+
+    /* Discover `$<id>` dependencies inside string literals of each node's `args_json` */
+    for (uint32_t i = 0u; i < dag_out->num_nodes; ++i) {
+        const char *aj = dag_out->nodes[i].args_json;
+        size_t alen = strlen(aj);
+        bool in_str = false;
+        for (size_t p = 0u; p < alen; ++p) {
+            if (aj[p] == '\\' && in_str && (p + 1u) < alen) { p++; continue; }
+            if (aj[p] == '"') { in_str = !in_str; continue; }
+            if (in_str && aj[p] == '$' && (p + 1u) < alen && as_dag_is_id_char(aj[p + 1u])) {
+                size_t id_s = p + 1u;
+                size_t id_e = id_s;
+                while (id_e < alen && as_dag_is_id_char(aj[id_e])) id_e++;
+                int dep_idx = as_dag_find_node(dag_out, aj + id_s, id_e - id_s);
+                if (dep_idx < 0) {
+                    if (err_buf) {
+                        snprintf(err_buf, err_cap, "DAG node '%s' references unknown '$%.*s'",
+                                 dag_out->nodes[i].id, (int)(id_e - id_s), aj + id_s);
+                    }
+                    ik2_tool_dag_free(dag_out);
+                    return -ENOENT;
+                }
+                if ((uint32_t)dep_idx == i) {
+                    if (err_buf) snprintf(err_buf, err_cap, "DAG node '%s' self-references", dag_out->nodes[i].id);
+                    ik2_tool_dag_free(dag_out);
+                    return -ELOOP;
+                }
+                dag_out->nodes[i].deps_mask |= (1u << (uint32_t)dep_idx);
+            }
+        }
+    }
+
+    /* Kahn's algorithm topological sort + parallel wave level assignment */
+    uint32_t placed_mask = 0u;
+    uint32_t placed = 0u;
+    uint32_t wave = 0u;
+    while (placed < dag_out->num_nodes) {
+        uint32_t wave_mask = 0u;
+        for (uint32_t i = 0u; i < dag_out->num_nodes; ++i) {
+            if ((placed_mask & (1u << i)) != 0u) continue;
+            if ((dag_out->nodes[i].deps_mask & ~placed_mask) == 0u) {
+                dag_out->nodes[i].level = wave;
+                dag_out->topo_order[placed++] = i;
+                wave_mask |= (1u << i);
+            }
+        }
+        if (wave_mask == 0u) {
+            if (err_buf) snprintf(err_buf, err_cap, "cycle detected in tool DAG");
+            ik2_tool_dag_free(dag_out);
+            return -ELOOP;
+        }
+        placed_mask |= wave_mask;
+        wave++;
+    }
+    dag_out->num_waves = wave;
+    return 0;
+}
+
+int ik2_tool_dag_resolve_args(const ik2_tool_dag_t *dag,
+                              uint32_t node_idx,
+                              const char *const *node_results_json,
+                              char **resolved_out) {
+    if (!dag || node_idx >= dag->num_nodes || !node_results_json || !resolved_out) return -EINVAL;
+    *resolved_out = NULL;
+    const char *aj = dag->nodes[node_idx].args_json ? dag->nodes[node_idx].args_json : "{}";
+    size_t alen = strlen(aj);
+
+    as_sbuf_t out;
+    as_sb_init(&out, alen + 128u);
+    if (!out.buf) return -ENOMEM;
+
+    size_t p = 0u;
+    while (p < alen) {
+        if (aj[p] != '"') {
+            as_sb_append_n(&out, &aj[p], 1u);
+            p++;
+            continue;
+        }
+        /* Capture the entire JSON string token `[str_start .. str_end]` */
+        size_t str_start = p;
+        p++;
+        while (p < alen) {
+            if (aj[p] == '\\' && (p + 1u) < alen) { p += 2u; continue; }
+            if (aj[p] == '"') { p++; break; }
+            p++;
+        }
+        size_t str_end = p;
+        const char *inner = aj + str_start + 1u;
+        size_t inner_len = (str_end >= str_start + 2u) ? (str_end - str_start - 2u) : 0u;
+
+        /* Case A: Entire JSON string is a single `$id` or `$id.path` -> preserve native JSON type */
+        if (inner_len >= 2u && inner[0] == '$' && as_dag_is_id_char(inner[1])) {
+            size_t id_e = 1u;
+            while (id_e < inner_len && as_dag_is_id_char(inner[id_e])) id_e++;
+            bool whole_ref = true;
+            for (size_t k = id_e; k < inner_len; ++k) {
+                if (!(as_dag_is_id_char(inner[k]) || inner[k] == '.' || inner[k] == '[' || inner[k] == ']')) {
+                    whole_ref = false;
+                    break;
+                }
+            }
+            if (whole_ref) {
+                int dep_idx = as_dag_find_node(dag, inner + 1u, id_e - 1u);
+                if (dep_idx >= 0 && node_results_json[dep_idx]) {
+                    const char *val_ptr = NULL; size_t val_len = 0u;
+                    const char *res_j = node_results_json[dep_idx];
+                    if (as_dag_json_extract_path(res_j, strlen(res_j),
+                                                 inner + id_e, inner_len - id_e,
+                                                 &val_ptr, &val_len)) {
+                        as_sb_append_n(&out, val_ptr, val_len);
+                        continue;
+                    }
+                    free(out.buf);
+                    return -ENOENT;
+                }
+            }
+        }
+
+        /* Case B: Embedded `$id.path` interpolation inside a string literal */
+        as_sb_append_n(&out, "\"", 1u);
+        for (size_t k = 0u; k < inner_len; ) {
+            if (inner[k] == '\\' && (k + 1u) < inner_len) {
+                as_sb_append_n(&out, inner + k, 2u);
+                k += 2u;
+                continue;
+            }
+            if (inner[k] == '$' && (k + 1u) < inner_len && as_dag_is_id_char(inner[k + 1u])) {
+                size_t id_s = k + 1u, id_e = id_s;
+                while (id_e < inner_len && as_dag_is_id_char(inner[id_e])) id_e++;
+                size_t path_e = id_e;
+                while (path_e < inner_len &&
+                       (as_dag_is_id_char(inner[path_e]) || inner[path_e] == '.' ||
+                        inner[path_e] == '[' || inner[path_e] == ']')) {
+                    path_e++;
+                }
+                int dep_idx = as_dag_find_node(dag, inner + id_s, id_e - id_s);
+                if (dep_idx >= 0 && node_results_json[dep_idx]) {
+                    const char *val_ptr = NULL; size_t val_len = 0u;
+                    const char *res_j = node_results_json[dep_idx];
+                    if (!as_dag_json_extract_path(res_j, strlen(res_j),
+                                                  inner + id_e, path_e - id_e,
+                                                  &val_ptr, &val_len)) {
+                        free(out.buf);
+                        return -ENOENT;
+                    }
+                    /* Unwrap quotes if extracted value is a JSON string; otherwise escape raw JSON */
+                    if (val_len >= 2u && val_ptr[0] == '"' && val_ptr[val_len - 1u] == '"') {
+                        as_sb_append_n(&out, val_ptr + 1u, val_len - 2u);
+                    } else {
+                        for (size_t vi = 0u; vi < val_len; ++vi) {
+                            if (val_ptr[vi] == '"' || val_ptr[vi] == '\\') as_sb_append_n(&out, "\\", 1u);
+                            as_sb_append_n(&out, val_ptr + vi, 1u);
+                        }
+                    }
+                    k = path_e;
+                    continue;
+                }
+            }
+            as_sb_append_n(&out, inner + k, 1u);
+            k++;
+        }
+        as_sb_append_n(&out, "\"", 1u);
+    }
+
+    *resolved_out = out.buf;
+    return 0;
+}
+
+int ik2_tool_dag_execute(const ik2_tool_dag_t *dag,
+                         ik2_dag_exec_fn exec_cb,
+                         void *user_ctx,
+                         ik2_dag_exec_result_t *res_out) {
+    if (!dag || !exec_cb || !res_out || dag->num_nodes == 0u) return -EINVAL;
+    memset(res_out, 0, sizeof(*res_out));
+    double t0 = as_wall_ms();
+
+    uint32_t failed_mask = 0u;
+    for (uint32_t w = 0u; w < dag->num_waves; ++w) {
+        bool ran_wave = false;
+        for (uint32_t ti = 0u; ti < dag->num_nodes; ++ti) {
+            uint32_t idx = dag->topo_order[ti];
+            const ik2_tool_dag_node_t *nd = &dag->nodes[idx];
+            if (nd->level != w) continue;
+            ran_wave = true;
+
+            if ((nd->deps_mask & failed_mask) != 0u) {
+                res_out->node_rc[idx] = -ECANCELED;
+                res_out->skipped++;
+                failed_mask |= (1u << idx);
+                continue;
+            }
+            char *resolved = NULL;
+            int rrc = ik2_tool_dag_resolve_args(dag, idx,
+                                                (const char *const *)res_out->node_results,
+                                                &resolved);
+            if (rrc != 0) {
+                res_out->node_rc[idx] = rrc;
+                res_out->failed++;
+                failed_mask |= (1u << idx);
+                continue;
+            }
+            char *out_json = NULL;
+            int erc = exec_cb(nd, resolved, &out_json, user_ctx);
+            free(resolved);
+            res_out->executed++;
+            res_out->node_rc[idx] = erc;
+            res_out->node_results[idx] = out_json;
+            if (erc == 0) {
+                res_out->succeeded++;
+            } else {
+                res_out->failed++;
+                failed_mask |= (1u << idx);
+            }
+        }
+        if (ran_wave) res_out->waves_run++;
+    }
+    res_out->total_ms = as_wall_ms() - t0;
+    return (res_out->failed == 0u && res_out->skipped == 0u) ? 0 : -EIO;
 }

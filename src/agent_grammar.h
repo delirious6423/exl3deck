@@ -88,13 +88,17 @@ size_t   ik2_stop_stream_flush(ik2_stop_stream_t *st,
  * 2. Pushdown JSON-Schema & OpenAI Tool-Call Automaton
  * ============================================================================ */
 
-#define IK2_SCHEMA_MAX_NODES    128u
-#define IK2_SCHEMA_MAX_PROPS     24u
-#define IK2_SCHEMA_MAX_ENUMS     16u
-#define IK2_SCHEMA_MAX_TOOLS     24u
+#define IK2_SCHEMA_ARENA_BYTES 65536u
+#define IK2_SCHEMA_MAX_NODES    512u
+#define IK2_SCHEMA_MAX_PROPS     32u
+#define IK2_SCHEMA_MAX_ENUMS     32u
+#define IK2_SCHEMA_MAX_TOOLS    128u
+#define IK2_SCHEMA_MAX_BRANCHES  16u
 #define IK2_SCHEMA_KEY_CAP       64u
 #define IK2_SCHEMA_ENUM_CAP      96u
 #define IK2_GRAMMAR_MAX_DEPTH    14u
+#define IK2_FORCED_SPAN_MAX      64u
+#define IK2_FORCED_SPAN_DP4A_MIN 12u
 
 typedef enum {
     IK2_GRAMMAR_NONE        = 0,
@@ -132,43 +136,51 @@ typedef enum {
     IK2_SCH_BOOLEAN       = 6,
     IK2_SCH_NULL          = 7,
     IK2_SCH_TOOL_DISPATCH = 8,
-    IK2_SCH_MULTI_WRAP    = 9
+    IK2_SCH_MULTI_WRAP    = 9,
+    IK2_SCH_UNION         = 10
 } ik2_schema_type_t;
 
 typedef struct {
-    char     name[IK2_SCHEMA_KEY_CAP];      /* JSON-escaped key bytes (inside quotes) */
+    uint32_t name_off;          /* Arena offset to NUL-terminated JSON-escaped wire key */
     uint16_t name_len;
     uint16_t child_node;
-    bool     required;
+    uint8_t  required;
+    uint8_t  pad[3];
+    uint32_t orig_name_off;     /* Arena offset to original schema key (U21 compact wire) */
+    uint16_t orig_name_len;
+    uint16_t pad2;
 } ik2_schema_prop_t;
 
 typedef struct {
-    char     val[IK2_SCHEMA_ENUM_CAP];      /* JSON-escaped enum literal bytes (inside quotes) */
+    uint32_t val_off;           /* Arena offset to NUL-terminated literal bytes */
     uint16_t len;
+    uint8_t  is_raw_json;       /* 0 = quoted JSON string inner bytes, 1 = raw JSON literal (num/bool/null) */
+    uint8_t  pad;
 } ik2_schema_enum_t;
 
 typedef struct {
-    char     name[IK2_SCHEMA_KEY_CAP];      /* JSON-escaped function name */
+    uint32_t name_off;          /* Arena offset to NUL-terminated JSON-escaped function name */
     uint16_t name_len;
-    uint16_t params_node;                   /* Schema node for "arguments" object */
+    uint16_t params_node;       /* Schema node for "arguments" object */
 } ik2_schema_tool_t;
 
 typedef struct {
-    ik2_schema_type_t type;
-    bool              nullable;             /* True when union type allows "null" */
-    /* OBJECT */
-    uint16_t          n_props;
-    bool              additional_props;
-    uint32_t          req_mask;             /* bit i set iff props[i].required */
-    ik2_schema_prop_t props[IK2_SCHEMA_MAX_PROPS];
+    uint8_t  type;              /* ik2_schema_type_t */
+    uint8_t  nullable;          /* True when union type allows "null" */
+    uint8_t  additional_props;  /* OBJECT: allow unknown keys */
+    uint8_t  flags;             /* bit0=has_raw_enum, bit1=has_str_enum */
+    /* OBJECT (or UNION: n_props = n_branches, props_off -> uint16_t[n_branches]) */
+    uint16_t n_props;
+    uint16_t item_node;         /* ARRAY item node */
+    uint32_t props_off;         /* Arena offset to ik2_schema_prop_t[n_props] or uint16_t[n_branches] */
+    uint32_t req_mask;          /* bit i set iff props[i].required */
     /* ARRAY */
-    uint16_t          item_node;
-    uint16_t          min_items;
-    uint16_t          max_items;
-    /* STRING */
-    uint16_t          n_enums;
-    uint16_t          max_str_len;
-    ik2_schema_enum_t enums[IK2_SCHEMA_MAX_ENUMS];
+    uint16_t min_items;
+    uint16_t max_items;
+    /* STRING / RAW ENUM */
+    uint16_t n_enums;
+    uint16_t max_str_len;
+    uint32_t enums_off;         /* Arena offset to ik2_schema_enum_t[n_enums] */
 } ik2_schema_node_t;
 
 /* Compact POD stack frame (16 bytes) -> entire PDA state is ~248 bytes (value-copyable!) */
@@ -200,6 +212,8 @@ typedef struct {
     ik2_gframe_t stack[IK2_GRAMMAR_MAX_DEPTH];
 } ik2_grammar_state_t;
 
+_Static_assert(sizeof(ik2_grammar_state_t) <= 248u, "ik2_grammar_state_t must stay <= 248 B for stack-cloned forced spans");
+
 typedef struct {
     ik2_grammar_mode_t  mode;
     bool                is_tool_grammar;
@@ -207,14 +221,22 @@ typedef struct {
     ik2_tool_envelope_t envelope;
     ik2_ws_style_t      ws_style;
     bool                allow_ink2_end_msg; /* True ONLY when prompt uses IK2_CHAT_FMT_INKLING2 / IK2_TOOL_ENV_INKLING2 */
+    uint8_t             max_tools_per_turn; /* U19: 0 = default 16; caps multi-tool calls per turn */
+    bool                compact_tool_wire;  /* U21: true when schema keys are bijectively aliased to k0..kN */
+
+    /* U18: Single 64 KiB pre-allocated dynamic AST arena (nodes, props, enums, tools, strings) */
+    uint8_t            *arena;
+    uint32_t            arena_used;
+    uint32_t            arena_cap;
 
     uint16_t            num_nodes;
     uint16_t            root_node;
-    ik2_schema_node_t   nodes[IK2_SCHEMA_MAX_NODES];
+    ik2_schema_node_t  *nodes;              /* Points inside `arena` [IK2_SCHEMA_MAX_NODES] */
 
     uint16_t            num_tools;
     int16_t             forced_tool_idx;
-    ik2_schema_tool_t   tools[IK2_SCHEMA_MAX_TOOLS];
+    ik2_schema_tool_t  *tools;              /* Points inside `arena` [IK2_SCHEMA_MAX_TOOLS] */
+    uint16_t           *tool_sorted;        /* Points inside `arena` [IK2_SCHEMA_MAX_TOOLS], sorted by name */
 
     char                env_prefix[32];
     uint8_t             env_prefix_len;
@@ -250,6 +272,32 @@ typedef struct {
     uint64_t              *in_shortlist_bits; /* [vocab_size / 64 + 1] 1 iff tok_id in aux_shortlist_ids */
 } ik2_grammar_t;
 
+/* Inline 64 KiB Arena Accessors (zero bounds overhead on hot PDA paths) */
+static inline const ik2_schema_prop_t *ik2_grammar_props(const ik2_grammar_t *g, const ik2_schema_node_t *n) {
+    return (g && g->arena && n && n->props_off) ? (const ik2_schema_prop_t *)(g->arena + n->props_off) : NULL;
+}
+static inline const ik2_schema_enum_t *ik2_grammar_enums(const ik2_grammar_t *g, const ik2_schema_node_t *n) {
+    return (g && g->arena && n && n->enums_off) ? (const ik2_schema_enum_t *)(g->arena + n->enums_off) : NULL;
+}
+static inline const uint16_t *ik2_grammar_union_branches(const ik2_grammar_t *g, const ik2_schema_node_t *n) {
+    return (g && g->arena && n && n->props_off) ? (const uint16_t *)(g->arena + n->props_off) : NULL;
+}
+static inline const char *ik2_grammar_str(const ik2_grammar_t *g, uint32_t off) {
+    return (g && g->arena && off) ? (const char *)(g->arena + off) : "";
+}
+static inline const char *ik2_grammar_prop_name(const ik2_grammar_t *g, const ik2_schema_prop_t *pr) {
+    return (g && g->arena && pr && pr->name_off) ? (const char *)(g->arena + pr->name_off) : "";
+}
+static inline const char *ik2_grammar_prop_orig_name(const ik2_grammar_t *g, const ik2_schema_prop_t *pr) {
+    return (g && g->arena && pr && pr->orig_name_off) ? (const char *)(g->arena + pr->orig_name_off) : ik2_grammar_prop_name(g, pr);
+}
+static inline const char *ik2_grammar_enum_val(const ik2_grammar_t *g, const ik2_schema_enum_t *en) {
+    return (g && g->arena && en && en->val_off) ? (const char *)(g->arena + en->val_off) : "";
+}
+static inline const char *ik2_grammar_tool_name(const ik2_grammar_t *g, const ik2_schema_tool_t *tl) {
+    return (g && g->arena && tl && tl->name_off) ? (const char *)(g->arena + tl->name_off) : "";
+}
+
 /* Initialization & Compilation */
 void     ik2_grammar_init_none(ik2_grammar_t *g);
 int      ik2_grammar_init_json_object(ik2_grammar_t *g);
@@ -268,6 +316,21 @@ int      ik2_grammar_bind_vocab(ik2_grammar_t *g,
                                 uint32_t shortlist_sz,
                                 bool use_shortlist);
 void     ik2_grammar_free(ik2_grammar_t *g);
+
+/* U19: Configure per-turn multi-tool call cap (0 = default 16) */
+void     ik2_grammar_set_max_tools_per_turn(ik2_grammar_t *g, uint8_t max_tools);
+
+/* U21: Bijective schema-indexed compact tool wire aliasing (k0..kN <-> original keys) */
+int      ik2_grammar_enable_compact_tool_wire(ik2_grammar_t *g);
+int      ik2_grammar_dealias_tool_args(const ik2_grammar_t *g,
+                                       const char *tool_name,
+                                       const char *wire_args_json, size_t wire_len,
+                                       char *out_buf, size_t out_cap,
+                                       size_t *out_len);
+int      ik2_grammar_alias_tools_json(const ik2_grammar_t *g,
+                                      const char *tools_json, size_t tools_len,
+                                      char *out_buf, size_t out_cap,
+                                      size_t *out_len);
 
 /* State Machine Operations */
 void     ik2_grammar_reset_state(const ik2_grammar_t *g, ik2_grammar_state_t *st);
@@ -353,6 +416,20 @@ uint32_t ik2_grammar_draft_forced(const ik2_grammar_t *g,
                                   const ik2_grammar_state_t *st,
                                   uint32_t max_draft,
                                   uint32_t *out_tok_ids);
+
+/*
+ * U20 Bulk-dp4a Forced-Grammar Span Drafter:
+ *   Rolls deterministic entropy-0 structural/key/const/enum/envelope tokens up to
+ *   `max_tokens` (<= 64) on a 248 B stack clone of `st`. Returns exact count of
+ *   certified BPE-boundary-safe tokens written to `out_tok_ids`, and optionally
+ *   outputs the post-span PDA state `end_st_out` and completion flag `hits_complete_out`.
+ */
+uint32_t ik2_grammar_draft_forced_span(const ik2_grammar_t *g,
+                                       const ik2_grammar_state_t *st,
+                                       uint32_t max_tokens,
+                                       uint32_t *out_tok_ids,
+                                       ik2_grammar_state_t *end_st_out,
+                                       bool *hits_complete_out);
 
 /*
  * Filters DFlash2's top-16 candidate tokens against `st` so DFlash2 never drafts

@@ -69,6 +69,9 @@ extern "C" {
  *   - FLOAT_MODE [19:12]: 0xC0 -> preserve FP16/FP64 denormals
  *   - DX10_CLAMP [21], MEM_ORDERED [30], FWD_PROGRESS [31]
  */
+#define RSRC1_MEM_ORDERED_BIT (1u << 30)
+#define RSRC1_WGP_MODE_BIT    (1u << 29)
+
 #define RSRC1_GFX1033(vgprs, sgprs) \
     ((void)(sgprs), \
      (((vgprs) > 0u ? (((((uint32_t)(vgprs) + 7u) / 8u) - 1u) & 0x3Fu) : 0u) | \
@@ -97,6 +100,16 @@ typedef struct {
 
 struct gfx_sparse_kv_s;
 
+#define PM4_BO_LIST_CACHE_SLOTS 4u
+
+typedef struct {
+    void     *bo_list;
+    void    **bo_handles;
+    size_t    bo_count;
+    uint64_t  bo_gen;
+    uint64_t  lru;
+} pm4_bo_list_cache_entry_t;
+
 typedef struct {
     int       drm_fd;
     void     *dev_handle;
@@ -108,10 +121,8 @@ typedef struct {
     uint32_t  gpu_counter_freq_khz;
     bool      kfd_available;
     int       ctx_priority;
-    void     *cached_bo_list;
-    void    **cached_bo_handles;
-    size_t    cached_bo_count;
-    uint64_t  cached_bo_gen;
+    pm4_bo_list_cache_entry_t bo_list_cache[PM4_BO_LIST_CACHE_SLOTS];
+    uint64_t  bo_list_lru_tick;
     uint64_t  vram_total_bytes;
     uint64_t  vram_free_bytes;
     uint64_t  vram_budget_bytes;
@@ -160,6 +171,7 @@ typedef struct {
     uint32_t  sgprs;
     uint32_t  user_sgprs;
     uint32_t  lds_bytes;
+    uint32_t  rsrc1_xor_mask; /* Optional RSRC1 bit toggles (e.g. MEM_ORDERED=0, WGP_MODE=1) */
     bool      needs_tgid_y;
     char      name[64];   /* ELF symbol, used as PM4 profiler tag */
 } gfx_kernel_t;
@@ -189,15 +201,22 @@ void gfx_device_close(gfx_device_t *dev);
 bool gfx_probe_kfd(void);
 int  gfx_query_reset_state(gfx_device_t *dev, uint64_t *flags_out);
 
-/* P2/P4 S7: Hot-first UMA VRAM tiering flags (always preserves Gamescope VRAM headroom) */
-#define GFX_BO_TIER_GTT       0u
-#define GFX_BO_TIER_EXEC      (1u << 0)
-#define GFX_BO_TIER_HOT_VRAM  (1u << 1) /* reserve >= 128 MiB Gamescope VRAM headroom */
-#define GFX_BO_TIER_WARM_VRAM (1u << 2) /* reserve >= 384 MiB so hotter kv/scratch win VRAM first */
+/* P2/P4 S7 + S1 U07: Hot-first UMA VRAM tiering flags (always preserves Gamescope VRAM headroom) */
+#define GFX_BO_TIER_GTT           0u
+#define GFX_BO_TIER_EXEC          (1u << 0)
+#define GFX_BO_TIER_HOT_VRAM      (1u << 1) /* reserve >= 128 MiB Gamescope VRAM headroom */
+#define GFX_BO_TIER_WARM_VRAM     (1u << 2) /* reserve >= 384 MiB so hotter kv/scratch win VRAM first */
+#define GFX_BO_TIER_NO_CPU_ACCESS (1u << 3) /* GPU-only BO: AMDGPU_GEM_CREATE_NO_CPU_ACCESS, no CPU mmap */
 
-/* P2 S7: Sparse GPUVM SlabTokens=1024 Full-Attn KV (16.5 MiB/slab across 8 full-attn layers) */
-#define GFX_SPARSE_KV_SLAB_TOKENS 1024u
-#define GFX_SPARSE_KV_MAX_SLABS   256u
+/* P2 S7 + Stage 5 (U22): Sparse GPUVM SlabTokens=1024 Full-Attn KV
+ * (16.5 MiB/slab FP8 or 6.25 MiB/slab 3.125-bpe aged across 8 full-attn layers) */
+#define GFX_SPARSE_KV_SLAB_TOKENS       1024u
+#define GFX_SPARSE_KV_MAX_SLABS         256u
+#define GFX_SPARSE_KV_AGED_CODES_BYTES  (GFX_SPARSE_KV_SLAB_TOKENS * 8u * 48u) /* 393,216 B per K or V */
+#define GFX_SPARSE_KV_AGED_SCALE_BYTES  (GFX_SPARSE_KV_SLAB_TOKENS * 8u * 2u)  /* 16,384 B per K or V */
+#define GFX_SPARSE_KV_AGED_LAYER_BYTES  (2u * (GFX_SPARSE_KV_AGED_CODES_BYTES + GFX_SPARSE_KV_AGED_SCALE_BYTES)) /* 819,200 B */
+#define GFX_SPARSE_KV_AGED_SLAB_BYTES   (8u * GFX_SPARSE_KV_AGED_LAYER_BYTES)  /* 6,553,600 B = 6.25 MiB */
+#define IK2_ERR_MEM_PRESSURE            (-10507)
 
 typedef struct gfx_sparse_kv_s {
     void     *dev_handle;
@@ -217,6 +236,14 @@ typedef struct gfx_sparse_kv_s {
     size_t    slab_bo_bytes;
     gfx_bo_t  slabs[GFX_SPARSE_KV_MAX_SLABS];
     void     *slab_cpus[GFX_SPARSE_KV_MAX_SLABS];
+    /* Stage 5 (U22): 3.125-bpe aged slab BOs (6.25 MiB/slab vs 16.5 MiB/slab FP8) */
+    size_t    aged_slab_bo_bytes;
+    gfx_bo_t  aged_slabs[GFX_SPARSE_KV_MAX_SLABS];
+    void     *aged_slab_cpus[GFX_SPARSE_KV_MAX_SLABS];
+    uint8_t   slab_is_aged[GFX_SPARSE_KV_MAX_SLABS];
+    uint32_t  num_aged_slabs;
+    size_t    gtt_safe_total_bytes;
+    bool      enforce_mem_gate;
 } gfx_sparse_kv_t;
 
 int  gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx_bo_t *out);
@@ -230,6 +257,11 @@ int  gfx_sparse_kv_init(gfx_device_t *dev, uint32_t num_full_layers,
                         uint32_t max_ctx, uint32_t initial_tokens,
                         gfx_sparse_kv_t *out);
 int  gfx_sparse_kv_ensure(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_tokens);
+int  gfx_sparse_kv_ensure_safe(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t req_tokens);
+int  gfx_sparse_kv_alloc_aged_slab(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t slab_idx);
+void gfx_sparse_kv_release_fp8_slab(gfx_sparse_kv_t *skv, uint32_t slab_idx);
+int  gfx_sparse_kv_ensure_fp8_slab(gfx_sparse_kv_t *skv, gfx_device_t *dev, uint32_t slab_idx);
+size_t gfx_sparse_kv_live_bytes(const gfx_sparse_kv_t *skv);
 void gfx_sparse_kv_free(gfx_sparse_kv_t *skv);
 
 int  pm4_profiler_init(gfx_device_t *dev, pm4_profiler_t *prof, uint32_t max_events);

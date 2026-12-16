@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+#include <dirent.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <unistd.h>
 /*
  * test_e2e_runtime.c — End-to-end C11 integration test (no GPU required)
@@ -1454,6 +1456,356 @@ int main(int argc, char **argv) {
         free(buf_ref);
         free(buf_ret);
         printf("[e2e] P4 Retained-DFlash2-IB (S9) 8/8 configs dword-for-dword bit-exact PASS\n");
+    }
+
+    /* Stage 1 U08: C2 --ecache-mb 2048 (655 slots) LFU+age+first-touch-bypass vs plain LRU check */
+    {
+        const uint32_t num_slots = (2048u * 1024u) / 3200u; /* 655 slots @ 3.125 MiB */
+        ik2_expert_cache_t lfu_c;
+        assert(ik2_expert_cache_init(&lfu_c, NULL, num_slots) == 0);
+        int32_t  *lru_tag = (int32_t *)malloc((size_t)num_slots * sizeof(int32_t));
+        uint64_t *lru_ts  = (uint64_t *)calloc((size_t)num_slots, sizeof(uint64_t));
+        assert(lru_tag && lru_ts);
+        for (uint32_t i = 0; i < num_slots; ++i) lru_tag[i] = -1;
+        uint64_t lru_hits = 0, lru_misses = 0, lru_tick = 0;
+        uint32_t rng = 0x12345678u;
+        for (uint32_t tok = 0; tok < 120u; ++tok) {
+            for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+                uint32_t pl = (vl < 6u) ? vl : ((vl < 42u) ? (6u + ((vl - 6u) % 12u)) : (18u + (vl - 42u)));
+                uint64_t p_lfu = ++lfu_c.tick;
+                uint64_t p_lru = ++lru_tick;
+                for (uint32_t k = 0; k < IK2_TOP_K; ++k) {
+                    rng = rng * 1664525u + 1013904223u;
+                    uint32_t e;
+                    if (k < 5u) {
+                        /* Hot core set: 24 experts per layer (24 * 24 = 576 < 647 LFU slots!) */
+                        e = (rng >> 16) % 24u;
+                    } else {
+                        /* 1-off / cold tail experts across remaining 104 experts */
+                        e = 24u + ((rng >> 16) % 104u);
+                    }
+                    bool hit = false;
+                    int32_t s = ik2_expert_cache_select_slot(&lfu_c, pl, e, p_lfu, &hit);
+                    assert(s >= 0 && (uint32_t)s < num_slots);
+                    if (!hit) {
+                        lfu_c.slot_tag[s]  = (int32_t)((pl << 8) | e);
+                        lfu_c.slot_lru[s]  = p_lfu;
+                        lfu_c.slot_freq[s] = lfu_c.touch_count[pl][e];
+                        lfu_c.misses++;
+                    }
+                    /* Plain LRU baseline */
+                    int32_t tag = (int32_t)((pl << 8) | e);
+                    int32_t h = -1;
+                    for (uint32_t i = 0; i < num_slots; ++i) {
+                        if (lru_tag[i] == tag) { h = (int32_t)i; break; }
+                    }
+                    if (h >= 0) {
+                        lru_ts[h] = p_lru;
+                        lru_hits++;
+                    } else {
+                        uint32_t vic = 0; uint64_t best = UINT64_MAX;
+                        for (uint32_t i = 0; i < num_slots; ++i) {
+                            if (lru_tag[i] < 0 && lru_ts[i] != p_lru) { vic = i; break; }
+                            if (lru_ts[i] < best && lru_ts[i] != p_lru) { best = lru_ts[i]; vic = i; }
+                        }
+                        lru_tag[vic] = tag;
+                        lru_ts[vic]  = p_lru;
+                        lru_misses++;
+                    }
+                }
+            }
+        }
+        double lfu_rate = 100.0 * (double)lfu_c.hits / (double)(lfu_c.hits + lfu_c.misses);
+        double lru_rate = 100.0 * (double)lru_hits / (double)(lru_hits + lru_misses);
+        double rel_gain = (lru_rate > 0.0) ? (100.0 * (lfu_rate - lru_rate) / lru_rate) : 0.0;
+        printf("[e2e] Stage 1 U08 C2 ecache-2048MiB (%u slots): LFU+bypass=%.2f%% vs LRU=%.2f%% (+%.2fpp / +%.1f%% rel, bypass=%llu) PASS\n",
+               num_slots, lfu_rate, lru_rate, lfu_rate - lru_rate, rel_gain, (unsigned long long)lfu_c.bypass_stages);
+        fflush(stdout);
+        assert(lfu_rate - lru_rate >= 10.0 && rel_gain >= 18.0);
+        free(lru_tag);
+        free(lru_ts);
+        ik2_expert_cache_free(&lfu_c);
+    }
+
+    /* Stage 3 (U17): 3-Pass Causal Staggered Loop Pipeline (M=384, +0 B) & B=3 Swarm Decode Verification */
+    {
+        ik2_kernels_t sk;
+        memset(&sk, 0, sizeof(sk));
+        void *dummy_bo = (void *)0x1u;
+        sk.k_rmsnorm_bf16w_m.code_bo.bo_handle                 = dummy_bo;
+        sk.k_rmsnorm_bf16w_h128_f32_m.code_bo.bo_handle        = dummy_bo;
+        sk.k_block_fp8_gemm_pk16max.code_bo.bo_handle          = dummy_bo;
+        sk.k_block_fp8_gemm_dp4a_64x128.code_bo.bo_handle      = dummy_bo;
+        sk.k_l2clip_kv_append_fp8_m.code_bo.bo_handle          = dummy_bo;
+        sk.k_l2clip_rel_bias_proj_m.code_bo.bo_handle          = dummy_bo;
+        sk.k_sconv4_kv_dual_fp8_append_m.code_bo.bo_handle     = dummy_bo;
+        sk.k_sconv4_static_m.code_bo.bo_handle                 = dummy_bo;
+        sk.k_sconv4_static_res_m.code_bo.bo_handle             = dummy_bo;
+        sk.k_sconv4_dynamic_kv_m.code_bo.bo_handle             = dummy_bo;
+        sk.k_flash_attn_swa_gqa_rel_3q_prefill.code_bo.bo_handle = dummy_bo;
+        sk.k_flash_attn_swa_gqa_rel_3q.code_bo.bo_handle       = dummy_bo;
+        sk.k_attn_res_mix_m.code_bo.bo_handle                  = dummy_bo;
+        sk.k_moe_group_route_128_m.code_bo.bo_handle           = dummy_bo;
+        sk.k_moe_group_route_m.code_bo.bo_handle               = dummy_bo;
+        sk.k_exl3_trellis_gemm_grouped16_m.code_bo.bo_handle   = dummy_bo;
+        sk.k_exl3_trellis_gemm_grouped_m.code_bo.bo_handle     = dummy_bo;
+        sk.k_exl3_trellis_gemm_top8_pk16max.code_bo.bo_handle  = dummy_bo;
+        sk.k_exl3_trellis_gemm_dp4a_64x128.code_bo.bo_handle   = dummy_bo;
+        sk.k_exl3_h128_svh_swiglu_suh_m.code_bo.bo_handle      = dummy_bo;
+        sk.k_exl3_h128_svh_reduce8_m.code_bo.bo_handle         = dummy_bo;
+        sk.k_logits_topk_stats_m.code_bo.bo_handle             = dummy_bo;
+        sk.k_residual_add_f32.code_bo.bo_handle                = dummy_bo;
+
+        uint8_t extra_buf[4u * IK2_NUM_VIRT_LAYERS * 64u];
+        uint8_t sconv_buf[9u * IK2_NUM_VIRT_LAYERS * 128u];
+        memset(extra_buf, 0, sizeof(extra_buf));
+        memset(sconv_buf, 0, sizeof(sconv_buf));
+
+        ik2_runtime_t srt = rt;
+        srt.vocab_size         = 201088u;
+        srt.max_seq            = 4096u;
+        srt.loop_passes        = 3u;
+        srt.fused_sconv_kv     = true;
+        srt.prefill_dp4a       = true;
+        srt.moe_cond_exec      = true;
+        srt.greedy_argmax_only = true;
+        srt.x_act_va           = 0x10000000ull;
+        srt.x_norm_f16_va      = 0x11000000ull;
+        srt.x_norm_f32_va      = 0x12000000ull;
+        srt.x_rot_va           = 0x13000000ull;
+        srt.q_buf_va           = 0x14000000ull;
+        srt.k_buf_va           = 0x15000000ull;
+        srt.v_buf_va           = 0x16000000ull;
+        srt.attn_out_f16_va    = 0x17000000ull;
+        srt.attn_gate_va       = 0x18000000ull;
+        srt.rel_q_buf_va       = 0x19000000ull;
+        srt.rel_bias_buf_va    = 0x1A000000ull;
+        srt.proj_tmp_va        = 0x1B000000ull;
+        srt.moe_acc_va         = 0x1C000000ull;
+        srt.router_logits_va   = 0x1D000000ull;
+        srt.router_idx_va      = 0x1E000000ull;
+        srt.router_w_va        = 0x1F000000ull;
+        srt.sink_logits_va     = 0x20000000ull;
+        srt.attn_res_blocks_va = 0x21000000ull;
+        srt.attn_res_mix_out_va= 0x24000000ull;
+        srt.pre_loop_blocks_va = 0x27000000ull;
+        srt.prev_pass_blocks_va= 0x29000000ull;
+        srt.dflash_taps_va     = 0x2C000000ull;
+        srt.dyn_sconv_w_va     = 0x2F000000ull;
+        srt.ctrl_tmp_va        = 0x30000000ull;
+        srt.moe_group_meta_va  = 0x31000000ull;
+        srt.ffn_gate_va        = 0x32000000ull;
+        srt.ffn_up_va          = 0x36000000ull;
+        srt.ffn_inter_f32_va   = 0x3A000000ull;
+        srt.exp_out8_va        = 0x32000000ull;
+        srt.logits_out_va      = 0x40000000ull;
+        srt.logits_stats_va    = 0x44000000ull;
+        srt.attn_rel_extra_cpu = extra_buf;
+        srt.attn_rel_extra_va  = 0x50000000ull;
+        srt.sconv_dual_desc_cpu= sconv_buf;
+        srt.sconv_dual_desc_va = 0x51000000ull;
+        for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            srt.virt_state[vl].k_cache_va          = 0x60000000ull + (uint64_t)vl * 0x100000ull;
+            srt.virt_state[vl].v_cache_va          = 0x64000000ull + (uint64_t)vl * 0x100000ull;
+            srt.virt_state[vl].kv_scale_va         = 0x68000000ull + (uint64_t)vl * 0x10000ull;
+            srt.virt_state[vl].k_sconv_state_va    = 0x69000000ull + (uint64_t)vl * 0x4000ull;
+            srt.virt_state[vl].v_sconv_state_va    = 0x6A000000ull + (uint64_t)vl * 0x4000ull;
+            srt.virt_state[vl].attn_sconv_state_va = 0x6B000000ull + (uint64_t)vl * 0x8000ull;
+            srt.virt_state[vl].mlp_sconv_state_va  = 0x6C000000ull + (uint64_t)vl * 0x8000ull;
+            srt.virt_state[vl].kv_cap              = 2048u;
+        }
+
+        /* 1. Verify +0 B slot bank isolation fits strictly inside M_alloc = 384 */
+        const uint64_t h_bytes = (uint64_t)IK2_HIDDEN_DIM * sizeof(float);
+        for (uint32_t ss = 0u; ss < IK2_STAGGER_MAX_SLOTS; ++ss) {
+            ik2_runtime_t sub = ik2_stagger_slot_rt(&srt, ss, IK2_STAGGER_CHUNK_M);
+            assert(sub.attn_res_blocks_va + 5ull * 128ull * h_bytes <= srt.attn_res_blocks_va + 5ull * 384ull * h_bytes);
+            assert(sub.pre_loop_blocks_va + 2ull * 128ull * h_bytes <= srt.pre_loop_blocks_va + 2ull * 384ull * h_bytes);
+            assert(sub.prev_pass_blocks_va + 3ull * 128ull * h_bytes <= srt.prev_pass_blocks_va + 3ull * 384ull * h_bytes);
+            assert(sub.dflash_taps_va + 4ull * 128ull * h_bytes <= srt.dflash_taps_va + 4ull * 384ull * h_bytes);
+        }
+
+        /* 2. Verify full 3-chunk (384-tok) staggered 3-pass pipeline visits every virt_state[0..47] causally */
+        uint32_t *sib_buf = (uint32_t *)malloc(262144u * sizeof(uint32_t));
+        assert(sib_buf != NULL);
+        uint32_t vl_seen[IK2_NUM_VIRT_LAYERS];
+        memset(vl_seen, 0, sizeof(vl_seen));
+        for (uint32_t step = 0u; step < 5u; ++step) {
+            pm4_ib_t sib;
+            pm4_ib_init(&sib, sib_buf, 262144u);
+            for (uint32_t pl = IK2_LOOP_START; pl <= IK2_LOOP_END; ++pl) {
+                ik2_stagger_slot_t slots[3];
+                uint32_t ns = 0u;
+                if (step >= 2u && step - 2u < 3u) {
+                    uint32_t c3 = step - 2u;
+                    slots[ns++] = (ik2_stagger_slot_t){ c3 % 3u, pl + 24u, c3 * 128u, 128u, NULL };
+                }
+                if (step >= 1u && step - 1u < 3u) {
+                    uint32_t c2 = step - 1u;
+                    slots[ns++] = (ik2_stagger_slot_t){ c2 % 3u, pl + 12u, c2 * 128u, 128u, NULL };
+                }
+                if (step < 3u) {
+                    slots[ns++] = (ik2_stagger_slot_t){ step % 3u, pl, step * 128u, 128u, NULL };
+                }
+                assert(ik2_emit_staggered_layer_m(&sib, &sk, &srt, pl, slots, ns, 128u) == 0);
+                for (uint32_t i = 0u; i < ns; ++i) {
+                    vl_seen[slots[i].vlayer] += slots[i].M;
+                    const uint32_t *ex_u32 = (const uint32_t *)(extra_buf + slots[i].vlayer * 64u);
+                    assert(ex_u32[2] == slots[i].seq_pos + slots[i].M);
+                    assert((ex_u32[5] & 0x7FFFFFFFu) == slots[i].M);
+                }
+            }
+            assert(!sib.overflow && sib.count > 0u);
+        }
+        for (uint32_t vl = 6u; vl < 42u; ++vl) {
+            assert(vl_seen[vl] == 384u);
+        }
+
+        /* 3. Verify B=3 multi-branch swarm decode across all 48 virtual layers + unembed */
+        {
+            ik2_virt_state_t bvs[3][IK2_NUM_VIRT_LAYERS];
+            for (uint32_t b = 0u; b < 3u; ++b) {
+                for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+                    bvs[b][vl] = srt.virt_state[vl];
+                    bvs[b][vl].k_cache_va += (uint64_t)b * 0x10000000ull;
+                    bvs[b][vl].v_cache_va += (uint64_t)b * 0x10000000ull;
+                }
+            }
+            pm4_ib_t sib;
+            pm4_ib_init(&sib, sib_buf, 262144u);
+            ik2_stagger_slot_t bslots[3];
+            for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+                uint32_t pl = 0u, ps = 0u;
+                ik2_virt_to_phys(vl, &pl, &ps);
+                for (uint32_t b = 0u; b < 3u; ++b) {
+                    bslots[b] = (ik2_stagger_slot_t){ b, vl, 128u + b, 1u, &bvs[b][vl] };
+                }
+                assert(ik2_emit_staggered_layer_m(&sib, &sk, &srt, pl, bslots, 3u, 128u) == 0);
+                for (uint32_t b = 0u; b < 3u; ++b) {
+                    size_t off = ((size_t)(1u + b) * IK2_NUM_VIRT_LAYERS + (size_t)vl) * 64u;
+                    const uint32_t *ex_u32 = (const uint32_t *)(extra_buf + off);
+                    assert(ex_u32[2] == 129u + b);
+                }
+            }
+            assert(ik2_emit_staggered_unembed_m(&sib, &sk, &srt, bslots, 3u, 128u, false) == 0);
+            assert(!sib.overflow && sib.count > 0u);
+        }
+
+        /* 4. Verify defensive bounds checks */
+        {
+            pm4_ib_t sib;
+            pm4_ib_init(&sib, sib_buf, 4096u);
+            ik2_stagger_slot_t bad = { 0u, 7u, 0u, 128u, NULL };
+            assert(ik2_emit_staggered_layer_m(&sib, &sk, &srt, 6u, &bad, 1u, 128u) == -EINVAL);
+            assert(ik2_emit_staggered_layer_m(&sib, &sk, &srt, 6u, &bad, 0u, 128u) == -EINVAL);
+            assert(ik2_emit_staggered_layer_m(&sib, &sk, &srt, 6u, &bad, 4u, 128u) == -EINVAL);
+        }
+        free(sib_buf);
+        printf("[e2e] Stage 3 U17 Staggered 3-Pass Prefill (384 tok, +0 B) & B=3 Swarm Decode PASS\n");
+    }
+
+    /* Stage 5 (U22-U24): 3.125-bpe 64K/128K Memory Plan + IK2MOD01 Corrupt-Slab Fuzz (0 BO dirtying) + NVMe LRU Quota */
+    {
+        /* 1. U22 3.125-bpe aged KV memory plan: 64K drops to <= 10.20 GiB, 96K-128K fits under 12 GiB! */
+        ik2_mem_plan_t p64  = ik2_plan_memory(65536u, true, true);
+        ik2_mem_plan_t p128 = ik2_plan_memory(131072u, true, true);
+        double gib64  = (double)p64.total_bytes  / (1024.0 * 1024.0 * 1024.0);
+        double gib128 = (double)p128.total_bytes / (1024.0 * 1024.0 * 1024.0);
+        assert(p64.fits_12gb && gib64 <= 10.20);
+        assert(p128.fits_12gb && gib128 <= 10.72);
+
+        /* 2. U24 IK2MOD01 save/load + 100-iteration corrupt-slab fuzz (0 bytes of dst dirtied!) */
+        const char *mdir = "test_modkv_stage5_tmp";
+        (void)mkdir(mdir, 0755);
+        ik2_prefix_cache_set_max_bytes(4096ull * 1024ull * 1024ull);
+
+        const size_t pay_sz = 65536u; /* 64 KiB synthetic 3.125-bpe slab for fast ASan/CPU fuzz */
+        uint8_t *src_pay = (uint8_t *)malloc(pay_sz);
+        uint8_t *dst_pay = (uint8_t *)malloc(pay_sz);
+        uint8_t *canary  = (uint8_t *)malloc(pay_sz);
+        assert(src_pay && dst_pay && canary);
+        for (size_t i = 0; i < pay_sz; ++i) {
+            src_pay[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+            canary[i]  = (uint8_t)(0xA5u ^ (i & 0xFFu));
+        }
+
+        uint32_t slab_toks[IK2_MODKV_SLAB_TOKENS];
+        for (uint32_t i = 0u; i < IK2_MODKV_SLAB_TOKENS; ++i) slab_toks[i] = 1000u + i;
+        const uint64_t mfp = 0x5354414745354D4FULL;
+        assert(ik2_modkv_save_slab(mdir, mfp, 3u, 2048u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                   0x1111ull, 0x2222ull, src_pay, pay_sz) == 0);
+        assert(ik2_modkv_probe_slab(mdir, mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS));
+
+        uint32_t got_pos = 0u;
+        uint64_t got_phi = 0ull, got_plo = 0ull;
+        memset(dst_pay, 0, pay_sz);
+        assert(ik2_modkv_load_slab(mdir, mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                   dst_pay, pay_sz, &got_pos, &got_phi, &got_plo) == 0);
+        assert(got_pos == 2048u && got_phi == 0x1111ull && got_plo == 0x2222ull);
+        assert(memcmp(dst_pay, src_pay, pay_sz) == 0);
+
+        /* Corrupt-slab fuzz: flip 1 byte at 64 different offsets across header + all 8 payload stripes */
+        uint64_t hi = 0ull, lo = 0ull;
+        ik2_modkv_slab_hash(mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS, &hi, &lo);
+        char spath[512];
+        snprintf(spath, sizeof(spath), "%s/ik2mod_%016llx_%016llx.bin",
+                 mdir, (unsigned long long)hi, (unsigned long long)lo);
+        for (uint32_t iter = 0u; iter < 64u; ++iter) {
+            assert(ik2_modkv_save_slab(mdir, mfp, 3u, 2048u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                       0x1111ull, 0x2222ull, src_pay, pay_sz) == 0);
+            FILE *cf = fopen(spath, "r+b");
+            assert(cf != NULL);
+            size_t flip_off = (iter < 16u)
+                                  ? ((size_t)iter * 60u) /* header offsets */
+                                  : (1024u + ((size_t)(iter - 16u) * (pay_sz / 48u))); /* all 8 stripes */
+            assert(fseek(cf, (long)flip_off, SEEK_SET) == 0);
+            int ch = fgetc(cf);
+            assert(ch != EOF);
+            assert(fseek(cf, (long)flip_off, SEEK_SET) == 0);
+            assert(fputc((ch ^ 0x5Au) & 0xFF, cf) != EOF);
+            fclose(cf);
+
+            memcpy(dst_pay, canary, pay_sz);
+            int lrc = ik2_modkv_load_slab(mdir, mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                          dst_pay, pay_sz, &got_pos, &got_phi, &got_plo);
+            assert(lrc == -EBADMSG);
+            /* Zero BO dirtying: destination buffer must remain 100% identical to canary! */
+            assert(memcmp(dst_pay, canary, pay_sz) == 0);
+            /* Self-healing: corrupt slab file must have been unlinked */
+            assert(!ik2_modkv_probe_slab(mdir, mfp, 3u, slab_toks, IK2_MODKV_SLAB_TOKENS));
+        }
+
+        /* 3. U23 Bounded NVMe LRU quota enforcement on ik2mod_ slabs */
+        const uint64_t quota_bytes = 3u * (1024ull + pay_sz);
+        ik2_prefix_cache_set_max_bytes(quota_bytes);
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            for (uint32_t i = 0u; i < IK2_MODKV_SLAB_TOKENS; ++i) slab_toks[i] = 10000u + k * 2048u + i;
+            assert(ik2_modkv_save_slab(mdir, mfp, 3u, k * 1024u, slab_toks, IK2_MODKV_SLAB_TOKENS,
+                                       0ull, 0ull, src_pay, pay_sz) == 0);
+        }
+        /* Verify total bytes in mdir <= quota_bytes and clean up */
+        DIR *qd = opendir(mdir);
+        assert(qd != NULL);
+        uint64_t tot_disk = 0ull;
+        struct dirent *qde;
+        while ((qde = readdir(qd)) != NULL) {
+            if (strncmp(qde->d_name, "ik2mod_", 7u) != 0) continue;
+            char fp[512];
+            snprintf(fp, sizeof(fp), "%s/%s", mdir, qde->d_name);
+            struct stat qst;
+            if (stat(fp, &qst) == 0) tot_disk += (uint64_t)qst.st_size;
+            (void)unlink(fp);
+        }
+        closedir(qd);
+        (void)rmdir(mdir);
+        assert(tot_disk > 0ull && tot_disk <= quota_bytes);
+        ik2_prefix_cache_set_max_bytes(4096ull * 1024ull * 1024ull);
+
+        free(canary);
+        free(dst_pay);
+        free(src_pay);
+        printf("[e2e] Stage 5 U22-U24 Suite (64K=%.2f GiB, 128K=%.2f GiB, IK2MOD01 64x corrupt-slab fuzz 0B dirty, LRU quota=%llu/%llu B) PASS\n",
+               gib64, gib128, (unsigned long long)tot_disk, (unsigned long long)quota_bytes);
     }
 
     ik2_checkpoint_free(&ckpt);
