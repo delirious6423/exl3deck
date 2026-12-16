@@ -850,6 +850,35 @@ void ik2_emit_spec_conf_gate_cond(
     uint64_t peaks_va, uint64_t cond_out_va,
     uint32_t step, float threshold, bool adaptive_enable);
 
+/* Stage 3 (U17): 3-Pass Causal Staggered Loop Pipeline (phys_layers[6..17] 3x weight reuse)
+ * and Multi-Branch Swarm Decode (B=2..3) emitters (zero extra GPU BOs in prefill). */
+#define IK2_STAGGER_MAX_SLOTS 3u
+#define IK2_STAGGER_CHUNK_M   128u
+
+typedef struct {
+    uint32_t state_slot;                 /* 0..2: persistent bank in attn_res/pre_loop/prev_pass/dflash_taps */
+    uint32_t vlayer;                     /* virtual layer 0..47 (e.g. pl+24, pl+12, pl) */
+    uint32_t seq_pos;                    /* starting sequence position for this slot */
+    uint32_t M;                          /* tokens in this slot (1..slot_cap) */
+    const ik2_virt_state_t *vs_override; /* NULL = &rt->virt_state[vlayer]; non-NULL = isolated branch virt_state */
+} ik2_stagger_slot_t;
+
+/* Build a shallow runtime view pointing attn_res/pre_loop/prev_pass/dflash_taps at state_slot (0..2). */
+ik2_runtime_t ik2_stagger_slot_rt(const ik2_runtime_t *rt, uint32_t state_slot, uint32_t slot_cap);
+
+/* Emit one physical layer pl (0..23) across n_slots (1..3) sharing phys_layers[pl] weights once:
+ * 1x dense QKVG/R/Sink/O + 1x grouped MoE over sum(M_i), with per-slot causal sconv4/KV/FA/AttnRes/MessageGate. */
+int ik2_emit_staggered_layer_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                               const ik2_runtime_t *rt, uint32_t pl,
+                               const ik2_stagger_slot_t *slots, uint32_t n_slots,
+                               uint32_t slot_cap);
+
+/* Emit per-slot final AttnRes mix followed by 1x batched LM-head unembed across n_slots (B=2..3 swarm). */
+int ik2_emit_staggered_unembed_m(pm4_ib_t *ib, const ik2_kernels_t *k,
+                                 const ik2_runtime_t *rt,
+                                 const ik2_stagger_slot_t *slots, uint32_t n_slots,
+                                 uint32_t slot_cap, bool use_shortlist);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1573,6 +1573,438 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
     return 0;
 }
 
+/* Stage 3 (U17): 3-Pass Causal Staggered Loop Pipeline for Prefill (M >= 384, +0 B GPU BOs).
+ * Chunks tokens into M_c = 128 (3 * 128 = 384 <= 512) and sweeps phys_layers[6..17] ONCE per step
+ * on [C_{t-2}@P3, C_{t-1}@P2, C_t@P1] with 4-physical-layer async sub-IB slicing (< 95 ms/IB). */
+static int run_staggered_prefill_pipeline(
+    gfx_device_t *dev, gfx_bo_t *ib_bo,
+    const ik2_kernels_t *kernels, ik2_runtime_t *rt,
+    ik2_checkpoint_t *ckpt, ik2_expert_cache_t *ecache,
+    gfx_bo_t **base_resources, size_t n_base_res,
+    const uint32_t *token_ids, uint32_t n_tokens, uint32_t base_seq_pos,
+    bool is_final_prefill, bool use_shortlist,
+    const ik2_dflash2_weights_t *df_w, uint64_t df_scratch_va, uint32_t df_keep_start,
+    double *wall_ms_out, double *max_slice_ms_out) {
+    if (!dev || !ib_bo || !kernels || !rt || !ckpt || !token_ids || n_tokens < 384u) return -EINVAL;
+    double t0 = wall_ms();
+    double max_sl_ms = 0.0;
+    if (rt->tree_extra_bank_off == 0u || rt->tree_qkvg_bank_off == 0u) {
+        g_retained_m1.valid = false;
+    }
+
+    size_t n_sub = append_all_hybrid_gtt_bos(ecache, base_resources, n_base_res);
+    const uint32_t chunk_m = IK2_STAGGER_CHUNK_M; /* 128 */
+    const uint32_t n_chunks = (n_tokens + chunk_m - 1u) / chunk_m;
+    const uint32_t total_steps = n_chunks + 2u;
+
+    const uint32_t total_cap_dw = (uint32_t)(ib_bo->size / 4u);
+    const uint32_t max_slices = 8u;
+    const uint32_t slice_stride_dw = (total_cap_dw / max_slices) & ~63u;
+    const uint32_t slice_usable_dw = (slice_stride_dw > 32u) ? (slice_stride_dw - 32u) : 0u;
+    if (slice_usable_dw < 4096u) return -ENOSPC;
+
+    uint32_t lin_slots[IK2_STAGGER_CHUNK_M];
+    for (uint32_t m = 0u; m < chunk_m; ++m) lin_slots[m] = m;
+
+    for (uint32_t step = 0u; step < total_steps; ++step) {
+        bool has_p1 = (step < n_chunks);
+        bool has_p2 = (step >= 1u && (step - 1u) < n_chunks);
+        bool has_p3 = (step >= 2u && (step - 2u) < n_chunks);
+
+        if (has_p1 && dev->attached_sparse_kv) {
+            uint32_t c_pos = base_seq_pos + step * chunk_m;
+            uint32_t c_len = (n_tokens - step * chunk_m < chunk_m) ? (n_tokens - step * chunk_m) : chunk_m;
+            int sr = gfx_sparse_kv_ensure(dev->attached_sparse_kv, dev, c_pos + c_len);
+            if (sr != 0) return sr;
+        }
+
+        uint32_t cur_slice = 0u;
+        uint64_t last_fence = 0ull;
+        bool have_fence = false;
+        double wait_ms = 0.0;
+        pm4_ib_t ib;
+        pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, slice_usable_dw);
+
+        /* 1. Entry L0..5 for new chunk C_t (if step < n_chunks) */
+        if (has_p1) {
+            uint32_t c_idx = step;
+            uint32_t c_pos = base_seq_pos + c_idx * chunk_m;
+            uint32_t c_len = (n_tokens - c_idx * chunk_m < chunk_m) ? (n_tokens - c_idx * chunk_m) : chunk_m;
+            ik2_runtime_t rt_ent = ik2_stagger_slot_rt(rt, c_idx % IK2_STAGGER_MAX_SLOTS, chunk_m);
+            if (ik2_emit_tree_embed_m(&ib, kernels, &rt_ent, token_ids + c_idx * chunk_m, c_len) != 0) {
+                return -ENOSPC;
+            }
+            for (uint32_t vl = 0u; vl < IK2_LOOP_START; ++vl) {
+                if (ik2_emit_tree_pre_moe_m(&ib, kernels, &rt_ent, vl, c_pos, c_len,
+                                            0ull, 0ull, 0ull, NULL, 0ull) != 0 ||
+                    ik2_emit_tree_moe_m(&ib, kernels, &rt_ent, vl, c_len, 0ull, 0ull) != 0) {
+                    return -ENOSPC;
+                }
+            }
+            double t_sl = wall_ms();
+            int rc = gfx_submit_slice_async(dev, ib_bo, cur_slice * slice_stride_dw, (uint32_t)ib.count,
+                                            false, base_resources, n_sub, &last_fence);
+            if (rc != 0) return rc;
+            (void)t_sl;
+            have_fence = true;
+            cur_slice++;
+            pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr + cur_slice * slice_stride_dw, slice_usable_dw);
+        }
+
+        /* 2. 3-Pass Staggered Core L6..17 (1x weight read across [C_{t-2}@P3, C_{t-1}@P2, C_t@P1]),
+         *    sliced every 4 physical layers (< 95 ms/IB) for TDR safety. */
+        for (uint32_t pl = IK2_LOOP_START; pl <= IK2_LOOP_END; ++pl) {
+            ik2_stagger_slot_t slots[IK2_STAGGER_MAX_SLOTS];
+            uint32_t n_slots = 0u;
+            if (has_p3) {
+                uint32_t c3 = step - 2u;
+                slots[n_slots].state_slot  = c3 % IK2_STAGGER_MAX_SLOTS;
+                slots[n_slots].vlayer      = pl + 24u; /* Pass 3 */
+                slots[n_slots].seq_pos     = base_seq_pos + c3 * chunk_m;
+                slots[n_slots].M           = (n_tokens - c3 * chunk_m < chunk_m) ? (n_tokens - c3 * chunk_m) : chunk_m;
+                slots[n_slots].vs_override = NULL;
+                n_slots++;
+            }
+            if (has_p2) {
+                uint32_t c2 = step - 1u;
+                slots[n_slots].state_slot  = c2 % IK2_STAGGER_MAX_SLOTS;
+                slots[n_slots].vlayer      = pl + 12u; /* Pass 2 */
+                slots[n_slots].seq_pos     = base_seq_pos + c2 * chunk_m;
+                slots[n_slots].M           = (n_tokens - c2 * chunk_m < chunk_m) ? (n_tokens - c2 * chunk_m) : chunk_m;
+                slots[n_slots].vs_override = NULL;
+                n_slots++;
+            }
+            if (has_p1) {
+                uint32_t c1 = step;
+                slots[n_slots].state_slot  = c1 % IK2_STAGGER_MAX_SLOTS;
+                slots[n_slots].vlayer      = pl;       /* Pass 1 */
+                slots[n_slots].seq_pos     = base_seq_pos + c1 * chunk_m;
+                slots[n_slots].M           = (n_tokens - c1 * chunk_m < chunk_m) ? (n_tokens - c1 * chunk_m) : chunk_m;
+                slots[n_slots].vs_override = NULL;
+                n_slots++;
+            }
+            if (ik2_emit_staggered_layer_m(&ib, kernels, rt, pl, slots, n_slots, chunk_m) != 0) {
+                if (have_fence) (void)gfx_wait_fence(dev, last_fence, &wait_ms);
+                return -ENOSPC;
+            }
+            if (((pl - IK2_LOOP_START + 1u) % 4u) == 0u) {
+                bool is_final_sub = (!has_p3 && pl == IK2_LOOP_END);
+                double t_s0 = wall_ms();
+                int rc = gfx_submit_slice_async(dev, ib_bo, cur_slice * slice_stride_dw, (uint32_t)ib.count,
+                                                is_final_sub, base_resources, n_sub, &last_fence);
+                if (rc != 0) {
+                    if (have_fence) (void)gfx_wait_fence(dev, last_fence, &wait_ms);
+                    return rc;
+                }
+                have_fence = true;
+                if (max_slice_ms_out) {
+                    double sw = 0.0;
+                    rc = gfx_wait_fence(dev, last_fence, &sw);
+                    if (rc != 0) return rc;
+                    double dt = wall_ms() - t_s0;
+                    if (dt > max_sl_ms) max_sl_ms = dt;
+                    have_fence = false;
+                }
+                cur_slice++;
+                if (cur_slice >= max_slices) {
+                    if (have_fence) {
+                        rc = gfx_wait_fence(dev, last_fence, &wait_ms);
+                        if (rc != 0) return rc;
+                        have_fence = false;
+                    }
+                    cur_slice = 0u;
+                }
+                pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr + cur_slice * slice_stride_dw, slice_usable_dw);
+            }
+        }
+
+        /* 3. Exit L42..47 (+ unembed + DFlash2 ctx append) for completed chunk C_{t-2} */
+        if (has_p3) {
+            uint32_t cx = step - 2u;
+            uint32_t cx_pos = base_seq_pos + cx * chunk_m;
+            uint32_t cx_len = (n_tokens - cx * chunk_m < chunk_m) ? (n_tokens - cx * chunk_m) : chunk_m;
+            ik2_runtime_t rt_exit = ik2_stagger_slot_rt(rt, cx % IK2_STAGGER_MAX_SLOTS, chunk_m);
+            for (uint32_t vl = 42u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+                if (ik2_emit_tree_pre_moe_m(&ib, kernels, &rt_exit, vl, cx_pos, cx_len,
+                                            0ull, 0ull, 0ull, NULL, 0ull) != 0 ||
+                    ik2_emit_tree_moe_m(&ib, kernels, &rt_exit, vl, cx_len, 0ull, 0ull) != 0) {
+                    if (have_fence) (void)gfx_wait_fence(dev, last_fence, &wait_ms);
+                    return -ENOSPC;
+                }
+            }
+            int32_t unembed_row = (cx + 1u == n_chunks && is_final_prefill)
+                                      ? (int32_t)(cx_len - 1u) : INT32_MAX;
+            if (ik2_emit_tree_unembed_m_ex(&ib, kernels, &rt_exit, cx_len, use_shortlist, unembed_row) != 0) {
+                if (have_fence) (void)gfx_wait_fence(dev, last_fence, &wait_ms);
+                return -ENOSPC;
+            }
+            if (df_w && df_w->loaded && rt_exit.dflash_kv_va && (cx_pos + cx_len > df_keep_start)) {
+                (void)ik2_emit_dflash2_ctx_append_batch(&ib, kernels, &rt_exit, df_w, df_scratch_va,
+                                                        cx_pos, lin_slots, cx_len, cx_len);
+            }
+            double t_s0 = wall_ms();
+            int rc = gfx_submit_slice_async(dev, ib_bo, cur_slice * slice_stride_dw, (uint32_t)ib.count,
+                                            true, base_resources, n_sub, &last_fence);
+            if (rc != 0) {
+                if (have_fence) (void)gfx_wait_fence(dev, last_fence, &wait_ms);
+                return rc;
+            }
+            have_fence = true;
+            if (have_fence) {
+                rc = gfx_wait_fence(dev, last_fence, &wait_ms);
+                if (rc != 0) return rc;
+                double dt = wall_ms() - t_s0;
+                if (dt > max_sl_ms) max_sl_ms = dt;
+            }
+        } else if (have_fence) {
+            int rc = gfx_wait_fence(dev, last_fence, &wait_ms);
+            if (rc != 0) return rc;
+        }
+    }
+
+    if (wall_ms_out) *wall_ms_out = wall_ms() - t0;
+    if (max_slice_ms_out) *max_slice_ms_out = max_sl_ms;
+    return 0;
+}
+
+/* Stage 3 (U17): Optional --stagger-batch B (2..3) multi-branch swarm decode when MemAvailable >= 2560 MiB.
+ * Allocates (B-1) isolated branch KV+sconv BOs, clones prefilled prefix state on GPU, runs 1x weight read
+ * per step across all B branches via ik2_emit_staggered_layer_m + ik2_emit_staggered_unembed_m, and frees BOs. */
+static int run_staggered_swarm_decode(
+    gfx_device_t *dev, gfx_bo_t *ib_bo,
+    const ik2_kernels_t *kernels, ik2_runtime_t *rt,
+    ik2_expert_cache_t *ecache,
+    gfx_bo_t **base_resources, size_t n_base_res,
+    const float *logits_cpu, const ik2_logits_stats_t *logits_stats_cpu,
+    ik2_sconv_copy_desc_t *copy_descs_cpu, uint64_t copy_descs_va,
+    uint32_t eff_vocab, bool use_shortlist, const uint32_t *shortlist_ids_cpu, uint32_t shortlist_size,
+    uint32_t B, uint32_t M_alloc, uint32_t max_vlayers,
+    uint32_t base_seq_pos, uint32_t max_ctx, uint32_t max_tokens,
+    uint32_t init_tok0, uint32_t *out_branch0_toks, uint32_t *out_branch0_cnt,
+    double *swarm_ms_out, uint32_t *total_toks_out) {
+    if (!dev || !ib_bo || !kernels || !rt || B < 2u || B > IK2_STAGGER_MAX_SLOTS || max_tokens == 0u) return -EINVAL;
+    uint32_t slot_cap = (M_alloc >= 3u) ? (M_alloc / 3u) : 1u;
+    if (slot_cap > IK2_STAGGER_CHUNK_M) slot_cap = IK2_STAGGER_CHUNK_M;
+    if (max_vlayers == 0u || max_vlayers > IK2_NUM_VIRT_LAYERS) max_vlayers = IK2_NUM_VIRT_LAYERS;
+
+    /* Size branch-isolated KV+sconv BOs tightly to base_seq_pos + max_tokens + 64 (<= max_ctx) */
+    uint32_t branch_full_cap = (base_seq_pos + max_tokens + 64u + 255u) & ~255u;
+    if (branch_full_cap > max_ctx) branch_full_cap = max_ctx;
+    if (branch_full_cap < 256u) branch_full_cap = (max_ctx < 256u) ? max_ctx : 256u;
+    uint32_t branch_swa_cap = 256u;
+    while (branch_swa_cap < (base_seq_pos + max_tokens + 16u) && branch_swa_cap < 2048u) {
+        branch_swa_cap <<= 1u;
+    }
+
+    ik2_virt_state_t branch_vs[IK2_STAGGER_MAX_SLOTS][IK2_NUM_VIRT_LAYERS];
+    memcpy(branch_vs[0], rt->virt_state, sizeof(branch_vs[0]));
+
+    size_t branch_bo_bytes = 0u;
+    for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+        uint32_t pl = 0u, ps = 0u;
+        ik2_virt_to_phys(vl, &pl, &ps);
+        bool is_full = rt->phys_layers[pl].is_full_attn;
+        uint32_t orig_swa = rt->virt_state[vl].kv_cap ? rt->virt_state[vl].kv_cap : 2048u;
+        uint32_t cap = is_full ? branch_full_cap : ((branch_swa_cap < orig_swa) ? branch_swa_cap : orig_swa);
+        branch_bo_bytes += align256((size_t)IK2_KV_HEADS * (size_t)cap * 128u) * 2u;
+        branch_bo_bytes += align256((size_t)IK2_KV_HEADS * (size_t)cap * 2u * sizeof(float));
+        branch_bo_bytes += align256(3u * 1024u * sizeof(float)) * 2u;
+        branch_bo_bytes += align256(3u * IK2_HIDDEN_DIM * sizeof(float)) * 2u;
+    }
+
+    size_t total_extra_bytes = (size_t)(B - 1u) * branch_bo_bytes;
+    size_t min_floor = (total_extra_bytes > 128ull * 1024ull * 1024ull)
+                           ? (2560ull * 1024ull * 1024ull)
+                           : (1536ull * 1024ull * 1024ull + total_extra_bytes);
+    size_t mem_avail_b = read_mem_available_bytes();
+    if (mem_avail_b < min_floor) {
+        fprintf(stderr, "[inkling2] Stagger-Batch B=%u skipped: MemAvailable=%.0f MiB < %.0f MiB Zero-OOM floor (need %.1f MiB)\n",
+                B, (double)mem_avail_b / (1024.0 * 1024.0), (double)min_floor / (1024.0 * 1024.0),
+                (double)total_extra_bytes / (1024.0 * 1024.0));
+        return -ENOMEM;
+    }
+
+    gfx_bo_t branch_bo[IK2_STAGGER_MAX_SLOTS];
+    memset(branch_bo, 0, sizeof(branch_bo));
+    for (uint32_t b = 1u; b < B; ++b) {
+        if (gfx_bo_alloc_tiered(dev, branch_bo_bytes, GFX_BO_TIER_WARM_VRAM, &branch_bo[b]) != 0) {
+            for (uint32_t j = 1u; j < b; ++j) gfx_bo_free(&branch_bo[j]);
+            return -ENOMEM;
+        }
+        size_t off = 0u;
+        uint64_t bva = branch_bo[b].gpu_va;
+        for (uint32_t vl = 0u; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+            uint32_t pl = 0u, ps = 0u;
+            ik2_virt_to_phys(vl, &pl, &ps);
+            bool is_full = rt->phys_layers[pl].is_full_attn;
+            uint32_t orig_swa = rt->virt_state[vl].kv_cap ? rt->virt_state[vl].kv_cap : 2048u;
+            uint32_t cap = is_full ? branch_full_cap : ((branch_swa_cap < orig_swa) ? branch_swa_cap : orig_swa);
+            size_t kv_sz = align256((size_t)IK2_KV_HEADS * (size_t)cap * 128u);
+            size_t sc_sz = align256((size_t)IK2_KV_HEADS * (size_t)cap * 2u * sizeof(float));
+            size_t sk_sz = align256(3u * 1024u * sizeof(float));
+            size_t sh_sz = align256(3u * IK2_HIDDEN_DIM * sizeof(float));
+            branch_vs[b][vl].k_cache_va          = bva + off; off += kv_sz;
+            branch_vs[b][vl].v_cache_va          = bva + off; off += kv_sz;
+            branch_vs[b][vl].kv_scale_va         = bva + off; off += sc_sz;
+            branch_vs[b][vl].k_sconv_state_va    = bva + off; off += sk_sz;
+            branch_vs[b][vl].v_sconv_state_va    = bva + off; off += sk_sz;
+            branch_vs[b][vl].attn_sconv_state_va = bva + off; off += sh_sz;
+            branch_vs[b][vl].mlp_sconv_state_va  = bva + off; off += sh_sz;
+            branch_vs[b][vl].kv_cap              = cap;
+        }
+    }
+
+    size_t n_sub = append_all_hybrid_gtt_bos(ecache, base_resources, n_base_res);
+    for (uint32_t b = 1u; b < B; ++b) {
+        base_resources[n_sub++] = &branch_bo[b];
+    }
+
+    /* Clone branch 0 prefilled KV & sconv4 states into branches 1..B-1 on GPU (bitwise vec4 copy) */
+    int rc = 0;
+    if (copy_descs_cpu && copy_descs_va && kernels->k_sconv4_bulk_copy_vec4.code_bo.bo_handle) {
+        uint32_t nd = 0u;
+        for (uint32_t b = 1u; b < B; ++b) {
+            for (uint32_t vl = 0u; vl < max_vlayers; ++vl) {
+                uint32_t src_cap = branch_vs[0][vl].kv_cap ? branch_vs[0][vl].kv_cap : max_ctx;
+                uint32_t dst_cap = branch_vs[b][vl].kv_cap;
+                uint32_t copy_t  = (base_seq_pos < dst_cap) ? base_seq_pos : dst_cap;
+                if (copy_t > src_cap) copy_t = src_cap;
+                uint32_t copy_t_even = (copy_t + 1u) & ~1u;
+                if (copy_t_even > dst_cap) copy_t_even = dst_cap & ~1u;
+                if (copy_t_even > src_cap) copy_t_even = src_cap & ~1u;
+                if (copy_t > 0u) {
+                    for (uint32_t h = 0u; h < IK2_KV_HEADS; ++h) {
+                        uint64_t sk = branch_vs[0][vl].k_cache_va + (uint64_t)h * (uint64_t)src_cap * 128ull;
+                        uint64_t dk = branch_vs[b][vl].k_cache_va + (uint64_t)h * (uint64_t)dst_cap * 128ull;
+                        uint64_t sv = branch_vs[0][vl].v_cache_va + (uint64_t)h * (uint64_t)src_cap * 128ull;
+                        uint64_t dv = branch_vs[b][vl].v_cache_va + (uint64_t)h * (uint64_t)dst_cap * 128ull;
+                        uint64_t ss = branch_vs[0][vl].kv_scale_va + (uint64_t)h * (uint64_t)src_cap * 8ull;
+                        uint64_t ds = branch_vs[b][vl].kv_scale_va + (uint64_t)h * (uint64_t)dst_cap * 8ull;
+                        if (nd + 4u >= 576u) {
+                            pm4_ib_t cib;
+                            pm4_ib_init(&cib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4u);
+                            uint32_t ud_cp[4] = { (uint32_t)copy_descs_va, (uint32_t)(copy_descs_va >> 32), nd, 0u };
+                            pm4_dispatch_kernel_vmem(&cib, &kernels->k_sconv4_bulk_copy_vec4, nd, 1, 1, 64, 1, 1, ud_cp, 4);
+                            double cms = 0.0;
+                            rc = gfx_submit_and_wait(dev, ib_bo, &cib, base_resources, n_sub, &cms);
+                            if (rc != 0) goto swarm_cleanup;
+                            nd = 0u;
+                        }
+                        copy_descs_cpu[nd++] = (ik2_sconv_copy_desc_t){ dk, sk, copy_t * 8u, {0, 0, 0} };
+                        copy_descs_cpu[nd++] = (ik2_sconv_copy_desc_t){ dv, sv, copy_t * 8u, {0, 0, 0} };
+                        if (copy_t_even > 0u) {
+                            copy_descs_cpu[nd++] = (ik2_sconv_copy_desc_t){ ds, ss, copy_t_even / 2u, {0, 0, 0} };
+                        }
+                    }
+                }
+                if (nd + 4u >= 576u) {
+                    pm4_ib_t cib;
+                    pm4_ib_init(&cib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4u);
+                    uint32_t ud_cp[4] = { (uint32_t)copy_descs_va, (uint32_t)(copy_descs_va >> 32), nd, 0u };
+                    pm4_dispatch_kernel_vmem(&cib, &kernels->k_sconv4_bulk_copy_vec4, nd, 1, 1, 64, 1, 1, ud_cp, 4);
+                    double cms = 0.0;
+                    rc = gfx_submit_and_wait(dev, ib_bo, &cib, base_resources, n_sub, &cms);
+                    if (rc != 0) goto swarm_cleanup;
+                    nd = 0u;
+                }
+                copy_descs_cpu[nd++] = (ik2_sconv_copy_desc_t){ branch_vs[b][vl].k_sconv_state_va, branch_vs[0][vl].k_sconv_state_va, (3u * 1024u) / 4u, {0, 0, 0} };
+                copy_descs_cpu[nd++] = (ik2_sconv_copy_desc_t){ branch_vs[b][vl].v_sconv_state_va, branch_vs[0][vl].v_sconv_state_va, (3u * 1024u) / 4u, {0, 0, 0} };
+                copy_descs_cpu[nd++] = (ik2_sconv_copy_desc_t){ branch_vs[b][vl].attn_sconv_state_va, branch_vs[0][vl].attn_sconv_state_va, (3u * IK2_HIDDEN_DIM) / 4u, {0, 0, 0} };
+                copy_descs_cpu[nd++] = (ik2_sconv_copy_desc_t){ branch_vs[b][vl].mlp_sconv_state_va, branch_vs[0][vl].mlp_sconv_state_va, (3u * IK2_HIDDEN_DIM) / 4u, {0, 0, 0} };
+            }
+        }
+        if (nd > 0u) {
+            pm4_ib_t cib;
+            pm4_ib_init(&cib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4u);
+            uint32_t ud_cp[4] = { (uint32_t)copy_descs_va, (uint32_t)(copy_descs_va >> 32), nd, 0u };
+            pm4_dispatch_kernel_vmem(&cib, &kernels->k_sconv4_bulk_copy_vec4, nd, 1, 1, 64, 1, 1, ud_cp, 4);
+            double cms = 0.0;
+            rc = gfx_submit_and_wait(dev, ib_bo, &cib, base_resources, n_sub, &cms);
+            if (rc != 0) goto swarm_cleanup;
+        }
+    }
+
+    uint32_t branch_toks[IK2_STAGGER_MAX_SLOTS];
+    uint32_t branch_pos[IK2_STAGGER_MAX_SLOTS];
+    for (uint32_t b = 0u; b < B; ++b) {
+        branch_toks[b] = init_tok0;
+        branch_pos[b]  = base_seq_pos;
+    }
+    if (logits_stats_cpu && logits_stats_cpu[0].topk_ids[1] != 0u) {
+        for (uint32_t b = 1u; b < B; ++b) {
+            uint32_t cand = logits_stats_cpu[0].topk_ids[b];
+            branch_toks[b] = (use_shortlist && shortlist_ids_cpu && cand < shortlist_size) ? shortlist_ids_cpu[cand] : cand;
+        }
+    }
+
+    uint32_t b0_cnt = 0u;
+    if (out_branch0_toks && b0_cnt < max_tokens) out_branch0_toks[b0_cnt++] = branch_toks[0];
+    uint32_t total_gen = B;
+
+    double t_sw0 = wall_ms();
+    for (uint32_t step = 1u; step < max_tokens; ++step) {
+        if (branch_pos[0] >= max_ctx || branch_pos[0] >= branch_full_cap) break;
+        if (dev->attached_sparse_kv) {
+            rc = gfx_sparse_kv_ensure(dev->attached_sparse_kv, dev, branch_pos[0] + 1u);
+            if (rc != 0) goto swarm_cleanup;
+        }
+        pm4_ib_t ib;
+        pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4u);
+        if (ik2_emit_tree_embed_m(&ib, kernels, rt, branch_toks, B) != 0) { rc = -ENOSPC; goto swarm_cleanup; }
+        ik2_stagger_slot_t slots[IK2_STAGGER_MAX_SLOTS];
+        for (uint32_t vl = 0u; vl < max_vlayers; ++vl) {
+            if (rt->loop_passes >= 1u && rt->loop_passes < 3u &&
+                vl >= (6u + 12u * rt->loop_passes) && vl < 42u) continue;
+            uint32_t pl = 0u, ps = 0u;
+            ik2_virt_to_phys(vl, &pl, &ps);
+            for (uint32_t b = 0u; b < B; ++b) {
+                slots[b].state_slot  = b;
+                slots[b].vlayer      = vl;
+                slots[b].seq_pos     = branch_pos[b];
+                slots[b].M           = 1u;
+                slots[b].vs_override = &branch_vs[b][vl];
+            }
+            if (ik2_emit_staggered_layer_m(&ib, kernels, rt, pl, slots, B, slot_cap) != 0) {
+                rc = -ENOSPC;
+                goto swarm_cleanup;
+            }
+        }
+        if (ik2_emit_staggered_unembed_m(&ib, kernels, rt, slots, B, slot_cap, use_shortlist) != 0) {
+            rc = -ENOSPC;
+            goto swarm_cleanup;
+        }
+        double gms = 0.0;
+        rc = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &gms);
+        if (rc != 0) goto swarm_cleanup;
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            uint32_t nxt = 0u;
+            if (rt->greedy_argmax_only && logits_stats_cpu) {
+                nxt = logits_stats_cpu[b].argmax_id;
+            } else {
+                const float *row = logits_cpu + (size_t)b * (size_t)eff_vocab;
+                float best = -1e30f;
+                for (uint32_t v = 0u; v < eff_vocab; ++v) {
+                    if (row[v] > best) { best = row[v]; nxt = v; }
+                }
+            }
+            if (use_shortlist && shortlist_ids_cpu && nxt < shortlist_size) nxt = shortlist_ids_cpu[nxt];
+            branch_toks[b] = nxt;
+            branch_pos[b]++;
+        }
+        if (out_branch0_toks && b0_cnt < max_tokens) out_branch0_toks[b0_cnt++] = branch_toks[0];
+        total_gen += B;
+    }
+    double sw_ms = wall_ms() - t_sw0;
+    if (swarm_ms_out) *swarm_ms_out = sw_ms;
+    if (total_toks_out) *total_toks_out = total_gen;
+    if (out_branch0_cnt) *out_branch0_cnt = b0_cnt;
+
+swarm_cleanup:
+    for (uint32_t b = 1u; b < B; ++b) gfx_bo_free(&branch_bo[b]);
+    return rc;
+}
+
 static void run_stage_breakdown(gfx_device_t *dev, gfx_bo_t *ib_bo,
                                 const ik2_kernels_t *kernels, ik2_runtime_t *rt,
                                 ik2_checkpoint_t *ckpt, ik2_expert_cache_t *ecache,
@@ -4204,6 +4636,8 @@ typedef struct {
     bool                  use_shortlist;
     bool                  df_sl_avail;
     bool                  want_batched_prefill;
+    bool                  stagger_prefill;
+    uint32_t              stagger_batch;
     uint32_t              M_alloc;
     uint32_t              tree_max_m;
 
@@ -4892,7 +5326,44 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             }
         }
 
-        if (use_batched_prefill && rem_p >= 2u) {
+        if (eng->stagger_prefill && use_batched_prefill && rem_p >= 384u && eng->M_alloc >= 384u &&
+            eng->rt->loop_passes == 3u && eng->max_layers == IK2_NUM_VIRT_LAYERS &&
+            eng->ckpt->hybrid_resident && eng->ckpt->hybrid_uptr_experts == 0u && !g_pm4_prof_active) {
+            double step_ms = 0.0, max_sl_ms = 0.0;
+            bool is_final_prefill_chunk = ((pi + (int)rem_p) >= n_prompt) || ((seq_pos + rem_p) >= eng->cfg->max_ctx);
+            uint32_t df_anchor = (eng->prefix_cache_dir && pfx_blk_target > pfx_restored)
+                                     ? pfx_blk_target : (uint32_t)n_prompt;
+            uint32_t df_keep_start = (df_anchor > eng->rt->dflash_kv_cap)
+                                         ? (df_anchor - eng->rt->dflash_kv_cap) : 0u;
+            const ik2_dflash2_weights_t *df_w_arg = (eng->spec_decode && eng->df_ckpt->w.loaded && eng->rt->dflash_kv_va)
+                                                        ? &eng->df_ckpt->w : NULL;
+            r = run_staggered_prefill_pipeline(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ckpt, eng->ecache,
+                                               eng->resources, eng->n_res,
+                                               prompt_ids + pi, rem_p, seq_pos,
+                                               is_final_prefill_chunk, eng->use_shortlist,
+                                               df_w_arg, eng->sb + eng->off_df_scratch, df_keep_start,
+                                               &step_ms, &max_sl_ms);
+            if (r != 0) {
+                fprintf(stderr, "[inkling2] Staggered prefill at tok %d (M=%u) failed: %d\n", pi, rem_p, r);
+                goto req_cleanup;
+            }
+            prefill_ms += step_ms;
+            if (eng->use_ngram_index) {
+                for (uint32_t m = 0u; m < rem_p; ++m) ik2_ngram_append(eng->ngram, prompt_ids[pi + (int)m]);
+            }
+            last_prefill_logit_row = 0u;
+            seq_pos += rem_p;
+            if (eng->turn_ring && eng->turn_ring->initialized) {
+                uint32_t df_len = (eng->rt->dflash_kv_cap > 0u)
+                                      ? ((seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap) : 0u;
+                ik2_turn_ring_record_live_append(eng->turn_ring, prompt_ids + pi, rem_p, df_len);
+            }
+            if (print_banners) {
+                printf("[inkling2] Stage 3 Staggered 3-Pass Prefill: %u tok in %.1f ms (%.1f tok/s, max_slice=%.1f ms)\n",
+                       rem_p, step_ms, (step_ms > 0.0) ? (1000.0 * (double)rem_p / step_ms) : 0.0, max_sl_ms);
+            }
+            pi += (int)rem_p;
+        } else if (use_batched_prefill && rem_p >= 2u) {
             uint32_t chunk_max = (eng->M_alloc <= 512u) ? eng->M_alloc : 512u;
             uint32_t chunk_m = (rem_p < chunk_max) ? rem_p : chunk_max;
             double step_ms = 0.0;
@@ -5059,6 +5530,57 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                                    (!ik2_penalty_is_active(&pen) || gpu_pen_ready) &&
                                    eng->kernels->k_logits_topk_stats_m.code_bo.bo_handle != NULL &&
                                    eng->rt->logits_stats_va != 0ull);
+
+    if (eng->stagger_batch >= 2u && eng->stagger_batch <= IK2_STAGGER_MAX_SLOTS && req_max_tokens > 0u) {
+        uint32_t *b0_toks = (uint32_t *)malloc((size_t)req_max_tokens * sizeof(uint32_t));
+        uint32_t b0_cnt = 0u, tot_toks = 0u;
+        double sw_ms = 0.0;
+        int sr = run_staggered_swarm_decode(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ecache,
+                                            eng->resources, eng->n_res,
+                                            eng->logits_cpu, eng->logits_stats_cpu,
+                                            eng->sconv_descs_cpu, eng->sb + eng->off_sconv_descs,
+                                            eng->eff_vocab, eng->use_shortlist,
+                                            eng->ckpt->shortlist_ids_cpu, eng->ckpt->shortlist_size,
+                                            eng->stagger_batch, eng->M_alloc, eng->max_layers,
+                                            seq_pos, eng->cfg->max_ctx, req_max_tokens,
+                                            cur_tok, b0_toks, &b0_cnt, &sw_ms, &tot_toks);
+        if (sr == 0) {
+            if (b0_toks) {
+                for (uint32_t bi = 0u; bi < b0_cnt; ++bi) {
+                    char piece[256];
+                    size_t plen = eng->has_tok ? bpe_decode_token(eng->tok, b0_toks[bi], piece, sizeof(piece)) : 0u;
+                    if (plen > 0u) {
+                        cli_rb_append(&rb, piece, plen);
+                        if (print_tokens) { fwrite(piece, 1, plen, stdout); fflush(stdout); }
+                    }
+                }
+            }
+            if (print_tokens) printf("\n");
+            uint32_t dec_toks = (tot_toks > eng->stagger_batch) ? (tot_toks - eng->stagger_batch) : 0u;
+            double agg_tps = (dec_toks > 0u && sw_ms > 0.0) ? (1000.0 * (double)dec_toks / sw_ms) : 0.0;
+            if (print_banners) {
+                printf("[inkling2] Stage 3 Stagger-Batch B=%u Swarm: %u agg tok (%u/branch) in %.1f ms | agg=%.2f tok/s (%.2f tok/s/branch) | MemAvail=%.0f MiB\n",
+                       eng->stagger_batch, dec_toks, (b0_cnt > 0u ? b0_cnt - 1u : 0u), sw_ms,
+                       agg_tps, agg_tps / (double)eng->stagger_batch,
+                       (double)read_mem_available_bytes() / (1024.0 * 1024.0));
+            }
+            gen_count = b0_cnt;
+            decode_ms = sw_ms;
+            free(b0_toks);
+            aresp->prompt_tokens     = (uint32_t)n_prompt;
+            aresp->generated_tokens  = gen_count;
+            aresp->prefill_ms        = prefill_ms;
+            aresp->decode_ms         = decode_ms;
+            aresp->decode_tps        = agg_tps;
+            aresp->total_ms          = wall_ms() - t_req_start;
+            aresp->logits_sane       = true;
+            aresp->text              = rb.buf ? rb.buf : strdup("");
+            aresp->text_len          = rb.len;
+            rb.buf = NULL;
+            goto req_cleanup;
+        }
+        free(b0_toks);
+    }
 
     const bool df_sl = eng->df_sl_avail;
     const uint32_t df_vocab = df_sl ? eng->rt->shortlist_size
@@ -6919,6 +7441,8 @@ static void print_usage(const char *prog) {
     printf("  --fast-moe-lut <0|1|2>     In-place MoE LUT repacking (+0 B RAM, default: 0)\n");
     printf("  --fast-dense-nvfp4 <0|1>   In-place FP8->NVFP4 dense QKVG+O (+0 B RAM, default: 0)\n");
     printf("  --prefill-dp4a <0|1>       Use 64x128x64 INT8 dp4a prefill GEMM for big MoE groups (opt-in; default: 0, exact FP16 pk16max)\n");
+    printf("  --stagger-prefill <0|1>    Stage 3 3-pass causal staggered loop pipeline for prefill M>=384 (opt-in; default: 0)\n");
+    printf("  --stagger-batch <1..3>     Stage 3 multi-branch swarm decode B=2..3 when MemAvailable>=2560 MiB (default: 1)\n");
     printf("  --decode-dp4a <0|1>        Opt-in M=1..8 INT8 dp4a EXL3 MoE decode/verify (default: 0)\n");
     printf("  --exact-lm-head <0|1>      Certified 2-stage 201K exact FP8 LM head (default: 0)\n");
     printf("  --kv-aged-3bit <0|1>       Opt-in 3.125-bpe WHT128 Lloyd-Max aged KV compression (default: 0, lossless FP8)\n");
@@ -7016,6 +7540,8 @@ int main(int argc, char **argv) {
     int  gpu_priority = gfx_parse_priority(getenv("IK2_GPU_PRIORITY"));
     uint32_t layers_per_submit = 0u;
     bool prefill_dp4a = (getenv("IK2_PREFILL_DP4A") != NULL && atoi(getenv("IK2_PREFILL_DP4A")) != 0);
+    bool stagger_prefill = (getenv("IK2_STAGGER_PREFILL") != NULL && atoi(getenv("IK2_STAGGER_PREFILL")) != 0);
+    uint32_t stagger_batch = 1u;
     bool decode_dp4a  = (getenv("IK2_DECODE_DP4A") != NULL && atoi(getenv("IK2_DECODE_DP4A")) != 0);
     bool exact_lm_head = (getenv("IK2_EXACT_LM_HEAD") != NULL && atoi(getenv("IK2_EXACT_LM_HEAD")) != 0);
     bool kv_aged_3bit = false;
@@ -7038,6 +7564,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--gpu-priority") == 0 && i + 1 < argc) gpu_priority = gfx_parse_priority(argv[++i]);
         else if (strcmp(argv[i], "--layers-per-submit") == 0 && i + 1 < argc) { int lps = atoi(argv[++i]); layers_per_submit = (lps > 0) ? (uint32_t)lps : 0xFFFFFFFFu; }
         else if (strcmp(argv[i], "--prefill-dp4a") == 0 && i + 1 < argc) { prefill_dp4a = atoi(argv[++i]) != 0; }
+        else if (strcmp(argv[i], "--stagger-prefill") == 0 && i + 1 < argc) { stagger_prefill = atoi(argv[++i]) != 0; }
+        else if (strcmp(argv[i], "--stagger-batch") == 0 && i + 1 < argc) {
+            int sb_in = atoi(argv[++i]);
+            stagger_batch = (sb_in >= 2 && sb_in <= 3) ? (uint32_t)sb_in : 1u;
+        }
         else if (strcmp(argv[i], "--decode-dp4a") == 0 && i + 1 < argc) { decode_dp4a = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--exact-lm-head") == 0 && i + 1 < argc) { exact_lm_head = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--kv-aged-3bit") == 0 && i + 1 < argc) { kv_aged_3bit = atoi(argv[++i]) != 0; }
@@ -7544,11 +8075,12 @@ int main(int argc, char **argv) {
         prefill_chunk_target = 512u;
     } else if (want_batched_prefill && n_prompt >= 2) {
         prefill_chunk_target = (n_prompt >= 512) ? 512u
+                             : ((n_prompt >= 384) ? 384u
                              : ((n_prompt >= 256) ? 256u
                              : ((n_prompt >= 128) ? 128u
                              : ((n_prompt >= 64) ? 64u
                              : ((n_prompt >= 32) ? 32u
-                             : ((n_prompt >= 16) ? 16u : (uint32_t)n_prompt)))));
+                             : ((n_prompt >= 16) ? 16u : (uint32_t)n_prompt))))));
     }
     /* P1: Fixed power-of-2 W_ring = 2048 SWA ring (when max_ctx >= 2048):
      *   - Stabilizes IK2PFX03 layout_fingerprint across prompt lengths & modes
@@ -7801,6 +8333,7 @@ int main(int argc, char **argv) {
         if (!shrink_x_rot && pm > 128u) pm = 128u;
         if (M_alloc < pm) M_alloc = pm;
     }
+    if (stagger_batch > 1u && M_alloc < stagger_batch) M_alloc = stagger_batch;
     uint32_t vocab_sz = rt.vocab_size ? rt.vocab_size : 201024u;
     uint32_t logits_cols = (use_shortlist && rt.shortlist_size > 0) ? rt.shortlist_size : vocab_sz;
     size_t scratch_off = 0;
@@ -7860,7 +8393,7 @@ int main(int argc, char **argv) {
     size_t off_pre_loop_b  = scratch_off; scratch_off += align256(2u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_prev_pass_b = scratch_off; scratch_off += align256(3u * M_alloc * IK2_HIDDEN_DIM * sizeof(float));
     size_t off_dyn_sconv_w = scratch_off; scratch_off += align256(M_alloc * 32u * sizeof(float));
-    size_t off_attn_rel_ex = scratch_off; scratch_off += align256(2u * IK2_NUM_VIRT_LAYERS * 64u);
+    size_t off_attn_rel_ex = scratch_off; scratch_off += align256(4u * IK2_NUM_VIRT_LAYERS * 64u);
     size_t off_qkvg_desc   = scratch_off; scratch_off += align256(9u * IK2_NUM_VIRT_LAYERS * 128u);
     size_t off_sconv_dual  = scratch_off; scratch_off += align256(9u * IK2_NUM_VIRT_LAYERS * 128u);
     bool need_df_taps      = (spec_decode && df_ckpt.w.loaded);
@@ -7901,6 +8434,7 @@ int main(int argc, char **argv) {
     }
     uint32_t M_logits      = bench_prefill ? M_alloc : ((M_spec > 1u) ? M_spec : 1u);
     if (M_logits < tree_max_m) M_logits = tree_max_m;
+    if (stagger_batch > 1u && M_logits < stagger_batch) M_logits = stagger_batch;
     size_t off_logits_out   = scratch_off; scratch_off += align256((size_t)M_logits * (size_t)logits_cols * sizeof(float));
     size_t off_logits_stats = scratch_off; scratch_off += align256((size_t)M_logits * sizeof(ik2_logits_stats_t));
     size_t off_sconv_descs  = scratch_off; scratch_off += align256(576u * sizeof(ik2_sconv_copy_desc_t));
@@ -9314,6 +9848,8 @@ int main(int argc, char **argv) {
         .use_shortlist         = use_shortlist,
         .df_sl_avail           = df_sl_avail,
         .want_batched_prefill  = want_batched_prefill,
+        .stagger_prefill       = stagger_prefill,
+        .stagger_batch         = stagger_batch,
         .M_alloc               = M_alloc,
         .tree_max_m            = tree_max_m,
         .sb                    = sb,

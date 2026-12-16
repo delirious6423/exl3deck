@@ -24,11 +24,10 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ---
 
-## 2. Master Unimplemented Lever Inventory (`U17`–`U28` vs Stage 2)
+## 2. Master Unimplemented Lever Inventory (`U18`–`U28` vs Stage 3)
 
 | ID | Unimplemented / Unwired Lever | Verified Gap (`file:line`) | Stage |
 | :---: | :--- | :--- | :---: |
-| **`U17`** | **3-Pass Causal Staggered Loop Pipeline** (`[C_{t-2}@P3, C_{t-1}@P2, C_t@P1]` sharing `phys_layers[6..17]`) + `B=3` swarm | `inkling2_forward.c` re-streams `phys_layers[6..17]` (`75%` of visits) `3×` per prefill/batch instead of 1× `3*M_c = 384 <= 512` sweep | **S3** |
 | **`U18`** | Grammar `64 KiB` dynamic AST arena (`$ref`/`$defs`, `anyOf`/`oneOf`, `const`, numeric `enum`, >64 tools) | `agent_grammar.h:91`: fixed `MAX_NODES=128`, `MAX_TOOLS=24`, string-only `enum` | **S4** |
 | **`U19`** | Tool-turn precision & ASR post-correction grounding (`--max-tools-per-turn`, `T2` Turn-0 promotion) | Prevents spurious multi-tool over-emission, Turn-0 prose hesitation (`tool_calls=[]`), and stale pre-correction number leakage (`-2..3×` retry turns) | **S4** |
 | **`U20`** | Bulk-`dp4a` forced-grammar span fast-forward (`K = 12..64` entropy-0 tokens in 1 micro-prefill IB) | `agent_grammar.c` steps `35%–48%` forced JSON/Inkling-2 envelope tokens through `M=4..8` decode instead of `300+ tok/s` `dp4a` micro-prefill | **S4** |
@@ -57,11 +56,6 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ## 4. Staged Engineering Spec, Expected Improvements & Required Gate Tests
 
-### Stage 3 (`U17`) — 3-Pass Causal Staggered Loop Pipeline (`phys_layers[6..17]` `3×` Weight Reuse)
-- **Implementation**: For prefill $M \ge 384$, chunk tokens into $M_c = 128$ ($3 \times 128 = 384 \le 512$, reusing existing `0.38 GiB` `scratch_bo` at `+0 B`). Prime $(C_0@P_2,\; C_1@P_1,\; C_2@L_5)$ and sweep `L = 6..17` once per step on $[C_{t-2}^{(P_3)},\; C_{t-1}^{(P_2)},\; C_t^{(P_1)}]$ (`1×` dense `dp4a`/NVFP4 weight read + `1×` 384-token grouped MoE dispatch + per-pass causal `sconv4`/FA into `virt_state[L+24, L+12, L]`), sliced every 4 physical layers (`< 95 ms/IB`). Add optional `--stagger-batch 2..3` multi-branch swarm decode when `MemAvailable >= 2560 MiB`.
-- **Expected Gain (`+0 B` GPU BOs)**: 3-pass cold prefill `159.6 → 300–385 tok/s` (`1.9×–2.4×`, `0-ULP` causal parity); `B=3` swarm `2.2×–2.8×` aggregate `tok/s`.
-- **Required Gate**: `test_e2e_runtime.c` `0-ULP` staggered-vs-sequential `virt_state[0..47]` parity + 128-tok `0`-divergence decode under ASan/LSan; live 1K–32K prefill `< 200 ms`/slice TDR & `MemAvailable >= 1536 MiB` check.
-
 ### Stage 4 (`U18`–`U21`) — `64 KiB` Grammar AST, Tool-Turn Precision, Bulk-`dp4a` Forced-Span Fast-Forward & Compact Wire
 - **Implementation**: Replace static `128`-node grammar tables with a `64 KiB` pre-allocated arena supporting `$ref`/`$defs`, `anyOf`/`oneOf`, `const`, numeric `enum`, and >64 MCP tools (`U18`); add `--max-tools-per-turn`, pending-tool Turn-0 auto-promotion, and post-correction numeric grounding framing (`U19`); roll `ik2_grammar_draft_forced_span` up to `K <= 64` entropy-0 tokens on a `248 B` stack clone and commit spans $K \ge 12$ in **one `M = K` `dp4a` micro-prefill IB (`300+ tok/s`)** with mid-span `ik2_stop_stream_push` safety (`U20`); add bijective `--compact-tool-wire` key aliasing (`U21`).
 - **Expected Gain (`+0 B` GPU BOs)**: Structured OpenAI tool calls `31.8 → 135–210 eff tok/s` (`4.2×–6.6×` cumulative) + `100%` `schema_validity_rate` (`-2..3×` wasted retry turns).
@@ -83,7 +77,6 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 | Stage | Levers | GPU BO Delta | Target Milestone (All 48 Virtual Visits Active) | Blocking Gate |
 | :---: | :---: | :---: | :--- | :--- |
-| **3** | `U17` | `+0 B` ($384 \le 512$) | 3-pass prefill `300–385 tok/s` (`1.9×–2.4×`); `B=3` swarm `2.2×–2.8×` | `test_e2e_runtime` `0-ULP` parity + 32K `< 200 ms`/slice TDR gate |
 | **4** | `U18`–`U21` | `+0 B` (`64 KiB` host) | Tool calls `135–210 eff tok/s` (`4.2×–6.6×`); `100%` schema (`-2..3×` retries) | 64-tool `$ref` fuzz + `K=64` `dp4a` span `0`-drift + 36-task `agent_eval_suite` |
 | **5** | `U22`–`U24` | `0` to `-580 MiB` | Reordered 32K TTFT `240–450 ms` (`450×–850×`); `96K–128K` ctx under 12 GiB | 5-perm 32K NIAH + seam `100%`; 6 GiB stream (`<= 2 GiB` quota, `0` `/tmp`, `0` swap) |
 | **6** | `U25`–`U28` | `+0 B` (`<= 16 MiB` mmap) | 10-op 32K episode `0.19–0.40 s` (`535×–1,130×`); recurring intents `0.45–4.0 ms` | 200-case adversarial (`0%` false hits) + 1,000-turn `--allow-swap 0` soak (`0` leaks) |
