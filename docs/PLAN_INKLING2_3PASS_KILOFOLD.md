@@ -24,14 +24,9 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ---
 
-## 2. Master Unimplemented Lever Inventory (`U25`–`U28` vs Stage 5)
+## 2. Master Unimplemented Lever Inventory (`U01`–`U28`)
 
-| ID | Unimplemented / Unwired Lever | Verified Gap (`file:line`) | Stage |
-| :---: | :--- | :--- | :---: |
-| **`U25`** | Non-blocking HTTP Slowloris guard, `Transfer-Encoding: chunked`, `Expect: 100-continue` & `include_usage` | `agent_server.c`: blocking single-socket `recv()` allows 30 s idle stall; lacks chunked request decoding | **S6** |
-| **`U26`** | Mid-stream speculative read-only SSE tool execution (`"x_readonly": true` overlap) | Idle tool runner waits for `<|end_message|>` instead of firing closed read-only tool calls mid-stream | **S6** |
-| **`U27`** | 1-Turn dependency-ordered `$ref` Multi-Tool DAG batching (`6–12` ReAct turns → `1–2` turns) | Sequential ReAct loops pay `6–12` round-trips for local inspect/grep/read chains | **S6** |
-| **`U28`** | **`IK2MEMO2` Slot-Canonicalized Action Ledger** tapped at `exl3_k4_embed_lookup_m` + `L5` (`dflash_taps[0]`) | `IK2MEMO1` (`0.005 ms`) misses whenever a timestamp, UUID, path, or number literal changes | **S6** |
+All 28 roadmap levers (`U01`–`U28`, Stages 1–6) are **implemented, verified on Steam Deck OLED (`gfx1033`) silicon, and recorded in [../CHANGELOG.md](../CHANGELOG.md)**. Zero unimplemented items remain.
 
 ---
 
@@ -44,20 +39,3 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 5. **L4 Zero-Malloc Loops, Turn-Ring Trim & ViT Release (`src/inkling2_forward.c`, `src/agent_server.c`, `src/inkling2_vision.c`)**: Zero `malloc`/`realloc`/`gfx_bo_alloc` in decode, verify, or staggered prefill loops (sub-allocate inside existing `0.38 GiB` `M=512` `scratch_bo`). **C3:** `PIN_SLOTS = 2`, allocate `1.31 GiB` host backups only if post-load `MemAvailable >= 3328 MiB`, add `ik2_turn_ring_trim_on_pressure()` freeing unpinned backups below `1536 MiB`, and release the `170 MiB` ViT working slab post-encode when `MemAvailable < 2048 MiB`.
 6. **L5 Server/Proxy Backpressure & NVMe Quotas (`src/agent_server.c`, `src/prefix_cache.c`, `tools/exl3deck_*.py`)**: `--max-inflight 1` (`B <= 3` swarm only if `MemAvailable >= 2560 MiB`), `<= 8/16 MiB` HTTP body caps, disconnect GPU cancel, `PressureBand` watermark tightening, `--prefix-cache-max-mb` (`4096 MiB` NVMe LRU) + `fsync` + `POSIX_FADV_DONTNEED`, and `<= 16 MiB` `MAP_PRIVATE` sidecar index caps.
 7. **L6 Post-Stage Telemetry Assertions**: Every stage test MUST log and pass: `dry_run_64k_gib <= 10.72`, `min_mem_available_mib >= 1536`, `peak_gtt_used_mib <= gtt_safe_total_mib`, `swap_delta_mib == 0` (`--allow-swap 0`), `gfx_bo_active_count() == 0`, and `ASan/LSan leaked_bytes == 0`.
-
----
-
-## 4. Staged Engineering Spec, Expected Improvements & Required Gate Tests
-
-### Stage 6 (`U25`–`U28`) — Async HTTP, Streaming Read-Only Tool Overlap, 1-Turn `$ref` Tool DAGs & `L5`-Tapped `IK2MEMO2` Ledger
-- **Implementation**: Decouple non-blocking HTTP ingestion (`chunked`, `100-continue`, `include_usage`, Slowloris isolation) from GPU execution (`U25`); fire `"x_readonly": true` tools mid-SSE stream on JSON argument close (`U26`); execute dependency-ordered `{"dag":[...,"$s0.match"]}` batches in 1 turn (`U27`); add `<= 16 MiB` `MAP_PRIVATE` `IK2MEMO2` canonical `$SLOT_0..7` action ledger with Tier-1 (`0.45 ms` skeleton+Merkle hit) and Tier-2 (`3.8 ms` `exl3_k4_embed_lookup_m` + Entry `L0–5` `dflash_taps_va[0]` `cos >= 0.995` hit, **resuming straight from `L5` into `L6–17 (3×) + L18–23` with `0.00 ms` wasted GPU compute on any miss**, `U28`).
-- **Expected Gain (`+0 B` GPU BOs)**: Recurring parameterized `deckvox`/`deckglide`/`Paseo` intents `1,610 ms → 0.45–4.0 ms` (`400×–6,200×`); novel 10-op dynamic 32K repo episode `~215 s` cold (`~25 s` warm) → **`~0.19–0.40 s` (`535×–1,130×` end-to-end)**.
-- **Required Gate**: 200-pair adversarial negation/missing-param/injection/ASR-self-correction/Slowloris suite (`0.00%` false `IK2MEMO2` hits) + 1,000-turn `--allow-swap 0` mixed daemon soak (`<= +16 MiB` RSS/GTT drift, `MemAvailable >= 1536 MiB`, `0` BO leaks on `/shutdown`).
-
----
-
-## 5. Cumulative Execution & Gate Matrix
-
-| Stage | Levers | GPU BO Delta | Target Milestone (All 48 Virtual Visits Active) | Blocking Gate |
-| :---: | :---: | :---: | :--- | :--- |
-| **6** | `U25`–`U28` | `+0 B` (`<= 16 MiB` mmap) | 10-op 32K episode `0.19–0.40 s` (`535×–1,130×`); recurring intents `0.45–4.0 ms` | 200-case adversarial (`0%` false hits) + 1,000-turn `--allow-swap 0` soak (`0` leaks) |

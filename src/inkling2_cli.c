@@ -1582,6 +1582,65 @@ static int run_tree_verify_step(gfx_device_t *dev, gfx_bo_t *ib_bo,
     return 0;
 }
 
+/* Stage 6 (U28): Partial virtual-layer range prefill for L5-tapped IK2MEMO2 Tier-2.
+ * Runs [vl_start .. vl_end) on hybrid GTT resident mode with optional embed/unembed so
+ * Entry L0-5 populates dflash_taps_va[0] (`~3.8 ms`), and on Tier-2 miss we resume straight
+ * from vl_start=6 into L6-17 (3x) + L18-23 + unembed with `0.00 ms` wasted GPU compute! */
+static int run_tree_verify_step_range(gfx_device_t *dev, gfx_bo_t *ib_bo,
+                                      const ik2_kernels_t *kernels, ik2_runtime_t *rt,
+                                      ik2_checkpoint_t *ckpt, ik2_expert_cache_t *ecache,
+                                      gfx_bo_t **base_resources, size_t n_base_res,
+                                      const uint32_t *token_ids, uint32_t M, uint32_t seq_pos,
+                                      uint32_t vl_start, uint32_t vl_end,
+                                      bool do_embed, bool do_unembed,
+                                      bool use_shortlist, int32_t unembed_row,
+                                      double *wall_ms_out) {
+    if (!dev || !ib_bo || !kernels || !rt || !ckpt || !ckpt->hybrid_resident ||
+        ckpt->hybrid_uptr_experts != 0u || M == 0u || M > 512u || vl_start >= vl_end) {
+        return -EINVAL;
+    }
+    double t0 = wall_ms();
+    if (rt->tree_extra_bank_off == 0u || rt->tree_qkvg_bank_off == 0u) {
+        g_retained_m1.valid = false;
+    }
+    if (vl_end > IK2_NUM_VIRT_LAYERS) vl_end = IK2_NUM_VIRT_LAYERS;
+    if (do_embed && dev->attached_sparse_kv) {
+        int sr = gfx_sparse_kv_ensure(dev->attached_sparse_kv, dev, seq_pos + M);
+        if (sr != 0) return sr;
+    }
+    size_t n_sub = append_all_hybrid_gtt_bos(ecache, base_resources, n_base_res);
+    uint32_t eff_lps = ik2_effective_layers_per_submit(rt, M, seq_pos);
+    uint32_t step = (eff_lps > 0u && M >= 16u && (vl_end - vl_start) > eff_lps) ? eff_lps : (vl_end - vl_start);
+    for (uint32_t vc = vl_start; vc < vl_end; vc += step) {
+        uint32_t vc_hi = vc + step;
+        if (vc_hi > vl_end) vc_hi = vl_end;
+        pm4_ib_t ib;
+        pm4_ib_init(&ib, (uint32_t *)ib_bo->cpu_ptr, ib_bo->size / 4);
+        if (do_embed && vc == vl_start) {
+            if (ik2_emit_tree_embed_m(&ib, kernels, rt, token_ids, M) != 0) return -ENOSPC;
+        }
+        for (uint32_t vl = vc; vl < vc_hi; ++vl) {
+            if (rt->loop_passes >= 1u && rt->loop_passes < 3u &&
+                vl >= (6u + 12u * rt->loop_passes) && vl < 42u) continue;
+            if (ik2_emit_tree_pre_moe_m(&ib, kernels, rt, vl, seq_pos, M,
+                                        0ull, 0ull, 0ull, NULL, 0ull) != 0 ||
+                ik2_emit_tree_moe_m(&ib, kernels, rt, vl, M, 0ull, 0ull) != 0) {
+                return -ENOSPC;
+            }
+        }
+        if (do_unembed && vc_hi == vl_end) {
+            if (ik2_emit_tree_unembed_m_ex(&ib, kernels, rt, M, use_shortlist, unembed_row) != 0) return -ENOSPC;
+        }
+        if (ib.count > 0u) {
+            double ms = 0.0;
+            int r = gfx_submit_and_wait(dev, ib_bo, &ib, base_resources, n_sub, &ms);
+            if (r != 0) return r;
+        }
+    }
+    if (wall_ms_out) *wall_ms_out = wall_ms() - t0;
+    return 0;
+}
+
 /* Stage 3 (U17): 3-Pass Causal Staggered Loop Pipeline for Prefill (M >= 384, +0 B GPU BOs).
  * Chunks tokens into M_c = 128 (3 * 128 = 384 <= 512) and sweeps phys_layers[6..17] ONCE per step
  * on [C_{t-2}@P3, C_{t-1}@P2, C_t@P1] with 4-physical-layer async sub-IB slicing (< 95 ms/IB). */
@@ -5214,6 +5273,90 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
     eng->rt->dyn_shortlist_size   = 0u;
     eng->rt->dyn_shortlist_pad    = 0u;
 
+    /* 0. Stage 6 (U28): Fast-Path IK2MEMO2 Tier-1 lookup BEFORE 201K grammar vocab bind & BPE encode (`~0.4 ms`!) */
+    ik2_penalty_ctx_t pen;
+    ik2_penalty_init(&pen, areq->rep_penalty, areq->freq_penalty, areq->pres_penalty, 128u);
+    ik2_stop_stream_t sstream;
+    ik2_stop_stream_init(&sstream, &areq->stops);
+    const uint64_t stop_fp = ik2_stop_set_hash(&areq->stops);
+    const uint64_t pen_fp  = ik2_penalty_fingerprint(&pen);
+    const bool use_memo2 = (eng->prefix_cache_dir != NULL && eng->prefix_cache_dir[0] != '\0' &&
+                            req_prompt[0] != '\0' && req_max_tokens > 0u &&
+                            !(req_temp > 1e-5f) && eng->memo_cache_opt != 0);
+    uint64_t memo2_fp = 0ULL;
+    ik2_memo2_canon_t memo2_canon;
+    memset(&memo2_canon, 0, sizeof(memo2_canon));
+    float memo2_l5_vec[IK2_HIDDEN_DIM];
+    bool have_memo2_l5 = false;
+
+    if (use_memo2) {
+        ik2_prefix_binding_t m2b;
+        init_prefix_cache_binding(&m2b, eng->rt, eng->kv_bo, eng->sparse_kv, eng->scratch_bo, eng->cfg->model_dir,
+                                  eng->prefill_passes, eng->fast_moe_lut, eng->fast_dense_nvfp4,
+                                  eng->turbo_topk, 0u);
+        uint32_t exit_eps_bits = 0u, spec_eps_bits = 0u;
+        memcpy(&exit_eps_bits, &g_loop_exit_eps, sizeof(exit_eps_bits));
+        memcpy(&spec_eps_bits, &eng->spec_eps, sizeof(spec_eps_bits));
+        memo2_fp = ik2_prefix_memo_fingerprint(m2b.model_fingerprint,
+                                               eng->prefill_passes, eng->loop_passes, eng->use_shortlist);
+        uint64_t g_raw_h = ((uint64_t)areq->grammar_mode << 48) | ((uint64_t)areq->tool_choice << 40) |
+                           ((uint64_t)areq->tool_envelope << 32) | (uint64_t)(areq->compact_tool_wire ? 1u : 0u);
+        if (areq->tools_json_str && areq->tools_json_len > 0u) {
+            for (size_t gi = 0u; gi < areq->tools_json_len; ++gi) {
+                g_raw_h = (g_raw_h ^ (uint8_t)areq->tools_json_str[gi]) * 1099511628211ULL;
+            }
+        }
+        if (areq->json_schema_str && areq->json_schema_len > 0u) {
+            for (size_t gi = 0u; gi < areq->json_schema_len; ++gi) {
+                g_raw_h = (g_raw_h ^ (uint8_t)areq->json_schema_str[gi]) * 1099511628211ULL;
+            }
+        }
+        if (areq->specific_tool[0]) {
+            for (size_t gi = 0u; areq->specific_tool[gi]; ++gi) {
+                g_raw_h = (g_raw_h ^ (uint8_t)areq->specific_tool[gi]) * 1099511628211ULL;
+            }
+        }
+        memo2_fp ^= g_raw_h ^ (stop_fp * 0x9E3779B97F4A7C15ULL) ^ (pen_fp * 0xBF58476D1CE4E5B9ULL) ^
+                    (((uint64_t)eng->max_layers << 32) | (uint64_t)exit_eps_bits) ^
+                    ((uint64_t)spec_eps_bits * 0x94D049BB133111EBULL);
+
+        size_t req_plen_m2 = (areq->prompt_len > 0u) ? areq->prompt_len : strlen(req_prompt);
+        ik2_memo2_canonicalize(req_prompt, req_plen_m2, memo2_fp, &memo2_canon);
+        if (memo2_canon.eligible) {
+            char *m2_txt = NULL;
+            size_t m2_len = 0u;
+            bool m2_eos = false;
+            if (ik2_memo2_lookup_tier1(eng->prefix_cache_dir, memo2_fp, &memo2_canon,
+                                       &m2_txt, &m2_len, &m2_eos) == 0 && m2_txt) {
+                if (areq->stream_cb && m2_len > 0u) (void)areq->stream_cb(m2_txt, m2_len, areq->stream_ctx);
+                if (print_tokens && m2_len > 0u) { fwrite(m2_txt, 1, m2_len, stdout); fflush(stdout); }
+                double m2_ms = wall_ms() - t_req_start;
+                if (print_banners) {
+                    printf("\n[inkling2] IK2MEMO2 Tier-1 HIT (slots=%u): replayed %zu B in %.3f ms\n",
+                           (unsigned)memo2_canon.slot_count, m2_len, m2_ms);
+                }
+                uint32_t est_ptoks = (uint32_t)((req_plen_m2 + 3u) / 4u);
+                aresp->text             = m2_txt;
+                aresp->text_len         = m2_len;
+                aresp->prompt_tokens    = est_ptoks;
+                aresp->cached_tokens    = est_ptoks;
+                aresp->generated_tokens = (uint32_t)((m2_len + 3u) / 4u);
+                aresp->ttft_ms          = m2_ms;
+                aresp->decode_ms        = m2_ms;
+                aresp->total_ms         = m2_ms;
+                aresp->decode_tps       = (m2_ms > 1e-6) ? ((double)aresp->generated_tokens / (m2_ms / 1e3)) : 0.0;
+                aresp->hit_eos          = m2_eos;
+                aresp->logits_sane      = true;
+                aresp->memo2_tier       = 1u;
+                uint32_t exp_tools = (areq->tools_json_str && areq->tools_json_len > 0u) ? 16u : 0u;
+                aresp->num_tool_calls   = ik2_agent_extract_tool_calls(
+                    aresp->text, aresp->text_len, exp_tools, aresp->tool_calls);
+                ik2_agent_clean_response_text(aresp);
+                return 0;
+            }
+        }
+    }
+
     /* 1. Compile Grammar / JSON-Schema / OpenAI Tools if requested */
     ik2_grammar_t gram;
     ik2_grammar_init_none(&gram);
@@ -5260,12 +5403,6 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
         }
     }
 
-    /* 2. Initialize Windowed Repetition / Frequency / Presence Penalty Ring & Stop Stream */
-    ik2_penalty_ctx_t pen;
-    ik2_penalty_init(&pen, areq->rep_penalty, areq->freq_penalty, areq->pres_penalty, 128u);
-    ik2_stop_stream_t sstream;
-    ik2_stop_stream_init(&sstream, &areq->stops);
-
     /* 3. Tokenize Prompt */
     uint32_t max_prompt_cap = (eng->cfg->max_ctx > 256u) ? eng->cfg->max_ctx : 256u;
     uint32_t *prompt_ids = (uint32_t *)malloc((size_t)max_prompt_cap * sizeof(uint32_t));
@@ -5290,14 +5427,13 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
 
     /* 4. Bug #4 Fix: Fold grammar + stop-set + penalty fingerprints into IK2MEMO1 memo key! */
     const uint64_t gram_fp = ik2_grammar_fingerprint(&gram);
-    const uint64_t stop_fp = ik2_stop_set_hash(&areq->stops);
-    const uint64_t pen_fp  = ik2_penalty_fingerprint(&pen);
     const bool use_memo_cache = (eng->turn_ring == NULL &&
                                  eng->prefix_cache_dir != NULL && eng->prefix_cache_dir[0] != '\0' &&
                                  n_prompt > 0 && req_max_tokens > 0u &&
                                  !(req_temp > 1e-5f) && eng->spec_eps <= 0.0f &&
                                  eng->memo_cache_opt != 0);
     uint64_t active_memo_fp = 0ULL;
+
     if (use_memo_cache) {
         ik2_prefix_binding_t mbind;
         init_prefix_cache_binding(&mbind, eng->rt, eng->kv_bo, eng->sparse_kv, eng->scratch_bo, eng->cfg->model_dir,
@@ -5695,15 +5831,101 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             double step_ms = 0.0;
             bool is_final_prefill_chunk = ((pi + (int)chunk_m) >= n_prompt) || ((seq_pos + chunk_m) >= eng->cfg->max_ctx);
             int32_t prefill_unembed_row = is_final_prefill_chunk ? (int32_t)(chunk_m - 1u) : INT32_MAX;
-            r = run_tree_verify_step(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ckpt, eng->ecache,
-                                     eng->resources, eng->n_res, eng->router_idx_cpu,
-                                     prompt_ids + pi, chunk_m, seq_pos, eng->max_layers, eng->use_shortlist,
-                                     prefill_unembed_row,
-                                     0ull, 0ull, 0ull, NULL,
-                                     0ull, 0u, &step_ms);
-            if (r != 0) {
-                fprintf(stderr, "[inkling2] Batched prefill at tok %d (M=%u) failed: %d\n", pi, chunk_m, r);
-                goto req_cleanup;
+
+            /* Stage 6 (U28): Tier-2 L5-Tapped IK2MEMO2 (`~3.8 ms` hit; `0.00 ms` wasted GPU compute on miss!) */
+            bool try_memo2_l5 = (is_final_prefill_chunk && use_memo2 && memo2_canon.eligible &&
+                                 eng->rt->dflash_taps_va != 0ull && eng->scratch_bo && eng->scratch_bo->cpu_ptr &&
+                                 eng->ckpt->hybrid_resident && eng->ckpt->hybrid_uptr_experts == 0u &&
+                                 eng->max_layers >= 6u &&
+                                 ik2_memo2_has_tier2_candidates(eng->prefix_cache_dir, memo2_fp,
+                                                                &memo2_canon, (uint32_t)n_prompt));
+            if (try_memo2_l5) {
+                double l5_ms = 0.0, rest_ms = 0.0;
+                r = run_tree_verify_step_range(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ckpt, eng->ecache,
+                                               eng->resources, eng->n_res,
+                                               prompt_ids + pi, chunk_m, seq_pos,
+                                               0u, 6u, true, false,
+                                               eng->use_shortlist, INT32_MAX, &l5_ms);
+                if (r != 0) {
+                    fprintf(stderr, "[inkling2] IK2MEMO2 L0-5 prefill at tok %d (M=%u) failed: %d\n", pi, chunk_m, r);
+                    goto req_cleanup;
+                }
+                size_t df_taps_off = (size_t)(eng->rt->dflash_taps_va - eng->sb);
+                const float *l5_last = (const float *)((const uint8_t *)eng->scratch_bo->cpu_ptr + df_taps_off) +
+                                       (size_t)(chunk_m - 1u) * IK2_HIDDEN_DIM;
+                memcpy(memo2_l5_vec, l5_last, sizeof(memo2_l5_vec));
+                have_memo2_l5 = true;
+
+                float best_cos = -1.0f;
+                char *m2_txt = NULL;
+                size_t m2_len = 0u;
+                bool m2_eos = false;
+                if (ik2_memo2_lookup_tier2(eng->prefix_cache_dir, memo2_fp, &memo2_canon,
+                                           (uint32_t)n_prompt, memo2_l5_vec, IK2_MEMO2_DEFAULT_COS,
+                                           &best_cos, &m2_txt, &m2_len, &m2_eos) == 0 && m2_txt) {
+                    /* Partial L0-5 touched KV/sconv4: mark live dirty so next turn restores clean checkpoint */
+                    if (eng->turn_ring && eng->turn_ring->initialized) {
+                        ik2_turn_ring_note_touch(eng->turn_ring, seq_pos + chunk_m);
+                        ik2_turn_ring_mark_live_dirty(eng->turn_ring);
+                    }
+                    if (areq->stream_cb && m2_len > 0u) (void)areq->stream_cb(m2_txt, m2_len, areq->stream_ctx);
+                    if (print_tokens && m2_len > 0u) { fwrite(m2_txt, 1, m2_len, stdout); fflush(stdout); }
+                    double tot_ms = wall_ms() - t_req_start;
+                    if (print_banners) {
+                        printf("\n[inkling2] IK2MEMO2 Tier-2 L5 HIT (cos=%.4f, L0-5=%.2f ms): replayed %zu B in %.2f ms\n",
+                               best_cos, l5_ms, m2_len, tot_ms);
+                    }
+                    aresp->text             = m2_txt;
+                    aresp->text_len         = m2_len;
+                    aresp->cached_tokens    = (uint32_t)n_prompt;
+                    aresp->generated_tokens = (uint32_t)((m2_len + 3u) / 4u);
+                    aresp->prefill_ms       = prefill_ms + l5_ms;
+                    aresp->ttft_ms          = tot_ms;
+                    aresp->decode_ms        = 0.0;
+                    aresp->total_ms         = tot_ms;
+                    aresp->decode_tps       = (tot_ms > 1e-6) ? ((double)aresp->generated_tokens / (tot_ms / 1e3)) : 0.0;
+                    aresp->hit_eos          = m2_eos;
+                    aresp->logits_sane      = true;
+                    aresp->memo2_tier       = 2u;
+                    aresp->num_tool_calls   = ik2_agent_extract_tool_calls(
+                        aresp->text, aresp->text_len, gram.num_tools, aresp->tool_calls);
+                    ik2_agent_clean_response_text(aresp);
+                    free(memo_gen_buf);
+                    free(prompt_ids);
+                    ik2_grammar_free(&gram);
+                    return 0;
+                }
+
+                /* Tier-2 MISS: resume straight from L5 (`vl=6`) into L6-17 (3x) + L18-23 + unembed (0.00 ms wasted!) */
+                r = run_tree_verify_step_range(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ckpt, eng->ecache,
+                                               eng->resources, eng->n_res,
+                                               prompt_ids + pi, chunk_m, seq_pos,
+                                               6u, eng->max_layers, false, true,
+                                               eng->use_shortlist, prefill_unembed_row, &rest_ms);
+                if (r != 0) {
+                    fprintf(stderr, "[inkling2] IK2MEMO2 L6-47 resume at tok %d (M=%u) failed: %d\n", pi, chunk_m, r);
+                    goto req_cleanup;
+                }
+                step_ms = l5_ms + rest_ms;
+            } else {
+                r = run_tree_verify_step(eng->dev, eng->ib_bo, eng->kernels, eng->rt, eng->ckpt, eng->ecache,
+                                         eng->resources, eng->n_res, eng->router_idx_cpu,
+                                         prompt_ids + pi, chunk_m, seq_pos, eng->max_layers, eng->use_shortlist,
+                                         prefill_unembed_row,
+                                         0ull, 0ull, 0ull, NULL,
+                                         0ull, 0u, &step_ms);
+                if (r != 0) {
+                    fprintf(stderr, "[inkling2] Batched prefill at tok %d (M=%u) failed: %d\n", pi, chunk_m, r);
+                    goto req_cleanup;
+                }
+                if (is_final_prefill_chunk && use_memo2 && memo2_canon.eligible &&
+                    eng->rt->dflash_taps_va != 0ull && eng->scratch_bo && eng->scratch_bo->cpu_ptr) {
+                    size_t df_taps_off = (size_t)(eng->rt->dflash_taps_va - eng->sb);
+                    const float *l5_last = (const float *)((const uint8_t *)eng->scratch_bo->cpu_ptr + df_taps_off) +
+                                           (size_t)(chunk_m - 1u) * IK2_HIDDEN_DIM;
+                    memcpy(memo2_l5_vec, l5_last, sizeof(memo2_l5_vec));
+                    have_memo2_l5 = true;
+                }
             }
             prefill_ms += step_ms;
 
@@ -7810,6 +8032,15 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
         (void)ik2_prefix_memo_save(eng->prefix_cache_dir, active_memo_fp,
                                    prompt_ids, (uint32_t)n_prompt,
                                    memo_gen_buf, gen_count, ended_early);
+    }
+    if (use_memo2 && memo2_canon.eligible && r == 0 && logits_sane && !client_aborted &&
+        rb.buf && rb.len > 0u && gen_count > 0u) {
+        bool ended_early = ended_by_eos || stopped_by_seq || (gen_count < req_max_tokens && seq_pos < eng->cfg->max_ctx);
+        (void)ik2_memo2_save(eng->prefix_cache_dir, memo2_fp,
+                             &memo2_canon, (uint32_t)n_prompt,
+                             rb.buf, rb.len,
+                             have_memo2_l5 ? memo2_l5_vec : NULL,
+                             ended_early);
     }
 
     double tok_per_s = (gen_count > 1u && decode_ms > 0.0)

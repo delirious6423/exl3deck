@@ -156,6 +156,12 @@ typedef struct {
     uint8_t               max_tools_per_turn;  /* U19: 0 = default 16 */
     bool                  promote_turn0_tools; /* U19: promote AUTO->REQUIRED on Turn-0 (no prior tool msgs) */
     bool                  compact_tool_wire;   /* U21: bijective schema-indexed compact key aliasing */
+    bool                  stream_include_usage;     /* U25: stream_options.include_usage */
+    bool                  stream_include_usage_set; /* U25: explicit stream_options.include_usage present */
+
+    /* U26: Mid-stream speculative read-only tool overlap (`"x_readonly": true`) */
+    char                  readonly_tools[32][64];
+    uint32_t              num_readonly_tools;
 
     /* Stop sequences */
     ik2_stop_set_t        stops;
@@ -201,6 +207,8 @@ typedef struct {
     /* Parsed structured tool calls (if output contained tool invocation(s)) */
     uint32_t               num_tool_calls;
     ik2_parsed_tool_call_t tool_calls[16];
+    uint32_t               early_readonly_dispatches; /* U26: read-only tool calls dispatched mid-SSE */
+    uint8_t                memo2_tier;                /* U28: 0=miss, 1=Tier-1 skeleton, 2=Tier-2 L5-tap */
 } ik2_agent_response_t;
 
 typedef int (*ik2_agent_infer_fn)(const ik2_agent_request_t *req,
@@ -257,7 +265,68 @@ typedef struct {
     const ik2_turn_ring_t *turn_ring;    /* Optional pointer for /health telemetry */
     uint32_t              max_requests;  /* 0 = unlimited daemon; >0 exits cleanly after N requests */
     uint16_t             *bound_port_out;/* Optional output for ephemeral port tests */
+    uint32_t              header_timeout_ms; /* U25: Slowloris header timeout (0 = default 3000 ms) */
+    uint32_t              body_timeout_ms;   /* U25: Slowloris body idle timeout (0 = default 10000 ms) */
+    uint32_t              max_conns;         /* U25: Max concurrent non-blocking HTTP conns (0 = 16) */
 } ik2_http_server_cfg_t;
+
+/* ============================================================================
+ * 4. Stage 6 (U27): 1-Turn Dependency-Ordered `$ref` Multi-Tool DAG Batching
+ * ============================================================================ */
+
+#define IK2_DAG_MAX_NODES 32u
+
+typedef struct {
+    char     id[32];
+    char     tool[64];
+    char    *args_json;      /* Heap-allocated raw JSON arguments object */
+    bool     readonly;
+    uint32_t deps_mask;      /* Bitmask of upstream node indices referenced via `$<id>` */
+    uint32_t level;          /* Topological wave level (0 = root, 1+ = dependent) */
+} ik2_tool_dag_node_t;
+
+typedef struct {
+    uint32_t            num_nodes;
+    uint32_t            num_waves;
+    uint32_t            topo_order[IK2_DAG_MAX_NODES];
+    ik2_tool_dag_node_t nodes[IK2_DAG_MAX_NODES];
+} ik2_tool_dag_t;
+
+typedef int (*ik2_dag_exec_fn)(const ik2_tool_dag_node_t *node,
+                               const char *resolved_args_json,
+                               char **result_json_out,
+                               void *user_ctx);
+
+typedef struct {
+    uint32_t executed;
+    uint32_t succeeded;
+    uint32_t failed;
+    uint32_t skipped;
+    uint32_t waves_run;
+    double   total_ms;
+    int      node_rc[IK2_DAG_MAX_NODES];
+    char    *node_results[IK2_DAG_MAX_NODES];
+} ik2_dag_exec_result_t;
+
+void ik2_tool_dag_free(ik2_tool_dag_t *dag);
+void ik2_dag_exec_result_free(ik2_dag_exec_result_t *res);
+
+/* Parse `{"dag":[{"id":"s0","tool":"...","args":{...}}, ...]}` with `$ref` dependency graph & topo sort */
+int  ik2_tool_dag_parse(const char *json, size_t len,
+                        ik2_tool_dag_t *dag_out,
+                        char *err_buf, size_t err_cap);
+
+/* Resolve `$s0`, `$s0.field`, `$s0.arr[0].k` references in `dag->nodes[node_idx].args_json` */
+int  ik2_tool_dag_resolve_args(const ik2_tool_dag_t *dag,
+                               uint32_t node_idx,
+                               const char *const *node_results_json,
+                               char **resolved_out);
+
+/* Execute a validated DAG in topological wave order, resolving `$ref`s between waves */
+int  ik2_tool_dag_execute(const ik2_tool_dag_t *dag,
+                          ik2_dag_exec_fn exec_cb,
+                          void *user_ctx,
+                          ik2_dag_exec_result_t *res_out);
 
 int      ik2_agent_http_serve(const ik2_http_server_cfg_t *cfg,
                               ik2_agent_infer_fn infer_cb,
