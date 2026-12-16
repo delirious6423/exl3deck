@@ -126,6 +126,8 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemv", 32, 32, 11, 0, &k->k_nvfp4_gemv) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemv_4row", 40, 40, 11, 1024, &k->k_nvfp4_gemv_4row) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemm_m", 64, 56, 12, 0, &k->k_nvfp4_gemm_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "nvfp4_shortlist_4row_m", 48, 64, 14, 0, &k->k_nvfp4_shortlist_4row_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "df2_selector_top16_m", 32, 60, 10, 0, &k->k_df2_selector_top16_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gate_up_swiglu_f16_m", 64, 64, 16, 0, &k->k_nvfp4_gate_up_swiglu_f16_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_qkvg_4desc_4row_m",    64, 56,  8, 0, &k->k_nvfp4_qkvg_4desc_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "fp8_to_nvfp4_repack",        28, 32, 10,    0, &k->k_fp8_to_nvfp4_repack) != 0) return -1;
@@ -256,7 +258,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_splitk", 40, 72, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_splitk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_tree", 40, 80, 16, 1024, &k->k_flash_attn_swa_gqa_rel_3q_tree) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "qwen3_qknorm_rope_f16_m",        24, 24, 10,    0, &k->k_qwen3_qknorm_rope_f16_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "l2clip_rel_bias_proj_m",         28, 48, 12,    0, &k->k_l2clip_rel_bias_proj_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "l2clip_rel_bias_proj_m",         28, 48, 14,    0, &k->k_l2clip_rel_bias_proj_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "sconv4_static_res_m",            24, 32, 10,    0, &k->k_sconv4_static_res_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_tree_splitk", 40, 88, 16, 5632, &k->k_flash_attn_swa_gqa_rel_3q_tree_splitk) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "flash_attn_swa_gqa_rel_3q_prefill",     64, 48, 16, 7680, &k->k_flash_attn_swa_gqa_rel_3q_prefill) != 0) return -1;
@@ -510,6 +512,8 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_short_conv4_kv);
     gfx_kernel_free(&k->k_moe_router_top8);
     gfx_kernel_free(&k->k_nvfp4_gemm_m);
+    gfx_kernel_free(&k->k_nvfp4_shortlist_4row_m);
+    gfx_kernel_free(&k->k_df2_selector_top16_m);
     gfx_kernel_free(&k->k_nvfp4_gemv_4row);
     gfx_kernel_free(&k->k_nvfp4_gemv);
     gfx_kernel_free(&k->k_block_fp8_shortlist_4row_m);
@@ -3962,6 +3966,175 @@ static int run_test_spec_kernels(gfx_device_t *dev, const ik2_kernels_t *kernels
         gfx_bo_free(&sc_bo); gfx_bo_free(&wu_bo); gfx_bo_free(&wg_bo);
     }
 
+    /* Stage 1 U01: nvfp4_shortlist_4row_m (M=1 & M=4, odd N_sl=19 tail-safety vs nvfp4_gemm_m) */
+    if (rc == 0 && kernels->k_nvfp4_shortlist_4row_m.code_bo.bo_handle &&
+        kernels->k_nvfp4_gemm_m.code_bo.bo_handle) {
+        const uint32_t V_t = 64u, K_t = 256u, Kg = K_t / 16u, N_sl = 19u, M_t = 4u;
+        gfx_bo_t bw, bs, bx, bids, yref, ysl;
+        memset(&bw, 0, sizeof(bw)); memset(&bs, 0, sizeof(bs)); memset(&bx, 0, sizeof(bx));
+        memset(&bids, 0, sizeof(bids)); memset(&yref, 0, sizeof(yref)); memset(&ysl, 0, sizeof(ysl));
+        if (gfx_bo_alloc(dev, V_t * (K_t / 2u), false, &bw) == 0 &&
+            gfx_bo_alloc(dev, V_t * Kg, false, &bs) == 0 &&
+            gfx_bo_alloc(dev, M_t * K_t * sizeof(uint16_t), false, &bx) == 0 &&
+            gfx_bo_alloc(dev, N_sl * sizeof(uint32_t), false, &bids) == 0 &&
+            gfx_bo_alloc(dev, M_t * V_t * sizeof(float), false, &yref) == 0 &&
+            gfx_bo_alloc(dev, (M_t * N_sl + 16u) * sizeof(float), false, &ysl) == 0) {
+            uint8_t *wp = (uint8_t *)bw.cpu_ptr, *sp = (uint8_t *)bs.cpu_ptr;
+            uint16_t *xp = (uint16_t *)bx.cpu_ptr;
+            uint32_t *ip = (uint32_t *)bids.cpu_ptr;
+            float *ysp = (float *)ysl.cpu_ptr;
+            for (size_t i = 0; i < V_t * (K_t / 2u); ++i) wp[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+            for (size_t i = 0; i < V_t * Kg; ++i) sp[i] = (uint8_t)(0x30u + ((i * 13u) & 0x1Fu));
+            for (size_t i = 0; i < M_t * K_t; ++i) {
+                xp[i] = (uint16_t)(0x3400u | ((i & 1u) ? 0x8000u : 0u) | ((uint16_t)(i * 73u) & 0x03FFu));
+            }
+            for (uint32_t i = 0; i < N_sl; ++i) ip[i] = (i * 17u + 5u) % V_t;
+            for (uint32_t i = 0; i < M_t * N_sl + 16u; ++i) ysp[i] = 1234.5f;
+            float sc2 = 0.75f; uint32_t sc2_bits = 0u; memcpy(&sc2_bits, &sc2, 4);
+            uint32_t ud_ref[12] = {
+                (uint32_t)bw.gpu_va, (uint32_t)(bw.gpu_va >> 32),
+                (uint32_t)bs.gpu_va, (uint32_t)(bs.gpu_va >> 32),
+                (uint32_t)bx.gpu_va, (uint32_t)(bx.gpu_va >> 32),
+                (uint32_t)yref.gpu_va, (uint32_t)(yref.gpu_va >> 32),
+                Kg, V_t, sc2_bits, M_t
+            };
+            uint32_t ud_sl[14] = {
+                (uint32_t)bw.gpu_va, (uint32_t)(bw.gpu_va >> 32),
+                (uint32_t)bs.gpu_va, (uint32_t)(bs.gpu_va >> 32),
+                (uint32_t)bx.gpu_va, (uint32_t)(bx.gpu_va >> 32),
+                (uint32_t)ysl.gpu_va, (uint32_t)(ysl.gpu_va >> 32),
+                (uint32_t)bids.gpu_va, (uint32_t)(bids.gpu_va >> 32),
+                Kg, N_sl, sc2_bits, M_t
+            };
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+            pm4_dispatch_kernel(&ib, &kernels->k_nvfp4_gemm_m, V_t / 16u, 1u, 1u, 128u, 1u, 1u, ud_ref, 12);
+            pm4_dispatch_kernel(&ib, &kernels->k_nvfp4_shortlist_4row_m, (N_sl + 15u) / 16u, 1u, 1u, 128u, 1u, 1u, ud_sl, 14);
+            gfx_bo_t *res_sl[8] = { &bw, &bs, &bx, &bids, &yref, &ysl,
+                                    (gfx_bo_t *)&kernels->k_nvfp4_gemm_m.code_bo,
+                                    (gfx_bo_t *)&kernels->k_nvfp4_shortlist_4row_m.code_bo };
+            double dt = 0.0;
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, res_sl, 8, &dt) != 0) rc = -EIO;
+            else {
+                const float *yr = (const float *)yref.cpu_ptr;
+                float max_err = 0.0f;
+                for (uint32_t m = 0; m < M_t; ++m) {
+                    for (uint32_t j = 0; j < N_sl; ++j) {
+                        float d = fabsf(ysp[m * N_sl + j] - yr[m * V_t + ip[j]]);
+                        if (d > max_err) max_err = d;
+                    }
+                }
+                bool guard_ok = (ysp[M_t * N_sl] == 1234.5f && ysp[M_t * N_sl + 1u] == 1234.5f);
+                bool ok = (max_err < 1e-4f && guard_ok);
+                printf("[test-spec-kernels] S1 U01 nvfp4_shortlist_4row_m (M=4, N_sl=19 odd): max_err=%.2e guard=%d (%s)\n",
+                       max_err, (int)guard_ok, ok ? "PASS" : "FAIL");
+                if (!ok) rc = 1;
+            }
+        } else rc = -ENOMEM;
+        gfx_bo_free(&ysl); gfx_bo_free(&yref); gfx_bo_free(&bids);
+        gfx_bo_free(&bx); gfx_bo_free(&bs); gfx_bo_free(&bw);
+    }
+
+    /* Stage 1 U02+U03: df2_selector_top16_m + spec_conf_gate_cond + GL2_WB + PKT3_COND_EXEC */
+    if (rc == 0 && kernels->k_df2_selector_top16_m.code_bo.bo_handle &&
+        kernels->k_spec_conf_gate_cond.code_bo.bo_handle) {
+        const uint32_t V_s = 64u, M_s = 3u;
+        gfx_bo_t bpq, bpsc, bsq, bssc, bsh, bst, blog, bdsc, bout, bcond, bchk;
+        memset(&bpq, 0, sizeof(bpq)); memset(&bpsc, 0, sizeof(bpsc));
+        memset(&bsq, 0, sizeof(bsq)); memset(&bssc, 0, sizeof(bssc));
+        memset(&bsh, 0, sizeof(bsh)); memset(&bst, 0, sizeof(bst));
+        memset(&blog, 0, sizeof(blog)); memset(&bdsc, 0, sizeof(bdsc));
+        memset(&bout, 0, sizeof(bout)); memset(&bcond, 0, sizeof(bcond)); memset(&bchk, 0, sizeof(bchk));
+        if (gfx_bo_alloc(dev, V_s * 128u, false, &bpq) == 0 &&
+            gfx_bo_alloc(dev, V_s * 16u, false, &bpsc) == 0 &&
+            gfx_bo_alloc(dev, V_s * 128u, false, &bsq) == 0 &&
+            gfx_bo_alloc(dev, V_s * 16u, false, &bssc) == 0 &&
+            gfx_bo_alloc(dev, M_s * 256u * sizeof(float), false, &bsh) == 0 &&
+            gfx_bo_alloc(dev, M_s * sizeof(ik2_logits_stats_t), false, &bst) == 0 &&
+            gfx_bo_alloc(dev, M_s * V_s * sizeof(float), false, &blog) == 0 &&
+            gfx_bo_alloc(dev, 256u, false, &bdsc) == 0 &&
+            gfx_bo_alloc(dev, 4096u, false, &bout) == 0 &&
+            gfx_bo_alloc(dev, 256u, false, &bcond) == 0 &&
+            gfx_bo_alloc(dev, 256u, false, &bchk) == 0) {
+            uint8_t *pq = (uint8_t *)bpq.cpu_ptr, *psc = (uint8_t *)bpsc.cpu_ptr;
+            uint8_t *sq = (uint8_t *)bsq.cpu_ptr, *ssc = (uint8_t *)bssc.cpu_ptr;
+            float *sh = (float *)bsh.cpu_ptr, *lg = (float *)blog.cpu_ptr;
+            ik2_logits_stats_t *st = (ik2_logits_stats_t *)bst.cpu_ptr;
+            for (size_t i = 0; i < V_s * 128u; ++i) { pq[i] = (uint8_t)((i * 29u + 3u) & 0xFFu); sq[i] = (uint8_t)((i * 43u + 7u) & 0xFFu); }
+            for (size_t i = 0; i < V_s * 16u; ++i) { psc[i] = (uint8_t)(0x30u + (i & 0x0Fu)); ssc[i] = (uint8_t)(0x30u + ((i * 3u) & 0x0Fu)); }
+            for (size_t i = 0; i < M_s * 256u; ++i) sh[i] = 0.05f * cosf((float)i * 0.11f);
+            for (uint32_t m = 0; m < M_s; ++m) {
+                memset(&st[m], 0, sizeof(st[m]));
+                for (uint32_t v = 0; v < V_s; ++v) lg[m * V_s + v] = -2.0f + 0.05f * (float)v;
+                lg[m * V_s + (10u + m * 7u)] = 9.0f;
+                for (uint32_t k = 0; k < 16u; ++k) st[m].topk_ids[k] = (10u + m * 7u + k) % V_s;
+            }
+            ik2_df2_sel_desc_t *dsc = (ik2_df2_sel_desc_t *)bdsc.cpu_ptr;
+            dsc->pred_cb_q_va = bpq.gpu_va; dsc->pred_cb_sc_va = bpsc.gpu_va;
+            dsc->succ_cb_q_va = bsq.gpu_va; dsc->succ_cb_sc_va = bssc.gpu_va;
+            dsc->sel_h_va = bsh.gpu_va; dsc->stats_va = bst.gpu_va;
+            dsc->logits_va = blog.gpu_va; dsc->shortlist_ids_va = 0ull;
+            float sc2 = 0.5f * 0.5f; uint32_t sc2b = 0u; memcpy(&sc2b, &sc2, 4);
+            *(uint32_t *)bcond.cpu_ptr = 0xDEADBEEFu;
+            *(uint32_t *)bchk.cpu_ptr  = 0u;
+
+            pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4u);
+            ik2_emit_df2_selector_top16_m(&ib, kernels, bdsc.gpu_va, bout.gpu_va,
+                                          5u, M_s, V_s, V_s, sc2b, 0u, true);
+            /* Gate cond_va with thr=0.10f (should PASS -> cond=1) */
+            ik2_emit_spec_conf_gate_cond(&ib, kernels, bout.gpu_va + 1024ull, bcond.gpu_va, M_s - 1u, 0.10f, true);
+            /* Predicated write to bchk via PKT3_COND_EXEC (executes when cond==1) */
+            size_t ce_pos = ib.count;
+            pm4_emit_cond_exec(&ib, bcond.gpu_va, 0u);
+            size_t body0 = ib.count;
+            ik2_emit_spec_conf_gate_cond(&ib, kernels, bout.gpu_va + 1024ull, bchk.gpu_va, M_s - 1u, 0.0f, false);
+            ib.dwords[ce_pos + 4u] = (uint32_t)(ib.count - body0);
+
+            gfx_bo_t *res_sel[13] = { &bpq, &bpsc, &bsq, &bssc, &bsh, &bst, &blog, &bdsc, &bout, &bcond, &bchk,
+                                      (gfx_bo_t *)&kernels->k_df2_selector_top16_m.code_bo,
+                                      (gfx_bo_t *)&kernels->k_spec_conf_gate_cond.code_bo };
+            double dt = 0.0;
+            if (gfx_submit_and_wait(dev, &ib_bo, &ib, res_sel, 13, &dt) != 0) rc = -EIO;
+            else {
+                ik2_dflash2_ckpt_t mock_df;
+                memset(&mock_df, 0, sizeof(mock_df));
+                mock_df.has_selector = true; mock_df.selector_vocab = V_s;
+                mock_df.pred_cb_q = pq; mock_df.pred_cb_sc = psc; mock_df.pred_cb_sc2 = 0.5f;
+                mock_df.succ_cb_q = sq; mock_df.succ_cb_sc = ssc; mock_df.succ_cb_sc2 = 0.5f;
+                uint32_t prev = 5u;
+                float max_err = 0.0f;
+                bool chain_ok = true;
+                const uint8_t *ob = (const uint8_t *)bout.cpu_ptr;
+                const uint32_t *ch_gpu = (const uint32_t *)(ob + 1152u);
+                for (uint32_t m = 0; m < M_s; ++m) {
+                    uint32_t ct[16]; float cs[16], clp[16];
+                    df2_selector_top16(&mock_df, lg + m * V_s, V_s, NULL, 0u, false, sh + m * 256u, prev, &st[m], ct, cs, clp);
+                    if (ch_gpu[m] != ct[0]) chain_ok = false;
+                    const uint32_t *gt = (const uint32_t *)(ob + m * 128u);
+                    const float    *gs = (const float    *)(ob + m * 128u + 64u);
+                    for (uint32_t k = 0; k < 16u; ++k) {
+                        for (uint32_t j = 0; j < 16u; ++j) {
+                            if (gt[j] == ct[k]) {
+                                float d = fabsf(gs[j] - cs[k]);
+                                if (d > max_err) max_err = d;
+                                break;
+                            }
+                        }
+                    }
+                    prev = ct[0];
+                }
+                uint32_t cond_v = *(const uint32_t *)bcond.cpu_ptr;
+                uint32_t chk_v  = *(const uint32_t *)bchk.cpu_ptr;
+                bool ok = (chain_ok && max_err < 1e-2f && cond_v == 1u && chk_v == 1u);
+                printf("[test-spec-kernels] S1 U02+U03 df2_selector_top16_m + spec_conf_gate_cond + COND_EXEC: chain=%d max_err=%.2e cond=%u chk=%u (%s)\n",
+                       (int)chain_ok, max_err, cond_v, chk_v, ok ? "PASS" : "FAIL");
+                if (!ok) rc = 1;
+            }
+        } else rc = -ENOMEM;
+        gfx_bo_free(&bchk); gfx_bo_free(&bcond); gfx_bo_free(&bout); gfx_bo_free(&bdsc);
+        gfx_bo_free(&blog); gfx_bo_free(&bst); gfx_bo_free(&bsh);
+        gfx_bo_free(&bssc); gfx_bo_free(&bsq); gfx_bo_free(&bpsc); gfx_bo_free(&bpq);
+    }
+
 done:
     gfx_bo_free(&st_bo);
     gfx_bo_free(&log_bo);
@@ -4195,12 +4368,14 @@ static bool prepare_grammar_dyn_sl_m1(const ik2_live_engine_t *eng,
                                       uint32_t *out_pad_n) {
     if (out_valid_n) *out_valid_n = 0u;
     if (out_pad_n)   *out_pad_n   = 0u;
-    if (!eng || !gram || !gst || !ik2_grammar_is_active(gram) || eng->rt->lm_head_nvfp4 ||
+    if (!eng || !gram || !gst || !ik2_grammar_is_active(gram) ||
         !eng->dyn_sl_cpu || !eng->dyn_sl_va) {
         return false;
     }
-    if (!eng->kernels->k_block_fp8_gemv_shortlist_lut.code_bo.bo_handle &&
-        !eng->kernels->k_block_fp8_gemv_shortlist.code_bo.bo_handle) {
+    if (eng->rt->lm_head_nvfp4) {
+        if (!eng->kernels->k_nvfp4_shortlist_4row_m.code_bo.bo_handle) return false;
+    } else if (!eng->kernels->k_block_fp8_gemv_shortlist_lut.code_bo.bo_handle &&
+               !eng->kernels->k_block_fp8_gemv_shortlist.code_bo.bo_handle) {
         return false;
     }
     uint32_t n_legal = 0u;
@@ -4224,12 +4399,14 @@ static bool prepare_grammar_dyn_sl_tree(const ik2_live_engine_t *eng,
     if (out_valid_n) *out_valid_n = 0u;
     if (out_pad_n)   *out_pad_n   = 0u;
     if (!eng || !gram || !base_gst || !tree || !ik2_grammar_is_active(gram) ||
-        eng->rt->lm_head_nvfp4 || !eng->dyn_sl_cpu || !eng->dyn_sl_va ||
+        !eng->dyn_sl_cpu || !eng->dyn_sl_va ||
         tree->n_nodes < 2u || tree->n_nodes > 16u) {
         return false;
     }
-    if (!eng->kernels->k_block_fp8_shortlist_4row_m.code_bo.bo_handle &&
-        !eng->kernels->k_block_fp8_shortlist_lut_tiled.code_bo.bo_handle) {
+    if (eng->rt->lm_head_nvfp4) {
+        if (!eng->kernels->k_nvfp4_shortlist_4row_m.code_bo.bo_handle) return false;
+    } else if (!eng->kernels->k_block_fp8_shortlist_4row_m.code_bo.bo_handle &&
+               !eng->kernels->k_block_fp8_shortlist_lut_tiled.code_bo.bo_handle) {
         return false;
     }
     const uint32_t M_t = tree->n_nodes;
@@ -5266,9 +5443,9 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
             if (!used_grammar_forced && !used_ngram && !bypass_df2_to_m1 &&
                 eng->spec_decode && eng->df_ckpt->w.loaded) {
                 uint32_t blk = (eng->spec_m >= 2u && eng->spec_m <= 8u) ? eng->spec_m : 8u;
-                /* P1 Step 3 (Learning S9): Clamp cold short-prompt initial draft block to M=4 (spec_k=3) */
+                /* P1 Step 3 + S1 U03: Clamp cold short-prompt initial draft block to M=4 (spec_k=3) */
                 if (eng->spec_adaptive && !ik2_grammar_is_active(&gram) &&
-                    n_prompt < 100 && seq_pos < 64u && df2_calls < 2u && blk > 4u) {
+                    n_prompt < 128 && seq_pos < 64u && df2_calls < 2u && blk > 4u) {
                     blk = 4u;
                 }
                 if (blk > eng->M_alloc) blk = eng->M_alloc;
@@ -5280,6 +5457,7 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
 
                 uint32_t df_ctx_len = (seq_pos < eng->rt->dflash_kv_cap) ? seq_pos : eng->rt->dflash_kv_cap;
                 double dms = 0.0;
+                bool gpu_sel_ran = false;
                 bool can_1ib_df2 = (eng->df_ckpt->w.layers[0].attn_conv_base_va != 0 &&
                                     eng->df_ckpt->w.layers[0].attn_conv_proj_va != 0 &&
                                     eng->df_ckpt->bo.cpu_ptr != NULL &&
@@ -5311,17 +5489,21 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                         pend_commit.valid = false;
                     }
                     if (r == 0) {
+                        bool can_gpu_sel = (eng->df_ckpt->selector_userptr_valid &&
+                                            eng->kernels->k_df2_selector_top16_m.code_bo.bo_handle != NULL &&
+                                            eng->rt->logits_stats_va != 0ull && blk >= 2u &&
+                                            getenv("IK2_GPU_DF2_SEL") != NULL && atoi(getenv("IK2_GPU_DF2_SEL")) != 0);
                         int df_slot = 0;
                         bool used_ret_df2 = (get_or_patch_retained_df2_ib(eng->kernels, eng->rt, &eng->df_ckpt->w,
                                                                           eng->sb + eng->off_df_scratch, &cur_tok, 1u,
                                                                           seq_pos, df_ctx_len, blk, df_sl, &df_slot) == 0);
-                        if (used_ret_df2 && dib.count == 0u) {
+                        if (used_ret_df2 && dib.count == 0u && !can_gpu_sel) {
                             /* Pure Retained-DFlash2-IB direct submit (zero copy, zero IB emit!) */
                             double gms = 0.0;
                             r = gfx_submit_and_wait(eng->dev, &g_retained_df2_bo[df_slot], &g_retained_df2[df_slot].ib,
                                                     eng->resources, eng->n_res, &gms);
                         } else {
-                            if (used_ret_df2 && dib.count + g_retained_df2[df_slot].ib.count <= dib.capacity) {
+                            if (used_ret_df2 && dib.count + g_retained_df2[df_slot].ib.count + 64u <= dib.capacity) {
                                 /* Merged pend_commit + patched Retained-DFlash2-IB tail (single memcpy!) */
                                 memcpy(dib.dwords + dib.count, g_retained_df2[df_slot].ib.dwords,
                                        g_retained_df2[df_slot].ib.count * sizeof(uint32_t));
@@ -5332,9 +5514,45 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                                                                    eng->sb + eng->off_df_scratch, cur_tok, seq_pos,
                                                                    df_ctx_len, blk, df_sl);
                             }
+                            if (r == 0 && can_gpu_sel) {
+                                uint64_t df_scr_va = eng->sb + eng->off_df_scratch;
+                                uint8_t *df_scr_cpu = (uint8_t *)eng->scratch_bo->cpu_ptr + eng->off_df_scratch;
+                                ik2_df2_sel_desc_t *sd = (ik2_df2_sel_desc_t *)(df_scr_cpu + IK2_DF2_OFF_SEL_DESC);
+                                sd->pred_cb_q_va     = eng->df_ckpt->w.pred_cb_q_va;
+                                sd->pred_cb_sc_va    = eng->df_ckpt->w.pred_cb_sc_va;
+                                sd->succ_cb_q_va     = eng->df_ckpt->w.succ_cb_q_va;
+                                sd->succ_cb_sc_va    = eng->df_ckpt->w.succ_cb_sc_va;
+                                sd->sel_h_va         = df_scr_va + IK2_DF2_OFF_SEL_H;
+                                sd->stats_va         = eng->rt->logits_stats_va + sizeof(ik2_logits_stats_t);
+                                sd->logits_va        = eng->rt->logits_out_va + (uint64_t)df_vocab * sizeof(float);
+                                sd->shortlist_ids_va = df_sl ? eng->rt->shortlist_ids_va : 0ull;
+                                uint32_t m_sel = blk - 1u;
+                                ik2_emit_df2_selector_top16_m(&dib, eng->kernels,
+                                                              df_scr_va + IK2_DF2_OFF_SEL_DESC,
+                                                              df_scr_va + IK2_DF2_OFF_SEL_OUT,
+                                                              cur_tok, m_sel, df_vocab,
+                                                              eng->df_ckpt->w.selector_vocab,
+                                                              eng->df_ckpt->w.selector_sc2_comb_bits,
+                                                              df_sl ? 1u : 0u, true);
+                                if (eng->kernels->k_spec_conf_gate_cond.code_bo.bo_handle) {
+                                    ik2_emit_spec_conf_gate_cond(&dib, eng->kernels,
+                                                                 df_scr_va + IK2_DF2_OFF_SEL_PEAKS,
+                                                                 df_scr_va + IK2_DF2_OFF_COND_DW,
+                                                                 m_sel - 1u, 0.20f, true);
+                                }
+                                gpu_sel_ran = true;
+                            }
                             if (r == 0) {
                                 double gms = 0.0;
-                                r = gfx_submit_and_wait(eng->dev, eng->ib_bo, &dib, eng->resources, eng->n_res, &gms);
+                                if (gpu_sel_ran && eng->df_ckpt->selector_userptr_valid) {
+                                    gfx_bo_t *df_res[256];
+                                    size_t n_df_res = (eng->n_res < 255u) ? eng->n_res : 255u;
+                                    memcpy(df_res, eng->resources, n_df_res * sizeof(gfx_bo_t *));
+                                    df_res[n_df_res++] = (gfx_bo_t *)&eng->df_ckpt->selector_userptr_bo;
+                                    r = gfx_submit_and_wait(eng->dev, eng->ib_bo, &dib, df_res, n_df_res, &gms);
+                                } else {
+                                    r = gfx_submit_and_wait(eng->dev, eng->ib_bo, &dib, eng->resources, eng->n_res, &gms);
+                                }
                             }
                         }
                     }
@@ -5440,7 +5658,14 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                         const ik2_logits_stats_t *mst = df_stats ? (df_stats + (m + 1u)) : NULL;
                         uint32_t dt = 0u;
                         float dq = 0.5f;
-                        if (eng->df_ckpt->has_selector && sel_h_cpu) {
+                        if (gpu_sel_ran && !ik2_grammar_is_active(&gram)) {
+                            /* S1 U02: O(1) GPU-computed bilinear selector chain & peak prob (0 CPU NVFP4 dequant!) */
+                            const uint8_t *df_scr_cpu = (const uint8_t *)eng->scratch_bo->cpu_ptr + eng->off_df_scratch;
+                            const uint32_t *g_toks  = (const uint32_t *)(df_scr_cpu + IK2_DF2_OFF_CHAIN_TOK);
+                            const float    *g_peaks = (const float    *)(df_scr_cpu + IK2_DF2_OFF_SEL_PEAKS);
+                            dt = g_toks[m];
+                            dq = g_peaks[m];
+                        } else if (eng->df_ckpt->has_selector && sel_h_cpu) {
                             uint32_t t16[16];
                             float s16[16], lp16[16];
                             df2_selector_top16(eng->df_ckpt, dlog, df_scan_vocab, eng->ckpt->shortlist_ids_cpu,
@@ -5828,7 +6053,14 @@ static int run_live_agent_request(ik2_live_engine_t *eng,
                             }
                             const float *dlog = eng->logits_cpu + (size_t)(m + 1u) * (size_t)df_vocab;
                             const ik2_logits_stats_t *mst = df_stats ? (df_stats + (m + 1u)) : NULL;
-                            if (eng->df_ckpt->has_selector && sel_h_cpu) {
+                            if (gpu_sel_ran && !ik2_grammar_is_active(&gram)) {
+                            /* S1 U02: O(1) GPU-computed bilinear selector chain & peak prob (0 CPU NVFP4 dequant!) */
+                            const uint8_t *df_scr_cpu = (const uint8_t *)eng->scratch_bo->cpu_ptr + eng->off_df_scratch;
+                            const uint32_t *g_toks  = (const uint32_t *)(df_scr_cpu + IK2_DF2_OFF_CHAIN_TOK);
+                            const float    *g_peaks = (const float    *)(df_scr_cpu + IK2_DF2_OFF_SEL_PEAKS);
+                            dt = g_toks[m];
+                            dq = g_peaks[m];
+                        } else if (eng->df_ckpt->has_selector && sel_h_cpu) {
                                 uint32_t t16[16];
                                 float s16[16], lp16[16];
                                 df2_selector_top16(eng->df_ckpt, dlog, df_scan_vocab, eng->ckpt->shortlist_ids_cpu,
@@ -8112,6 +8344,8 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_nvfp4_gemv.code_bo;
     resources[n_res++] = &kernels.k_nvfp4_gemv_4row.code_bo;
     resources[n_res++] = &kernels.k_nvfp4_gemm_m.code_bo;
+    resources[n_res++] = &kernels.k_nvfp4_shortlist_4row_m.code_bo;
+    resources[n_res++] = &kernels.k_df2_selector_top16_m.code_bo;
     resources[n_res++] = &kernels.k_swiglu_mul.code_bo;
     resources[n_res++] = &kernels.k_moe_router_top8.code_bo;
     resources[n_res++] = &kernels.k_flash_attn_swa_gqa.code_bo;

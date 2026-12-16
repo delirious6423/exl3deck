@@ -2,6 +2,11 @@
 
 > Historical pre-P0 release notes (Waves 2.1–7) are preserved in git tag `history/wave7-docs` (`git show history/wave7-docs:CHANGELOG.md`).
 
+## [2026-12-16] — Stage 1 (`U01`–`U08`): PM4/Aux Hygiene, NVFP4 Shortlist, GPU Selector & LFU `ecache`
+- **NVFP4 Shortlist & GPU DFlash2 Selector (`src/nvfp4_gemv.s`, `src/inkling2_forward.c`, `src/inkling2_cli.c`)**: Added 0-LDS `nvfp4_shortlist_4row_m` (`48` VGPRs, `0-ULP` vs `nvfp4_gemm_m`, unblocking Pillar 2A grammar & 32K/49K shortlist under `--fast-dense-nvfp4 1`) and 1-Wave32 `df2_selector_top16_m` (`32` VGPRs, `9.54e-7` max err) + `spec_conf_gate_cond` + `PKT3_COND_EXEC` + `spec_k=3` cold short-prompt clamp (`--fast-dense-nvfp4 1` verify `77.77 → 35.06 ms`, draft `8.85 ms`).
+- **Branching-Tree Fusion, Aux & PM4 `GLK` Hygiene (`src/inkling2_spec_ops.s`, `src/inkling2_aux_ops.s`, `src/amdgpu_pm4.{h,c}`)**: Enabled branching-tree `sconv4_kv_dual_fp8_append_m` via `tree_parent_ptr` (`+0 B` descriptor), 4-tile `l2clip_rel_bias_proj_m` (`0.027 ms` / 48L) with `uint16_t` `tree_depth_ptr`, skipped `M=1` Split-K at `<256`, converted `168` VMEM-only dispatches `0x0380→0x0300` (`0.44 µs`/barrier), added `GFX_BO_TIER_NO_CPU_ACCESS`, 4-slot `O(1)` BO-list cache, and slice tail-flush upgrade (kept `message_gate_r64_1wg_m` at `M>=3/4` after silicon A/B showed `1.75 ms` vs `4.59 ms` at `M=1`).
+- **LFU + First-Touch-Bypass `ecache` & Gates (`src/checkpoint_loader.{h,c}`, `src/test_e2e_runtime.c`)**: Upgraded C2 fallback `ecache` to LFU + age-tiebreak + 8-slot first-touch bypass (`60.97%` vs `48.04%` LRU, `+26.9%` rel on 2048 MiB unit check; `98.9%` live `--bench-2k` hit rate). Live 5-task agent eval: `28.53` lossless / `29.18 tok/s` `--fast` (`100%` schema, `Q-Delta = 0.0000` lossless spec), **151/151 CLI kernels** (`171` ELF symbols, `0` spills, `0` LDS conflicts), **20/20** live `--test-spec-kernels` PASS, `0` ASan/LSan/BO leaks, 64K `--dry-run` **`10.72 GiB`**.
+
 ## [2026-12-15] — P4 Inkling-2-Mini Lossless Levers (`78e0ccd`, Current Baseline)
 - **Direct-INT8 `v_dot4_i32_i8` (`dp4a`) Dense & MoE Prefill (`src/inkling2_dp4a_ops.s`, `src/inkling2_forward.c`)**:
   - 2-op IEEE-1024 FP16 magic-bias MCG→INT8 conversion (`exl3_trellis_gemm_dp4a[_h128]_64x128`, exact across all 65,536 codewords, `1.08–1.11×` over `pk16max`, `cos = 0.999966`).

@@ -1456,6 +1456,75 @@ int main(int argc, char **argv) {
         printf("[e2e] P4 Retained-DFlash2-IB (S9) 8/8 configs dword-for-dword bit-exact PASS\n");
     }
 
+    /* Stage 1 U08: C2 --ecache-mb 2048 (655 slots) LFU+age+first-touch-bypass vs plain LRU check */
+    {
+        const uint32_t num_slots = (2048u * 1024u) / 3200u; /* 655 slots @ 3.125 MiB */
+        ik2_expert_cache_t lfu_c;
+        assert(ik2_expert_cache_init(&lfu_c, NULL, num_slots) == 0);
+        int32_t  *lru_tag = (int32_t *)malloc((size_t)num_slots * sizeof(int32_t));
+        uint64_t *lru_ts  = (uint64_t *)calloc((size_t)num_slots, sizeof(uint64_t));
+        assert(lru_tag && lru_ts);
+        for (uint32_t i = 0; i < num_slots; ++i) lru_tag[i] = -1;
+        uint64_t lru_hits = 0, lru_misses = 0, lru_tick = 0;
+        uint32_t rng = 0x12345678u;
+        for (uint32_t tok = 0; tok < 120u; ++tok) {
+            for (uint32_t vl = 0; vl < IK2_NUM_VIRT_LAYERS; ++vl) {
+                uint32_t pl = (vl < 6u) ? vl : ((vl < 42u) ? (6u + ((vl - 6u) % 12u)) : (18u + (vl - 42u)));
+                uint64_t p_lfu = ++lfu_c.tick;
+                uint64_t p_lru = ++lru_tick;
+                for (uint32_t k = 0; k < IK2_TOP_K; ++k) {
+                    rng = rng * 1664525u + 1013904223u;
+                    uint32_t e;
+                    if (k < 5u) {
+                        /* Hot core set: 24 experts per layer (24 * 24 = 576 < 647 LFU slots!) */
+                        e = (rng >> 16) % 24u;
+                    } else {
+                        /* 1-off / cold tail experts across remaining 104 experts */
+                        e = 24u + ((rng >> 16) % 104u);
+                    }
+                    bool hit = false;
+                    int32_t s = ik2_expert_cache_select_slot(&lfu_c, pl, e, p_lfu, &hit);
+                    assert(s >= 0 && (uint32_t)s < num_slots);
+                    if (!hit) {
+                        lfu_c.slot_tag[s]  = (int32_t)((pl << 8) | e);
+                        lfu_c.slot_lru[s]  = p_lfu;
+                        lfu_c.slot_freq[s] = lfu_c.touch_count[pl][e];
+                        lfu_c.misses++;
+                    }
+                    /* Plain LRU baseline */
+                    int32_t tag = (int32_t)((pl << 8) | e);
+                    int32_t h = -1;
+                    for (uint32_t i = 0; i < num_slots; ++i) {
+                        if (lru_tag[i] == tag) { h = (int32_t)i; break; }
+                    }
+                    if (h >= 0) {
+                        lru_ts[h] = p_lru;
+                        lru_hits++;
+                    } else {
+                        uint32_t vic = 0; uint64_t best = UINT64_MAX;
+                        for (uint32_t i = 0; i < num_slots; ++i) {
+                            if (lru_tag[i] < 0 && lru_ts[i] != p_lru) { vic = i; break; }
+                            if (lru_ts[i] < best && lru_ts[i] != p_lru) { best = lru_ts[i]; vic = i; }
+                        }
+                        lru_tag[vic] = tag;
+                        lru_ts[vic]  = p_lru;
+                        lru_misses++;
+                    }
+                }
+            }
+        }
+        double lfu_rate = 100.0 * (double)lfu_c.hits / (double)(lfu_c.hits + lfu_c.misses);
+        double lru_rate = 100.0 * (double)lru_hits / (double)(lru_hits + lru_misses);
+        double rel_gain = (lru_rate > 0.0) ? (100.0 * (lfu_rate - lru_rate) / lru_rate) : 0.0;
+        printf("[e2e] Stage 1 U08 C2 ecache-2048MiB (%u slots): LFU+bypass=%.2f%% vs LRU=%.2f%% (+%.2fpp / +%.1f%% rel, bypass=%llu) PASS\n",
+               num_slots, lfu_rate, lru_rate, lfu_rate - lru_rate, rel_gain, (unsigned long long)lfu_c.bypass_stages);
+        fflush(stdout);
+        assert(lfu_rate - lru_rate >= 10.0 && rel_gain >= 18.0);
+        free(lru_tag);
+        free(lru_ts);
+        ik2_expert_cache_free(&lfu_c);
+    }
+
     ik2_checkpoint_free(&ckpt);
     bpe_free(&tok);
     printf("[e2e] ALL END-TO-END RUNTIME CHECKS PASSED.\n");

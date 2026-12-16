@@ -97,6 +97,16 @@ typedef struct {
 
 struct gfx_sparse_kv_s;
 
+#define PM4_BO_LIST_CACHE_SLOTS 4u
+
+typedef struct {
+    void     *bo_list;
+    void    **bo_handles;
+    size_t    bo_count;
+    uint64_t  bo_gen;
+    uint64_t  lru;
+} pm4_bo_list_cache_entry_t;
+
 typedef struct {
     int       drm_fd;
     void     *dev_handle;
@@ -108,10 +118,8 @@ typedef struct {
     uint32_t  gpu_counter_freq_khz;
     bool      kfd_available;
     int       ctx_priority;
-    void     *cached_bo_list;
-    void    **cached_bo_handles;
-    size_t    cached_bo_count;
-    uint64_t  cached_bo_gen;
+    pm4_bo_list_cache_entry_t bo_list_cache[PM4_BO_LIST_CACHE_SLOTS];
+    uint64_t  bo_list_lru_tick;
     uint64_t  vram_total_bytes;
     uint64_t  vram_free_bytes;
     uint64_t  vram_budget_bytes;
@@ -189,11 +197,12 @@ void gfx_device_close(gfx_device_t *dev);
 bool gfx_probe_kfd(void);
 int  gfx_query_reset_state(gfx_device_t *dev, uint64_t *flags_out);
 
-/* P2/P4 S7: Hot-first UMA VRAM tiering flags (always preserves Gamescope VRAM headroom) */
-#define GFX_BO_TIER_GTT       0u
-#define GFX_BO_TIER_EXEC      (1u << 0)
-#define GFX_BO_TIER_HOT_VRAM  (1u << 1) /* reserve >= 128 MiB Gamescope VRAM headroom */
-#define GFX_BO_TIER_WARM_VRAM (1u << 2) /* reserve >= 384 MiB so hotter kv/scratch win VRAM first */
+/* P2/P4 S7 + S1 U07: Hot-first UMA VRAM tiering flags (always preserves Gamescope VRAM headroom) */
+#define GFX_BO_TIER_GTT           0u
+#define GFX_BO_TIER_EXEC          (1u << 0)
+#define GFX_BO_TIER_HOT_VRAM      (1u << 1) /* reserve >= 128 MiB Gamescope VRAM headroom */
+#define GFX_BO_TIER_WARM_VRAM     (1u << 2) /* reserve >= 384 MiB so hotter kv/scratch win VRAM first */
+#define GFX_BO_TIER_NO_CPU_ACCESS (1u << 3) /* GPU-only BO: AMDGPU_GEM_CREATE_NO_CPU_ACCESS, no CPU mmap */
 
 /* P2 S7: Sparse GPUVM SlabTokens=1024 Full-Attn KV (16.5 MiB/slab across 8 full-attn layers) */
 #define GFX_SPARSE_KV_SLAB_TOKENS 1024u

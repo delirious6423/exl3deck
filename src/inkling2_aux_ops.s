@@ -6582,13 +6582,14 @@ qwen3_qknorm_rope_f16_m:
 .type l2clip_rel_bias_proj_m,@function
 
 l2clip_rel_bias_proj_m:
+    ; S1 U05: user_sgprs=14 (s[12:13]=tree_depth_ptr, s14=tgid_x, s15=tgid_y), 4x32-col loop per WG!
     ; Split thread id (0..127) -> wave_id (s34 in 0..3) & lane (v0 in 0..31)
     v_lshrrev_b32   v2, 5, v0
     v_readfirstlane_b32 s34, v2
     v_and_b32       v0, 31, v0
 
     ; mh_base = (tgid_x * 4 + wave_id) * 8; since 24*M is a multiple of 8, all 8 rows share token m!
-    s_lshl_b32      s32, s12, 2
+    s_lshl_b32      s32, s14, 2
     s_add_u32       s32, s32, s34
     s_lshl_b32      s32, s32, 3                 ; mh_base
     s_mul_i32       s33, s8, 24                 ; total_mh = 24 * M
@@ -6608,11 +6609,30 @@ l2clip_rel_bias_proj_m:
     s_sub_u32       s35, s32, s37
 .Lcrb_dec:
 
-    ; Compute shared log_scale (s36) once for all 8 rows of token m
+    ; Compute shared log_scale (s36) once for all 8 rows of token m (supports tree_depth_ptr in s[12:13]!)
     s_mov_b32       s36, 0x3F800000             ; 1.0f
     s_bitcmp1_b32   s11, 2
     s_cbranch_scc0  .Lcrb_nolog
+    s_or_b32        s37, s12, s13
+    s_cmp_eq_u32    s37, 0
+    s_cbranch_scc1  .Lcrb_lin_pos
+    ; tree_depth_ptr is uint16_t[M]: aligned 32-bit scalar load + extract lo/hi 16 bits
+    s_lshr_b32      s37, s34, 1
+    s_lshl_b32      s37, s37, 2
+    s_load_dword    s37, s[12:13], s37
+    s_waitcnt       lgkmcnt(0)
+    s_bitcmp1_b32   s34, 0
+    s_cbranch_scc0  .Lcrb_td_lo
+    s_lshr_b32      s37, s37, 16
+    s_branch        .Lcrb_td_add
+.Lcrb_td_lo:
+    s_and_b32       s37, s37, 0xFFFF
+.Lcrb_td_add:
+    s_add_u32       s37, s10, s37
+    s_branch        .Lcrb_pos_done
+.Lcrb_lin_pos:
     s_add_u32       s37, s10, s34
+.Lcrb_pos_done:
     s_add_u32       s37, s37, 1
     v_cvt_f32_u32   v2, s37
     v_mul_f32       v2, 0x39000000, v2          ; * (1 / 8192)
@@ -6670,19 +6690,32 @@ l2clip_rel_bias_proj_m:
         v_mul_f32       v[20+\r], v[20+\r], v2
     .endr
 
-    ; Step 2: Mask to active distance cols d = tgid_y * 32 + lane < rel_extent
-    s_lshl_b32      s14, s13, 5                 ; d_base = tgid_y * 32
-    v_add_nc_u32    v1, s14, v0                 ; dist d
-    v_cmp_lt_u32    vcc_lo, v1, s9
-    s_and_saveexec_b32 s15, vcc_lo
-    s_cbranch_execz .Lcrb_exit
+    ; Step 2: Loop up to 4 x 32-col tiles per WG (d_chunk = tgid_y * 128 .. min(+128, rel_extent))
+    s_mul_i32       s36, s32, s9
+    s_mul_hi_u32    s37, s32, s9
+    s_lshl_b64      s[36:37], s[36:37], 2       ; mh_base * rel_extent * 4 B (64-bit safe)
+    s_add_u32       s6, s6, s36
+    s_addc_u32      s7, s7, s37
+    s_lshl_b32      s38, s9, 1                  ; proj row stride = rel_extent * 2 B
+    s_lshl_b32      s39, s9, 2                  ; out  row stride = rel_extent * 4 B
+
+    s_lshl_b32      s40, s15, 7                 ; d_base = tgid_y * 128
+    s_add_u32       s41, s40, 128
+    s_min_u32       s41, s41, s9                ; d_end  = min(d_base + 128, rel_extent)
+    s_cmp_lt_u32    s40, s41
+    s_cbranch_scc0  .Lcrb_exit
+
+.Lcrb_col_loop:
+    v_add_nc_u32    v1, s40, v0                 ; dist d
+    v_cmp_lt_u32    vcc_lo, v1, s41
+    s_and_saveexec_b32 s42, vcc_lo
+    s_cbranch_execz .Lcrb_col_next
 
     .irp r, 0,1,2,3,4,5,6,7
         v_mov_b32   v[12+\r], 0
     .endr
 
     ; Ping-pong 4x4 BF16 projection across 8 rows (ZERO mid-loop vmcnt(0) stalls!)
-    s_lshl_b32      s38, s9, 1                  ; proj row stride = rel_extent * 2 B
     v_lshlrev_b32   v2, 1, v1                   ; d * 2 B
 
     .irp kk, 0,1,2,3
@@ -6716,20 +6749,22 @@ l2clip_rel_bias_proj_m:
     CRB_COMPUTE4    8, 12
 
     ; Step 3: Coalesced store of all 8 rows to out[(mh_base + 0..7) * rel_extent + d]
-    s_mul_i32       s36, s32, s9
-    s_mul_hi_u32    s37, s32, s9
-    s_lshl_b64      s[36:37], s[36:37], 2       ; mh_base * rel_extent * 4 B (64-bit safe)
-    s_add_u32       s6, s6, s36
-    s_addc_u32      s7, s7, s37
-    s_lshl_b32      s39, s9, 2                  ; row stride = rel_extent * 4 B
+    s_mov_b32       s44, s6
+    s_mov_b32       s45, s7
     v_lshlrev_b32   v2, 2, v1                   ; d * 4 B
     .irp r, 0,1,2,3,4,5,6,7
-        global_store_dword v2, v[12+\r], s[6:7]
+        global_store_dword v2, v[12+\r], s[44:45]
         .if \r < 7
-            s_add_u32  s6, s6, s39
-            s_addc_u32 s7, s7, 0
+            s_add_u32  s44, s44, s39
+            s_addc_u32 s45, s45, 0
         .endif
     .endr
+
+.Lcrb_col_next:
+    s_or_b32        exec_lo, exec_lo, s42
+    s_add_u32       s40, s40, 32
+    s_cmp_lt_u32    s40, s41
+    s_cbranch_scc1  .Lcrb_col_loop
 
 .Lcrb_exit:
     s_endpgm

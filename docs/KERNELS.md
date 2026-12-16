@@ -1,6 +1,6 @@
 # `exl3deck` — `gfx1033` Assembly Kernel Reference
 
-Catalogs the **19 hand-written AMD RDNA 2 (`gfx1033`, Wave32, `amdhsa` ABI) assembly modules** in `src/` (**149/149 CLI-loaded kernels**, `169` total ELF symbols).
+Catalogs the **19 hand-written AMD RDNA 2 (`gfx1033`, Wave32, `amdhsa` ABI) assembly modules** in `src/` (**151/151 CLI-loaded kernels**, `171` total ELF symbols).
 
 ## Build Pipeline & Verification Gates (`make -j1 verify-kernels`)
 - Assembled via `llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1033 -filetype=obj` → `ld.lld -shared` (`.elf`) → `llvm-objcopy -O binary --only-section=.text` (`.bin`), with 256-byte aligned entry points loaded via `gfx_kernel_load_elf()` in `src/inkling2_cli.c`.
@@ -18,7 +18,7 @@ Catalogs the **19 hand-written AMD RDNA 2 (`gfx1033`, Wave32, `amdhsa` ABI) asse
 | `peak_tflops_bench.s` | `peak_dot2_f32_f16`, `peak_pk_fma_f16`, `peak_fma_f32` | 15W Steam Deck OLED VALU ceiling calibration (`~3.15 TFLOPS` FP16). |
 | `exl3_mcg_gemv.s` | `exl3_mcg_gemv` | Baseline EXL3 `mcg` (`K=2,3`) + 256-entry Gaussian LUT + `suh`/`svh` WHT16 GEMV. |
 | `block_fp8_gemv.s` | `block_fp8_gemv*`, `block_fp8_{gemm,shortlist,qkvg}_4row_m`, `fp8_to_d2_requant`, `d2_gemm_m` | `128×128` OCP E4M3FN Block-FP8 GEMV/small-`M` GEMM, 32K shortlist, 4-desc QKVG, and D2 draft head. |
-| `nvfp4_gemv.s` | `nvfp4_gemv*`, `nvfp4_gemm[_tiled]_m`, `nvfp4_qkv_3desc_4row_m`, `nvfp4_qkvg_4desc_4row_m`, `nvfp4_gate_up_swiglu_f16_m`, `fp8_to_nvfp4_repack[_calib]` | NVFP4 (E2M1 + per-16 FP8 scale) `v_perm_b32` 0-LDS kernels, `slc` streaming, tiled `M>=16` prefill, 3-desc DFlash2 QKV, and `IK2LH01` calibrated in-place repack. |
+| `nvfp4_gemv.s` | `nvfp4_gemv*`, `nvfp4_gemm[_tiled]_m`, `nvfp4_shortlist_4row_m`, `df2_selector_top16_m`, `nvfp4_qkv_3desc_4row_m`, `nvfp4_qkvg_4desc_4row_m`, `nvfp4_gate_up_swiglu_f16_m`, `fp8_to_nvfp4_repack[_calib]` | NVFP4 (E2M1 + per-16 FP8 scale) `v_perm_b32` 0-LDS kernels, indexed shortlist (`<=48` VGPRs), GPU rank-256 DFlash2 bilinear selector (`32` VGPRs), `slc` streaming, tiled `M>=16` prefill, 3-desc DFlash2 QKV, and `IK2LH01` calibrated in-place repack. |
 | `exl3_mul1_ops.s` | `exl3_mul1_gemv_k`, `exl3_mul1_gemm_m`, `qsa_sparse_flash_attn_f16` | Zero-LUT procedural EXL3 `mul1` (`0x83DCD12D` + `v_dot4_u32_u8`, `K=2..8`) and Qwen4 QSA top-K sparse Flash-Attention. |
 | `inkling2_vision_ops.s` | `vit_layernorm_bf16_f16`, `vit_bias_layerscale_add`, `vit_bias_gelu_f16`, `vit_mhsa_f16` | 23-layer NVFP4 ViT primitives (`<= 32` VGPRs, `0` LDS) for `dense-00002.safetensors`. |
 | `inkling2_decode_ops.s` | `exl3_k4_embed_lookup[_m]`, `exl3_hadamard128_scale*`, `exl3_trellis_gemv_top8_v3`, `exl3_trellis_gate_up_top8_v4`, `exl3_trellis_gate_up_swiglu_top8`, `exl3_lut{3,2}_*`, `exl3_h128_svh_reduce8_m`, `rmsnorm_*`, `apply_sparse_penalties_m` | Core `M=1` & `M`-batched decode ops, pure-VALU DPP16 WHT128, top-8 MoE trellis & fused Gate+Up(+SwiGLU) kernels, in-place LUT3/LUT2 repacking & GEMV/GEMM, and GPU sparse CSR penalty + grammar bitset kernel. |

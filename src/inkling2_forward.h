@@ -58,6 +58,12 @@ typedef struct {
     ik2_nvfp4_lin_t     selector_hidden_proj; /* 37th NVFP4 module: [256, 2304] */
     uint64_t            hidden_norm_va;
     uint64_t            final_norm_va;
+    uint64_t            pred_cb_q_va;         /* S1 U02: GPU VA of pred_cb_q (0 if CPU fallback) */
+    uint64_t            pred_cb_sc_va;
+    uint64_t            succ_cb_q_va;
+    uint64_t            succ_cb_sc_va;
+    uint32_t            selector_vocab;
+    uint32_t            selector_sc2_comb_bits;
     ik2_dflash2_layer_t layers[IK2_DFLASH2_LAYERS];
     bool                loaded;
 } ik2_dflash2_weights_t;
@@ -232,6 +238,8 @@ typedef struct {
     /* Phase 6/7 M-batched register-reused speculative verification + 4-row NVFP4 kernels */
     gfx_kernel_t k_nvfp4_gemv_4row;
     gfx_kernel_t k_nvfp4_gemm_m;
+    gfx_kernel_t k_nvfp4_shortlist_4row_m;
+    gfx_kernel_t k_df2_selector_top16_m;
     gfx_kernel_t k_exl3_trellis_gemm_top8_m;
     gfx_kernel_t k_block_fp8_gemm_lut_m;
     gfx_kernel_t k_block_fp8_shortlist_lut_m;
@@ -591,8 +599,30 @@ int  ik2_emit_dflash2_block(pm4_ib_t *ib, const ik2_kernels_t *k,
 #define IK2_DF2_OFF_UP_F32   0xCA000ull
 #define IK2_DF2_OFF_INTER16  0x100000ull
 #define IK2_DF2_OFF_SEL_H    0x120000ull /* FP32[8, 256] = 8 KiB candidate_selector hidden_proj */
-#define IK2_DF2_OFF_MASK_EMB 0x124000ull /* FP32[2304] = 9 KiB precomputed MASK_TOK embedding */
-#define IK2_DF2_OFF_MASK_DSC 0x127000ull /* ik2_sconv_copy_desc_t[8] = 256 B mask broadcast descs */
+#define IK2_DF2_OFF_MASK_EMB  0x124000ull /* FP32[2304] = 9 KiB precomputed MASK_TOK embedding */
+#define IK2_DF2_OFF_MASK_DSC  0x127000ull /* ik2_sconv_copy_desc_t[8] = 256 B mask broadcast descs */
+#define IK2_DF2_OFF_SEL_OUT   0x128000ull /* S1 U02: 8 x (uint32[16] + float[16]) = 1024 B */
+#define IK2_DF2_OFF_SEL_PEAKS 0x128400ull /* S1 U02/U03: float[8] top-1 confidence vector (+1024 from SEL_OUT) */
+#define IK2_DF2_OFF_COND_DW   0x128440ull /* S1 U03: 64B-aligned PKT3_COND_EXEC condition dword */
+#define IK2_DF2_OFF_CHAIN_TOK 0x128480ull /* S1 U02/U03: uint32[8] GPU chained top-1 tokens (+1152 from SEL_OUT) */
+#define IK2_DF2_OFF_SEL_DESC  0x128500ull /* S1 U02: 64B ik2_df2_sel_desc_t */
+
+typedef struct {
+    uint64_t pred_cb_q_va;
+    uint64_t pred_cb_sc_va;
+    uint64_t succ_cb_q_va;
+    uint64_t succ_cb_sc_va;
+    uint64_t sel_h_va;
+    uint64_t stats_va;
+    uint64_t logits_va;
+    uint64_t shortlist_ids_va;
+} ik2_df2_sel_desc_t;
+
+void ik2_emit_df2_selector_top16_m(
+    pm4_ib_t *ib, const ik2_kernels_t *k,
+    uint64_t desc_va, uint64_t out_va, uint32_t init_prev_tok,
+    uint32_t m_cnt, uint32_t scan_vocab, uint32_t selector_vocab,
+    uint32_t sc2_comb_bits, uint32_t flags, bool barrier);
 
 int  ik2_emit_dflash2_cache_mask_emb(pm4_ib_t *ib, const ik2_kernels_t *k,
                                      const ik2_runtime_t *rt, uint64_t df_scratch_va);
@@ -732,6 +762,7 @@ typedef struct {
     uint64_t qkvg_k_dst[IK2_NUM_VIRT_LAYERS];
     uint64_t qkvg_v_dst[IK2_NUM_VIRT_LAYERS];
     bool     used_fused_kv;
+    bool     used_fused_rel;
     bool     has_nv4_qkvg;
     bool     used_batched_embed;
 } ik2_retained_tree_ib_t;
@@ -788,8 +819,7 @@ typedef struct {
     uint64_t kv_scale_ptr;
     uint32_t side_flags; /* bit0=is_full, bit1=is_v, bit4=is_dynamic */
     uint32_t clip_bits;  /* K: FP32 clip bits (0=off), V: non-zero=RMSNorm */
-    uint32_t pad0;
-    uint32_t pad1;
+    uint64_t tree_parent_ptr; /* S1 U04: int32_t[M] parent indices (0 = linear FIR) */
 } ik2_sconv_dual_side_t;
 
 void ik2_emit_sconv4_kv_dual_fp8_append_m(

@@ -177,14 +177,16 @@ int gfx_device_open(gfx_device_t *dev, const char *render_node) {
 }
 
 void gfx_device_close(gfx_device_t *dev) {
-    if (dev->cached_bo_list) {
-        amdgpu_bo_list_destroy((amdgpu_bo_list_handle)dev->cached_bo_list);
-        dev->cached_bo_list = NULL;
-    }
-    if (dev->cached_bo_handles) {
-        free(dev->cached_bo_handles);
-        dev->cached_bo_handles = NULL;
-        dev->cached_bo_count = 0;
+    for (uint32_t s = 0u; s < PM4_BO_LIST_CACHE_SLOTS; ++s) {
+        if (dev->bo_list_cache[s].bo_list) {
+            amdgpu_bo_list_destroy((amdgpu_bo_list_handle)dev->bo_list_cache[s].bo_list);
+            dev->bo_list_cache[s].bo_list = NULL;
+        }
+        if (dev->bo_list_cache[s].bo_handles) {
+            free(dev->bo_list_cache[s].bo_handles);
+            dev->bo_list_cache[s].bo_handles = NULL;
+            dev->bo_list_cache[s].bo_count = 0;
+        }
     }
     if (dev->drm_fd >= 0 && dev->raw_ctx_id != 0) {
         union drm_amdgpu_ctx raw_ctx;
@@ -214,9 +216,10 @@ int gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx
         return -EINVAL;
     }
 
-    bool executable = (tier_flags & GFX_BO_TIER_EXEC) != 0u;
-    bool hot_vram   = (tier_flags & GFX_BO_TIER_HOT_VRAM) != 0u;
-    bool warm_vram  = (tier_flags & GFX_BO_TIER_WARM_VRAM) != 0u;
+    bool executable    = (tier_flags & GFX_BO_TIER_EXEC) != 0u;
+    bool hot_vram      = (tier_flags & GFX_BO_TIER_HOT_VRAM) != 0u;
+    bool warm_vram     = (tier_flags & GFX_BO_TIER_WARM_VRAM) != 0u;
+    bool no_cpu_access = ((tier_flags & GFX_BO_TIER_NO_CPU_ACCESS) != 0u) && !executable;
 
     /* P0 Hugepage TLB: align BOs >= 2 MiB to 2 MiB physical & GPU VA (graceful fallback to 4 KiB) */
     const size_t huge_align = (size_t)2u * 1024u * 1024u;
@@ -248,10 +251,16 @@ int gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx
     req.alloc_size = aligned;
     req.phys_alignment = align;
     req.preferred_heap = preferred_heap;
-    req.flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+    req.flags = no_cpu_access ? AMDGPU_GEM_CREATE_NO_CPU_ACCESS
+                              : AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
 
     amdgpu_bo_handle bo = NULL;
     int r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+    if (r && no_cpu_access) {
+        /* Graceful fallback if kernel/heap rejects NO_CPU_ACCESS */
+        req.flags = 0u;
+        r = amdgpu_bo_alloc((amdgpu_device_handle)dev->dev_handle, &req, &bo);
+    }
     if (r && align > (size_t)4096u) {
         /* Fallback to 4 KiB alignment if 2 MiB contiguous/aligned alloc fails */
         align = (size_t)4096u;
@@ -297,18 +306,20 @@ int gfx_bo_alloc_tiered(gfx_device_t *dev, size_t size, uint32_t tier_flags, gfx
     }
 
     void *cpu = NULL;
-    r = amdgpu_bo_cpu_map(bo, &cpu);
-    if (r) {
-        amdgpu_bo_va_op(bo, 0, aligned, va, 0, AMDGPU_VA_OP_UNMAP);
-        amdgpu_va_range_free(va_h);
-        amdgpu_bo_free(bo);
-        return r;
-    }
+    if (!no_cpu_access) {
+        r = amdgpu_bo_cpu_map(bo, &cpu);
+        if (r) {
+            amdgpu_bo_va_op(bo, 0, aligned, va, 0, AMDGPU_VA_OP_UNMAP);
+            amdgpu_va_range_free(va_h);
+            amdgpu_bo_free(bo);
+            return r;
+        }
 #ifdef MADV_HUGEPAGE
-    if (aligned >= huge_align) {
-        (void)madvise(cpu, aligned, MADV_HUGEPAGE);
-    }
+        if (aligned >= huge_align) {
+            (void)madvise(cpu, aligned, MADV_HUGEPAGE);
+        }
 #endif
+    }
 
     uint32_t kms_h = 0;
     (void)amdgpu_bo_export(bo, amdgpu_bo_handle_type_kms, &kms_h);
@@ -419,7 +430,9 @@ void gfx_bo_free(gfx_bo_t *bo) {
         return;
     }
     if (!bo->bo_handle) return;
-    amdgpu_bo_cpu_unmap((amdgpu_bo_handle)bo->bo_handle);
+    if (bo->cpu_ptr) {
+        amdgpu_bo_cpu_unmap((amdgpu_bo_handle)bo->bo_handle);
+    }
     amdgpu_bo_va_op((amdgpu_bo_handle)bo->bo_handle, 0, bo->size, bo->gpu_va, 0, AMDGPU_VA_OP_UNMAP);
     amdgpu_va_range_free((amdgpu_va_handle)bo->va_handle);
     amdgpu_bo_free((amdgpu_bo_handle)bo->bo_handle);
@@ -1545,6 +1558,115 @@ static inline bool pm4_u64_set_insert(uint64_t *ht, size_t mask, uint64_t key) {
     }
 }
 
+static int pm4_bo_list_get_or_create(gfx_device_t *dev,
+                                     const gfx_bo_t *ib_bo,
+                                     gfx_bo_t **resources, size_t num_resources,
+                                     const gfx_bo_t *prof_bo,
+                                     const gfx_sparse_kv_t *skv,
+                                     amdgpu_bo_list_handle *bo_list_out) {
+    size_t extra_prof_bo = prof_bo ? 1u : 0u;
+    size_t n_skv_bos = skv ? (size_t)skv->num_slabs : 0u;
+    size_t total_bos = num_resources + 1u + extra_prof_bo + n_skv_bos;
+    uint64_t cur_gen = __atomic_load_n(&g_bo_free_gen, __ATOMIC_RELAXED);
+
+    uint32_t victim_slot = 0u;
+    uint64_t oldest_lru  = UINT64_MAX;
+    for (uint32_t s = 0u; s < PM4_BO_LIST_CACHE_SLOTS; ++s) {
+        pm4_bo_list_cache_entry_t *e = &dev->bo_list_cache[s];
+        if (e->bo_list == NULL || e->bo_gen != cur_gen) {
+            if (oldest_lru > 0ull) { oldest_lru = 0ull; victim_slot = s; }
+            continue;
+        }
+        if (e->lru < oldest_lru) { oldest_lru = e->lru; victim_slot = s; }
+        if (e->bo_count != total_bos || !e->bo_handles || e->bo_handles[0] != ib_bo->bo_handle) {
+            continue;
+        }
+        bool match = true;
+        for (size_t i = 0; i < num_resources; ++i) {
+            if (e->bo_handles[i + 1u] != resources[i]->bo_handle) { match = false; break; }
+        }
+        if (match && prof_bo && e->bo_handles[num_resources + 1u] != prof_bo->bo_handle) {
+            match = false;
+        }
+        if (match && n_skv_bos > 0u) {
+            size_t skv_base = num_resources + 1u + extra_prof_bo;
+            for (size_t i = 0; i < n_skv_bos; ++i) {
+                if (e->bo_handles[skv_base + i] != skv->slabs[i].bo_handle) { match = false; break; }
+            }
+        }
+        if (match) {
+            e->lru = ++dev->bo_list_lru_tick;
+            *bo_list_out = (amdgpu_bo_list_handle)e->bo_list;
+            return 0;
+        }
+    }
+
+    amdgpu_bo_handle *raw_handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
+    amdgpu_bo_handle *uniq_handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
+    if (!raw_handles || !uniq_handles) {
+        free(raw_handles);
+        free(uniq_handles);
+        return -ENOMEM;
+    }
+    uint64_t stack_ht[1024];
+    size_t ht_cap = pm4_ht_cap_for(total_bos);
+    uint64_t *ht = (ht_cap <= 1024u) ? stack_ht : (uint64_t *)calloc(ht_cap, sizeof(uint64_t));
+    if (!ht) {
+        free(raw_handles);
+        free(uniq_handles);
+        return -ENOMEM;
+    }
+    if (ht == stack_ht) memset(stack_ht, 0, ht_cap * sizeof(uint64_t));
+    size_t ht_mask = ht_cap - 1u;
+    size_t n_uniq = 0;
+    raw_handles[0] = (amdgpu_bo_handle)ib_bo->bo_handle;
+    if (raw_handles[0] && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)raw_handles[0])) {
+        uniq_handles[n_uniq++] = raw_handles[0];
+    }
+    for (size_t i = 0; i < num_resources; ++i) {
+        amdgpu_bo_handle bh = (amdgpu_bo_handle)resources[i]->bo_handle;
+        raw_handles[i + 1u] = bh;
+        if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
+            uniq_handles[n_uniq++] = bh;
+        }
+    }
+    if (prof_bo) {
+        amdgpu_bo_handle bh = (amdgpu_bo_handle)prof_bo->bo_handle;
+        raw_handles[num_resources + 1u] = bh;
+        if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
+            uniq_handles[n_uniq++] = bh;
+        }
+    }
+    for (size_t i = 0; i < n_skv_bos; ++i) {
+        amdgpu_bo_handle bh = (amdgpu_bo_handle)skv->slabs[i].bo_handle;
+        raw_handles[num_resources + 1u + extra_prof_bo + i] = bh;
+        if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
+            uniq_handles[n_uniq++] = bh;
+        }
+    }
+    if (ht != stack_ht) free(ht);
+    amdgpu_bo_list_handle bo_list = NULL;
+    int r = amdgpu_bo_list_create((amdgpu_device_handle)dev->dev_handle,
+                                  (uint32_t)n_uniq, uniq_handles, NULL, &bo_list);
+    free(uniq_handles);
+    if (r) {
+        free(raw_handles);
+        return r;
+    }
+    pm4_bo_list_cache_entry_t *dst = &dev->bo_list_cache[victim_slot];
+    if (dst->bo_list) {
+        amdgpu_bo_list_destroy((amdgpu_bo_list_handle)dst->bo_list);
+    }
+    free(dst->bo_handles);
+    dst->bo_list    = bo_list;
+    dst->bo_handles = (void **)raw_handles;
+    dst->bo_count   = total_bos;
+    dst->bo_gen     = cur_gen;
+    dst->lru        = ++dev->bo_list_lru_tick;
+    *bo_list_out    = bo_list;
+    return 0;
+}
+
 int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
                         gfx_bo_t **resources, size_t num_resources,
                         double *elapsed_ms_out) {
@@ -1721,98 +1843,9 @@ int gfx_submit_and_wait(gfx_device_t *dev, gfx_bo_t *ib_bo, const pm4_ib_t *ib,
         return r;
     }
 
-    uint64_t cur_gen = __atomic_load_n(&g_bo_free_gen, __ATOMIC_RELAXED);
     amdgpu_bo_list_handle bo_list = NULL;
-    bool cache_hit = (dev->cached_bo_list != NULL &&
-                      dev->cached_bo_gen == cur_gen &&
-                      dev->cached_bo_count == total_bos &&
-                      dev->cached_bo_handles != NULL &&
-                      dev->cached_bo_handles[0] == ib_bo->bo_handle);
-    if (cache_hit) {
-        for (size_t i = 0; i < num_resources; ++i) {
-            if (dev->cached_bo_handles[i + 1] != resources[i]->bo_handle) {
-                cache_hit = false;
-                break;
-            }
-        }
-        if (cache_hit && prof_bo && dev->cached_bo_handles[num_resources + 1u] != prof_bo->bo_handle) {
-            cache_hit = false;
-        }
-        if (cache_hit && n_skv_bos > 0u) {
-            size_t skv_base = num_resources + 1u + extra_prof_bo;
-            for (size_t i = 0; i < n_skv_bos; ++i) {
-                if (dev->cached_bo_handles[skv_base + i] != skv->slabs[i].bo_handle) {
-                    cache_hit = false;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (cache_hit) {
-        bo_list = (amdgpu_bo_list_handle)dev->cached_bo_list;
-    } else {
-        amdgpu_bo_handle *raw_handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
-        amdgpu_bo_handle *uniq_handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
-        if (!raw_handles || !uniq_handles) {
-            free(raw_handles);
-            free(uniq_handles);
-            return -ENOMEM;
-        }
-        uint64_t stack_ht[1024];
-        size_t ht_cap = pm4_ht_cap_for(total_bos);
-        uint64_t *ht = (ht_cap <= 1024u) ? stack_ht : (uint64_t *)calloc(ht_cap, sizeof(uint64_t));
-        if (!ht) {
-            free(raw_handles);
-            free(uniq_handles);
-            return -ENOMEM;
-        }
-        if (ht == stack_ht) memset(stack_ht, 0, ht_cap * sizeof(uint64_t));
-        size_t ht_mask = ht_cap - 1u;
-        size_t n_uniq = 0;
-        raw_handles[0] = (amdgpu_bo_handle)ib_bo->bo_handle;
-        if (raw_handles[0] && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)raw_handles[0])) {
-            uniq_handles[n_uniq++] = raw_handles[0];
-        }
-        for (size_t i = 0; i < num_resources; ++i) {
-            amdgpu_bo_handle bh = (amdgpu_bo_handle)resources[i]->bo_handle;
-            raw_handles[i + 1] = bh;
-            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
-                uniq_handles[n_uniq++] = bh;
-            }
-        }
-        if (prof_bo) {
-            amdgpu_bo_handle bh = (amdgpu_bo_handle)prof_bo->bo_handle;
-            raw_handles[num_resources + 1u] = bh;
-            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
-                uniq_handles[n_uniq++] = bh;
-            }
-        }
-        for (size_t i = 0; i < n_skv_bos; ++i) {
-            amdgpu_bo_handle bh = (amdgpu_bo_handle)skv->slabs[i].bo_handle;
-            raw_handles[num_resources + 1u + extra_prof_bo + i] = bh;
-            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
-                uniq_handles[n_uniq++] = bh;
-            }
-        }
-        if (ht != stack_ht) free(ht);
-        int r = amdgpu_bo_list_create((amdgpu_device_handle)dev->dev_handle,
-                                      (uint32_t)n_uniq, uniq_handles, NULL, &bo_list);
-        free(uniq_handles);
-        amdgpu_bo_handle *handles = raw_handles;
-        if (r) {
-            free(handles);
-            return r;
-        }
-        if (dev->cached_bo_list) {
-            amdgpu_bo_list_destroy((amdgpu_bo_list_handle)dev->cached_bo_list);
-        }
-        free(dev->cached_bo_handles);
-        dev->cached_bo_list = bo_list;
-        dev->cached_bo_handles = (void **)handles;
-        dev->cached_bo_count = total_bos;
-        dev->cached_bo_gen = cur_gen;
-    }
+    int br = pm4_bo_list_get_or_create(dev, ib_bo, resources, num_resources, prof_bo, skv, &bo_list);
+    if (br != 0) return br;
 
     struct amdgpu_cs_ib_info ib_info;
     memset(&ib_info, 0, sizeof(ib_info));
@@ -1877,107 +1910,45 @@ int gfx_submit_slice_async(gfx_device_t *dev, gfx_bo_t *ib_bo,
     }
 
     uint32_t *base = (uint32_t *)ib_bo->cpu_ptr + offset_dw;
-    uint32_t *tail = base + count_dw;
-    tail[0] = PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0);
-    tail[1] = (0x07u) | (4u << 8);
-    tail[2] = PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6);
-    tail[3] = 0x00000000u;
-    tail[4] = 0xFFFFFFFFu;
-    tail[5] = 0x00FFFFFFu;
-    tail[6] = 0x00000000u;
-    tail[7] = 0x00000000u;
-    tail[8] = 0x0000000Au;
-    /* Keep GL2 warm on intermediate slices (GL1|GLV|GLK inv); full GL2_WB|INV on final slice for CPU readback */
-    tail[9] = is_final ? 0x0000C3F0u : 0x00000380u;
-
-    uint32_t submit_dw = count_dw + (uint32_t)flush_dw;
+    bool has_tail_flush =
+        (count_dw >= 10u &&
+         base[count_dw - 10u] == PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0) &&
+         base[count_dw - 9u]  == ((0x07u) | (4u << 8)) &&
+         base[count_dw - 8u]  == PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6) &&
+         base[count_dw - 7u]  == 0x00000000u &&
+         base[count_dw - 6u]  == 0xFFFFFFFFu &&
+         base[count_dw - 5u]  == 0x00FFFFFFu &&
+         base[count_dw - 4u]  == 0x00000000u &&
+         base[count_dw - 3u]  == 0x00000000u &&
+         base[count_dw - 2u]  == 0x0000000Au);
+    uint32_t submit_dw;
+    if (has_tail_flush) {
+        base[count_dw - 1u] |= is_final ? 0x0000C3F0u : 0x00000380u;
+        submit_dw = count_dw;
+    } else {
+        uint32_t *tail = base + count_dw;
+        tail[0] = PM4_TYPE3_HEADER(PKT3_EVENT_WRITE, 0);
+        tail[1] = (0x07u) | (4u << 8);
+        tail[2] = PM4_TYPE3_HEADER(PKT3_ACQUIRE_MEM, 6);
+        tail[3] = 0x00000000u;
+        tail[4] = 0xFFFFFFFFu;
+        tail[5] = 0x00FFFFFFu;
+        tail[6] = 0x00000000u;
+        tail[7] = 0x00000000u;
+        tail[8] = 0x0000000Au;
+        /* Keep GL2 warm on intermediate slices (GL1|GLV|GLK inv); full GL2_WB|INV on final slice for CPU readback */
+        tail[9] = is_final ? 0x0000C3F0u : 0x00000380u;
+        submit_dw = count_dw + (uint32_t)flush_dw;
+    }
     while ((submit_dw & 7u) != 0u) {
         base[submit_dw++] = 0xFFFF1000u; /* PKT3_NOP */
     }
 
     const gfx_sparse_kv_t *skv = (dev->attached_sparse_kv && dev->attached_sparse_kv->va_handle)
                                      ? dev->attached_sparse_kv : NULL;
-    size_t n_skv_bos = skv ? (size_t)skv->num_slabs : 0u;
-    size_t total_bos = num_resources + 1u + n_skv_bos;
-    uint64_t cur_gen = __atomic_load_n(&g_bo_free_gen, __ATOMIC_RELAXED);
     amdgpu_bo_list_handle bo_list = NULL;
-    bool cache_hit = (dev->cached_bo_list != NULL &&
-                      dev->cached_bo_gen == cur_gen &&
-                      dev->cached_bo_count == total_bos &&
-                      dev->cached_bo_handles != NULL &&
-                      dev->cached_bo_handles[0] == ib_bo->bo_handle);
-    if (cache_hit) {
-        for (size_t i = 0; i < num_resources; ++i) {
-            if (dev->cached_bo_handles[i + 1u] != resources[i]->bo_handle) {
-                cache_hit = false;
-                break;
-            }
-        }
-        if (cache_hit && n_skv_bos > 0u) {
-            for (size_t i = 0; i < n_skv_bos; ++i) {
-                if (dev->cached_bo_handles[num_resources + 1u + i] != skv->slabs[i].bo_handle) {
-                    cache_hit = false;
-                    break;
-                }
-            }
-        }
-    }
-    if (cache_hit) {
-        bo_list = (amdgpu_bo_list_handle)dev->cached_bo_list;
-    } else {
-        amdgpu_bo_handle *raw_handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
-        amdgpu_bo_handle *uniq_handles = (amdgpu_bo_handle *)calloc(total_bos, sizeof(amdgpu_bo_handle));
-        if (!raw_handles || !uniq_handles) {
-            free(raw_handles);
-            free(uniq_handles);
-            return -ENOMEM;
-        }
-        uint64_t stack_ht[1024];
-        size_t ht_cap = pm4_ht_cap_for(total_bos);
-        uint64_t *ht = (ht_cap <= 1024u) ? stack_ht : (uint64_t *)calloc(ht_cap, sizeof(uint64_t));
-        if (!ht) {
-            free(raw_handles);
-            free(uniq_handles);
-            return -ENOMEM;
-        }
-        if (ht == stack_ht) memset(stack_ht, 0, ht_cap * sizeof(uint64_t));
-        size_t ht_mask = ht_cap - 1u;
-        size_t n_uniq = 0;
-        raw_handles[0] = (amdgpu_bo_handle)ib_bo->bo_handle;
-        if (raw_handles[0] && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)raw_handles[0])) {
-            uniq_handles[n_uniq++] = raw_handles[0];
-        }
-        for (size_t i = 0; i < num_resources; ++i) {
-            amdgpu_bo_handle bh = (amdgpu_bo_handle)resources[i]->bo_handle;
-            raw_handles[i + 1u] = bh;
-            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
-                uniq_handles[n_uniq++] = bh;
-            }
-        }
-        for (size_t i = 0; i < n_skv_bos; ++i) {
-            amdgpu_bo_handle bh = (amdgpu_bo_handle)skv->slabs[i].bo_handle;
-            raw_handles[num_resources + 1u + i] = bh;
-            if (bh && pm4_u64_set_insert(ht, ht_mask, (uint64_t)(uintptr_t)bh)) {
-                uniq_handles[n_uniq++] = bh;
-            }
-        }
-        if (ht != stack_ht) free(ht);
-        int r = amdgpu_bo_list_create((amdgpu_device_handle)dev->dev_handle,
-                                      (uint32_t)n_uniq, uniq_handles, NULL, &bo_list);
-        free(uniq_handles);
-        if (r) {
-            free(raw_handles);
-            return r;
-        }
-        if (dev->cached_bo_list) {
-            amdgpu_bo_list_destroy((amdgpu_bo_list_handle)dev->cached_bo_list);
-        }
-        free(dev->cached_bo_handles);
-        dev->cached_bo_list = bo_list;
-        dev->cached_bo_handles = (void **)raw_handles;
-        dev->cached_bo_count = total_bos;
-        dev->cached_bo_gen = cur_gen;
-    }
+    int br = pm4_bo_list_get_or_create(dev, ib_bo, resources, num_resources, NULL, skv, &bo_list);
+    if (br != 0) return br;
 
     struct amdgpu_cs_ib_info ib_info;
     memset(&ib_info, 0, sizeof(ib_info));

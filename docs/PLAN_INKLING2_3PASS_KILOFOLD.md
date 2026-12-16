@@ -24,18 +24,10 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ---
 
-## 2. Master Unimplemented Lever Inventory (`U01`–`U28` vs `HEAD 78e0ccd`)
+## 2. Master Unimplemented Lever Inventory (`U09`–`U28` vs Stage 1)
 
-| ID | Unimplemented / Unwired Lever | Verified Gap in `HEAD 78e0ccd` (`file:line`) | Stage |
+| ID | Unimplemented / Unwired Lever | Verified Gap (`file:line`) | Stage |
 | :---: | :--- | :--- | :---: |
-| **`U01`** | `nvfp4_shortlist_4row_m` indexed shortlist GEMV/GEMM | `inkling2_forward.c:2321, 3406`: `!rt->lm_head_nvfp4` disables Pillar 2A grammar shortlist & DFlash2 32K/49K shortlist under `--fast-dense-nvfp4 1` (`201K` scan) | **S1** |
-| **`U02`** | GPU `df2_selector_top16` bilinear rank-256 kernel | `inkling2_cli.c:2007, 5446`: `[256, 2304]` NVFP4 row dequant & logit scan still run on Zen 2 CPU across 7 draft slots | **S1** |
-| **`U03`** | Wire `spec_conf_gate_cond` + `PKT3_COND_EXEC` 2-block DFlash2 | `inkling2_cli.c:199, 8221`: loaded in VRAM with `0` callers; chained `r4+r4` draft still syncs to CPU & lacks per-step confidence vector / short-prompt `spec_k=3` clamp | **S1** |
-| **`U04`** | Branching-tree `sconv4_kv_dual_fp8_append_m` fusion | `inkling2_forward.c:4477, 4480`: gated on `is_linear_sconv`, turning off on `cand_tree4`/`cand_tree8`/`tree64` (`+48–96` disp & `+48` barriers/verify) | **S1** |
-| **`U05`** | Hot Aux collapse (`message_gate` `M=1..2`, `l2clip` 32×, `attn_res` 8-CU, `Split-K` `<256`) | `inkling2_forward.c:600, 656` gates `1wg_m` on `M>=3/4` (64× RMSNorm on `M=1..2`); `l2clip_rel_bias_proj_m` recomputes 32×; `attn_res_mix_regcache_m` uses 1/8 CUs at `M=1`; `M=1` Full-Attn splits 16-way at `seq_pos < 256` | **S1** |
-| **`U06`** | PM4 `GLK` scalar-cache (`0x0380`→`0x0300`) & barrier cleanup | `inkling2_forward.c`: `182` `GLK`-flushing `pm4_dispatch_kernel` vs `55` `_vmem`; redundant DFlash2 tap/AttnRes barriers + end-of-IB double CS drain | **S1** |
-| **`U07`** | `AMDGPU_GEM_CREATE_NO_CPU_ACCESS`, 2 MiB `USERPTR` VA & `O(1)` BO dedup | `amdgpu_pm4.c`: `0` `NO_CPU_ACCESS` BOs, 4 KiB VA align on 300 MiB `USERPTR` shards, `O(N^2)` USERPTR BO-list dedup | **S1** |
-| **`U08`** | LFU + age-tiebreak + first-touch-bypass fallback `ecache` | `inkling2_cli.c:7805`: C2 low-RAM / stock-8GB GTT fallback uses plain LRU (1-off cold experts evict hot core experts) | **S1** |
 | **`U09`** | `M=1..8` `dp4a` (`v_dot4_i32_i8`) EXL3 MoE, NVFP4 & 3-op `d2_gemm_m` | `inkling2_decode_ops.s` MoE is VALU-bound (`32.2 ms`); `d2_gemm_m` (`s_d2=0x0301FFFD`) & small-`M` NVFP4 verify lack `dp4a` + algebraic zero-point (`Sum(q*x)-z*Sum(x)`) | **S2** |
 | **`U10`** | Zero-LDS SWAR+`v_perm_b32` FP8 `M=1` GEMV & `dwordx4` coalescing | `block_fp8_gemv.s` & `inkling2_decode_ops.s`: narrow `dword`/`ubyte`/`ushort` loads & LDS LUT waits (`s_sub_lo=0x1E1C1800` unpacks in 24 VALU/dw, `0` LDS) | **S2** |
 | **`U11`** | Depth-3 4-slot (`vmcnt(6)`) `exl3_*_gate_up_swiglu_top8` ON by default | `inkling2_forward.c:2003`: P4 `IK2_FUSED_GU_SWIGLU` defaults OFF (depth-2 trails 3-slot `v4` on cold GTT); needs depth-3 `vmcnt(6)` + `LUT3/2` variants (`-48` disp, `-3.54 MB/tok`) | **S2** |
@@ -73,15 +65,6 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ## 4. Staged Engineering Spec, Expected Improvements & Required Gate Tests
 
-### Stage 1 (`U01`–`U08`) — PM4/Aux Hygiene, NVFP4 Shortlist, GPU `df2_selector_top16`, GPU-Chained DFlash2 & LFU `ecache`
-- **Implementation**:
-  1. Add `nvfp4_shortlist_4row_m` (`src/nvfp4_gemv.s`, `<= 48` VGPRs, `0` LDS) and remove `!rt->lm_head_nvfp4` blocks in `ik2_emit_unembed` & `ik2_emit_dflash2_unembed_blk_ex` (`U01`).
-  2. Move `df2_selector_top16` (`[256, 2304]` NVFP4 bilinear correction + Top-16) onto GPU (`U02`); wire `spec_conf_gate_cond` per-step vector + `spec_k=3` short-prompt clamp + `GL2_WB` + `PKT3_COND_EXEC` between `g_retained_df2_bo[0]` and `[1]` (`U03`).
-  3. Enable non-destructive `sconv4_kv_dual_fp8_append_m` on branching trees (`U04`); lower `message_gate_r64_1wg_m` to `M >= 1`, deduplicate 32× `l2clip_rel_bias_proj_m` (+ `tree_depth_ptr`), tile `attn_res_mix_regcache_m` across 8 CUs at `M=1`, skip `M=1` Full-Attn Split-K at `seq_pos < 256` (`U05`); convert `~150+` weight-read dispatches from `0x0380` (`GLK_INV`) to `0x0300` (`_vmem`) & drop double end-of-IB drain (`U06`).
-  4. Add `AMDGPU_GEM_CREATE_NO_CPU_ACCESS`, `2 MiB` `USERPTR` VA alignment + `O(1)` BO-list hash cache (`U07`), and `xtllm` LFU + age-tiebreak + first-touch-bypass `ecache` (`U08`).
-- **Expected Gain (`+0 B` GPU BOs)**: DFlash2 draft `5.05 → 2.15–2.50 ms` (8-tok GPU chain `~3.9 ms`); `M=1` lossless `16.4 → 18.2–19.6 tok/s`; `--fast` prose `23.3 → 34–42 tok/s`, tools `31.8 → 52–68 tok/s` (`1.5×–2.1×`); C2 fallback `ecache` hits `+18%–28%`.
-- **Required Gate**: `make -C src -j1 clean all verify-kernels test-cpu`, `sim_wave32_gfx1033.py`, `test_wave5_sim.py`, ASan/UBSan/LSan, C2 `--ecache-mb 2048` LFU vs LRU unit check, live `--test-spec-kernels`, `--bench-2k --profile-pm4` (`0`-tok `M=1` drift), and `agent_eval_suite.py --ab-compare` (`Q-Delta <= 0.2%`, `MemAvailable >= 1536 MiB`).
-
 ### Stage 2 (`U09`–`U16`) — RDNA 2 ISA Endgame: `dp4a` Decode/Verify, Depth-3 Fused Gate+Up+SwiGLU, `v_dot2`/Packed-FP16 FA & 2-Stage LM Head
 - **Implementation**:
   1. Add `M=1..8` `exl3_trellis_{gate_up,down}_dp4a_top8` (`<= 64` VGPRs, `rmsnorm_bf16w_dual_i8_m` `36 KiB` scratch + 2-op IEEE-1024 MCG magic bias + `v_dot4_i32_i8` under `--decode-dp4a`), 3-VALU/quad `s_d2=0x0301FFFD` `dp4a` `d2_gemm_m`, and `dp4a` small-`M` NVFP4 verify (`U09`); add 24-VALU 0-LDS SWAR+`v_perm_b32` FP8 `M=1` GEMV and coalesce narrow loads to `16 B` `dwordx4` (`U10`).
@@ -116,7 +99,6 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 | Stage | Levers | GPU BO Delta | Target Milestone (All 48 Virtual Visits Active) | Blocking Gate |
 | :---: | :---: | :---: | :--- | :--- |
-| **1** | `U01`–`U08` | `+0 B` (`10.72 GiB`) | DF2 `2.25 ms` (8-tok chain `3.9 ms`); `M=1` `19 tok/s`; tools `55–68 tok/s` | `verify-kernels`, `sim_wave32`, ASan, LFU test, `--test-spec-kernels`, `Q-Delta <= 0.2%` |
 | **2** | `U09`–`U16` | `+0 B` (`10.72 GiB`) | Prose `48–64 tok/s`; 32K spec `52–72 tok/s`; tools `75–105 tok/s` (`2.4×–3.3×`) | Disasm 32-bank LDS, `sim_wave32` (`dp4a`/`dot2`), `pm4_bench` wins, 32K NIAH `100%` |
 | **3** | `U17` | `+0 B` ($384 \le 512$) | 3-pass prefill `300–385 tok/s` (`1.9×–2.4×`); `B=3` swarm `2.2×–2.8×` | `test_e2e_runtime` `0-ULP` parity + 32K `< 200 ms`/slice TDR gate |
 | **4** | `U18`–`U21` | `+0 B` (`64 KiB` host) | Tool calls `135–210 eff tok/s` (`4.2×–6.6×`); `100%` schema (`-2..3×` retries) | 64-tool `$ref` fuzz + `K=64` `dp4a` span `0`-drift + 36-task `agent_eval_suite` |

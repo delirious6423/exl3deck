@@ -6847,6 +6847,21 @@ sconv4_static_kv_fp8_append_m:
     v_mul_f32       \yreg, s28, \yreg           ; * (1 / sqrt(5))
 .endm
 
+.macro SCDU_LOAD_ANCESTOR areg, vbase, lbl
+    s_cmp_lt_i32    \areg, 0
+    s_cbranch_scc1  .Lscdu_anc_st_\lbl
+    s_mul_i32       s32, \areg, s25
+    v_add_nc_u32    v37, s32, v3
+    global_load_dwordx4 v[\vbase:\vbase+3], v37, s[0:1]
+    s_branch        .Lscdu_anc_dn_\lbl
+.Lscdu_anc_st_\lbl:
+    s_add_i32       s32, \areg, 3
+    s_mul_i32       s32, s32, s25
+    v_add_nc_u32    v37, s32, v3
+    global_load_dwordx4 v[\vbase:\vbase+3], v37, s[6:7]
+.Lscdu_anc_dn_\lbl:
+.endm
+
 .globl sconv4_kv_dual_fp8_append_m
 .p2align 8
 .type sconv4_kv_dual_fp8_append_m,@function
@@ -6884,6 +6899,7 @@ sconv4_kv_dual_fp8_append_m:
     s_load_dwordx4  s[4:7],   s[42:43], 0x10    ; s[4:5]=dyn_w_ptr, s[6:7]=state_ptr
     s_load_dwordx4  s[8:11],  s[42:43], 0x20    ; s[8:9]=kv_cache_ptr, s[10:11]=kv_scale_ptr
     s_load_dwordx2  s[14:15], s[42:43], 0x30    ; s14=side_flags, s15=clip_bits
+    s_load_dwordx2  s[44:45], s[42:43], 0x38    ; s[44:45]=tree_parent_ptr (0 = linear)
     s_waitcnt       lgkmcnt(0)
     s_or_b32        s20, s20, s14               ; flags: bit0=full, bit1=is_v, bit2=ro, bit3=tail3, bit4=is_dyn
 
@@ -6942,6 +6958,9 @@ sconv4_kv_dual_fp8_append_m:
     s_mov_b32       s28, 0x3EE4F92E             ; 1.0f / sqrt(5.0f)
 
 .Lscdu_fir_init:
+    s_or_b32        s32, s44, s45
+    s_cmp_eq_u32    s32, 0
+    s_cbranch_scc0  .Lscdu_init_wait
     s_cmp_eq_u32    s21, 0
     s_cbranch_scc0  .Lscdu_fir_from_x
     global_load_dwordx4 v[4:7],   v3, s[6:7]    ; r0 (t-3)
@@ -6975,6 +6994,41 @@ sconv4_kv_dual_fp8_append_m:
     s_mov_b32       s23, s21                    ; m = m0 .. m_end - 1
 
 .Lscdu_loop:
+    s_or_b32        s32, s44, s45
+    s_cmp_eq_u32    s32, 0
+    s_cbranch_scc1  .Lscdu_do_step
+    ; S1 U04: Branching-tree 3-hop ancestor walk (read-only state)
+    s_lshl_b32      s32, s23, 2
+    s_load_dword    s33, s[44:45], s32
+    s_waitcnt       lgkmcnt(0)
+    s_cmp_lt_i32    s33, 0
+    s_cbranch_scc0  .Lscdu_tw2
+    s_mov_b32       s33, -1
+    s_mov_b32       s34, -2
+    s_mov_b32       s35, -3
+    s_branch        .Lscdu_tw_ok
+.Lscdu_tw2:
+    s_lshl_b32      s32, s33, 2
+    s_load_dword    s34, s[44:45], s32
+    s_waitcnt       lgkmcnt(0)
+    s_cmp_lt_i32    s34, 0
+    s_cbranch_scc0  .Lscdu_tw3
+    s_mov_b32       s34, -1
+    s_mov_b32       s35, -2
+    s_branch        .Lscdu_tw_ok
+.Lscdu_tw3:
+    s_lshl_b32      s32, s34, 2
+    s_load_dword    s35, s[44:45], s32
+    s_waitcnt       lgkmcnt(0)
+    s_cmp_lt_i32    s35, 0
+    s_cbranch_scc0  .Lscdu_tw_ok
+    s_mov_b32       s35, -1
+.Lscdu_tw_ok:
+    SCDU_LOAD_ANCESTOR s33, 12, a1
+    SCDU_LOAD_ANCESTOR s34, 8,  a2
+    SCDU_LOAD_ANCESTOR s35, 4,  a3
+
+.Lscdu_do_step:
     s_bitcmp1_b32   s20, 4
     s_cbranch_scc0  .Lscdu_step_static
     s_load_dwordx4  s[36:39], s[4:5], s26
@@ -6999,6 +7053,9 @@ sconv4_kv_dual_fp8_append_m:
     SCONV_STATIC_DUAL_CH v31, v27, v15, v11, v7, v22, v23
 
 .Lscdu_shift:
+    s_or_b32        s32, s44, s45
+    s_cmp_eq_u32    s32, 0
+    s_cbranch_scc0  .Lscdu_after_shift
     v_mov_b32       v4,  v8
     v_mov_b32       v5,  v9
     v_mov_b32       v6,  v10
@@ -7011,6 +7068,7 @@ sconv4_kv_dual_fp8_append_m:
     v_mov_b32       v13, v25
     v_mov_b32       v14, v26
     v_mov_b32       v15, v27
+.Lscdu_after_shift:
 
     s_add_u32       s31, s12, s23
     s_bitcmp1_b32   s20, 0

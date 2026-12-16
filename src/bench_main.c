@@ -2395,7 +2395,7 @@ static int run_attn_rel_test(gfx_device_t *dev, const char *aux_elf) {
 
 static int run_rel_bias_test(gfx_device_t *dev, const char *aux_elf) {
     gfx_kernel_t k_rb;
-    if (gfx_kernel_load_elf(dev, aux_elf, "l2clip_rel_bias_proj_m", 28, 48, 12, 0, &k_rb) != 0) {
+    if (gfx_kernel_load_elf(dev, aux_elf, "l2clip_rel_bias_proj_m", 28, 48, 14, 0, &k_rb) != 0) {
         return 1;
     }
     k_rb.needs_tgid_y = true;
@@ -2458,22 +2458,22 @@ static int run_rel_bias_test(gfx_device_t *dev, const char *aux_elf) {
             pr_cpu[i] = f32_to_bf16(0.25f * sinf((float)i * 0.071f) + 0.12f * cosf((float)i * 0.037f));
         }
 
-        uint32_t ud[12] = {
+        uint32_t ud[14] = {
             (uint32_t)(q_bo.gpu_va & 0xFFFFFFFFu),   (uint32_t)(q_bo.gpu_va >> 32),
             (uint32_t)(sc_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(sc_bo.gpu_va >> 32),
             (uint32_t)(pr_bo.gpu_va & 0xFFFFFFFFu),  (uint32_t)(pr_bo.gpu_va >> 32),
             (uint32_t)(out_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(out_bo.gpu_va >> 32),
-            M, rel_len, pos0, flags
+            M, rel_len, pos0, flags, 0u, 0u
         };
         uint32_t gx = (24u * M + 31u) / 32u;
-        uint32_t gy = (rel_len + 31u) / 32u;
+        uint32_t gy = (rel_len + 127u) / 128u;
         gfx_bo_t *res[5] = { &k_rb.code_bo, &q_bo, &sc_bo, &pr_bo, &out_bo };
         double ms = 0.0;
         int r = 0;
         for (int it = 0; it < (M >= 64u ? 2 : 1); ++it) {
             pm4_ib_t ib;
             pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
-            pm4_dispatch_kernel(&ib, &k_rb, gx, gy, 1, 128, 1, 1, ud, 12);
+            pm4_dispatch_kernel(&ib, &k_rb, gx, gy, 1, 128, 1, 1, ud, 14);
             r = gfx_submit_and_wait(dev, &ib_bo, &ib, res, 5, &ms);
             if (r != 0) break;
         }

@@ -804,18 +804,23 @@ static int stage_copy(const st_file_t *sh, const st_tensor_t *t, size_t pad,
 int ik2_expert_cache_init(ik2_expert_cache_t *c, gfx_device_t *dev, uint32_t num_slots) {
     memset(c, 0, sizeof(*c));
     if (num_slots < IK2_TOP_K) num_slots = IK2_TOP_K;
-    size_t total = (size_t)num_slots * IK2_EXPERT_SLOT_BYTES;
-    int r = gfx_bo_alloc(dev, total, false, &c->bo);
-    if (r != 0) return r;
-    c->slot_tag = (int32_t *)malloc((size_t)num_slots * sizeof(int32_t));
-    c->slot_lru = (uint64_t *)calloc((size_t)num_slots, sizeof(uint64_t));
-    c->slot_vas = (ik2_expert_weights_t *)calloc((size_t)num_slots, sizeof(ik2_expert_weights_t));
-    if (!c->slot_tag || !c->slot_lru || !c->slot_vas) {
+    if (dev != NULL) {
+        size_t total = (size_t)num_slots * IK2_EXPERT_SLOT_BYTES;
+        int r = gfx_bo_alloc(dev, total, false, &c->bo);
+        if (r != 0) return r;
+    }
+    c->slot_tag  = (int32_t *)malloc((size_t)num_slots * sizeof(int32_t));
+    c->slot_lru  = (uint64_t *)calloc((size_t)num_slots, sizeof(uint64_t));
+    c->slot_freq = (uint32_t *)calloc((size_t)num_slots, sizeof(uint32_t));
+    c->slot_vas  = (ik2_expert_weights_t *)calloc((size_t)num_slots, sizeof(ik2_expert_weights_t));
+    if (!c->slot_tag || !c->slot_lru || !c->slot_freq || !c->slot_vas) {
         ik2_expert_cache_free(c);
         return -ENOMEM;
     }
     for (uint32_t i = 0; i < num_slots; ++i) c->slot_tag[i] = -1;
-    c->num_slots = num_slots;
+    c->num_slots    = num_slots;
+    c->bypass_slots = (num_slots >= 3u * IK2_TOP_K) ? IK2_TOP_K : 0u;
+    c->lfu_slots    = num_slots - c->bypass_slots;
     return 0;
 }
 
@@ -824,8 +829,102 @@ void ik2_expert_cache_free(ik2_expert_cache_t *c) {
     for (int p = 0; p < 3; ++p) gfx_bo_free(&c->phase_bo[p]);
     free(c->slot_tag);
     free(c->slot_lru);
+    free(c->slot_freq);
     free(c->slot_vas);
     memset(c, 0, sizeof(*c));
+}
+
+int32_t ik2_expert_cache_select_slot(ik2_expert_cache_t *c, uint32_t pl, uint32_t e,
+                                     uint64_t pinned_tick, bool *is_hit_out) {
+    if (!c || !c->slot_tag || !c->slot_lru || !c->slot_freq ||
+        pl >= IK2_NUM_PHYS_LAYERS || e >= IK2_NUM_EXPERTS) {
+        if (is_hit_out) *is_hit_out = false;
+        return -1;
+    }
+    int32_t tag = (int32_t)((pl << 8) | e);
+    for (uint32_t i = 0; i < c->num_slots; ++i) {
+        if (c->slot_tag[i] == tag) {
+            if (c->touch_count[pl][e] < UINT32_MAX) c->touch_count[pl][e]++;
+            c->slot_lru[i]  = pinned_tick;
+            c->slot_freq[i] = c->touch_count[pl][e];
+            c->hits++;
+            if (is_hit_out) *is_hit_out = true;
+            return (int32_t)i;
+        }
+    }
+
+    if (is_hit_out) *is_hit_out = false;
+    if (c->touch_count[pl][e] < UINT32_MAX) c->touch_count[pl][e]++;
+    uint32_t freq = c->touch_count[pl][e];
+
+    /* Periodic frequency aging so phase shifts don't pin stale experts forever */
+    if ((pinned_tick & 4095ull) == 0ull && pinned_tick > 0ull) {
+        for (uint32_t p = 0; p < IK2_NUM_PHYS_LAYERS; ++p) {
+            for (uint32_t j = 0; j < IK2_NUM_EXPERTS; ++j) {
+                uint32_t tc = c->touch_count[p][j];
+                if (tc > 1u) c->touch_count[p][j] = tc >> 1;
+            }
+        }
+        for (uint32_t i = 0; i < c->num_slots; ++i) {
+            if (c->slot_freq[i] > 1u) c->slot_freq[i] >>= 1;
+        }
+    }
+
+    /* 1. Always fill any empty LFU slot first before using bypass or evicting */
+    uint32_t lfu_end = (c->lfu_slots > 0u) ? c->lfu_slots : c->num_slots;
+    for (uint32_t i = 0; i < lfu_end; ++i) {
+        if (c->slot_tag[i] < 0 && c->slot_lru[i] != pinned_tick) {
+            return (int32_t)i;
+        }
+    }
+
+    /* 2. First-touch bypass: 1-off cold experts use the tail bypass ring instead of evicting hot core experts */
+    if (c->bypass_slots > 0u && freq <= 1u) {
+        uint32_t victim = lfu_end;
+        uint64_t best_lru = UINT64_MAX;
+        bool found = false;
+        for (uint32_t i = lfu_end; i < c->num_slots; ++i) {
+            if (c->slot_tag[i] < 0 && c->slot_lru[i] != pinned_tick) {
+                victim = i; found = true; break;
+            }
+            if (c->slot_lru[i] < best_lru && c->slot_lru[i] != pinned_tick) {
+                best_lru = c->slot_lru[i];
+                victim = i;
+                found = true;
+            }
+        }
+        if (found) {
+            c->bypass_stages++;
+            return (int32_t)victim;
+        }
+    }
+
+    /* 3. LFU + oldest-age tiebreak over [0 .. lfu_end) (fallback to full range if all pinned) */
+    uint32_t victim = 0u;
+    uint32_t best_freq = UINT32_MAX;
+    uint64_t best_lru  = UINT64_MAX;
+    bool found = false;
+    for (uint32_t i = 0; i < lfu_end; ++i) {
+        if (c->slot_lru[i] == pinned_tick) continue;
+        uint32_t sf = c->slot_freq[i];
+        if (!found || sf < best_freq || (sf == best_freq && c->slot_lru[i] < best_lru)) {
+            best_freq = sf;
+            best_lru  = c->slot_lru[i];
+            victim    = i;
+            found     = true;
+        }
+    }
+    if (!found) {
+        for (uint32_t i = lfu_end; i < c->num_slots; ++i) {
+            if (c->slot_lru[i] == pinned_tick) continue;
+            if (!found || c->slot_lru[i] < best_lru) {
+                best_lru = c->slot_lru[i];
+                victim   = i;
+                found    = true;
+            }
+        }
+    }
+    return found ? (int32_t)victim : -1;
 }
 
 typedef struct {
@@ -886,34 +985,14 @@ int ik2_checkpoint_stage_top8_cached(const ik2_checkpoint_t *ckpt, ik2_runtime_t
         seen_in_batch[e] = true;
         int32_t tag = (int32_t)((pl << 8) | e);
 
-        int32_t hit = -1;
-        for (uint32_t i = 0; i < cache->num_slots; ++i) {
-            if (cache->slot_tag[i] == tag) { hit = (int32_t)i; break; }
-        }
-        if (hit >= 0) {
-            cache->slot_lru[hit] = pinned_tick;
-            rt->phys_layers[pl].experts[e] = cache->slot_vas[hit];
-            cache->hits++;
+        bool is_hit = false;
+        int32_t sel = ik2_expert_cache_select_slot(cache, pl, e, pinned_tick, &is_hit);
+        if (sel < 0) return -ENOSPC;
+        if (is_hit) {
+            rt->phys_layers[pl].experts[e] = cache->slot_vas[sel];
             continue;
         }
-
-        /* Cache miss: reserve LRU victim not pinned by current top-8 batch */
-        uint32_t victim = 0;
-        uint64_t best_lru = UINT64_MAX;
-        bool found_victim = false;
-        for (uint32_t i = 0; i < cache->num_slots; ++i) {
-            if (cache->slot_tag[i] < 0 && cache->slot_lru[i] != pinned_tick) {
-                victim = i;
-                found_victim = true;
-                break;
-            }
-            if (cache->slot_lru[i] < best_lru && cache->slot_lru[i] != pinned_tick) {
-                best_lru = cache->slot_lru[i];
-                victim = i;
-                found_victim = true;
-            }
-        }
-        if (!found_victim) return -ENOSPC;
+        uint32_t victim = (uint32_t)sel;
 
         /* Invalidate evicted expert's VAs before overwriting the slot */
         int32_t old_tag = cache->slot_tag[victim];
@@ -932,8 +1011,9 @@ int ik2_checkpoint_stage_top8_cached(const ik2_checkpoint_t *ckpt, ik2_runtime_t
             }
         }
         /* Mark slot uncommitted (-1) but pinned until copy succeeds */
-        cache->slot_tag[victim] = -1;
-        cache->slot_lru[victim] = pinned_tick;
+        cache->slot_tag[victim]  = -1;
+        cache->slot_lru[victim]  = pinned_tick;
+        cache->slot_freq[victim] = cache->touch_count[pl][e];
 
         jobs[n_misses].src    = &ckpt->expert_src[pl][e];
         jobs[n_misses].bo     = &cache->bo;
@@ -1456,6 +1536,20 @@ int ik2_dflash2_load(ik2_dflash2_ckpt_t *df, gfx_device_t *dev, const char *mode
             df->succ_cb_sc     = (const uint8_t *)st_tensor_data(&df->st, tssc);
             memcpy(&df->succ_cb_sc2, st_tensor_data(&df->st, tss2), sizeof(float));
             df->has_selector   = true;
+            /* S1 U02: Zero-copy USERPTR import of DFlash2 safetensors mmap for GPU df2_selector_top16_m (+0 B BOs) */
+            if (dev && df->st.mapped && df->st.file_size > 0u &&
+                gfx_bo_import_userptr(dev, df->st.mapped, df->st.file_size, &df->selector_userptr_bo) == 0) {
+                uint64_t base_va = df->selector_userptr_bo.gpu_va;
+                const uint8_t *base_cpu = (const uint8_t *)df->st.mapped;
+                df->selector_userptr_valid = true;
+                df->w.pred_cb_q_va  = base_va + (uint64_t)(df->pred_cb_q  - base_cpu);
+                df->w.pred_cb_sc_va = base_va + (uint64_t)(df->pred_cb_sc - base_cpu);
+                df->w.succ_cb_q_va  = base_va + (uint64_t)(df->succ_cb_q  - base_cpu);
+                df->w.succ_cb_sc_va = base_va + (uint64_t)(df->succ_cb_sc - base_cpu);
+                df->w.selector_vocab = df->selector_vocab;
+                float sc2_comb = df->pred_cb_sc2 * df->succ_cb_sc2;
+                memcpy(&df->w.selector_sc2_comb_bits, &sc2_comb, sizeof(uint32_t));
+            }
         } else {
             memset(&df->w.selector_hidden_proj, 0, sizeof(df->w.selector_hidden_proj));
         }
@@ -1511,6 +1605,10 @@ fail:
 }
 
 void ik2_dflash2_free(ik2_dflash2_ckpt_t *df) {
+    if (df->selector_userptr_valid) {
+        gfx_bo_free(&df->selector_userptr_bo);
+        df->selector_userptr_valid = false;
+    }
     if (df->st_open_ok) {
         st_close(&df->st);
         df->st_open_ok = false;
