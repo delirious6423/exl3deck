@@ -69,6 +69,9 @@ extern "C" {
  *   - FLOAT_MODE [19:12]: 0xC0 -> preserve FP16/FP64 denormals
  *   - DX10_CLAMP [21], MEM_ORDERED [30], FWD_PROGRESS [31]
  */
+#define RSRC1_MEM_ORDERED_BIT (1u << 30)
+#define RSRC1_WGP_MODE_BIT    (1u << 29)
+
 #define RSRC1_GFX1033(vgprs, sgprs) \
     ((void)(sgprs), \
      (((vgprs) > 0u ? (((((uint32_t)(vgprs) + 7u) / 8u) - 1u) & 0x3Fu) : 0u) | \
@@ -168,6 +171,7 @@ typedef struct {
     uint32_t  sgprs;
     uint32_t  user_sgprs;
     uint32_t  lds_bytes;
+    uint32_t  rsrc1_xor_mask; /* Optional RSRC1 bit toggles (e.g. MEM_ORDERED=0, WGP_MODE=1) */
     bool      needs_tgid_y;
     char      name[64];   /* ELF symbol, used as PM4 profiler tag */
 } gfx_kernel_t;

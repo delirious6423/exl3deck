@@ -113,9 +113,9 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     snprintf(p, sizeof(p), "%s/block_fp8_gemv.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv", 32, 32, 10, 0, &k->k_block_fp8_gemv) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_4row", 32, 32, 10, 0, &k->k_block_fp8_gemv_4row) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_lut", 32, 32, 10, 1024, &k->k_block_fp8_gemv_lut) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_lut", 32, 40, 10, 0, &k->k_block_fp8_gemv_lut) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_shortlist", 32, 32, 12, 0, &k->k_block_fp8_gemv_shortlist) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_shortlist_lut", 32, 48, 12, 1024, &k->k_block_fp8_gemv_shortlist_lut) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "block_fp8_gemv_shortlist_lut", 32, 56, 12, 0, &k->k_block_fp8_gemv_shortlist_lut) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemm_4row_m", 64, 48, 11, 1024, &k->k_block_fp8_gemm_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_shortlist_4row_m", 64, 64, 13, 1024, &k->k_block_fp8_shortlist_4row_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_qkvg_4desc_4row_m", 64, 48, 7, 1024, &k->k_block_fp8_qkvg_4desc_4row_m) != 0) return -1;
@@ -160,7 +160,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_v2", 32, 32, 12, 512, &k->k_exl3_trellis_gemv_top8_v2) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemv_top8_v3", 40, 32, 12, 0, &k->k_exl3_trellis_gemv_top8_v3) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gate_up_top8_v4", 40, 32, 16, 0, &k->k_exl3_trellis_gate_up_top8_v4) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gate_up_swiglu_top8", 48, 48, 12, 1024, &k->k_exl3_trellis_gate_up_swiglu_top8) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gate_up_swiglu_top8", 56, 48, 12, 1024, &k->k_exl3_trellis_gate_up_swiglu_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_lut3_gate_up_top8", 32, 40, 16, 256, &k->k_exl3_lut3_gate_up_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_lut2_gate_up_top8", 32, 40, 16, 2048, &k->k_exl3_lut2_gate_up_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "bf16_gemv_f32", 32, 32, 11, 0, &k->k_bf16_gemv_f32) != 0) return -1;
@@ -200,7 +200,7 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     if (gfx_kernel_load_elf(dev, p, "sconv4_kv_dual_fp8_append_m", 48, 48, 7, 0, &k->k_sconv4_kv_dual_fp8_append_m) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "spec_conf_gate_cond", 16, 24, 8, 0, &k->k_spec_conf_gate_cond) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "moe_group_route_128_m",  32, 32,  6, 1536, &k->k_moe_group_route_128_m) != 0) return -1;
-    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_grouped16_m", 96, 72, 11, 0, &k->k_exl3_trellis_gemm_grouped16_m) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_grouped16_m", 80, 72, 11, 0, &k->k_exl3_trellis_gemm_grouped16_m) != 0) return -1;
 
     snprintf(p, sizeof(p), "%s/inkling2_tiled_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_top8_tiled", 64, 40, 13, 1024, &k->k_exl3_trellis_gemm_top8_tiled) != 0) return -1;
@@ -279,6 +279,8 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     snprintf(p, sizeof(p), "%s/inkling2_dp4a_ops.elf", kdir);
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_dp4a_64x128",      120, 64, 13, 14080, &k->k_exl3_trellis_gemm_dp4a_64x128) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gemm_dp4a_h128_64x128", 120, 72, 15, 14080, &k->k_exl3_trellis_gemm_dp4a_h128_64x128) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_gate_up_dp4a_top8",      64, 64, 14,     0, &k->k_exl3_trellis_gate_up_dp4a_top8) != 0) return -1;
+    if (gfx_kernel_load_elf(dev, p, "exl3_trellis_down_dp4a_top8",         64, 64, 14,     0, &k->k_exl3_trellis_down_dp4a_top8) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "block_fp8_gemm_dp4a_64x128",         120, 64, 11, 14080, &k->k_block_fp8_gemm_dp4a_64x128) != 0) return -1;
     if (gfx_kernel_load_elf(dev, p, "nvfp4_gemm_tiled_m",                  88, 64, 12, 10240, &k->k_nvfp4_gemm_tiled_m) != 0) return -1;
 
@@ -356,6 +358,8 @@ static int load_all_kernels(gfx_device_t *dev, const char *kdir, ik2_kernels_t *
     k->k_fp8_to_nvfp4_repack.needs_tgid_y            = true;
     k->k_exl3_trellis_gemm_dp4a_64x128.needs_tgid_y      = true;
     k->k_exl3_trellis_gemm_dp4a_h128_64x128.needs_tgid_y = true;
+    k->k_exl3_trellis_gate_up_dp4a_top8.needs_tgid_y     = true;
+    k->k_exl3_trellis_down_dp4a_top8.needs_tgid_y        = true;
     k->k_block_fp8_gemm_dp4a_64x128.needs_tgid_y         = true;
     k->k_nvfp4_gemm_tiled_m.needs_tgid_y                 = true;
     k->k_exl3_k4_embed_lookup_m.needs_tgid_y             = true;
@@ -386,6 +390,8 @@ static void free_all_kernels(ik2_kernels_t *k) {
     gfx_kernel_free(&k->k_rmsnorm_bf16w_dual_i8_m);
     gfx_kernel_free(&k->k_nvfp4_gemm_tiled_m);
     gfx_kernel_free(&k->k_block_fp8_gemm_dp4a_64x128);
+    gfx_kernel_free(&k->k_exl3_trellis_down_dp4a_top8);
+    gfx_kernel_free(&k->k_exl3_trellis_gate_up_dp4a_top8);
     gfx_kernel_free(&k->k_exl3_trellis_gemm_dp4a_h128_64x128);
     gfx_kernel_free(&k->k_exl3_trellis_gemm_dp4a_64x128);
     gfx_kernel_free(&k->k_fp8_to_nvfp4_repack);
@@ -6913,6 +6919,8 @@ static void print_usage(const char *prog) {
     printf("  --fast-moe-lut <0|1|2>     In-place MoE LUT repacking (+0 B RAM, default: 0)\n");
     printf("  --fast-dense-nvfp4 <0|1>   In-place FP8->NVFP4 dense QKVG+O (+0 B RAM, default: 0)\n");
     printf("  --prefill-dp4a <0|1>       Use 64x128x64 INT8 dp4a prefill GEMM for big MoE groups (opt-in; default: 0, exact FP16 pk16max)\n");
+    printf("  --decode-dp4a <0|1>        Opt-in M=1..8 INT8 dp4a EXL3 MoE decode/verify (default: 0)\n");
+    printf("  --exact-lm-head <0|1>      Certified 2-stage 201K exact FP8 LM head (default: 0)\n");
     printf("  --kv-aged-3bit <0|1>       Opt-in 3.125-bpe WHT128 Lloyd-Max aged KV compression (default: 0, lossless FP8)\n");
     printf("  --prefill-passes <1..3>    Looped core passes during prefill (default: 3)\n");
     printf("  --loop-passes <1..3>       Looped core passes during decode (default: 3)\n");
@@ -7008,6 +7016,8 @@ int main(int argc, char **argv) {
     int  gpu_priority = gfx_parse_priority(getenv("IK2_GPU_PRIORITY"));
     uint32_t layers_per_submit = 0u;
     bool prefill_dp4a = (getenv("IK2_PREFILL_DP4A") != NULL && atoi(getenv("IK2_PREFILL_DP4A")) != 0);
+    bool decode_dp4a  = (getenv("IK2_DECODE_DP4A") != NULL && atoi(getenv("IK2_DECODE_DP4A")) != 0);
+    bool exact_lm_head = (getenv("IK2_EXACT_LM_HEAD") != NULL && atoi(getenv("IK2_EXACT_LM_HEAD")) != 0);
     bool kv_aged_3bit = false;
     const char *nvfp4_calib_path = NULL;
     const char *draft_vocab_sidecar_path = NULL;
@@ -7028,6 +7038,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--gpu-priority") == 0 && i + 1 < argc) gpu_priority = gfx_parse_priority(argv[++i]);
         else if (strcmp(argv[i], "--layers-per-submit") == 0 && i + 1 < argc) { int lps = atoi(argv[++i]); layers_per_submit = (lps > 0) ? (uint32_t)lps : 0xFFFFFFFFu; }
         else if (strcmp(argv[i], "--prefill-dp4a") == 0 && i + 1 < argc) { prefill_dp4a = atoi(argv[++i]) != 0; }
+        else if (strcmp(argv[i], "--decode-dp4a") == 0 && i + 1 < argc) { decode_dp4a = atoi(argv[++i]) != 0; }
+        else if (strcmp(argv[i], "--exact-lm-head") == 0 && i + 1 < argc) { exact_lm_head = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--kv-aged-3bit") == 0 && i + 1 < argc) { kv_aged_3bit = atoi(argv[++i]) != 0; }
         else if (strcmp(argv[i], "--bench-32k") == 0) { bench_32k = true; cfg.max_ctx = 32768u; }
         else if (strcmp(argv[i], "--bench-2k") == 0) { bench_32k = true; bench_2k = true; cfg.max_ctx = 2048u; }
@@ -8251,6 +8263,8 @@ int main(int argc, char **argv) {
     rt.fused_sconv_kv      = (getenv("IK2_FUSED_SCONV_KV") == NULL || atoi(getenv("IK2_FUSED_SCONV_KV")) != 0);
     rt.layers_per_submit   = layers_per_submit;
     rt.prefill_dp4a        = prefill_dp4a;
+    rt.decode_dp4a         = decode_dp4a;
+    rt.exact_lm_head       = exact_lm_head;
     rt.kv_aged_3bit        = kv_aged_3bit;
     rt.embed_tok_ids_va    = sb + off_emb_toks;
     rt.embed_tok_ids_cpu   = (uint32_t *)((uint8_t *)scratch_bo.cpu_ptr + off_emb_toks);
@@ -8429,6 +8443,8 @@ int main(int argc, char **argv) {
     resources[n_res++] = &kernels.k_rmsnorm_bf16w_dual_i8_m.code_bo;
     resources[n_res++] = &kernels.k_exl3_trellis_gemm_dp4a_64x128.code_bo;
     resources[n_res++] = &kernels.k_exl3_trellis_gemm_dp4a_h128_64x128.code_bo;
+    resources[n_res++] = &kernels.k_exl3_trellis_gate_up_dp4a_top8.code_bo;
+    resources[n_res++] = &kernels.k_exl3_trellis_down_dp4a_top8.code_bo;
     resources[n_res++] = &kernels.k_block_fp8_gemm_dp4a_64x128.code_bo;
     resources[n_res++] = &kernels.k_nvfp4_gemm_tiled_m.code_bo;
     resources[n_res++] = &kernels.k_flash_attn_swa_gqa_rel_splitk.code_bo;

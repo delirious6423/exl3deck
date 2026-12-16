@@ -2027,7 +2027,7 @@ int ik2_emit_layer_moe_indirect(pm4_ib_t *ib, const ik2_kernels_t *k,
                                               ? &k->k_exl3_lut2_gemv_top8 : k_top8);
         bool did_fused_gu_swi = false;
         const char *env_fgu = getenv("IK2_FUSED_GU_SWIGLU");
-        if (env_fgu && env_fgu[0] == '1' &&
+        if ((!env_fgu || env_fgu[0] != '0') &&
             use_shared_gu &&
             k_gu == &k->k_exl3_trellis_gemv_top8_v3 &&
             k->k_exl3_trellis_gate_up_swiglu_top8.code_bo.bo_handle != NULL &&
@@ -2353,7 +2353,8 @@ int ik2_emit_unembed(pm4_ib_t *ib, const ik2_kernels_t *k,
                        rt->dyn_shortlist_ids_va != 0ull &&
                        rt->dyn_shortlist_size > 0u);
     if (use_dyn_sl ||
-        ((can_nv_sl || can_fp8_sl) && use_shortlist && rt->shortlist_ids_va && rt->shortlist_size > 0)) {
+        ((can_nv_sl || can_fp8_sl) && (use_shortlist || rt->exact_lm_head) &&
+         rt->shortlist_ids_va && rt->shortlist_size > 0)) {
         uint64_t sl_va  = use_dyn_sl ? rt->dyn_shortlist_ids_va : rt->shortlist_ids_va;
         uint32_t gemv_n = use_dyn_sl
                               ? (rt->dyn_shortlist_pad >= rt->dyn_shortlist_size

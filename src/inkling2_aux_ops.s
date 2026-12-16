@@ -8221,60 +8221,98 @@ moe_router_fused_bf16_top8:
     s_cmp_eq_u32    s22, 0
     s_cbranch_scc1  .Lrfb_tail_chk
 
-.Lrfb_k256_loop:
-    ; Load x (8 FP32) once + w0 (8 BF16) + w1 (8 BF16) -> 4 dwordx4 in flight!
-    global_load_dwordx4 v[8:11],  v2, s[28:29]
-    global_load_dwordx4 v[12:15], v3, s[28:29]
+    ; U12 Depth-2 Ping-Pong Prefetch (Buf A: w0=v[16:19], w1=v[20:23]; Buf B: w0=v[24:27], w1=v[28:31]; 32 VGPRs!)
     global_load_dwordx4 v[16:19], v1, s[24:25]
     global_load_dwordx4 v[20:23], v1, s[26:27]
     s_add_u32       s24, s24, 512
     s_addc_u32      s25, s25, 0
     s_add_u32       s26, s26, 512
     s_addc_u32      s27, s27, 0
+
+.Lrfb_k256_loop:
+    ; Step A: load x[k], prefetch w[k+256] -> Buf B if another chunk follows, then compute Buf A!
+    global_load_dwordx4 v[8:11],  v2, s[28:29]
+    global_load_dwordx4 v[12:15], v3, s[28:29]
     s_add_u32       s28, s28, 1024
     s_addc_u32      s29, s29, 0
-
-    ; Wait for x + w0 (leaving w1 in flight during row-0 FMAs)
-    s_waitcnt       vmcnt(1)
-    v_lshlrev_b32   v6, 16, v16
-    v_and_b32       v7, s20, v16
-    v_fma_f32       v4, v6, v8,  v4
-    v_fma_f32       v4, v7, v9,  v4
-    v_lshlrev_b32   v6, 16, v17
-    v_and_b32       v7, s20, v17
-    v_fma_f32       v4, v6, v10, v4
-    v_fma_f32       v4, v7, v11, v4
-    v_lshlrev_b32   v6, 16, v18
-    v_and_b32       v7, s20, v18
-    v_fma_f32       v4, v6, v12, v4
-    v_fma_f32       v4, v7, v13, v4
-    v_lshlrev_b32   v6, 16, v19
-    v_and_b32       v7, s20, v19
-    v_fma_f32       v4, v6, v14, v4
-    v_fma_f32       v4, v7, v15, v4
-
-    ; Now w1 is ready
-    s_waitcnt       vmcnt(0)
-    v_lshlrev_b32   v6, 16, v20
-    v_and_b32       v7, s20, v20
-    v_fma_f32       v5, v6, v8,  v5
-    v_fma_f32       v5, v7, v9,  v5
-    v_lshlrev_b32   v6, 16, v21
-    v_and_b32       v7, s20, v21
-    v_fma_f32       v5, v6, v10, v5
-    v_fma_f32       v5, v7, v11, v5
-    v_lshlrev_b32   v6, 16, v22
-    v_and_b32       v7, s20, v22
-    v_fma_f32       v5, v6, v12, v5
-    v_fma_f32       v5, v7, v13, v5
-    v_lshlrev_b32   v6, 16, v23
-    v_and_b32       v7, s20, v23
-    v_fma_f32       v5, v6, v14, v5
-    v_fma_f32       v5, v7, v15, v5
-
     s_add_u32       s23, s23, 256
     s_cmp_lt_u32    s23, s22
-    s_cbranch_scc1  .Lrfb_k256_loop
+    s_cbranch_scc0  .Lrfb_tail_A
+
+    global_load_dwordx4 v[24:27], v1, s[24:25]
+    global_load_dwordx4 v[28:31], v1, s[26:27]
+    s_add_u32       s24, s24, 512
+    s_addc_u32      s25, s25, 0
+    s_add_u32       s26, s26, 512
+    s_addc_u32      s27, s27, 0
+
+    s_waitcnt       vmcnt(2)
+    .irp j, 0,1,2,3
+        v_lshlrev_b32 v6, 16, v[16+\j]
+        v_and_b32     v7, s20, v[16+\j]
+        v_fma_f32     v4, v6, v[8+\j*2],   v4
+        v_fma_f32     v4, v7, v[8+\j*2+1], v4
+        v_lshlrev_b32 v6, 16, v[20+\j]
+        v_and_b32     v7, s20, v[20+\j]
+        v_fma_f32     v5, v6, v[8+\j*2],   v5
+        v_fma_f32     v5, v7, v[8+\j*2+1], v5
+    .endr
+
+    ; Step B: load x[k], prefetch w[k+256] -> Buf A if another chunk follows, then compute Buf B!
+    global_load_dwordx4 v[8:11],  v2, s[28:29]
+    global_load_dwordx4 v[12:15], v3, s[28:29]
+    s_add_u32       s28, s28, 1024
+    s_addc_u32      s29, s29, 0
+    s_add_u32       s23, s23, 256
+    s_cmp_lt_u32    s23, s22
+    s_cbranch_scc0  .Lrfb_tail_B
+
+    global_load_dwordx4 v[16:19], v1, s[24:25]
+    global_load_dwordx4 v[20:23], v1, s[26:27]
+    s_add_u32       s24, s24, 512
+    s_addc_u32      s25, s25, 0
+    s_add_u32       s26, s26, 512
+    s_addc_u32      s27, s27, 0
+
+    s_waitcnt       vmcnt(2)
+    .irp j, 0,1,2,3
+        v_lshlrev_b32 v6, 16, v[24+\j]
+        v_and_b32     v7, s20, v[24+\j]
+        v_fma_f32     v4, v6, v[8+\j*2],   v4
+        v_fma_f32     v4, v7, v[8+\j*2+1], v4
+        v_lshlrev_b32 v6, 16, v[28+\j]
+        v_and_b32     v7, s20, v[28+\j]
+        v_fma_f32     v5, v6, v[8+\j*2],   v5
+        v_fma_f32     v5, v7, v[8+\j*2+1], v5
+    .endr
+    s_branch        .Lrfb_k256_loop
+
+.Lrfb_tail_A:
+    s_waitcnt       vmcnt(0)
+    .irp j, 0,1,2,3
+        v_lshlrev_b32 v6, 16, v[16+\j]
+        v_and_b32     v7, s20, v[16+\j]
+        v_fma_f32     v4, v6, v[8+\j*2],   v4
+        v_fma_f32     v4, v7, v[8+\j*2+1], v4
+        v_lshlrev_b32 v6, 16, v[20+\j]
+        v_and_b32     v7, s20, v[20+\j]
+        v_fma_f32     v5, v6, v[8+\j*2],   v5
+        v_fma_f32     v5, v7, v[8+\j*2+1], v5
+    .endr
+    s_branch        .Lrfb_tail_chk
+
+.Lrfb_tail_B:
+    s_waitcnt       vmcnt(0)
+    .irp j, 0,1,2,3
+        v_lshlrev_b32 v6, 16, v[24+\j]
+        v_and_b32     v7, s20, v[24+\j]
+        v_fma_f32     v4, v6, v[8+\j*2],   v4
+        v_fma_f32     v4, v7, v[8+\j*2+1], v4
+        v_lshlrev_b32 v6, 16, v[28+\j]
+        v_and_b32     v7, s20, v[28+\j]
+        v_fma_f32     v5, v6, v[8+\j*2],   v5
+        v_fma_f32     v5, v7, v[8+\j*2+1], v5
+    .endr
 
 .Lrfb_tail_chk:
     s_cmp_lt_u32    s23, s18

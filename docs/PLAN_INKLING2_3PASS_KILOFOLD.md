@@ -24,18 +24,10 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ---
 
-## 2. Master Unimplemented Lever Inventory (`U09`–`U28` vs Stage 1)
+## 2. Master Unimplemented Lever Inventory (`U17`–`U28` vs Stage 2)
 
 | ID | Unimplemented / Unwired Lever | Verified Gap (`file:line`) | Stage |
 | :---: | :--- | :--- | :---: |
-| **`U09`** | `M=1..8` `dp4a` (`v_dot4_i32_i8`) EXL3 MoE, NVFP4 & 3-op `d2_gemm_m` | `inkling2_decode_ops.s` MoE is VALU-bound (`32.2 ms`); `d2_gemm_m` (`s_d2=0x0301FFFD`) & small-`M` NVFP4 verify lack `dp4a` + algebraic zero-point (`Sum(q*x)-z*Sum(x)`) | **S2** |
-| **`U10`** | Zero-LDS SWAR+`v_perm_b32` FP8 `M=1` GEMV & `dwordx4` coalescing | `block_fp8_gemv.s` & `inkling2_decode_ops.s`: narrow `dword`/`ubyte`/`ushort` loads & LDS LUT waits (`s_sub_lo=0x1E1C1800` unpacks in 24 VALU/dw, `0` LDS) | **S2** |
-| **`U11`** | Depth-3 4-slot (`vmcnt(6)`) `exl3_*_gate_up_swiglu_top8` ON by default | `inkling2_forward.c:2003`: P4 `IK2_FUSED_GU_SWIGLU` defaults OFF (depth-2 trails 3-slot `v4` on cold GTT); needs depth-3 `vmcnt(6)` + `LUT3/2` variants (`-48` disp, `-3.54 MB/tok`) | **S2** |
-| **`U12`** | `grouped16_m` `count==1/2` tiers, 2-tile LDS double-buffer & `96→80/64` VGPR drop | `inkling2_cli.c:201` (`96` VGPRs, `0` LDS) & `exl3_lut{3,2}_gemm_grouped16_m` lack singleton tiers; `moe_router_fused_bf16_top8` K-loop unpipelined `vmcnt(0)` | **S2** |
-| **`U13`** | Attention `v_dot2_f32_f16`, `v_pk_max/mul_f16` softmax, static causal split & `L11` `M=16..64` GQA tree | `flash_attn_swa_gqa_rel*` uses scalar F32 (`0` `v_pk_max_f16`), re-reads prefix KV `ceil(M/8)`× for `M=16..64`, `M`× at `seq_pos<64`, and branches per causal tile | **S2** |
-| **`U14`** | RDNA 2 ISA polish (`+1/+4` LDS pad, aligned `ds_read_b64/b128`, `v_med3_f32`, `LUT3/2` `lgkmcnt`, `pk16` scatter) | `0` `v_med3_f32` clamps across 19 `.s` files; remaining 32-dw strides in `aux_ops.s`/`block_fp8_gemv.s`; unpipelined `ds_read` in `LUT3/2_gemv` & `exl3_mcg_gemv.s` WHT | **S2** |
-| **`U15`** | Measure-first `RSRC1_GFX1033` (`MEM_ORDERED=0`, `WGP_MODE`) & dummy-LDS occupancy cap | `amdgpu_pm4.h:72`: untested descriptor & ~4-wave/SIMD cache-thrash cap knobs in `pm4_bench` | **S2** |
-| **`U16`** | Certified 2-stage 201K LM head (`--exact-lm-head`) | Unconstrained lossless prose scans `463 MB` (`5.9 ms`) 201K FP8 `lm_head` instead of NVFP4/rank-64 pre-filter + Top-2K exact FP8 | **S2** |
 | **`U17`** | **3-Pass Causal Staggered Loop Pipeline** (`[C_{t-2}@P3, C_{t-1}@P2, C_t@P1]` sharing `phys_layers[6..17]`) + `B=3` swarm | `inkling2_forward.c` re-streams `phys_layers[6..17]` (`75%` of visits) `3×` per prefill/batch instead of 1× `3*M_c = 384 <= 512` sweep | **S3** |
 | **`U18`** | Grammar `64 KiB` dynamic AST arena (`$ref`/`$defs`, `anyOf`/`oneOf`, `const`, numeric `enum`, >64 tools) | `agent_grammar.h:91`: fixed `MAX_NODES=128`, `MAX_TOOLS=24`, string-only `enum` | **S4** |
 | **`U19`** | Tool-turn precision & ASR post-correction grounding (`--max-tools-per-turn`, `T2` Turn-0 promotion) | Prevents spurious multi-tool over-emission, Turn-0 prose hesitation (`tool_calls=[]`), and stale pre-correction number leakage (`-2..3×` retry turns) | **S4** |
@@ -65,14 +57,6 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 ## 4. Staged Engineering Spec, Expected Improvements & Required Gate Tests
 
-### Stage 2 (`U09`–`U16`) — RDNA 2 ISA Endgame: `dp4a` Decode/Verify, Depth-3 Fused Gate+Up+SwiGLU, `v_dot2`/Packed-FP16 FA & 2-Stage LM Head
-- **Implementation**:
-  1. Add `M=1..8` `exl3_trellis_{gate_up,down}_dp4a_top8` (`<= 64` VGPRs, `rmsnorm_bf16w_dual_i8_m` `36 KiB` scratch + 2-op IEEE-1024 MCG magic bias + `v_dot4_i32_i8` under `--decode-dp4a`), 3-VALU/quad `s_d2=0x0301FFFD` `dp4a` `d2_gemm_m`, and `dp4a` small-`M` NVFP4 verify (`U09`); add 24-VALU 0-LDS SWAR+`v_perm_b32` FP8 `M=1` GEMV and coalesce narrow loads to `16 B` `dwordx4` (`U10`).
-  2. Upgrade `exl3_{trellis,lut3,lut2}_gate_up_swiglu_top8` to depth-3 4-slot `vmcnt(6)` (`<= 56` VGPRs, `1024 B` LDS) and enable ON by default (`-48` disp, `-3.54 MB/tok`, `U11`); add `count==1/2` tiers + 2-tile LDS double-buffer + `96→80/64` VGPR drop in `grouped16_m` and depth-2 prefetch in `moe_router_fused_bf16_top8` (`U12`).
-  3. Convert `flash_attn_swa_gqa_rel*` QK^T / P·V to `v_dot2_f32_f16` + `v_pk_max/mul_f16` half2 softmax rescale, add static unmasked vs diagonal causal loop split, and complete `L11` `3*M` GQA tree verify for `M=16..64` & `seq_pos < 64` (`U13`); apply `+1/+4` LDS padding, aligned `ds_read_b64/b128`, `v_med3_f32`, `LUT3/2` `lgkmcnt(2/4)`, `pk16` batched scatters (`U14`), isolated `pm4_bench` `RSRC1`/dummy-LDS sweeps (`U15`), and `--exact-lm-head` 2-stage Top-2K FP8 unembed (`U16`).
-- **Expected Gain (`+0 B` GPU BOs)**: 3-pass `M=1` `16.4 → 23–26 tok/s` (`32–37` `--fast`); speculative prose `23.3 → 48–64 tok/s` (`2.1×–2.75×`); 32K spec `33.5 → 52–72 tok/s`; live tools `31.8 → 75–105 tok/s` (`2.4×–3.3×`).
-- **Required Gate**: Disassembled-ELF 32-bank LDS + `sim_wave32` (`dp4a`/`dot2`/packed-softmax `0`-NaN), per-knob `pm4_bench` win/revert table, live 32K `eval_niah.py --compare-spec` (`100%`), and `agent_eval_suite.py --sweep-presets` (`Q-Delta <= 0.5%`).
-
 ### Stage 3 (`U17`) — 3-Pass Causal Staggered Loop Pipeline (`phys_layers[6..17]` `3×` Weight Reuse)
 - **Implementation**: For prefill $M \ge 384$, chunk tokens into $M_c = 128$ ($3 \times 128 = 384 \le 512$, reusing existing `0.38 GiB` `scratch_bo` at `+0 B`). Prime $(C_0@P_2,\; C_1@P_1,\; C_2@L_5)$ and sweep `L = 6..17` once per step on $[C_{t-2}^{(P_3)},\; C_{t-1}^{(P_2)},\; C_t^{(P_1)}]$ (`1×` dense `dp4a`/NVFP4 weight read + `1×` 384-token grouped MoE dispatch + per-pass causal `sconv4`/FA into `virt_state[L+24, L+12, L]`), sliced every 4 physical layers (`< 95 ms/IB`). Add optional `--stagger-batch 2..3` multi-branch swarm decode when `MemAvailable >= 2560 MiB`.
 - **Expected Gain (`+0 B` GPU BOs)**: 3-pass cold prefill `159.6 → 300–385 tok/s` (`1.9×–2.4×`, `0-ULP` causal parity); `B=3` swarm `2.2×–2.8×` aggregate `tok/s`.
@@ -99,7 +83,6 @@ $$\text{Speedup}_{\text{E2E}} = G_{\text{S1: PM4+DF2}}\;(\text{1.8}\times) \time
 
 | Stage | Levers | GPU BO Delta | Target Milestone (All 48 Virtual Visits Active) | Blocking Gate |
 | :---: | :---: | :---: | :--- | :--- |
-| **2** | `U09`–`U16` | `+0 B` (`10.72 GiB`) | Prose `48–64 tok/s`; 32K spec `52–72 tok/s`; tools `75–105 tok/s` (`2.4×–3.3×`) | Disasm 32-bank LDS, `sim_wave32` (`dp4a`/`dot2`), `pm4_bench` wins, 32K NIAH `100%` |
 | **3** | `U17` | `+0 B` ($384 \le 512$) | 3-pass prefill `300–385 tok/s` (`1.9×–2.4×`); `B=3` swarm `2.2×–2.8×` | `test_e2e_runtime` `0-ULP` parity + 32K `< 200 ms`/slice TDR gate |
 | **4** | `U18`–`U21` | `+0 B` (`64 KiB` host) | Tool calls `135–210 eff tok/s` (`4.2×–6.6×`); `100%` schema (`-2..3×` retries) | 64-tool `$ref` fuzz + `K=64` `dp4a` span `0`-drift + 36-task `agent_eval_suite` |
 | **5** | `U22`–`U24` | `0` to `-580 MiB` | Reordered 32K TTFT `240–450 ms` (`450×–850×`); `96K–128K` ctx under 12 GiB | 5-perm 32K NIAH + seam `100%`; 6 GiB stream (`<= 2 GiB` quota, `0` `/tmp`, `0` swap) |

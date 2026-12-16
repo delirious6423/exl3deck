@@ -3480,6 +3480,89 @@ static int run_dense_nvfp4_test(gfx_device_t *dev, const char *nv4_elf, const ch
 }
 
 
+/* U15: Measure-first RSRC1_GFX1033 (MEM_ORDERED=0, WGP_MODE=1) & dummy-LDS occupancy sweep */
+static int run_rsrc1_sweep(gfx_device_t *dev, const char *fp8_elf_path) {
+    gfx_kernel_t k_fp8;
+    if (gfx_kernel_load_elf(dev, fp8_elf_path, "block_fp8_gemv_lut", 32, 40, 10, 0, &k_fp8) != 0) {
+        fprintf(stderr, "[rsrc1_sweep] failed to load block_fp8_gemv_lut from %s\n", fp8_elf_path);
+        return 1;
+    }
+    const uint32_t K = 2304u, N = 8192u, Kb = K / 128u, Nb = (N + 127u) / 128u;
+    const size_t w_bytes = (size_t)N * K;
+    const size_t s_bytes = (size_t)Nb * Kb * sizeof(float);
+    const size_t x_bytes = (size_t)K * sizeof(uint16_t);
+    const size_t y_bytes = (size_t)N * sizeof(float);
+    gfx_bo_t w_bo, s_bo, x_bo, y_bo, ib_bo;
+    if (gfx_bo_alloc(dev, w_bytes, false, &w_bo) != 0 ||
+        gfx_bo_alloc(dev, s_bytes, false, &s_bo) != 0 ||
+        gfx_bo_alloc(dev, x_bytes, false, &x_bo) != 0 ||
+        gfx_bo_alloc(dev, y_bytes, false, &y_bo) != 0 ||
+        gfx_bo_alloc(dev, 65536,   false, &ib_bo) != 0) {
+        fprintf(stderr, "[rsrc1_sweep] BO alloc failed\n");
+        gfx_kernel_free(&k_fp8);
+        return 1;
+    }
+    memset(w_bo.cpu_ptr, 0x38, w_bytes); /* 1.0 in OCP FP8 E4M3 */
+    float *sc = (float *)s_bo.cpu_ptr;
+    for (size_t i = 0; i < (size_t)Nb * Kb; ++i) sc[i] = 1.0f;
+    uint16_t *xp = (uint16_t *)x_bo.cpu_ptr;
+    for (uint32_t i = 0; i < K; ++i) xp[i] = 0x3C00u; /* 1.0f in FP16 */
+
+    struct { const char *label; uint32_t xor_mask; uint32_t dummy_lds; } cfgs[6] = {
+        { "baseline (MO=1,WGP=0,lds=0)",    0u, 0u },
+        { "MEM_ORDERED=0",                  RSRC1_MEM_ORDERED_BIT, 0u },
+        { "WGP_MODE=1",                     RSRC1_WGP_MODE_BIT, 0u },
+        { "MEM_ORDERED=0+WGP_MODE=1",       RSRC1_MEM_ORDERED_BIT | RSRC1_WGP_MODE_BIT, 0u },
+        { "dummy_lds=16384 (cap occ)",      0u, 16384u },
+        { "dummy_lds=32768 (4w/SIMD cap)",  0u, 32768u }
+    };
+    uint32_t ud[10] = {
+        (uint32_t)(w_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(w_bo.gpu_va >> 32),
+        (uint32_t)(s_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(s_bo.gpu_va >> 32),
+        (uint32_t)(x_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(x_bo.gpu_va >> 32),
+        (uint32_t)(y_bo.gpu_va & 0xFFFFFFFFu), (uint32_t)(y_bo.gpu_va >> 32),
+        Kb, N
+    };
+    gfx_bo_t *res[5] = { &k_fp8.code_bo, &w_bo, &s_bo, &x_bo, &y_bo };
+    const int iters = 16;
+    printf("[U15 rsrc1_sweep] block_fp8_gemv_lut (0-LDS SWAR, N=%u, K=%u, %.2f MB/iter):\n",
+           N, K, (double)w_bytes / 1e6);
+    int rc = 0;
+    for (int c = 0; c < 6; ++c) {
+        k_fp8.rsrc1_xor_mask = cfgs[c].xor_mask;
+        k_fp8.lds_bytes      = cfgs[c].dummy_lds;
+        memset(y_bo.cpu_ptr, 0, y_bytes);
+        pm4_ib_t ib;
+        pm4_ib_init(&ib, (uint32_t *)ib_bo.cpu_ptr, ib_bo.size / 4);
+        for (int it = 0; it < iters; ++it) {
+            pm4_dispatch_kernel_vmem(&ib, &k_fp8, (N + 15u) / 16u, 1, 1, 128, 1, 1, ud, 10);
+        }
+        double ms = 0.0;
+        /* Warmup + timed */
+        if (gfx_submit_and_wait(dev, &ib_bo, &ib, res, 5, &ms) != 0 ||
+            gfx_submit_and_wait(dev, &ib_bo, &ib, res, 5, &ms) != 0) {
+            fprintf(stderr, "[rsrc1_sweep] submit failed for %s\n", cfgs[c].label);
+            rc = 1;
+            break;
+        }
+        float *yp = (float *)y_bo.cpu_ptr;
+        float max_err = 0.0f;
+        for (uint32_t i = 0; i < N; ++i) {
+            float e = fabsf(yp[i] - (float)K);
+            if (e > max_err) max_err = e;
+        }
+        double ms_per = ms / (double)iters;
+        double gbps = ((double)w_bytes / 1e9) / (ms_per / 1e3);
+        printf("  %-32s : %.4f ms/iter | %.2f GB/s | y0=%.2f exp=%u max_err=%.2e\n",
+               cfgs[c].label, ms_per, gbps, yp[0], K, max_err);
+        if (max_err > 1e-2f) rc = 1;
+    }
+    gfx_bo_free(&ib_bo); gfx_bo_free(&y_bo); gfx_bo_free(&x_bo);
+    gfx_bo_free(&s_bo);  gfx_bo_free(&w_bo);
+    gfx_kernel_free(&k_fp8);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage:\n"
@@ -3538,6 +3621,8 @@ int main(int argc, char **argv) {
         rc = run_dense_nvfp4_test(&dev, argv[2], argc >= 4 ? argv[3] : NULL);
     } else if (strcmp(argv[1], "bf16_tiled") == 0) {
         rc = run_bf16_tiled_test(&dev, argv[2]);
+    } else if (strcmp(argv[1], "rsrc1_sweep") == 0) {
+        rc = run_rsrc1_sweep(&dev, argv[2]);
     } else {
         fprintf(stderr, "Unknown mode: %s\n", argv[1]);
     }

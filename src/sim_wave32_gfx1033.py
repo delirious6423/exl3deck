@@ -794,6 +794,19 @@ def run_workgroup(insns, addr_to_pc, mem, user_sgprs, tgid_x=0, tgid_y=0, needs_
             elif op == "v_and_or_b32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 write_v_masked(ws, dst, (read_v(ws, ops[1]) & read_v(ws, ops[2])) | read_v(ws, ops[3]))
+            elif op == "v_bfi_b32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                m = read_v(ws, ops[1])
+                a = read_v(ws, ops[2])
+                b = read_v(ws, ops[3])
+                write_v_masked(ws, dst, (m & a) | ((~m) & b))
+            elif op == "v_med3_f32":
+                dst = parse_reg_range(ops[0], "v")[0]
+                a = f32_from_u32(read_v(ws, ops[1]))
+                b = f32_from_u32(read_v(ws, ops[2]))
+                c = f32_from_u32(read_v(ws, ops[3]))
+                med = np.maximum(np.minimum(a, b), np.minimum(np.maximum(a, b), c)).astype(np.float32)
+                write_v_masked(ws, dst, u32_from_f32(med))
             elif op == "v_add3_u32":
                 dst = parse_reg_range(ops[0], "v")[0]
                 a = read_v(ws, ops[1]).astype(np.uint64)

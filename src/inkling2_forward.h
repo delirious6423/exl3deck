@@ -368,6 +368,8 @@ typedef struct {
     /* P2 Step 2: Dual-rate INT8 dp4a 64x128 prefill GEMM (+S2 H128*svh), tiled NVFP4 prefill, S1 Dual-Plane INT8 */
     gfx_kernel_t k_exl3_trellis_gemm_dp4a_64x128;
     gfx_kernel_t k_exl3_trellis_gemm_dp4a_h128_64x128;
+    gfx_kernel_t k_exl3_trellis_gate_up_dp4a_top8;
+    gfx_kernel_t k_exl3_trellis_down_dp4a_top8;
     gfx_kernel_t k_block_fp8_gemm_dp4a_64x128;
     gfx_kernel_t k_nvfp4_gemm_tiled_m;
     gfx_kernel_t k_rmsnorm_bf16w_dual_i8_m;
@@ -527,6 +529,8 @@ typedef struct {
     uint32_t            tree_qkvg_bank_cap;  /* # of 48*128 B QKVG banks available for chunked M=9..32 (0 = M<=8) */
     uint32_t            tree_splitk_max_m;   /* max M supported by attn_partial_out/ml for tree_splitk (0 -> 16) */
     bool                prefill_dp4a;        /* P2: use 64x128x64 v_dot4_i32_i8 dp4a prefill GEMM for big MoE groups */
+    bool                decode_dp4a;         /* U09: opt-in M=1..8 dp4a EXL3 MoE decode/verify */
+    bool                exact_lm_head;       /* U16: certified 2-stage 201K exact FP8 LM head */
     bool                kv_aged_3bit;        /* P2 L7: opt-in 3.125-bpe WHT128 Lloyd-Max aged KV (default 0 = lossless FP8) */
     uint64_t            embed_tok_ids_va;    /* P2: U32[512] token IDs buffer for batched exl3_k4_embed_lookup_m */
     uint32_t           *embed_tok_ids_cpu;   /* CPU pointer to embed_tok_ids_va */

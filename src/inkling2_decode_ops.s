@@ -1582,8 +1582,7 @@ swiglu_softcap_f32:
     s_cbranch_scc1  .Lswisc_upcap
     v_rcp_f32       v6, s7
     v_mul_f32       v6, v4, v6
-    v_min_f32       v6, s13, v6
-    v_max_f32       v6, s14, v6
+    v_med3_f32      v6, s14, s13, v6
     v_mul_f32       v6, s12, v6
     v_exp_f32       v6, v6
     v_sub_f32       v7, 1.0, v6
@@ -1598,8 +1597,7 @@ swiglu_softcap_f32:
     s_cbranch_scc1  .Lswisc_silu
     v_rcp_f32       v6, s8
     v_mul_f32       v6, v5, v6
-    v_min_f32       v6, s13, v6
-    v_max_f32       v6, s14, v6
+    v_med3_f32      v6, s14, s13, v6
     v_mul_f32       v6, s12, v6
     v_exp_f32       v6, v6
     v_sub_f32       v7, 1.0, v6
@@ -1653,8 +1651,7 @@ logit_softcap_f32:
     v_mul_f32       v5, v4, v5
     s_mov_b32       s7, 0x41200000              ; +10.0f
     s_mov_b32       s8, 0xC1200000              ; -10.0f
-    v_min_f32       v5, s7, v5
-    v_max_f32       v5, s8, v5
+    v_med3_f32      v5, s8, s7, v5
     s_mov_b32       s9, 0xC038AA3B              ; -2 * log2(e)
     v_mul_f32       v5, s9, v5
     v_exp_f32       v5, v5
@@ -4260,9 +4257,10 @@ exl3_k3_repack_lut3_inplace:
     ds_read_b32         v23, v23
     ds_read_b32         v24, v24
     ds_read_b32         v25, v25
-    s_waitcnt           lgkmcnt(0)
+    s_waitcnt           lgkmcnt(2)
     v_dot2_f32_f16      v4, v22, \x0, v4
     v_dot2_f32_f16      v4, v23, \x1, v4
+    s_waitcnt           lgkmcnt(0)
     v_dot2_f32_f16      v4, v24, \x2, v4
     v_dot2_f32_f16      v4, v25, \x3, v4
 .endm
@@ -5197,9 +5195,10 @@ exl3_k2_repack_lut2_inplace:
     v_lshlrev_b32       v21, 3, v21
     ds_read_b64         v[22:23], v20
     ds_read_b64         v[24:25], v21
-    s_waitcnt           lgkmcnt(0)
+    s_waitcnt           lgkmcnt(1)
     v_dot2_f32_f16      v4, v22, \x0, v4
     v_dot2_f32_f16      v4, v23, \x1, v4
+    s_waitcnt           lgkmcnt(0)
     v_dot2_f32_f16      v4, v24, \x2, v4
     v_dot2_f32_f16      v4, v25, \x3, v4
 .endm
@@ -6072,26 +6071,108 @@ exl3_trellis_gate_up_swiglu_top8:
     v_lshlrev_b32       v6, 2, v6
     v_add_nc_u32        v8, 16, v6
 
-    ; Prologue: load k_tile = 0 into Slot A (v9/v20/v18/v19/v41/v42)
+    ; U11 Depth-3 3-Slot Prefetch Pipeline (Slot A: v9/v20/v18/v19/v41/v42,
+    ;   Slot B: v24/v25/v27/v28/v43/v44, Slot C: v45/v46/v47/v48/v49/v50)
+    ; Prologue: issue Slot A (kt=0) and, if K_tiles > 1, Slot B (kt=1) -> 12 VMEM loads in flight!
     global_load_dword   v9,  v7, s[0:1]   slc
     global_load_dword   v20, v7, s[28:29] slc
     global_load_dword   v18, v6, s[4:5]
     global_load_dword   v19, v8, s[4:5]
     global_load_dword   v41, v6, s[30:31]
     global_load_dword   v42, v8, s[30:31]
-    s_waitcnt           vmcnt(0)
-    ds_bpermute_b32     v10, v3, v9
-    ds_bpermute_b32     v11, v4, v9
 
     s_mov_b32           s19, 1
+    s_cmp_lt_u32        s19, s8
+    s_cbranch_scc0      .Lgu_single_tile
+
+    s_add_u32           s0,  s0,  s20
+    s_addc_u32          s1,  s1,  0
+    s_add_u32           s28, s28, s20
+    s_addc_u32          s29, s29, 0
+    s_add_u32           s4,  s4,  32
+    s_addc_u32          s5,  s5,  0
+    s_add_u32           s30, s30, 32
+    s_addc_u32          s31, s31, 0
+    global_load_dword   v24, v7, s[0:1]   slc
+    global_load_dword   v25, v7, s[28:29] slc
+    global_load_dword   v27, v6, s[4:5]
+    global_load_dword   v28, v8, s[4:5]
+    global_load_dword   v43, v6, s[30:31]
+    global_load_dword   v44, v8, s[30:31]
+    s_mov_b32           s19, 2
+
     s_cmp_eq_u32        s10, 2
     s_cbranch_scc1      .Lgu_k2_entry
 
-    ; ======================== K=3 DUAL-ACC PING-PONG ========================
+    ; ======================== K=3 DEPTH-3 3-SLOT PIPELINE ========================
     s_cmp_lt_u32        s19, s8
-    s_cbranch_scc0      .Lgu_k3_tail_A
+    s_cbranch_scc0      .Lgu_k3_tail_AB
 .Lgu_k3_pp:
-    ; Step A: prefetch k -> Slot B while computing Gate A + Up A (~150 VALU ops!)
+    ; Step A: issue Slot C (kt) -> wait vmcnt(12) for Slot A (B & C stay in flight!) -> compute A
+    s_add_u32           s0,  s0,  s20
+    s_addc_u32          s1,  s1,  0
+    s_add_u32           s28, s28, s20
+    s_addc_u32          s29, s29, 0
+    s_add_u32           s4,  s4,  32
+    s_addc_u32          s5,  s5,  0
+    s_add_u32           s30, s30, 32
+    s_addc_u32          s31, s31, 0
+    global_load_dword   v45, v7, s[0:1]   slc
+    global_load_dword   v46, v7, s[28:29] slc
+    global_load_dword   v47, v6, s[4:5]
+    global_load_dword   v48, v8, s[4:5]
+    global_load_dword   v49, v6, s[30:31]
+    global_load_dword   v50, v8, s[30:31]
+
+    s_waitcnt           vmcnt(12)
+    ds_bpermute_b32     v10, v3, v9
+    ds_bpermute_b32     v11, v4, v9
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v19, v16, v17
+    ds_bpermute_b32     v10, v3, v20
+    ds_bpermute_b32     v11, v4, v20
+    EXL3_GU_STEP8_K3_F16_H2 v18, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v42, v39, v40
+    EXL3_GU_STEP8_K3_F16_H2 v41, v39, v40
+
+    s_add_u32           s19, s19, 1
+    s_cmp_lt_u32        s19, s8
+    s_cbranch_scc0      .Lgu_k3_tail_BC
+
+    ; Step B: issue Slot A (kt) -> wait vmcnt(12) for Slot B (C & A stay in flight!) -> compute B
+    s_add_u32           s0,  s0,  s20
+    s_addc_u32          s1,  s1,  0
+    s_add_u32           s28, s28, s20
+    s_addc_u32          s29, s29, 0
+    s_add_u32           s4,  s4,  32
+    s_addc_u32          s5,  s5,  0
+    s_add_u32           s30, s30, 32
+    s_addc_u32          s31, s31, 0
+    global_load_dword   v9,  v7, s[0:1]   slc
+    global_load_dword   v20, v7, s[28:29] slc
+    global_load_dword   v18, v6, s[4:5]
+    global_load_dword   v19, v8, s[4:5]
+    global_load_dword   v41, v6, s[30:31]
+    global_load_dword   v42, v8, s[30:31]
+
+    s_waitcnt           vmcnt(12)
+    ds_bpermute_b32     v10, v3, v24
+    ds_bpermute_b32     v11, v4, v24
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v28, v16, v17
+    ds_bpermute_b32     v10, v3, v25
+    ds_bpermute_b32     v11, v4, v25
+    EXL3_GU_STEP8_K3_F16_H2 v27, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v44, v39, v40
+    EXL3_GU_STEP8_K3_F16_H2 v43, v39, v40
+
+    s_add_u32           s19, s19, 1
+    s_cmp_lt_u32        s19, s8
+    s_cbranch_scc0      .Lgu_k3_tail_CA
+
+    ; Step C: issue Slot B (kt) -> wait vmcnt(12) for Slot C (A & B stay in flight!) -> compute C
     s_add_u32           s0,  s0,  s20
     s_addc_u32          s1,  s1,  0
     s_add_u32           s28, s28, s20
@@ -6107,55 +6188,26 @@ exl3_trellis_gate_up_swiglu_top8:
     global_load_dword   v43, v6, s[30:31]
     global_load_dword   v44, v8, s[30:31]
 
+    s_waitcnt           vmcnt(12)
+    ds_bpermute_b32     v10, v3, v45
+    ds_bpermute_b32     v11, v4, v45
     s_waitcnt           lgkmcnt(0)
-    EXL3_GU_STEP8_K3_F16_H1 v19, v16, v17
-    ds_bpermute_b32     v10, v3, v20
-    ds_bpermute_b32     v11, v4, v20
-    EXL3_GU_STEP8_K3_F16_H2 v18, v16, v17
+    EXL3_GU_STEP8_K3_F16_H1 v48, v16, v17
+    ds_bpermute_b32     v10, v3, v46
+    ds_bpermute_b32     v11, v4, v46
+    EXL3_GU_STEP8_K3_F16_H2 v47, v16, v17
     s_waitcnt           lgkmcnt(0)
-    EXL3_GU_STEP8_K3_F16_H1 v42, v39, v40
-    s_waitcnt           vmcnt(0)
-    ds_bpermute_b32     v10, v3, v24
-    ds_bpermute_b32     v11, v4, v24
-    EXL3_GU_STEP8_K3_F16_H2 v41, v39, v40
-
-    s_add_u32           s19, s19, 1
-    s_cmp_lt_u32        s19, s8
-    s_cbranch_scc0      .Lgu_k3_tail_B
-
-    ; Step B: prefetch k -> Slot A while computing Gate B + Up B!
-    s_add_u32           s0,  s0,  s20
-    s_addc_u32          s1,  s1,  0
-    s_add_u32           s28, s28, s20
-    s_addc_u32          s29, s29, 0
-    s_add_u32           s4,  s4,  32
-    s_addc_u32          s5,  s5,  0
-    s_add_u32           s30, s30, 32
-    s_addc_u32          s31, s31, 0
-    global_load_dword   v9,  v7, s[0:1]   slc
-    global_load_dword   v20, v7, s[28:29] slc
-    global_load_dword   v18, v6, s[4:5]
-    global_load_dword   v19, v8, s[4:5]
-    global_load_dword   v41, v6, s[30:31]
-    global_load_dword   v42, v8, s[30:31]
-
-    s_waitcnt           lgkmcnt(0)
-    EXL3_GU_STEP8_K3_F16_H1 v28, v16, v17
-    ds_bpermute_b32     v10, v3, v25
-    ds_bpermute_b32     v11, v4, v25
-    EXL3_GU_STEP8_K3_F16_H2 v27, v16, v17
-    s_waitcnt           lgkmcnt(0)
-    EXL3_GU_STEP8_K3_F16_H1 v44, v39, v40
-    s_waitcnt           vmcnt(0)
-    ds_bpermute_b32     v10, v3, v9
-    ds_bpermute_b32     v11, v4, v9
-    EXL3_GU_STEP8_K3_F16_H2 v43, v39, v40
+    EXL3_GU_STEP8_K3_F16_H1 v50, v39, v40
+    EXL3_GU_STEP8_K3_F16_H2 v49, v39, v40
 
     s_add_u32           s19, s19, 1
     s_cmp_lt_u32        s19, s8
     s_cbranch_scc1      .Lgu_k3_pp
 
-.Lgu_k3_tail_A:
+.Lgu_k3_tail_AB:
+    s_waitcnt           vmcnt(6)
+    ds_bpermute_b32     v10, v3, v9
+    ds_bpermute_b32     v11, v4, v9
     s_waitcnt           lgkmcnt(0)
     EXL3_GU_STEP8_K3_F16_H1 v19, v16, v17
     ds_bpermute_b32     v10, v3, v20
@@ -6164,9 +6216,9 @@ exl3_trellis_gate_up_swiglu_top8:
     s_waitcnt           lgkmcnt(0)
     EXL3_GU_STEP8_K3_F16_H1 v42, v39, v40
     EXL3_GU_STEP8_K3_F16_H2 v41, v39, v40
-    s_branch            .Lgu_reduce
-
-.Lgu_k3_tail_B:
+    s_waitcnt           vmcnt(0)
+    ds_bpermute_b32     v10, v3, v24
+    ds_bpermute_b32     v11, v4, v24
     s_waitcnt           lgkmcnt(0)
     EXL3_GU_STEP8_K3_F16_H1 v28, v16, v17
     ds_bpermute_b32     v10, v3, v25
@@ -6177,10 +6229,60 @@ exl3_trellis_gate_up_swiglu_top8:
     EXL3_GU_STEP8_K3_F16_H2 v43, v39, v40
     s_branch            .Lgu_reduce
 
-    ; ======================== K=2 DUAL-ACC PING-PONG ========================
+.Lgu_k3_tail_BC:
+    s_waitcnt           vmcnt(6)
+    ds_bpermute_b32     v10, v3, v24
+    ds_bpermute_b32     v11, v4, v24
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v28, v16, v17
+    ds_bpermute_b32     v10, v3, v25
+    ds_bpermute_b32     v11, v4, v25
+    EXL3_GU_STEP8_K3_F16_H2 v27, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v44, v39, v40
+    EXL3_GU_STEP8_K3_F16_H2 v43, v39, v40
+    s_waitcnt           vmcnt(0)
+    ds_bpermute_b32     v10, v3, v45
+    ds_bpermute_b32     v11, v4, v45
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v48, v16, v17
+    ds_bpermute_b32     v10, v3, v46
+    ds_bpermute_b32     v11, v4, v46
+    EXL3_GU_STEP8_K3_F16_H2 v47, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v50, v39, v40
+    EXL3_GU_STEP8_K3_F16_H2 v49, v39, v40
+    s_branch            .Lgu_reduce
+
+.Lgu_k3_tail_CA:
+    s_waitcnt           vmcnt(6)
+    ds_bpermute_b32     v10, v3, v45
+    ds_bpermute_b32     v11, v4, v45
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v48, v16, v17
+    ds_bpermute_b32     v10, v3, v46
+    ds_bpermute_b32     v11, v4, v46
+    EXL3_GU_STEP8_K3_F16_H2 v47, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v50, v39, v40
+    EXL3_GU_STEP8_K3_F16_H2 v49, v39, v40
+    s_waitcnt           vmcnt(0)
+    ds_bpermute_b32     v10, v3, v9
+    ds_bpermute_b32     v11, v4, v9
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v19, v16, v17
+    ds_bpermute_b32     v10, v3, v20
+    ds_bpermute_b32     v11, v4, v20
+    EXL3_GU_STEP8_K3_F16_H2 v18, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K3_F16_H1 v42, v39, v40
+    EXL3_GU_STEP8_K3_F16_H2 v41, v39, v40
+    s_branch            .Lgu_reduce
+
+    ; ======================== K=2 DEPTH-3 3-SLOT PIPELINE ========================
 .Lgu_k2_entry:
     s_cmp_lt_u32        s19, s8
-    s_cbranch_scc0      .Lgu_k2_tail_A
+    s_cbranch_scc0      .Lgu_k2_tail_AB
 .Lgu_k2_pp:
     s_add_u32           s0,  s0,  s20
     s_addc_u32          s1,  s1,  0
@@ -6190,13 +6292,16 @@ exl3_trellis_gate_up_swiglu_top8:
     s_addc_u32          s5,  s5,  0
     s_add_u32           s30, s30, 32
     s_addc_u32          s31, s31, 0
-    global_load_dword   v24, v7, s[0:1]   slc
-    global_load_dword   v25, v7, s[28:29] slc
-    global_load_dword   v27, v6, s[4:5]
-    global_load_dword   v28, v8, s[4:5]
-    global_load_dword   v43, v6, s[30:31]
-    global_load_dword   v44, v8, s[30:31]
+    global_load_dword   v45, v7, s[0:1]   slc
+    global_load_dword   v46, v7, s[28:29] slc
+    global_load_dword   v47, v6, s[4:5]
+    global_load_dword   v48, v8, s[4:5]
+    global_load_dword   v49, v6, s[30:31]
+    global_load_dword   v50, v8, s[30:31]
 
+    s_waitcnt           vmcnt(12)
+    ds_bpermute_b32     v10, v3, v9
+    ds_bpermute_b32     v11, v4, v9
     s_waitcnt           lgkmcnt(0)
     EXL3_GU_STEP8_K2_F16_H1 v19, v16, v17
     ds_bpermute_b32     v10, v3, v20
@@ -6204,14 +6309,11 @@ exl3_trellis_gate_up_swiglu_top8:
     EXL3_GU_STEP8_K2_F16_H2 v18, v16, v17
     s_waitcnt           lgkmcnt(0)
     EXL3_GU_STEP8_K2_F16_H1 v42, v39, v40
-    s_waitcnt           vmcnt(0)
-    ds_bpermute_b32     v10, v3, v24
-    ds_bpermute_b32     v11, v4, v24
     EXL3_GU_STEP8_K2_F16_H2 v41, v39, v40
 
     s_add_u32           s19, s19, 1
     s_cmp_lt_u32        s19, s8
-    s_cbranch_scc0      .Lgu_k2_tail_B
+    s_cbranch_scc0      .Lgu_k2_tail_BC
 
     s_add_u32           s0,  s0,  s20
     s_addc_u32          s1,  s1,  0
@@ -6228,6 +6330,9 @@ exl3_trellis_gate_up_swiglu_top8:
     global_load_dword   v41, v6, s[30:31]
     global_load_dword   v42, v8, s[30:31]
 
+    s_waitcnt           vmcnt(12)
+    ds_bpermute_b32     v10, v3, v24
+    ds_bpermute_b32     v11, v4, v24
     s_waitcnt           lgkmcnt(0)
     EXL3_GU_STEP8_K2_F16_H1 v28, v16, v17
     ds_bpermute_b32     v10, v3, v25
@@ -6235,16 +6340,108 @@ exl3_trellis_gate_up_swiglu_top8:
     EXL3_GU_STEP8_K2_F16_H2 v27, v16, v17
     s_waitcnt           lgkmcnt(0)
     EXL3_GU_STEP8_K2_F16_H1 v44, v39, v40
-    s_waitcnt           vmcnt(0)
-    ds_bpermute_b32     v10, v3, v9
-    ds_bpermute_b32     v11, v4, v9
     EXL3_GU_STEP8_K2_F16_H2 v43, v39, v40
+
+    s_add_u32           s19, s19, 1
+    s_cmp_lt_u32        s19, s8
+    s_cbranch_scc0      .Lgu_k2_tail_CA
+
+    s_add_u32           s0,  s0,  s20
+    s_addc_u32          s1,  s1,  0
+    s_add_u32           s28, s28, s20
+    s_addc_u32          s29, s29, 0
+    s_add_u32           s4,  s4,  32
+    s_addc_u32          s5,  s5,  0
+    s_add_u32           s30, s30, 32
+    s_addc_u32          s31, s31, 0
+    global_load_dword   v24, v7, s[0:1]   slc
+    global_load_dword   v25, v7, s[28:29] slc
+    global_load_dword   v27, v6, s[4:5]
+    global_load_dword   v28, v8, s[4:5]
+    global_load_dword   v43, v6, s[30:31]
+    global_load_dword   v44, v8, s[30:31]
+
+    s_waitcnt           vmcnt(12)
+    ds_bpermute_b32     v10, v3, v45
+    ds_bpermute_b32     v11, v4, v45
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v48, v16, v17
+    ds_bpermute_b32     v10, v3, v46
+    ds_bpermute_b32     v11, v4, v46
+    EXL3_GU_STEP8_K2_F16_H2 v47, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v50, v39, v40
+    EXL3_GU_STEP8_K2_F16_H2 v49, v39, v40
 
     s_add_u32           s19, s19, 1
     s_cmp_lt_u32        s19, s8
     s_cbranch_scc1      .Lgu_k2_pp
 
-.Lgu_k2_tail_A:
+.Lgu_k2_tail_AB:
+    s_waitcnt           vmcnt(6)
+    ds_bpermute_b32     v10, v3, v9
+    ds_bpermute_b32     v11, v4, v9
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v19, v16, v17
+    ds_bpermute_b32     v10, v3, v20
+    ds_bpermute_b32     v11, v4, v20
+    EXL3_GU_STEP8_K2_F16_H2 v18, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v42, v39, v40
+    EXL3_GU_STEP8_K2_F16_H2 v41, v39, v40
+    s_waitcnt           vmcnt(0)
+    ds_bpermute_b32     v10, v3, v24
+    ds_bpermute_b32     v11, v4, v24
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v28, v16, v17
+    ds_bpermute_b32     v10, v3, v25
+    ds_bpermute_b32     v11, v4, v25
+    EXL3_GU_STEP8_K2_F16_H2 v27, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v44, v39, v40
+    EXL3_GU_STEP8_K2_F16_H2 v43, v39, v40
+    s_branch            .Lgu_reduce
+
+.Lgu_k2_tail_BC:
+    s_waitcnt           vmcnt(6)
+    ds_bpermute_b32     v10, v3, v24
+    ds_bpermute_b32     v11, v4, v24
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v28, v16, v17
+    ds_bpermute_b32     v10, v3, v25
+    ds_bpermute_b32     v11, v4, v25
+    EXL3_GU_STEP8_K2_F16_H2 v27, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v44, v39, v40
+    EXL3_GU_STEP8_K2_F16_H2 v43, v39, v40
+    s_waitcnt           vmcnt(0)
+    ds_bpermute_b32     v10, v3, v45
+    ds_bpermute_b32     v11, v4, v45
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v48, v16, v17
+    ds_bpermute_b32     v10, v3, v46
+    ds_bpermute_b32     v11, v4, v46
+    EXL3_GU_STEP8_K2_F16_H2 v47, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v50, v39, v40
+    EXL3_GU_STEP8_K2_F16_H2 v49, v39, v40
+    s_branch            .Lgu_reduce
+
+.Lgu_k2_tail_CA:
+    s_waitcnt           vmcnt(6)
+    ds_bpermute_b32     v10, v3, v45
+    ds_bpermute_b32     v11, v4, v45
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v48, v16, v17
+    ds_bpermute_b32     v10, v3, v46
+    ds_bpermute_b32     v11, v4, v46
+    EXL3_GU_STEP8_K2_F16_H2 v47, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v50, v39, v40
+    EXL3_GU_STEP8_K2_F16_H2 v49, v39, v40
+    s_waitcnt           vmcnt(0)
+    ds_bpermute_b32     v10, v3, v9
+    ds_bpermute_b32     v11, v4, v9
     s_waitcnt           lgkmcnt(0)
     EXL3_GU_STEP8_K2_F16_H1 v19, v16, v17
     ds_bpermute_b32     v10, v3, v20
@@ -6255,15 +6452,29 @@ exl3_trellis_gate_up_swiglu_top8:
     EXL3_GU_STEP8_K2_F16_H2 v41, v39, v40
     s_branch            .Lgu_reduce
 
-.Lgu_k2_tail_B:
+.Lgu_single_tile:
+    s_waitcnt           vmcnt(0)
+    ds_bpermute_b32     v10, v3, v9
+    ds_bpermute_b32     v11, v4, v9
     s_waitcnt           lgkmcnt(0)
-    EXL3_GU_STEP8_K2_F16_H1 v28, v16, v17
-    ds_bpermute_b32     v10, v3, v25
-    ds_bpermute_b32     v11, v4, v25
-    EXL3_GU_STEP8_K2_F16_H2 v27, v16, v17
+    s_cmp_eq_u32        s10, 2
+    s_cbranch_scc1      .Lgu_s1_k2
+    EXL3_GU_STEP8_K3_F16_H1 v19, v16, v17
+    ds_bpermute_b32     v10, v3, v20
+    ds_bpermute_b32     v11, v4, v20
+    EXL3_GU_STEP8_K3_F16_H2 v18, v16, v17
     s_waitcnt           lgkmcnt(0)
-    EXL3_GU_STEP8_K2_F16_H1 v44, v39, v40
-    EXL3_GU_STEP8_K2_F16_H2 v43, v39, v40
+    EXL3_GU_STEP8_K3_F16_H1 v42, v39, v40
+    EXL3_GU_STEP8_K3_F16_H2 v41, v39, v40
+    s_branch            .Lgu_reduce
+.Lgu_s1_k2:
+    EXL3_GU_STEP8_K2_F16_H1 v19, v16, v17
+    ds_bpermute_b32     v10, v3, v20
+    ds_bpermute_b32     v11, v4, v20
+    EXL3_GU_STEP8_K2_F16_H2 v18, v16, v17
+    s_waitcnt           lgkmcnt(0)
+    EXL3_GU_STEP8_K2_F16_H1 v42, v39, v40
+    EXL3_GU_STEP8_K2_F16_H2 v41, v39, v40
 
     ; ======================== 8-WAVE LDS HANDOFF -> WAVE 0 WHT128+SWIGLU+H128 ========================
 .Lgu_reduce:

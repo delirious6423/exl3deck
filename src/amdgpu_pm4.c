@@ -1450,7 +1450,7 @@ void pm4_dispatch_kernel_nobarrier(pm4_ib_t *ib, const gfx_kernel_t *k,
     }
 
     uint32_t tidig_cnt = (block_z > 1u) ? 2u : ((block_y > 1u) ? 1u : 0u);
-    uint32_t rsrc1 = RSRC1_GFX1033(k->vgprs, k->sgprs);
+    uint32_t rsrc1 = RSRC1_GFX1033(k->vgprs, k->sgprs) ^ k->rsrc1_xor_mask;
     uint32_t rsrc2 = RSRC2_GFX1033(k->user_sgprs, k->lds_bytes, 1u, (grid_y > 1u || k->needs_tgid_y), (grid_z > 1u), tidig_cnt);
 
     uint32_t res_limits = (block_x >= 128u) ? S_00B854_SIMD_DEST_CNTL(1)

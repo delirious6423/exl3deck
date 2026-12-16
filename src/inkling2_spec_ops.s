@@ -5205,23 +5205,21 @@ moe_group_route_128_m:
 112:    s_waitcnt       vmcnt(0)
         s_branch        119f
 111:
-        ; FP32 path: load in 4-token batches into v[80:95] and pack into v[48..] & v[64..]!
+        ; FP32 fallback path: load 1 token at a time into scratch v[12:15] (keeps max VGPR <= 80!)
         .irp blk, 0,4,8,12
             .if \blk < \t_end
                 s_cmp_lt_u32    \blk, s15
                 s_cbranch_scc0  119f
                 .irp j, 0,1,2,3
                     s_cmp_lt_u32 (\blk+\j), s15
-                    s_cbranch_scc0 115f
+                    s_cbranch_scc0 119f
                     s_add_u32       s26, s4, s[48+\blk+\j]
                     s_addc_u32      s27, s5, 0
-                    global_load_dwordx2 v[80+4*\j : 81+4*\j], v5, s[26:27]
-                    global_load_dwordx2 v[82+4*\j : 83+4*\j], v6, s[26:27]
-                .endr
-115:            s_waitcnt       vmcnt(0)
-                .irp j, 0,1,2,3
-                    v_cvt_pkrtz_f16_f32 v[64+\blk+\j], v[80+4*\j], v[81+4*\j]
-                    v_cvt_pkrtz_f16_f32 v[48+\blk+\j], v[82+4*\j], v[83+4*\j]
+                    global_load_dwordx2 v[12:13], v5, s[26:27]
+                    global_load_dwordx2 v[14:15], v6, s[26:27]
+                    s_waitcnt       vmcnt(0)
+                    v_cvt_pkrtz_f16_f32 v[64+\blk+\j], v12, v13
+                    v_cvt_pkrtz_f16_f32 v[48+\blk+\j], v14, v15
                 .endr
             .endif
         .endr
@@ -5454,6 +5452,89 @@ moe_group_route_128_m:
     s_cbranch_scc0  \red_lbl
 .endm
 
+.macro GRP16_PIPE_PHASE_2BUF kbits, ntok, hi_v, lo_v, red_lbl
+    s_waitcnt       vmcnt(0)
+    ds_bpermute_b32 v10, v3, v8
+    ds_bpermute_b32 v11, v4, v8
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  142f
+    s_add_u32       s0, s0, s20
+    s_addc_u32      s1, s1, 0
+    s_add_u32       s4, s4, 32
+    s_addc_u32      s5, s5, 0
+    s_waitcnt       lgkmcnt(0)
+    global_load_dword v8, v7, s[0:1] slc
+    s_branch        143f
+142: s_waitcnt      lgkmcnt(0)
+143:
+    s_setprio       PRIO_COMPUTE
+    v_alignbit_b32  v1, v11, v10, v2
+    .if \kbits == 3
+        v_lshrrev_b32 v12, v2, v11
+        v_and_b32   v14, 0xFFFF, v1
+        SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+        v_bfe_u32   v14, v1, 3, 16
+        SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+        v_pack_b32_f16 v15, v10, v15
+        GRP16_DOT_N \ntok, 32, \hi_v, v15
+        v_bfe_u32   v14, v1, 6, 16
+        SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+        v_bfe_u32   v14, v1, 9, 16
+        SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+        v_pack_b32_f16 v15, v10, v15
+        GRP16_DOT_N \ntok, 32, \lo_v, v15
+        v_bfe_u32   v14, v1, 12, 16
+        SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+        v_bfe_u32   v14, v1, 15, 16
+        SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+        v_pack_b32_f16 v15, v10, v15
+        GRP16_DOT_N \ntok, 16, \hi_v, v15
+        s_cmp_lt_u32 s19, s8
+        s_cbranch_scc0 144f
+        GRP16_LOAD_F16_HALF \hi_v, v6, \ntok
+144:    v_alignbit_b32 v12, v12, v1, 18
+        v_and_b32   v14, 0xFFFF, v12
+        SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+        v_bfe_u32   v14, v12, 3, 16
+        SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+        v_pack_b32_f16 v15, v10, v15
+        GRP16_DOT_N \ntok, 16, \lo_v, v15
+    .else
+        v_and_b32   v14, 0xFFFF, v1
+        SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+        v_bfe_u32   v14, v1, 2, 16
+        SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+        v_pack_b32_f16 v15, v10, v15
+        GRP16_DOT_N \ntok, 32, \hi_v, v15
+        v_bfe_u32   v14, v1, 4, 16
+        SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+        v_bfe_u32   v14, v1, 6, 16
+        SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+        v_pack_b32_f16 v15, v10, v15
+        GRP16_DOT_N \ntok, 32, \lo_v, v15
+        v_bfe_u32   v14, v1, 8, 16
+        SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+        v_bfe_u32   v14, v1, 10, 16
+        SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+        v_pack_b32_f16 v15, v10, v15
+        GRP16_DOT_N \ntok, 16, \hi_v, v15
+        s_cmp_lt_u32 s19, s8
+        s_cbranch_scc0 145f
+        GRP16_LOAD_F16_HALF \hi_v, v6, \ntok
+145:    v_bfe_u32   v14, v1, 12, 16
+        SPEC_MCG_F16_U24 v15, v14, v13, s16, s17, s18, s22
+        v_bfe_u32   v14, v1, 14, 16
+        SPEC_MCG_F16_U24 v10, v14, v13, s16, s17, s18, s22
+        v_pack_b32_f16 v15, v10, v15
+        GRP16_DOT_N \ntok, 16, \lo_v, v15
+    .endif
+    s_setprio       0
+    s_cmp_lt_u32    s19, s8
+    s_cbranch_scc0  \red_lbl
+    GRP16_LOAD_F16_HALF \lo_v, v5, \ntok
+    s_add_u32       s19, s19, 1
+.endm
+
 .globl exl3_trellis_gemm_grouped16_m
 .p2align 8
 .type exl3_trellis_gemm_grouped16_m,@function
@@ -5601,14 +5682,11 @@ exl3_trellis_gemm_grouped16_m:
     .endr
 .Lg16_xoff_m_done:
 
-    ; Zero accumulators v[16:47] and 3-buffer X slots v[48:95]
+    ; Zero accumulators v[16:47] and 2-buffer X slots v[48:79] (U12: 96->80 VGPRs, +20% occupancy!)
     .irp r, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
         v_mov_b32   v\r, 0
     .endr
     .irp r, 48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79
-        v_mov_b32   v\r, 0
-    .endr
-    .irp r, 80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95
         v_mov_b32   v\r, 0
     .endr
 
@@ -5746,88 +5824,84 @@ exl3_trellis_gemm_grouped16_m:
     s_cmp_le_u32    s15, 8
     s_cbranch_scc1  .Lg16_f16_b8
 
-    ; Bucket 16 (count 9..16)
+    ; Bucket 16 (count 9..16) — U12 2-buffer 80-VGPR loop (+20% occupancy!)
     GRP16_LOAD_F16_HALF 48, v6, 16
     GRP16_LOAD_F16_HALF 64, v5, 16
     s_cmp_eq_u32    s10, 2
     s_cbranch_scc1  .Lg16_f16_b16_k2
 .Lg16_f16_b16_k3:
-    GRP16_PIPE_PHASE 3, 16, 48, 64, 80, .Lg16_reduce16
-    GRP16_PIPE_PHASE 3, 16, 80, 48, 64, .Lg16_reduce16
-    GRP16_PIPE_PHASE 3, 16, 64, 80, 48, .Lg16_reduce16
+    GRP16_PIPE_PHASE_2BUF 3, 16, 48, 64, .Lg16_reduce16
     s_branch        .Lg16_f16_b16_k3
 .Lg16_f16_b16_k2:
-    GRP16_PIPE_PHASE 2, 16, 48, 64, 80, .Lg16_reduce16
-    GRP16_PIPE_PHASE 2, 16, 80, 48, 64, .Lg16_reduce16
-    GRP16_PIPE_PHASE 2, 16, 64, 80, 48, .Lg16_reduce16
+    GRP16_PIPE_PHASE_2BUF 2, 16, 48, 64, .Lg16_reduce16
     s_branch        .Lg16_f16_b16_k2
 
-    ; Bucket 8 (count 5..8)
+    ; Bucket 8 (count 5..8) — packed into v[48:71] (<= 80 VGPRs!)
 .Lg16_f16_b8:
     GRP16_LOAD_F16_HALF 48, v6, 8
-    GRP16_LOAD_F16_HALF 64, v5, 8
+    GRP16_LOAD_F16_HALF 56, v5, 8
     s_cmp_eq_u32    s10, 2
     s_cbranch_scc1  .Lg16_f16_b8_k2
 .Lg16_f16_b8_k3:
-    GRP16_PIPE_PHASE 3, 8, 48, 64, 80, .Lg16_reduce8
-    GRP16_PIPE_PHASE 3, 8, 80, 48, 64, .Lg16_reduce8
-    GRP16_PIPE_PHASE 3, 8, 64, 80, 48, .Lg16_reduce8
+    GRP16_PIPE_PHASE 3, 8, 48, 56, 64, .Lg16_reduce8
+    GRP16_PIPE_PHASE 3, 8, 64, 48, 56, .Lg16_reduce8
+    GRP16_PIPE_PHASE 3, 8, 56, 64, 48, .Lg16_reduce8
     s_branch        .Lg16_f16_b8_k3
 .Lg16_f16_b8_k2:
-    GRP16_PIPE_PHASE 2, 8, 48, 64, 80, .Lg16_reduce8
-    GRP16_PIPE_PHASE 2, 8, 80, 48, 64, .Lg16_reduce8
-    GRP16_PIPE_PHASE 2, 8, 64, 80, 48, .Lg16_reduce8
+    GRP16_PIPE_PHASE 2, 8, 48, 56, 64, .Lg16_reduce8
+    GRP16_PIPE_PHASE 2, 8, 64, 48, 56, .Lg16_reduce8
+    GRP16_PIPE_PHASE 2, 8, 56, 64, 48, .Lg16_reduce8
     s_branch        .Lg16_f16_b8_k2
 
-    ; Bucket 4 (count 3..4)
+    ; Bucket 4 (count 3..4) — packed into v[48:59]
 .Lg16_f16_b4:
     GRP16_LOAD_F16_HALF 48, v6, 4
-    GRP16_LOAD_F16_HALF 64, v5, 4
+    GRP16_LOAD_F16_HALF 52, v5, 4
     s_cmp_eq_u32    s10, 2
     s_cbranch_scc1  .Lg16_f16_b4_k2
 .Lg16_f16_b4_k3:
-    GRP16_PIPE_PHASE 3, 4, 48, 64, 80, .Lg16_reduce4
-    GRP16_PIPE_PHASE 3, 4, 80, 48, 64, .Lg16_reduce4
-    GRP16_PIPE_PHASE 3, 4, 64, 80, 48, .Lg16_reduce4
+    GRP16_PIPE_PHASE 3, 4, 48, 52, 56, .Lg16_reduce4
+    GRP16_PIPE_PHASE 3, 4, 56, 48, 52, .Lg16_reduce4
+    GRP16_PIPE_PHASE 3, 4, 52, 56, 48, .Lg16_reduce4
     s_branch        .Lg16_f16_b4_k3
 .Lg16_f16_b4_k2:
-    GRP16_PIPE_PHASE 2, 4, 48, 64, 80, .Lg16_reduce4
-    GRP16_PIPE_PHASE 2, 4, 80, 48, 64, .Lg16_reduce4
-    GRP16_PIPE_PHASE 2, 4, 64, 80, 48, .Lg16_reduce4
+    GRP16_PIPE_PHASE 2, 4, 48, 52, 56, .Lg16_reduce4
+    GRP16_PIPE_PHASE 2, 4, 56, 48, 52, .Lg16_reduce4
+    GRP16_PIPE_PHASE 2, 4, 52, 56, 48, .Lg16_reduce4
     s_branch        .Lg16_f16_b4_k2
 
-    ; Bucket 2 (exact count == 2)
+    ; Bucket 2 (exact count == 2) — packed into v[48:53]
 .Lg16_f16_b2:
     GRP16_LOAD_F16_HALF 48, v6, 2
-    GRP16_LOAD_F16_HALF 64, v5, 2
+    GRP16_LOAD_F16_HALF 50, v5, 2
     s_cmp_eq_u32    s10, 2
     s_cbranch_scc1  .Lg16_f16_b2_k2
 .Lg16_f16_b2_k3:
-    GRP16_PIPE_PHASE 3, 2, 48, 64, 80, .Lg16_reduce2
-    GRP16_PIPE_PHASE 3, 2, 80, 48, 64, .Lg16_reduce2
-    GRP16_PIPE_PHASE 3, 2, 64, 80, 48, .Lg16_reduce2
+    GRP16_PIPE_PHASE 3, 2, 48, 50, 52, .Lg16_reduce2
+    GRP16_PIPE_PHASE 3, 2, 52, 48, 50, .Lg16_reduce2
+    GRP16_PIPE_PHASE 3, 2, 50, 52, 48, .Lg16_reduce2
     s_branch        .Lg16_f16_b2_k3
 .Lg16_f16_b2_k2:
-    GRP16_PIPE_PHASE 2, 2, 48, 64, 80, .Lg16_reduce2
-    GRP16_PIPE_PHASE 2, 2, 80, 48, 64, .Lg16_reduce2
-    GRP16_PIPE_PHASE 2, 2, 64, 80, 48, .Lg16_reduce2
+    GRP16_PIPE_PHASE 2, 2, 48, 50, 52, .Lg16_reduce2
+    GRP16_PIPE_PHASE 2, 2, 52, 48, 50, .Lg16_reduce2
+    GRP16_PIPE_PHASE 2, 2, 50, 52, 48, .Lg16_reduce2
     s_branch        .Lg16_f16_b2_k2
 
-    ; Bucket 1 (exact count == 1)
+    ; Bucket 1 (exact count == 1) — packed into v[48:50]
 .Lg16_f16_b1:
     GRP16_LOAD_F16_HALF 48, v6, 1
-    GRP16_LOAD_F16_HALF 64, v5, 1
+    GRP16_LOAD_F16_HALF 49, v5, 1
     s_cmp_eq_u32    s10, 2
     s_cbranch_scc1  .Lg16_f16_b1_k2
 .Lg16_f16_b1_k3:
-    GRP16_PIPE_PHASE 3, 1, 48, 64, 80, .Lg16_reduce1
-    GRP16_PIPE_PHASE 3, 1, 80, 48, 64, .Lg16_reduce1
-    GRP16_PIPE_PHASE 3, 1, 64, 80, 48, .Lg16_reduce1
+    GRP16_PIPE_PHASE 3, 1, 48, 49, 50, .Lg16_reduce1
+    GRP16_PIPE_PHASE 3, 1, 50, 48, 49, .Lg16_reduce1
+    GRP16_PIPE_PHASE 3, 1, 49, 50, 48, .Lg16_reduce1
     s_branch        .Lg16_f16_b1_k3
 .Lg16_f16_b1_k2:
-    GRP16_PIPE_PHASE 2, 1, 48, 64, 80, .Lg16_reduce1
-    GRP16_PIPE_PHASE 2, 1, 80, 48, 64, .Lg16_reduce1
-    GRP16_PIPE_PHASE 2, 1, 64, 80, 48, .Lg16_reduce1
+    GRP16_PIPE_PHASE 2, 1, 48, 49, 50, .Lg16_reduce1
+    GRP16_PIPE_PHASE 2, 1, 50, 48, 49, .Lg16_reduce1
+    GRP16_PIPE_PHASE 2, 1, 49, 50, 48, .Lg16_reduce1
     s_branch        .Lg16_f16_b1_k2
 
 .Lg16_reduce1:
